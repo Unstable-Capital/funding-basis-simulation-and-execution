@@ -33,6 +33,10 @@ MARKETS = {
         "chain_id": 1,
         "market_id": "0xe7e9694b754c4d4f7e21faf7223f6fa71abaeb10296a4c43a54a7977149687d2",
     },
+    "wsteth_usdc_ethereum": {
+        "chain_id": 1,
+        "market_id": "0xb323495f7e4148be5643a4ea4a8221eef163e4bccfdedc2a6f4696baacbc86cc",
+    },
     # Cheaper BTC alternatives (WBTC/cbBTC collateral, USDC/USDT debt only).
     "cbbtc_usdc_ethereum": {
         "chain_id": 1,
