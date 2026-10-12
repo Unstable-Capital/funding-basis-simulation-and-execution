@@ -81,7 +81,7 @@ def fetch_window(market, start, end):
 
 def fetch_market(name, market, start, end):
     frames, meta = [], None
-    window = MAX_POINTS * HOUR
+    window = (MAX_POINTS - 1) * HOUR  # both endpoints are inclusive
     for w_start in range(start, end, window):
         data = fetch_window(market, w_start, min(w_start + window, end))
         meta = data
