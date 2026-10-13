@@ -1,6 +1,6 @@
 import { generatePrivateKey as generateDisposableKey, privateKeyToAccount as disposableAccountFromKey } from "viem/accounts";
 import type { ExchangeClient, InfoClient } from "@nktkas/hyperliquid";
-import { createWalletClient, fallback, http, parseUnits, type Account, type Address, type Chain, type PublicClient, type TransactionReceipt, type Transport, type WalletClient } from "viem";
+import { createWalletClient, fallback, http, parseEther, parseUnits, type Account, type Address, type Chain, type PublicClient, type TransactionReceipt, type Transport, type WalletClient } from "viem";
 import { mainnet } from "viem/chains";
 import { startRehearsal } from "../chain/rehearsal.ts";
 import { sendCalls } from "../chain/send.ts";
@@ -73,6 +73,13 @@ export async function rehearseThenExecute(
   try {
     const deposit = ctx.config.strategy.depositAsset;
     if (opts.fundUsd !== undefined) await r.fund(deposit.address, parseUnits(opts.fundUsd.toFixed(deposit.decimals), deposit.decimals));
+    // Gas on the fork only, so a wallet without ETH can still rehearse. Not before --execute: there the
+    // rehearsal runs on the real balance, so a wallet that cannot pay for every live send fails here, before
+    // e.g. `close` buys back the short and then cannot afford to close the long.
+    if (!opts.execute && (await r.client.getBalance({ address: user })) < parseEther("0.05")) {
+      await r.test.setBalance({ address: user, value: parseEther("1") });
+      console.log("(fork: gave the wallet 1 ETH for rehearsal gas)");
+    }
     const executor = await getExecutor(r.client, r.wallet);
     await body(venue(false, r.client, r.wallet, createLendingMarket(ctx.key, ctx.market, r.client), executor));
   } finally {
