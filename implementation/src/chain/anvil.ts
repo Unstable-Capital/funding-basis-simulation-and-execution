@@ -19,7 +19,8 @@ export async function startAnvil(forkUrl: string): Promise<{ url: string; stop: 
   });
   const url = `http://127.0.0.1:${port}`;
   const client = createPublicClient({ transport: http(url, { retryCount: 0, timeout: 2000 }) });
-  const deadline = Date.now() + 30_000;
+  // Generous: anvil fetches fork state on start, and several test files start one at once.
+  const deadline = Date.now() + 90_000;
   while (Date.now() < deadline) {
     try {
       await client.getChainId();
@@ -29,5 +30,5 @@ export async function startAnvil(forkUrl: string): Promise<{ url: string; stop: 
     }
   }
   proc.kill("SIGKILL");
-  throw new Error("anvil did not start within 30s");
+  throw new Error("anvil did not start within 90s");
 }

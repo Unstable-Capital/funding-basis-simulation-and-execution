@@ -76,9 +76,16 @@ export const configSchema = z
       maxNetDeltaRatio: z.number().gt(0).lt(1),
       failuresBeforeAlert: z.number().int().min(1),
     }),
+    // Rebalancing (alert-only for now): price room a leg is brought back to, and how far total leverage (notional
+    // over equity on both venues) may drift from what strategy.targetLeverage and perpLeverage give, as a fraction
+    // of it, before both legs are resized.
+    rebalance: z.object({ targetRoom: fraction, leverageTolerance: fraction }),
     paths: z.object({ state: z.string().min(1), logs: z.string().min(1) }),
   })
   .superRefine((cfg, ctx) => {
+    if (cfg.rebalance.targetRoom <= cfg.bands.warn) {
+      ctx.addIssue({ code: "custom", path: ["rebalance", "targetRoom"], message: "rebalance.targetRoom must be above bands.warn, or a rebalance would end inside the warn band" });
+    }
     // Testnet pairs with a mainnet fork for testing; live trading must hedge on mainnet.
     if (cfg.mode === "live" && cfg.hyperliquid.network !== "mainnet") {
       ctx.addIssue({ code: "custom", path: ["hyperliquid", "network"], message: "live mode needs the mainnet Hyperliquid network" });

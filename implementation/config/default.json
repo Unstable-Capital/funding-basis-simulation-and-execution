@@ -81,6 +81,10 @@
     "maxNetDeltaRatio": 0.02,
     "failuresBeforeAlert": 3
   },
+  "rebalance": {
+    "targetRoom": 0.2,
+    "leverageTolerance": 0.15
+  },
   "paths": {
     "state": "state/state.json",
     "logs": "logs"

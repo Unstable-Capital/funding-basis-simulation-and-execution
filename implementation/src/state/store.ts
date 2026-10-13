@@ -19,7 +19,7 @@ export interface StrategyState {
   /** Short leg as opened (size in coins, average fill price in USDC). */
   short?: { openedAt: string; coin: string; size: number; avgPrice: number };
   /** Last monitor reading. */
-  monitor?: { at: string; band: string; room: number; tightestLeg: string; netDeltaRatio: number; leverage: number; carryApr: number };
+  monitor?: { at: string; band: string; room: number; tightestLeg: string; netDeltaRatio: number; leverage: number; carryApr: number; rebalance?: string };
 }
 
 /** JSON state file written atomically (temp file + rename), so a crash never leaves it half-written. */
