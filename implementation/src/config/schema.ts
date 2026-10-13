@@ -31,6 +31,8 @@ const market = z.object({
     coin: z.string().min(1),
     rate: z.object({ address, method: z.string().regex(/^[A-Za-z_][A-Za-z0-9_]*$/) }).optional(),
   }),
+  // Yield the collateral earns by itself (counted in carry): "lido" = stETH staking APR.
+  collateralYield: z.enum(["lido"]).optional(),
 });
 
 export const configSchema = z
@@ -67,7 +69,13 @@ export const configSchema = z
       excludedSources: z.array(z.string().min(1)),
     }),
     hyperliquid: z.object({ network: z.enum(["mainnet", "testnet"]) }),
-    monitor: z.object({ intervalSeconds: z.number().positive() }),
+    // maxNetDeltaRatio: alert when |long − short| exceeds this share of the long. failuresBeforeAlert: consecutive
+    // failed reads before a critical alert.
+    monitor: z.object({
+      intervalSeconds: z.number().positive(),
+      maxNetDeltaRatio: z.number().gt(0).lt(1),
+      failuresBeforeAlert: z.number().int().min(1),
+    }),
     paths: z.object({ state: z.string().min(1), logs: z.string().min(1) }),
   })
   .superRefine((cfg, ctx) => {
@@ -105,6 +113,9 @@ export const envSchema = z.object({
   STRATEGY_ADDRESS: optionalEnv(address),
   STRATEGY_PRIVATE_KEY: optionalEnv(bytes32("private key").transform((k) => k as Hex)),
   HL_ACCOUNT_ADDRESS: optionalEnv(address),
+  // Optional Telegram alerts.
+  TELEGRAM_BOT_TOKEN: optionalEnv(z.string().min(1)),
+  TELEGRAM_CHAT_ID: optionalEnv(z.string().min(1)),
   // Key that signs Hyperliquid orders: the account's own key, or an API wallet approved for it (preferred:
   // an API wallet can trade but not withdraw).
   HL_SIGNER_PRIVATE_KEY: optionalEnv(bytes32("private key").transform((k) => k as Hex)),

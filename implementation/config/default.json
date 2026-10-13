@@ -29,7 +29,8 @@
           "address": "0x7f39C581F595B53c5cb19bD0b3f8dA6c935E2Ca0",
           "method": "stEthPerToken"
         }
-      }
+      },
+      "collateralYield": "lido"
     }
   },
   "strategy": {
@@ -76,7 +77,9 @@
     "network": "mainnet"
   },
   "monitor": {
-    "intervalSeconds": 30
+    "intervalSeconds": 30,
+    "maxNetDeltaRatio": 0.02,
+    "failuresBeforeAlert": 3
   },
   "paths": {
     "state": "state/state.json",

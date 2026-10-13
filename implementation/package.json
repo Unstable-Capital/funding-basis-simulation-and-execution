@@ -13,6 +13,7 @@
     "close-long": "tsx src/cli/close-long.ts",
     "open": "tsx src/cli/open.ts",
     "close": "tsx src/cli/close.ts",
+    "monitor": "tsx src/cli/monitor.ts",
     "build:contracts": "cd contracts && forge build && cd .. && node scripts/export-artifact.mjs",
     "test": "node --import tsx --test test/*.test.ts",
     "test:live": "node --import tsx --test test/live/*.test.ts",
