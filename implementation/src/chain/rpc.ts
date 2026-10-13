@@ -25,6 +25,9 @@ export function redactUrl(url: string): string {
   }
 }
 
+/** Redact every URL in free text: viem error messages quote the full RPC URL, API key included. */
+export const redactUrls = (text: string) => text.replace(/https?:\/\/[^\s"'`]+/g, redactUrl);
+
 export async function checkEndpoint(url: string, timeoutMs = 8000): Promise<EndpointHealth> {
   const client = createPublicClient({ transport: http(url, { timeout: timeoutMs, retryCount: 0 }) });
   const started = Date.now();
@@ -51,20 +54,14 @@ export function selectHealthy(results: EndpointHealth[], chainId: number, maxHea
   return results.filter((r) => r.ok && r.chainId === chainId && (r.headAgeSeconds ?? Infinity) <= maxHeadAgeSeconds);
 }
 
-export interface ChainClient {
-  client: PublicClient;
-  endpoints: EndpointHealth[];
-  healthy: EndpointHealth[];
-}
-
 /** Probe all endpoints, then build a client that fails over across the healthy ones in priority order. */
-export async function createChainClient(urls: string[], chainId: number, maxHeadAgeSeconds: number): Promise<ChainClient> {
+export async function createChainClient(urls: string[], chainId: number, maxHeadAgeSeconds: number) {
   const chain = CHAINS[chainId as keyof typeof CHAINS];
   if (!chain) throw new Error(`chain ${chainId} is not supported`);
   const endpoints = await Promise.all(urls.map((u) => checkEndpoint(u)));
   const healthy = selectHealthy(endpoints, chainId, maxHeadAgeSeconds);
   if (healthy.length === 0) {
-    const summary = endpoints.map((e) => `${redactUrl(e.url)}: ${e.ok ? `head ${e.headAgeSeconds}s old, chain ${e.chainId}` : e.error}`);
+    const summary = endpoints.map((e) => `${redactUrl(e.url)} — ${e.ok ? `head ${e.headAgeSeconds}s old, chain ${e.chainId}` : e.error}`);
     throw new Error(`no healthy RPC endpoint for chain ${chainId}:\n  ${summary.join("\n  ")}`);
   }
   const client = createPublicClient({

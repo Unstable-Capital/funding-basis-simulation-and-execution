@@ -10,11 +10,6 @@ export interface StrategyState {
   /** Lifecycle of the position; later phases move it through these stages. */
   stage: "idle" | "funded" | "long-open" | "hedged" | "closing";
   market?: string;
-  notes?: string[];
-}
-
-export function emptyState(): StrategyState {
-  return { version: STATE_VERSION, updatedAt: new Date(0).toISOString(), stage: "idle" };
 }
 
 /** JSON state file written atomically (temp file + rename), so a crash never leaves it half-written. */
@@ -22,7 +17,7 @@ export class StateStore {
   constructor(readonly path: string) {}
 
   load(): StrategyState {
-    if (!existsSync(this.path)) return emptyState();
+    if (!existsSync(this.path)) return { version: STATE_VERSION, updatedAt: new Date(0).toISOString(), stage: "idle" };
     const state = JSON.parse(readFileSync(this.path, "utf8")) as StrategyState;
     if (state.version !== STATE_VERSION) {
       throw new Error(`state file ${this.path} has version ${state.version}, expected ${STATE_VERSION}`);

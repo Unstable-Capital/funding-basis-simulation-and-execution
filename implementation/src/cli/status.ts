@@ -4,17 +4,18 @@
  *
  *   npm run status
  */
+import { resolve } from "node:path";
 import { erc20Abi, formatEther, formatUnits } from "viem";
 import { installProxyFromEnv } from "../net/proxy.ts";
-import { loadConfig, resolvePath, selectMarket } from "../config/load.ts";
-import { createChainClient, redactUrl } from "../chain/rpc.ts";
-import { loadHyperliquidAccount, loadStrategyWallet } from "../wallet/accounts.ts";
+import { loadConfig, ROOT, selectMarket } from "../config/load.ts";
+import { createChainClient, redactUrl, redactUrls } from "../chain/rpc.ts";
+import { loadStrategyWallet } from "../wallet/accounts.ts";
 import { StateStore } from "../state/store.ts";
 import { createLogger } from "../log/logger.ts";
 
 const pct = (x: number) => `${(x * 100).toFixed(1)}%`;
 
-async function hyperliquidInfo(apiUrl: string, body: object): Promise<unknown> {
+async function hyperliquidInfo<T>(apiUrl: string, body: object): Promise<T> {
   const res = await fetch(`${apiUrl}/info`, {
     method: "POST",
     headers: { "content-type": "application/json" },
@@ -22,13 +23,13 @@ async function hyperliquidInfo(apiUrl: string, body: object): Promise<unknown> {
     signal: AbortSignal.timeout(10_000),
   });
   if (!res.ok) throw new Error(`Hyperliquid /info ${res.status} ${res.statusText}`);
-  return res.json();
+  return res.json() as Promise<T>;
 }
 
 async function main() {
   const proxied = installProxyFromEnv();
   const { config, env } = loadConfig();
-  const log = createLogger({ dir: resolvePath(config.paths.logs), stdout: false });
+  const log = createLogger({ dir: resolve(ROOT, config.paths.logs), stdout: false });
   const { key, market } = selectMarket(config);
   const chainCfg = config.chains[market.chain]!;
   const { targetLeverage: L, perpLeverage: p } = config.strategy;
@@ -42,23 +43,13 @@ async function main() {
   console.log(`Bands (price move left): warn < ${pct(config.bands.warn)}, rebalance < ${pct(config.bands.rebalance)}, emergency < ${pct(config.bands.emergency)}`);
 
   console.log(`\nRPC endpoints (${market.chain}, max head age ${chainCfg.maxHeadAgeSeconds}s):`);
-  let chain;
-  try {
-    chain = await createChainClient(env.ETH_RPC_URLS, chainCfg.chainId, chainCfg.maxHeadAgeSeconds);
-  } catch (err) {
-    console.log(`  ${(err as Error).message}`);
-    log.error("status.rpc_unavailable", { error: err });
-    process.exitCode = 1;
-    return;
-  }
+  const chain = await createChainClient(env.ETH_RPC_URLS, chainCfg.chainId, chainCfg.maxHeadAgeSeconds);
   for (const e of chain.endpoints) {
     const used = chain.healthy.includes(e) ? "used" : "skipped";
     const detail = e.ok ? `block ${e.blockNumber}, head ${e.headAgeSeconds}s old, ${e.latencyMs}ms` : e.error;
     console.log(`  [${used}] ${redactUrl(e.url)} — ${detail}`);
   }
-  log.info("status.rpc", {
-    endpoints: chain.endpoints.map((e) => ({ ...e, url: redactUrl(e.url) })),
-  });
+  log.info("status.rpc", { endpoints: chain.endpoints.map((e) => ({ ...e, url: redactUrl(e.url) })) });
 
   const wallet = loadStrategyWallet(env);
   console.log(`\nStrategy wallet: ${wallet ? `${wallet.address}${wallet.signer ? " (can sign)" : " (read-only)"}` : "not configured (set STRATEGY_ADDRESS)"}`);
@@ -66,21 +57,21 @@ async function main() {
     const deposit = config.strategy.depositAsset;
     const [eth, usdc] = await Promise.all([
       chain.client.getBalance({ address: wallet.address }),
-      chain.client.readContract({ address: deposit.address as `0x${string}`, abi: erc20Abi, functionName: "balanceOf", args: [wallet.address] }),
+      chain.client.readContract({ address: deposit.address, abi: erc20Abi, functionName: "balanceOf", args: [wallet.address] }),
     ]);
     console.log(`  ETH ${formatEther(eth)} · ${deposit.symbol} ${formatUnits(usdc, deposit.decimals)}`);
   }
 
-  const hlAccount = loadHyperliquidAccount(env);
+  const hlAccount = env.HL_ACCOUNT_ADDRESS;
   console.log(`\nHyperliquid account: ${hlAccount ?? "not configured (set HL_ACCOUNT_ADDRESS)"}`);
   try {
-    const mids = (await hyperliquidInfo(config.hyperliquid.apiUrl, { type: "allMids" })) as Record<string, string>;
+    const mids = await hyperliquidInfo<Record<string, string>>(config.hyperliquid.apiUrl, { type: "allMids" });
     console.log(`  API reachable · ${market.hedge.coin} mid ${mids[market.hedge.coin] ?? "n/a"}`);
     if (hlAccount) {
-      const s = (await hyperliquidInfo(config.hyperliquid.apiUrl, { type: "clearinghouseState", user: hlAccount })) as {
-        marginSummary: { accountValue: string };
-        withdrawable: string;
-      };
+      const s = await hyperliquidInfo<{ marginSummary: { accountValue: string }; withdrawable: string }>(
+        config.hyperliquid.apiUrl,
+        { type: "clearinghouseState", user: hlAccount },
+      );
       console.log(`  Account value ${s.marginSummary.accountValue} USDC · withdrawable ${s.withdrawable} USDC`);
     }
   } catch (err) {
@@ -88,11 +79,12 @@ async function main() {
     process.exitCode = 1;
   }
 
-  const store = new StateStore(resolvePath(config.paths.state));
+  const store = new StateStore(resolve(ROOT, config.paths.state));
   console.log(`\nState: ${store.load().stage} (${store.path})`);
 }
 
 main().catch((err) => {
-  console.error(err instanceof Error ? err.message : err);
+  // viem errors quote the RPC URL in full; never print the API key in it.
+  console.error(redactUrls(err instanceof Error ? err.message : String(err)));
   process.exit(1);
 });

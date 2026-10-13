@@ -1,7 +1,15 @@
+import { getAddress, type Hex } from "viem";
 import { z } from "zod";
 
-const address = z.string().regex(/^0x[0-9a-fA-F]{40}$/, "expected a 0x-prefixed 20-byte address");
+// Addresses are normalised to their checksummed form.
+const address = z
+  .string()
+  .regex(/^0x[0-9a-fA-F]{40}$/, "expected a 0x-prefixed 20-byte address")
+  .transform((a) => getAddress(a));
+const bytes32 = (what: string) => z.string().regex(/^0x[0-9a-fA-F]{64}$/, `expected a 0x-prefixed 32-byte ${what}`);
 const fraction = z.number().gt(0).lt(1);
+// Empty env vars (as left by .env.example) count as unset.
+const optionalEnv = <T extends z.ZodType>(schema: T) => z.preprocess((v) => (v === "" ? undefined : v), schema.optional());
 
 const token = z.object({
   symbol: z.string().min(1),
@@ -12,7 +20,7 @@ const token = z.object({
 const market = z.object({
   protocol: z.enum(["morpho-blue"]),
   chain: z.string().min(1),
-  marketId: z.string().regex(/^0x[0-9a-fA-F]{64}$/, "expected a 32-byte market id"),
+  marketId: bytes32("market id"),
   collateral: token,
   loan: token,
   lltv: fraction,
@@ -68,16 +76,11 @@ export type MarketConfig = z.infer<typeof market>;
 export const envSchema = z.object({
   ETH_RPC_URLS: z
     .string()
-    .min(1, "set ETH_RPC_URLS to at least one Ethereum RPC URL")
     .transform((s) => s.split(",").map((u) => u.trim()).filter(Boolean))
-    .pipe(z.array(z.url()).min(1)),
-  STRATEGY_ADDRESS: address.optional().or(z.literal("").transform(() => undefined)),
-  STRATEGY_PRIVATE_KEY: z
-    .string()
-    .regex(/^0x[0-9a-fA-F]{64}$/, "expected a 0x-prefixed 32-byte private key")
-    .optional()
-    .or(z.literal("").transform(() => undefined)),
-  HL_ACCOUNT_ADDRESS: address.optional().or(z.literal("").transform(() => undefined)),
+    .pipe(z.array(z.url()).min(1, "set ETH_RPC_URLS to at least one Ethereum RPC URL")),
+  STRATEGY_ADDRESS: optionalEnv(address),
+  STRATEGY_PRIVATE_KEY: optionalEnv(bytes32("private key").transform((k) => k as Hex)),
+  HL_ACCOUNT_ADDRESS: optionalEnv(address),
 });
 
 export type Env = z.infer<typeof envSchema>;
