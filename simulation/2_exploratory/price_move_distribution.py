@@ -6,9 +6,10 @@ Two prices matter for liquidation:
   - Hyperliquid ETH mark price (perp leg). Proxy: Binance ETHUSDT perp 1m mark-price
     candles, checked against Hyperliquid's own recent 1m candles.
 
-For every start point (each block / each minute) and window W:
-    max up   = highest price within the next W / price at start - 1
-    max down = lowest price within the next W / price at start - 1
+Windows do not overlap: each starts where the previous one ended (every W blocks
+for the oracle, every W minutes for the mark price). For each window:
+    max up   = highest price within the window / price at window start - 1
+    max down = lowest price within the window / price at window start - 1
 A short is hurt by the up move, the lending leg by the down move.
 
 Usage:
@@ -33,12 +34,16 @@ THRESHOLDS = [0.01, 0.02, 0.05, 0.10]
 UP, DOWN, INK, MUTED, GRID = "#2a78d6", "#eb6834", "#0b0b0b", "#52514e", "#e4e3df"
 
 
-def forward_extremes(high, low, start, w):
-    """Max of high and min of low over the w points starting at each index, relative to start."""
-    hi = pd.Series(high[::-1]).rolling(w, min_periods=w).max().to_numpy()[::-1]
-    lo = pd.Series(low[::-1]).rolling(w, min_periods=w).min().to_numpy()[::-1]
+def forward_extremes(high, low, start, w, step=1):
+    """Max of high and min of low over the w points starting at each index, relative to start.
+
+    step > 1 keeps only every step-th start, giving non-overlapping windows when step
+    equals the window's length."""
+    hi = pd.Series(high[::-1]).rolling(w, min_periods=w).max().to_numpy()[::-1][::step]
+    lo = pd.Series(low[::-1]).rolling(w, min_periods=w).min().to_numpy()[::-1][::step]
+    st = start[::step]
     ok = ~np.isnan(hi)
-    return (hi[ok] / start[ok] - 1), (lo[ok] / start[ok] - 1)
+    return (hi[ok] / st[ok] - 1), (lo[ok] / st[ok] - 1)
 
 
 def oracle_moves():
@@ -46,8 +51,8 @@ def oracle_moves():
     p = z["price"]
     out = {}
     for label, blocks, _ in WINDOWS:
-        # window = the start block plus the next `blocks` blocks
-        out[label] = forward_extremes(p, p, p, blocks + 1)
+        # window = the start block plus the next `blocks` blocks; the next window starts at its last block
+        out[label] = forward_extremes(p, p, p, blocks + 1, step=blocks)
     info = {"points": len(p), "from": pd.Timestamp(int(z["start_timestamp"]), unit="s", tz="UTC"),
             "to": pd.Timestamp(int(z["end_timestamp"]), unit="s", tz="UTC"), "changes": int((np.diff(p) != 0).sum())}
     return out, info
@@ -57,7 +62,7 @@ def mark_moves(path):
     df = pd.read_csv(path).sort_values("time")
     o, h, lo = (df[c].to_numpy(float) for c in ("open", "high", "low"))
     # 1m candles are the finest mark-price data, so there is no 1-block window here.
-    out = {label: forward_extremes(h, lo, o, minutes) for label, _, minutes in WINDOWS if minutes}
+    out = {label: forward_extremes(h, lo, o, minutes, step=minutes) for label, _, minutes in WINDOWS if minutes}
     return out, {"points": len(df), "from": df.time.iloc[0], "to": df.time.iloc[-1]}
 
 
