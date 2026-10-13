@@ -2,7 +2,7 @@
 
 Two prices matter for liquidation:
   - Morpho wstETH/USDT oracle (lending leg), read at every block. Windows are
-    counted in 12-second blocks: 1 min = 5, 10 min = 50, 1 h = 300, 5 h = 1500.
+    counted in 12-second blocks: 1 block, 1 min = 5, 10 min = 50, 1 h = 300, 5 h = 1500.
   - Hyperliquid ETH mark price (perp leg). Proxy: Binance ETHUSDT perp 1m mark-price
     candles, checked against Hyperliquid's own recent 1m candles.
 
@@ -27,7 +27,7 @@ import matplotlib.pyplot as plt  # noqa: E402
 ROOT = os.path.join(os.path.dirname(__file__), "..")
 DATA = os.path.join(ROOT, "data")
 OUT = os.path.join(ROOT, "output")
-WINDOWS = [("1 min", 5, 1), ("10 min", 50, 10), ("1 hour", 300, 60), ("5 hours", 1500, 300)]  # label, blocks, minutes
+WINDOWS = [("1 block", 1, None), ("1 min", 5, 1), ("10 min", 50, 10), ("1 hour", 300, 60), ("5 hours", 1500, 300)]  # label, blocks, minutes
 PCTS = [50, 90, 99, 99.9, 99.99]
 THRESHOLDS = [0.01, 0.02, 0.05, 0.10]
 UP, DOWN, INK, MUTED, GRID = "#2a78d6", "#eb6834", "#0b0b0b", "#52514e", "#e4e3df"
@@ -56,7 +56,8 @@ def oracle_moves():
 def mark_moves(path):
     df = pd.read_csv(path).sort_values("time")
     o, h, lo = (df[c].to_numpy(float) for c in ("open", "high", "low"))
-    out = {label: forward_extremes(h, lo, o, minutes) for label, _, minutes in WINDOWS}
+    # 1m candles are the finest mark-price data, so there is no 1-block window here.
+    out = {label: forward_extremes(h, lo, o, minutes) for label, _, minutes in WINDOWS if minutes}
     return out, {"points": len(df), "from": df.time.iloc[0], "to": df.time.iloc[-1]}
 
 
@@ -80,10 +81,16 @@ def plot(all_moves, path):
     sources = list(all_moves)
     fig, axes = plt.subplots(len(WINDOWS), len(sources), figsize=(6.4 * len(sources), 2.7 * len(WINDOWS)), squeeze=False)
     for r, (label, _, _) in enumerate(WINDOWS):
-        lim = max(max(np.abs(all_moves[s][label][0]).max(), np.abs(all_moves[s][label][1]).max()) for s in sources) * 100
+        have = [s for s in sources if label in all_moves[s]]
+        lim = max(max(np.abs(all_moves[s][label][0]).max(), np.abs(all_moves[s][label][1]).max()) for s in have) * 100
         bins = np.linspace(-lim, lim, 121)
         for c, src in enumerate(sources):
             ax = axes[r][c]
+            if label not in all_moves[src]:
+                ax.set_title(f"{src} · {label}", fontsize=10, color=INK, loc="left")
+                ax.text(0.5, 0.5, "No data finer than 1-minute candles", transform=ax.transAxes, ha="center", va="center", fontsize=9, color=MUTED)
+                ax.set_axis_off()
+                continue
             up, down = all_moves[src][label]
             ax.hist(down * 100, bins=bins, color=DOWN, label="Largest fall in window", edgecolor="white", linewidth=0.3)
             ax.hist(up * 100, bins=bins, color=UP, label="Largest rise in window", edgecolor="white", linewidth=0.3)
@@ -130,7 +137,9 @@ def main():
     bn_recent.to_csv(os.path.join(OUT, "_tmp_bn_overlap.csv"), index=False)
     bn_moves, _ = mark_moves(os.path.join(OUT, "_tmp_bn_overlap.csv"))
     os.remove(os.path.join(OUT, "_tmp_bn_overlap.csv"))
-    for label, _, _ in WINDOWS[:3]:
+    for label, _, minutes in WINDOWS[:4]:
+        if not minutes:
+            continue
         print(f"  {label:7} p99 rise HL {np.percentile(hl_moves[label][0], 99) * 100:.3f}% vs Binance mark "
               f"{np.percentile(bn_moves[label][0], 99) * 100:.3f}%; p1 fall HL {np.percentile(hl_moves[label][1], 1) * 100:.3f}% "
               f"vs {np.percentile(bn_moves[label][1], 1) * 100:.3f}%")
