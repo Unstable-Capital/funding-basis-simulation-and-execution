@@ -10,6 +10,8 @@ export interface StrategyState {
   /** Lifecycle of the position; later phases move it through these stages. */
   stage: "idle" | "funded" | "long-open" | "hedged" | "closing";
   market?: string;
+  /** Capital plan recorded when deposits were confirmed (USDC). */
+  capital?: { lendingEquity: number; perpMargin: number; notional: number };
 }
 
 /** JSON state file written atomically (temp file + rename), so a crash never leaves it half-written. */

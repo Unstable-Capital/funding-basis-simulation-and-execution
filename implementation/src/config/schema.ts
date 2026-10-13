@@ -46,11 +46,17 @@ export const configSchema = z
     bands: z
       .object({ warn: fraction, rebalance: fraction, emergency: fraction })
       .refine((b) => b.warn > b.rebalance && b.rebalance > b.emergency, "bands must satisfy warn > rebalance > emergency"),
-    hyperliquid: z.object({ apiUrl: z.url() }),
+    // Fraction of each side's USDC held back for rebalancing; smallest leg worth opening; ETH kept for gas.
+    capital: z.object({ reserveFraction: z.number().min(0).lt(1), minNotionalUsd: z.number().positive(), minGasEth: z.number().min(0) }),
+    hyperliquid: z.object({ network: z.enum(["mainnet", "testnet"]) }),
     monitor: z.object({ intervalSeconds: z.number().positive() }),
     paths: z.object({ state: z.string().min(1), logs: z.string().min(1) }),
   })
   .superRefine((cfg, ctx) => {
+    // Testnet pairs with a mainnet fork for testing; live trading must hedge on mainnet.
+    if (cfg.mode === "live" && cfg.hyperliquid.network !== "mainnet") {
+      ctx.addIssue({ code: "custom", path: ["hyperliquid", "network"], message: "live mode needs the mainnet Hyperliquid network" });
+    }
     const m = cfg.markets[cfg.strategy.market];
     if (!m) {
       ctx.addIssue({ code: "custom", path: ["strategy", "market"], message: `unknown market "${cfg.strategy.market}"` });

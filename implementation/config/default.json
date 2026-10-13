@@ -43,8 +43,13 @@
     "rebalance": 0.12,
     "emergency": 0.07
   },
+  "capital": {
+    "reserveFraction": 0.1,
+    "minNotionalUsd": 10,
+    "minGasEth": 0.001
+  },
   "hyperliquid": {
-    "apiUrl": "https://api.hyperliquid.xyz"
+    "network": "mainnet"
   },
   "monitor": {
     "intervalSeconds": 30

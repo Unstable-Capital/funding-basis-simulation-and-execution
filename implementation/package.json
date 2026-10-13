@@ -8,12 +8,14 @@
   },
   "scripts": {
     "status": "tsx src/cli/status.ts",
+    "deposits": "tsx src/cli/deposits.ts",
     "test": "node --import tsx --test test/*.test.ts",
     "test:live": "node --import tsx --test test/live/*.test.ts",
     "test:fork": "node --import tsx --test test/fork/*.test.ts",
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
+    "@nktkas/hyperliquid": "0.33.3",
     "undici": "7.30.0",
     "viem": "2.56.9",
     "zod": "4.6.5"
