@@ -10,7 +10,7 @@ const LIDO_APR = "https://eth-api.lido.fi/v1/protocol/steth/apr/sma";
 const HOUR_MS = 3_600_000;
 
 /** Lido's 7-day average stETH staking APR, as a fraction. */
-export async function lidoStakingApy(): Promise<number> {
+async function lidoStakingApy(): Promise<number> {
   const res = await fetch(LIDO_APR, { signal: AbortSignal.timeout(10_000) });
   if (!res.ok) throw new Error(`Lido APR ${res.status}`);
   const apr = ((await res.json()) as { data?: { smaApr?: unknown } }).data?.smaApr;
@@ -36,6 +36,10 @@ export function hourly(read: () => Promise<number>, onError: (err: unknown) => v
     return value;
   };
 }
+
+/** The collateral's own yield (`collateralYield`) for the carry estimate, read at most hourly; 0 without one. */
+export const stakingRate = (market: MarketConfig, onError: (err: unknown) => void): (() => Promise<number>) =>
+  market.collateralYield === "lido" ? hourly(lidoStakingApy, onError) : async () => 0;
 
 export interface Snapshot {
   at: string;

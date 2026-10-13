@@ -5,11 +5,11 @@
  *
  *   npm run deposits
  */
-import { readDepositBalances } from "../capital/balances.ts";
-import { checkDeposits, freePerpUsdc } from "../capital/deposits.ts";
+import { checkDeposits, freePerpUsdc, readDepositBalances } from "../capital/deposits.ts";
 import { requiredDeposits } from "../capital/plan.ts";
+import { pct, usd } from "../format.ts";
 import { loadStrategyWallet } from "../wallet/accounts.ts";
-import { openContext, pct, runCli, usd } from "./context.ts";
+import { openContext, runCli } from "./context.ts";
 
 runCli(async () => {
   const { config, env, key, market, chain, lending, info, store, log } = await openContext();

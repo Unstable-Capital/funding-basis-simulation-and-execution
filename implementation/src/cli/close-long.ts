@@ -8,9 +8,9 @@
  */
 import { parseArgs } from "node:util";
 import { formatUnits } from "viem";
-import { sendCalls } from "../chain/send.ts";
+import { longAmounts, pct } from "../format.ts";
 import { planClose } from "../strategy/long.ts";
-import { openContext, pct, runCli } from "./context.ts";
+import { openContext, runCli } from "./context.ts";
 import { rehearseThenExecute } from "./venue.ts";
 
 runCli(async () => {
@@ -20,14 +20,10 @@ runCli(async () => {
   const { config, market, store, log } = ctx;
 
   await rehearseThenExecute(ctx, { execute: values.execute }, async (v) => {
-    const plan = await planClose({ config, market, lending: v.lending, client: v.client, chainId: 1, executor: v.executor, user: v.user, fraction });
+    const plan = await planClose({ ...v, config, market, fraction });
     console.log(`${fraction === 1 ? "Close" : `Shrink by ${pct(fraction)}`}: flash ${formatUnits(plan.flash, market.loan.decimals)} ${market.loan.symbol}, swap back ${formatUnits(plan.quote.amountIn, market.collateral.decimals)} ${market.collateral.symbol}`);
-    const receipts = await sendCalls(v.client, v.wallet, plan.calls, {
-      gasMultiplier: config.execution.gasMultiplier,
-      onSent: (c, r) => console.log(`  ✓ ${c.description} (gas ${r.gasUsed})`),
-    });
-    const pos = await v.lending.readPosition(v.user);
-    console.log(`  Remaining: ${formatUnits(pos.collateral, market.collateral.decimals)} ${market.collateral.symbol} · ${formatUnits(pos.debt, market.loan.decimals)} ${market.loan.symbol} debt`);
+    const receipts = await v.send(plan.calls);
+    console.log(`  Remaining: ${longAmounts(market, await v.lending.readPosition(v.user))}`);
     log.info("close_long", { live: v.live, fraction, txs: receipts.map((r) => r.transactionHash) });
     if (v.live && fraction === 1) {
       store.save({ ...store.load(), stage: "idle", long: undefined, capital: undefined });

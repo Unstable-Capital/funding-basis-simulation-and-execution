@@ -8,16 +8,16 @@
  *   npm run rehearse -- --equity 5000
  */
 import { parseArgs } from "node:util";
-import { erc20Abi, formatEther, formatUnits, isAddressEqual, parseUnits, type Address } from "viem";
+import { erc20Abi, formatEther, formatUnits, isAddressEqual, type Address } from "viem";
 import { generatePrivateKey, privateKeyToAccount } from "viem/accounts";
+import { pct, usd } from "../format.ts";
 import { computeHealth } from "../monitor/health.ts";
-import { hourly, lidoStakingApy, readSnapshot } from "../monitor/snapshot.ts";
+import { readSnapshot, stakingRate } from "../monitor/snapshot.ts";
 import { readPerpMarket } from "../perp/hyperliquid.ts";
 import { decideRebalance, rebalancePolicy } from "../rebalance/decide.ts";
-import { openContext, pct, runCli, usd } from "./context.ts";
-import { hedgeVenue } from "./hedge-venue.ts";
+import { openContext, runCli } from "./context.ts";
 import { closePosition, openPosition } from "./lifecycle.ts";
-import { rehearseThenExecute } from "./venue.ts";
+import { hedgeVenue, rehearseThenExecute } from "./venue.ts";
 
 runCli(async () => {
   const { values } = parseArgs({ options: { equity: { type: "string", default: "1000" } } });
@@ -29,7 +29,7 @@ runCli(async () => {
   const { coin } = market.hedge;
 
   // Never `execute`: the body runs on the fork only, and the short only ever goes to testnet or is planned.
-  await rehearseThenExecute(ctx, { execute: false, fundUsdc: parseUnits(equityUsd.toFixed(deposit.decimals), deposit.decimals) }, async (v) => {
+  await rehearseThenExecute(ctx, { execute: false, fundUsd: equityUsd }, async (v) => {
     const hedge = hedgeVenue(ctx, false);
     const balanceOf = async (token: { address: Address; decimals: number }) =>
       Number(formatUnits(await v.client.readContract({ address: token.address, abi: erc20Abi, functionName: "balanceOf", args: [v.user] }), token.decimals));
@@ -46,8 +46,8 @@ runCli(async () => {
       console.log("\n2. Monitor reading");
       // Read the testnet account the short was sent to; otherwise a fresh address (never a real account's
       // position), and substitute the planned short.
-      const hlAccount = hedge.exchange && hedge.account ? hedge.account : privateKeyToAccount(generatePrivateKey()).address;
-      const stakingApy = market.collateralYield === "lido" ? hourly(lidoStakingApy, (err) => console.log(`  (staking APR unavailable, counted as 0: ${(err as Error).message})`)) : async () => 0;
+      const hlAccount = hedge.exchange ? hedge.account : privateKeyToAccount(generatePrivateKey()).address;
+      const stakingApy = stakingRate(market, (err) => console.log(`  (staking APR unavailable, counted as 0: ${(err as Error).message})`));
       const snap = await readSnapshot({ config, market, lending: v.lending, client: v.client, info: hedge.info, user: v.user, hlAccount, stakingApy });
       const policy = rebalancePolicy(config, market.lltv, (await readPerpMarket(hedge.info, coin)).maxLeverage);
       mark = snap.input.markPrice;

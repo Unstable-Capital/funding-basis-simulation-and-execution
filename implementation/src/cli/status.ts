@@ -6,9 +6,10 @@
  */
 import { erc20Abi, formatEther, formatUnits } from "viem";
 import { redactUrl } from "../chain/rpc.ts";
+import { longAmounts, pct, usd } from "../format.ts";
 import { readAccount, readPerpMarket } from "../perp/hyperliquid.ts";
 import { loadStrategyWallet } from "../wallet/accounts.ts";
-import { openContext, pct, runCli, usd } from "./context.ts";
+import { openContext, runCli } from "./context.ts";
 
 runCli(async () => {
   const { proxied, config, env, key, market, chainCfg, chain, lending, info, store, log } = await openContext();
@@ -48,11 +49,7 @@ runCli(async () => {
     ]);
     console.log(`  ETH ${formatEther(eth)} · ${deposit.symbol} ${formatUnits(usdc, deposit.decimals)}`);
     if (pos.collateral > 0n || pos.debt > 0n) {
-      console.log(
-        `  Position: ${formatUnits(pos.collateral, market.collateral.decimals)} ${market.collateral.symbol} collateral · ` +
-          `${formatUnits(pos.debt, market.loan.decimals)} ${market.loan.symbol} debt · LTV ${pct(pos.ltv)} · ` +
-          `health ${pos.healthFactor.toFixed(2)} · price fall to liquidation ${pct(pos.priceDropToLiquidation)}`,
-      );
+      console.log(`  Position: ${longAmounts(market, pos)} · LTV ${pct(pos.ltv)} · health ${pos.healthFactor.toFixed(2)} · price fall to liquidation ${pct(pos.priceDropToLiquidation)}`);
     } else {
       console.log("  Position: none");
     }

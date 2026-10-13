@@ -36,7 +36,6 @@ export async function planLong(p: {
   market: MarketConfig;
   lending: LendingMarket;
   client: PublicClient;
-  chainId: number;
   executor: Address;
   user: Address;
   equityUsd: number;
@@ -51,7 +50,7 @@ export async function planLong(p: {
     p.lending.readMarket(),
     p.lending.readPosition(p.user),
     prepareOpen({
-      client: p.client, chainId: p.chainId, market, executor: p.executor, user: p.user,
+      client: p.client, market, executor: p.executor, user: p.user,
       equityToken: deposit.address, equity, debt, slippageBps: config.execution.slippageBps, excludedSources: config.execution.excludedSources,
     }),
   ]);
@@ -82,7 +81,6 @@ export async function planClose(p: {
   market: MarketConfig;
   lending: LendingMarket;
   client: PublicClient;
-  chainId: number;
   executor: Address;
   user: Address;
   fraction: number;
@@ -90,7 +88,7 @@ export async function planClose(p: {
   const [position, snapshot] = await Promise.all([p.lending.readPosition(p.user), p.lending.readMarket()]);
   if (position.collateral === 0n && position.debt === 0n) throw new Error(`${p.user} has no position on ${p.market.marketId}`);
   const plan = await prepareClose({
-    client: p.client, chainId: p.chainId, market: p.market, executor: p.executor, user: p.user,
+    client: p.client, market: p.market, executor: p.executor, user: p.user,
     position, fraction: p.fraction, slippageBps: p.config.execution.slippageBps, excludedSources: p.config.execution.excludedSources,
   });
   const shortfall = oracleShortfall(p.config, "swapping collateral back", plan.quote.minAmountOut, atOracle(plan.quote.amountIn, snapshot.oraclePrice));

@@ -1,6 +1,8 @@
+import type { InfoClient } from "@nktkas/hyperliquid";
+import { erc20Abi, formatEther, formatUnits, type Address, type PublicClient } from "viem";
 import type { Config } from "../config/schema.ts";
-import type { PositionSnapshot } from "../markets/types.ts";
-import type { HyperliquidAccount } from "../perp/hyperliquid.ts";
+import type { LendingMarket, PositionSnapshot } from "../markets/types.ts";
+import { readAccount, type HyperliquidAccount } from "../perp/hyperliquid.ts";
 import { planCapital, type CapitalPlan } from "./plan.ts";
 
 export interface DepositBalances {
@@ -27,6 +29,32 @@ export interface DepositCheck {
  * equity, so the sum still counts each dollar once.
  */
 export const freePerpUsdc = (hl: HyperliquidAccount) => hl.withdrawable + hl.spotUsdc;
+
+/** Read everything the deposit check needs from both venues. */
+export async function readDepositBalances(
+  config: Config,
+  client: PublicClient,
+  lending: LendingMarket,
+  info: InfoClient,
+  wallet: Address,
+  hlAccount: Address,
+): Promise<DepositBalances> {
+  const usdc = config.strategy.depositAsset;
+  const [eth, walletUsdc, decimals, hyperliquid, lendingPosition] = await Promise.all([
+    client.getBalance({ address: wallet }),
+    client.readContract({ address: usdc.address, abi: erc20Abi, functionName: "balanceOf", args: [wallet] }),
+    client.readContract({ address: usdc.address, abi: erc20Abi, functionName: "decimals" }),
+    readAccount(info, hlAccount),
+    lending.readPosition(wallet),
+  ]);
+  if (decimals !== usdc.decimals) throw new Error(`${usdc.symbol} has ${decimals} decimals, config says ${usdc.decimals}`);
+  return {
+    walletEth: Number(formatEther(eth)),
+    walletUsdc: Number(formatUnits(walletUsdc, usdc.decimals)),
+    hyperliquid,
+    lendingPosition,
+  };
+}
 
 /** Check deposits on both sides against the configured leverage, reserves and minimums. */
 export function checkDeposits(config: Config, b: DepositBalances, hedgeCoin: string): DepositCheck {

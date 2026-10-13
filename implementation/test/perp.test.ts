@@ -1,7 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import type { ExchangeClient, InfoClient } from "@nktkas/hyperliquid";
-import { planPerpOrder, sendPerpOrder } from "../src/perp/short.ts";
+import { planPerpOrder, sendPerpOrder } from "../src/perp/hyperliquid.ts";
 import { planShort } from "../src/strategy/short.ts";
 
 // Minimal stand-in for the two info calls planPerpOrder makes.

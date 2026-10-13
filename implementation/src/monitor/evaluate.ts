@@ -1,3 +1,4 @@
+import { pct } from "../format.ts";
 import type { Band, Health } from "./health.ts";
 import type { Severity } from "./alerts.ts";
 
@@ -17,8 +18,6 @@ export interface MonitorMemory {
 }
 
 export const initialMemory = (): MonitorMemory => ({ band: "ok", deltaBreached: false, failures: 0 });
-
-const pct = (x: number) => `${(x * 100).toFixed(1)}%`;
 
 /** Alerts for a new reading, and the memory to carry forward. Limits are `config.monitor`'s. */
 export function evaluate(

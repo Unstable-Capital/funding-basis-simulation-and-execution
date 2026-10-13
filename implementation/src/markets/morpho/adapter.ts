@@ -79,16 +79,15 @@ export class MorphoBlueMarket implements LendingMarket {
     // A market without an IRM accrues no interest.
     const rate =
       p.irm === zeroAddress ? 0n : await this.client.readContract({ address: p.irm, abi: irmAbi, functionName: "borrowRateView", args: [p, stored], ...at });
-    return { params: p, block, totals: accrue(stored, rate, block.timestamp), rate, price, position };
+    return { params: p, totals: accrue(stored, rate, block.timestamp), rate, price, position };
   }
 
   async readMarket(): Promise<MarketSnapshot> {
-    const { params, block, totals, rate, price } = await this.state();
+    const { params, totals, rate, price } = await this.state();
     const utilization = ratio(totals.totalBorrowAssets, totals.totalSupplyAssets);
     const borrowApy = rateToApy(rate);
     const { collateral, loan } = this.config;
     return {
-      timestamp: block.timestamp,
       totalSupplyAssets: totals.totalSupplyAssets,
       totalBorrowAssets: totals.totalBorrowAssets,
       availableAssets: totals.totalSupplyAssets - totals.totalBorrowAssets,

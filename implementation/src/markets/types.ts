@@ -10,7 +10,6 @@ export interface Call {
 
 /** Market-wide state, with interest accrued up to the block timestamp. Amounts are in loan-token base units. */
 export interface MarketSnapshot {
-  timestamp: bigint;
   totalSupplyAssets: bigint;
   totalBorrowAssets: bigint;
   /** Liquidity that can still be borrowed. */

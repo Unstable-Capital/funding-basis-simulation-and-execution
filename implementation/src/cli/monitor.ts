@@ -8,14 +8,15 @@
  */
 import { parseArgs } from "node:util";
 import { redactUrls } from "../chain/rpc.ts";
+import { pct, usd } from "../format.ts";
 import { createAlerter } from "../monitor/alerts.ts";
 import { evaluate, initialMemory, recordFailure } from "../monitor/evaluate.ts";
 import { computeHealth } from "../monitor/health.ts";
-import { hourly, lidoStakingApy, readSnapshot } from "../monitor/snapshot.ts";
+import { readSnapshot, stakingRate } from "../monitor/snapshot.ts";
 import { readPerpMarket } from "../perp/hyperliquid.ts";
 import { decideRebalance, rebalanceAlert, rebalancePolicy, type RebalanceAction } from "../rebalance/decide.ts";
 import { loadStrategyWallet } from "../wallet/accounts.ts";
-import { openContext, pct, runCli, usd } from "./context.ts";
+import { openContext, runCli } from "./context.ts";
 
 const errorLine = (err: unknown) => redactUrls((err instanceof Error ? err.message : String(err)).split("\n")[0]!);
 
@@ -29,8 +30,7 @@ runCli(async () => {
   const telegram = env.TELEGRAM_BOT_TOKEN && env.TELEGRAM_CHAT_ID ? { token: env.TELEGRAM_BOT_TOKEN, chatId: env.TELEGRAM_CHAT_ID } : undefined;
   console.log(`monitoring ${user} and Hyperliquid ${config.hyperliquid.network} ${hlAccount}; alerts to the log${telegram ? " and Telegram" : ""}`);
   const alerter = createAlerter(log, telegram);
-  const stakingApy =
-    market.collateralYield === "lido" ? hourly(lidoStakingApy, (err) => log.warn("monitor.staking_apr_failed", { error: errorLine(err) })) : async () => 0;
+  const stakingApy = stakingRate(market, (err) => log.warn("monitor.staking_apr_failed", { error: errorLine(err) }));
   const policy = rebalancePolicy(config, market.lltv, (await readPerpMarket(info, market.hedge.coin)).maxLeverage);
   let memory = initialMemory();
   let lastAction = "none";

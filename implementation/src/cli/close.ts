@@ -8,9 +8,8 @@
  */
 import { parseArgs } from "node:util";
 import { openContext, runCli } from "./context.ts";
-import { hedgeVenue } from "./hedge-venue.ts";
 import { closePosition } from "./lifecycle.ts";
-import { rehearseThenExecute } from "./venue.ts";
+import { hedgeVenue, rehearseThenExecute } from "./venue.ts";
 
 runCli(async () => {
   const { values } = parseArgs({ options: { execute: { type: "boolean", default: false } } });

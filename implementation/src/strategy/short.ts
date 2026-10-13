@@ -2,8 +2,7 @@ import type { ExchangeClient, InfoClient } from "@nktkas/hyperliquid";
 import { getWalletAddress } from "@nktkas/hyperliquid/signing";
 import { isAddressEqual, type Address } from "viem";
 import { freePerpUsdc } from "../capital/deposits.ts";
-import { readAccount } from "../perp/hyperliquid.ts";
-import { planPerpOrder, sendPerpOrder, type Fill, type PerpOrder } from "../perp/short.ts";
+import { planPerpOrder, readAccount, sendPerpOrder, type Fill, type PerpOrder } from "../perp/hyperliquid.ts";
 
 /** Margin headroom over the order's initial margin, for fees and the mark moving before the fill. */
 const MARGIN_BUFFER = 1.02;

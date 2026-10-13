@@ -1,57 +1,84 @@
 import { formatUnits } from "viem";
-import { sendCalls } from "../chain/send.ts";
+import { UnconfirmedTransactionError } from "../chain/send.ts";
+import { longAmounts, pct, usd } from "../format.ts";
 import { readAccount } from "../perp/hyperliquid.ts";
+import type { StrategyState } from "../state/store.ts";
 import { hedgeExposure } from "../strategy/hedge.ts";
 import { planClose, planLong } from "../strategy/long.ts";
 import { openHedged } from "../strategy/open.ts";
 import { checkShortAccount, closeShort, openShort, planShort, shortMargin } from "../strategy/short.ts";
-import type { StrategyState } from "../state/store.ts";
-import { pct, usd, type openContext } from "./context.ts";
-import { hedgeVenue } from "./hedge-venue.ts";
-import type { Venue } from "./venue.ts";
+import type { Context } from "./context.ts";
+import { hedgeVenue, type Venue } from "./venue.ts";
 
-type Context = Awaited<ReturnType<typeof openContext>>;
-
-const MIN_FILL_RATIO = 0.95;
+/** Equity to open with: `--equity`, else the plan `npm run deposits` recorded. Opening for real needs state "funded". */
+export function equityToOpen(ctx: Context, args: { equity?: string; execute: boolean }): number {
+  const state = ctx.store.load();
+  const equityUsd = args.equity !== undefined ? Number(args.equity) : state.capital?.lendingEquity;
+  if (equityUsd === undefined || !(equityUsd > 0)) throw new Error("no equity to deploy: run `npm run deposits` first or pass --equity");
+  if (args.execute && state.stage !== "funded") throw new Error(`state is "${state.stage}"; opening for real needs "funded"`);
+  return equityUsd;
+}
 
 /**
- * Open the hedged position on `v` (a fork rehearsal or live): the long, then an equal short; a failed or
- * <95% short unwinds both. Live runs record each leg in state as soon as it exists.
+ * Open the leveraged long on `v` if its plan passes the safety checks; live runs record it in state as
+ * "long-open". Returns the position and its exposure in the hedge coin. A failure once sending started says
+ * UNHEDGED when the long may be open.
  */
-export async function openPosition(ctx: Context, v: Venue, equityUsd: number) {
+export async function openLong(ctx: Context, v: Venue, equityUsd: number) {
   const { config, market, key, store, log } = ctx;
+  const plan = await planLong({ ...v, config, market, equityUsd });
+  console.log(`Long: ${config.strategy.targetLeverage}x on ${key}, ${usd(equityUsd)} equity + ${formatUnits(plan.debt, market.loan.decimals)} ${market.loan.symbol} flash-borrowed`);
+  for (const q of plan.open.quotes) {
+    console.log(`  swap ${q.amountInUsd.toFixed(2)} USD → ${q.amountOutUsd.toFixed(2)} USD of ${market.collateral.symbol} (cost ${pct(1 - q.amountOutUsd / q.amountInUsd)})`);
+  }
+  console.log(`  expected LTV ${pct(plan.expected.ltv)} (worst ${pct(plan.worstCase.ltv)}) · price room ${pct(plan.expected.priceDropToLiquidation)} (worst ${pct(plan.worstCase.priceDropToLiquidation)})`);
+  for (const i of plan.issues) console.log(`  Blocked: ${i}`);
+  if (plan.issues.length) throw new Error("long plan failed its safety checks; nothing sent");
+
+  try {
+    const receipts = await v.send(plan.open.calls);
+    const pos = await v.lending.readPosition(v.user);
+    // For real, record the long as soon as it exists, so a crash midway leaves an accurate state.
+    if (v.live) {
+      store.save({
+        ...store.load(),
+        stage: "long-open",
+        long: { openedAt: new Date().toISOString(), collateral: String(pos.collateral), debt: String(pos.debt), txHash: receipts.at(-1)!.transactionHash },
+      });
+    }
+    const exposure = await hedgeExposure(v.client, market, pos.collateral);
+    console.log(`  Position: ${longAmounts(market, pos)} · LTV ${pct(pos.ltv)} · price room ${pct(pos.priceDropToLiquidation)} · ${exposure.toFixed(4)} ${market.hedge.coin} exposure`);
+    log.info("open_long", { live: v.live, equityUsd, debt: plan.debt, collateral: pos.collateral, ltv: pos.ltv, exposure, txs: receipts.map((r) => r.transactionHash) });
+    return { pos, exposure };
+  } catch (err) {
+    // The open may be pending, or have landed before a later step failed. planLong refused an existing
+    // position, so a position now is this one; one that cannot be read may be.
+    const open = err instanceof UnconfirmedTransactionError || (await v.lending.readPosition(v.user).then((p) => p.collateral > 0n, () => true));
+    if (!open) throw err;
+    throw new Error(`UNHEDGED — the long may be open without its short; check \`npm run status\`: ${(err as Error).message}`);
+  }
+}
+
+/** Open the hedged position on `v` (a fork rehearsal or live): the long, then an equal short; a failed or <95% short unwinds both. */
+export async function openPosition(ctx: Context, v: Venue, equityUsd: number) {
+  const { config, market, store, log } = ctx;
   const { coin } = market.hedge;
   const { perpLeverage: leverage } = config.strategy;
-  const { slippageBps, gasMultiplier } = config.execution;
+  const { slippageBps } = config.execution;
   const hedge = hedgeVenue(ctx, v.live);
-  const send = (calls: Parameters<typeof sendCalls>[2]) =>
-    sendCalls(v.client, v.wallet, calls, { gasMultiplier, onSent: (c, r) => console.log(`  ✓ ${c.description} (gas ${r.gasUsed})`) });
-  // For real, record each leg as soon as it exists, so a crash midway leaves an accurate state.
   const record = (s: Partial<StrategyState>) => {
     if (v.live) store.save({ ...store.load(), ...s });
   };
 
   // Refuse before opening the long if the Hyperliquid side cannot take the short (notional ≈ equity × leverage).
-  if (hedge.exchange && hedge.account) {
+  if (hedge.exchange) {
     await checkShortAccount(hedge.exchange, hedge.info, hedge.account, { coin, marginUsd: shortMargin(equityUsd * config.strategy.targetLeverage, leverage) });
   }
 
   const result = await openHedged({
-    minFillRatio: MIN_FILL_RATIO,
-    openLong: async () => {
-      const plan = await planLong({ config, market, lending: v.lending, client: v.client, chainId: 1, executor: v.executor, user: v.user, equityUsd });
-      console.log(`Long: ${config.strategy.targetLeverage}x on ${key}, ${usd(equityUsd)} equity + ${formatUnits(plan.debt, market.loan.decimals)} ${market.loan.symbol} flash-borrowed`);
-      for (const i of plan.issues) console.log(`  Blocked: ${i}`);
-      if (plan.issues.length) throw new Error("long plan failed its safety checks; nothing sent");
-      const receipts = await send(plan.open.calls);
-      const pos = await v.lending.readPosition(v.user);
-      record({ stage: "long-open", long: { openedAt: new Date().toISOString(), collateral: String(pos.collateral), debt: String(pos.debt), txHash: receipts.at(-1)!.transactionHash } });
-      const exposure = await hedgeExposure(v.client, market, pos.collateral);
-      console.log(`  ${formatUnits(pos.collateral, market.collateral.decimals)} ${market.collateral.symbol} (${exposure.toFixed(4)} ${coin} exposure) · LTV ${pct(pos.ltv)} · price room ${pct(pos.priceDropToLiquidation)}`);
-      return { exposure };
-    },
+    openLong: () => openLong(ctx, v, equityUsd),
     openShort: async (size) => {
-      if (!hedge.exchange || !hedge.account) {
+      if (!hedge.exchange) {
         const s = await planShort(hedge.info, { coin, size, leverage, slippageBps });
         console.log(`Short (planned only, not sent): sell ${s.order.size} ${coin} at ≥ ${s.order.limitPrice} on ${hedge.network}, ${leverage}x isolated, margin ${usd(s.marginUsd)}`);
         return { size: Number(s.order.size), avgPrice: s.order.mid };
@@ -61,11 +88,11 @@ export async function openPosition(ctx: Context, v: Venue, equityUsd: number) {
       return r.filled;
     },
     closeShort: async () => {
-      if (hedge.exchange && hedge.account) await closeShort(hedge.exchange, hedge.info, hedge.account, { coin, slippageBps });
+      if (hedge.exchange) await closeShort(hedge.exchange, hedge.info, hedge.account, { coin, slippageBps });
     },
     closeLong: async () => {
       console.log("Unwinding the long…");
-      await send((await planClose({ config, market, lending: v.lending, client: v.client, chainId: 1, executor: v.executor, user: v.user, fraction: 1 })).calls);
+      await v.send((await planClose({ ...v, config, market, fraction: 1 })).calls);
       // Balances changed (swap costs, fees): plan again with `npm run deposits`.
       record({ stage: "idle", long: undefined, capital: undefined });
     },
@@ -87,18 +114,15 @@ export async function openPosition(ctx: Context, v: Venue, equityUsd: number) {
 export async function closePosition(ctx: Context, v: Venue) {
   const { config, market, store, log } = ctx;
   const { coin } = market.hedge;
-  const { slippageBps, gasMultiplier } = config.execution;
   const hedge = hedgeVenue(ctx, v.live);
   // Plan (quote and check) the long's close before touching the short, so a close that would be refused
   // does not leave the long unhedged. Either leg may already be gone (e.g. after a failed close).
   const existing = await v.lending.readPosition(v.user);
-  const plan = existing.collateral > 0n || existing.debt > 0n
-    ? await planClose({ config, market, lending: v.lending, client: v.client, chainId: 1, executor: v.executor, user: v.user, fraction: 1 })
-    : undefined;
+  const plan = existing.collateral > 0n || existing.debt > 0n ? await planClose({ ...v, config, market, fraction: 1 }) : undefined;
 
   let shortClosed = false;
-  if (hedge.exchange && hedge.account) {
-    const fill = await closeShort(hedge.exchange, hedge.info, hedge.account, { coin, slippageBps });
+  if (hedge.exchange) {
+    const fill = await closeShort(hedge.exchange, hedge.info, hedge.account, { coin, slippageBps: config.execution.slippageBps });
     shortClosed = fill !== null;
     console.log(fill ? `Short on ${hedge.network}: bought back ${fill.size} ${coin} at ${fill.avgPrice}` : `No ${coin} short on ${hedge.network}.`);
     if (v.live && plan) store.save({ ...store.load(), stage: "long-open", short: undefined });
@@ -110,14 +134,13 @@ export async function closePosition(ctx: Context, v: Venue) {
   if (!plan) console.log("No long position.");
   else {
     try {
-      await sendCalls(v.client, v.wallet, plan.calls, { gasMultiplier, onSent: (c, r) => console.log(`  ✓ ${c.description} (gas ${r.gasUsed})`) });
+      await v.send(plan.calls);
     } catch (err) {
       if (!shortClosed) throw err;
       throw new Error(`UNHEDGED — the short is closed but closing the long failed; retry with \`npm run close-long\`: ${(err as Error).message}`);
     }
   }
-  const pos = await v.lending.readPosition(v.user);
-  console.log(`Long remaining: ${formatUnits(pos.collateral, market.collateral.decimals)} ${market.collateral.symbol} · ${formatUnits(pos.debt, market.loan.decimals)} ${market.loan.symbol} debt`);
+  console.log(`Long remaining: ${longAmounts(market, await v.lending.readPosition(v.user))}`);
   log.info("close", { live: v.live, network: hedge.network });
   if (v.live) {
     store.save({ ...store.load(), stage: "idle", long: undefined, short: undefined, capital: undefined });

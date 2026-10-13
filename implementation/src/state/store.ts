@@ -2,13 +2,13 @@ import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "
 import { dirname } from "node:path";
 import { toJson } from "../log/logger.ts";
 
-export const STATE_VERSION = 1;
+const STATE_VERSION = 1;
 
 export interface StrategyState {
   version: number;
   updatedAt: string;
-  /** Lifecycle of the position; later phases move it through these stages. */
-  stage: "idle" | "funded" | "long-open" | "hedged" | "closing";
+  /** Lifecycle of the position: deposits checked ("funded"), then the long open, then both legs. */
+  stage: "idle" | "funded" | "long-open" | "hedged";
   market?: string;
   /** Capital plan recorded when deposits were confirmed (USDC). */
   capital?: { lendingEquity: number; perpMargin: number; notional: number };

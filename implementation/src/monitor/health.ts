@@ -7,10 +7,10 @@ export type Band = "ok" | "warn" | "rebalance" | "emergency";
 
 export interface HealthInput {
   /**
-   * Long leg (Morpho), in USD at the lending oracle; `priceDropToLiquidation` is also at the oracle. With
-   * `lltv`, the long's room is also measured at the mark price and the smaller of the two counts.
+   * Long leg (Morpho), in USD at the lending oracle; `priceDropToLiquidation` is also at the oracle. The
+   * long's room is also measured at the mark price (with `lltv`), and the smaller of the two counts.
    */
-  lending: { collateralValueUsd: number; debtUsd: number; priceDropToLiquidation: number; lltv?: number };
+  lending: { collateralValueUsd: number; debtUsd: number; priceDropToLiquidation: number; lltv: number };
   /** Hedge-coin units the long is exposed to (e.g. ETH for wstETH collateral). */
   longExposure: number;
   /**
@@ -59,8 +59,8 @@ export function bandFor(room: number, bands: HealthInput["bands"]): Band {
 
 export function computeHealth(h: HealthInput): Health {
   const { collateralValueUsd, debtUsd, priceDropToLiquidation, lltv } = h.lending;
-  const marketRoom = debtUsd > 0 && lltv ? Math.max(0, 1 - debtUsd / (h.longExposure * h.markPrice * lltv)) : 1;
-  const longRoom = Math.min(priceDropToLiquidation, marketRoom);
+  const markRoom = debtUsd > 0 ? Math.max(0, 1 - debtUsd / (h.longExposure * h.markPrice * lltv)) : 1;
+  const longRoom = Math.min(priceDropToLiquidation, markRoom);
   const shortSize = h.short?.size ?? 0;
   const liq = h.short?.liquidationPrice;
   // A short is liquidated when the mark rises to its liquidation price, a long when it falls to it.

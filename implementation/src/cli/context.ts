@@ -29,8 +29,7 @@ export async function openContext() {
   };
 }
 
-export const pct = (x: number) => `${(x * 100).toFixed(1)}%`;
-export const usd = (x: number) => `${x.toLocaleString("en-US", { maximumFractionDigits: 2 })} USDC`;
+export type Context = Awaited<ReturnType<typeof openContext>>;
 
 /** Run a CLI entry point; print errors with RPC URLs redacted (viem quotes them, API key included). */
 export function runCli(main: () => Promise<void>) {

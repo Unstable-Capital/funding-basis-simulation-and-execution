@@ -21,14 +21,12 @@ export interface SwapRequest {
 
 export interface SwapQuote {
   tokenIn: Address;
-  tokenOut: Address;
   amountIn: bigint;
   amountOut: bigint;
   /** Lowest output the router will accept. */
   minAmountOut: bigint;
   router: Address;
   data: Hex;
-  gas: bigint;
   amountInUsd: number;
   amountOutUsd: number;
 }
@@ -52,7 +50,7 @@ export async function buildSwap(r: SwapRequest): Promise<SwapQuote> {
     `/${chain}/api/v1/routes?tokenIn=${r.tokenIn}&tokenOut=${r.tokenOut}&amountIn=${r.amountIn}` +
       (r.excludedSources?.length ? `&excludedSources=${r.excludedSources.join(",")}` : ""),
   );
-  const built = await kyber<{ amountIn: string; amountOut: string; amountInUsd: string; amountOutUsd: string; gas: string; data: Hex; routerAddress: string }>(
+  const built = await kyber<{ amountIn: string; amountOut: string; amountInUsd: string; amountOutUsd: string; data: Hex; routerAddress: string }>(
     `/${chain}/api/v1/route/build`,
     { method: "POST", body: JSON.stringify({ routeSummary, sender: r.sender, recipient: r.recipient, slippageTolerance: r.slippageBps }) },
   );
@@ -62,13 +60,11 @@ export async function buildSwap(r: SwapRequest): Promise<SwapQuote> {
   const amountOut = BigInt(built.amountOut);
   return {
     tokenIn: r.tokenIn,
-    tokenOut: r.tokenOut,
     amountIn: r.amountIn,
     amountOut,
     minAmountOut: (amountOut * BigInt(10_000 - r.slippageBps)) / 10_000n,
     router,
     data: built.data,
-    gas: BigInt(built.gas),
     amountInUsd: Number(built.amountInUsd),
     amountOutUsd: Number(built.amountOutUsd),
   };

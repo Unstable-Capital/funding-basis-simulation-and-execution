@@ -1,9 +1,6 @@
 import { appendFileSync, mkdirSync } from "node:fs";
 import { join } from "node:path";
 
-export type Level = "debug" | "info" | "warn" | "error";
-const ORDER: Record<Level, number> = { debug: 10, info: 20, warn: 30, error: 40 };
-
 export type Fields = Record<string, unknown>;
 export type Logger = ReturnType<typeof createLogger>;
 
@@ -20,12 +17,10 @@ export function toJson(value: unknown): string {
  * Structured logger: one JSON object per line on stdout, also appended to <dir>/<UTC date>.ndjson
  * when a directory is given. Never throws on a failed file write.
  */
-export function createLogger(opts: { dir?: string; level?: Level; stdout?: boolean } = {}) {
-  const min = ORDER[opts.level ?? "info"];
+export function createLogger(opts: { dir?: string; stdout?: boolean } = {}) {
   if (opts.dir) mkdirSync(opts.dir, { recursive: true });
 
-  const write = (level: Level) => (event: string, fields: Fields = {}) => {
-    if (ORDER[level] < min) return;
+  const write = (level: "info" | "warn" | "error") => (event: string, fields: Fields = {}) => {
     const ts = new Date().toISOString();
     const line = `${toJson({ ts, level, event, ...fields })}\n`;
     if (opts.stdout !== false) process.stdout.write(line);
@@ -38,5 +33,5 @@ export function createLogger(opts: { dir?: string; level?: Level; stdout?: boole
     }
   };
 
-  return { debug: write("debug"), info: write("info"), warn: write("warn"), error: write("error") };
+  return { info: write("info"), warn: write("warn"), error: write("error") };
 }

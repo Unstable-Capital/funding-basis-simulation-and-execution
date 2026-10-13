@@ -8,26 +8,17 @@
  *   npm run open -- --execute                 # rehearse, then open for real
  */
 import { parseArgs } from "node:util";
-import { parseUnits } from "viem";
 import { openContext, runCli } from "./context.ts";
-import { hedgeVenue } from "./hedge-venue.ts";
-import { openPosition } from "./lifecycle.ts";
-import { rehearseThenExecute } from "./venue.ts";
+import { equityToOpen, openPosition } from "./lifecycle.ts";
+import { hedgeVenue, rehearseThenExecute } from "./venue.ts";
 
 runCli(async () => {
   const { values } = parseArgs({ options: { execute: { type: "boolean", default: false }, fund: { type: "boolean", default: false }, equity: { type: "string" } } });
   const ctx = await openContext();
-  const state = ctx.store.load();
-  const equityUsd = values.equity !== undefined ? Number(values.equity) : state.capital?.lendingEquity;
-  if (!equityUsd || !(equityUsd > 0)) throw new Error("no equity to deploy: run `npm run deposits` first or pass --equity");
-  if (values.execute && state.stage !== "funded") throw new Error(`state is "${state.stage}"; opening for real needs "funded"`);
-  const deposit = ctx.config.strategy.depositAsset;
-  const fundUsdc = values.fund ? parseUnits(equityUsd.toFixed(deposit.decimals), deposit.decimals) : undefined;
+  const equityUsd = equityToOpen(ctx, values);
+  if (values.execute) hedgeVenue(ctx, true); // fail on missing live prerequisites before rehearsing
 
-  // Fail on missing live prerequisites before rehearsing.
-  if (values.execute) hedgeVenue(ctx, true);
-
-  await rehearseThenExecute(ctx, { execute: values.execute, fundUsdc }, async (v) => {
+  await rehearseThenExecute(ctx, { execute: values.execute, fundUsd: values.fund ? equityUsd : undefined }, async (v) => {
     await openPosition(ctx, v, equityUsd);
   });
 });

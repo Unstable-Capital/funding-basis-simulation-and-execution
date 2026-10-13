@@ -7,6 +7,7 @@
  * Either way, with fixed capital, total leverage then drifts from target, so both legs are resized together.
  */
 import type { Config } from "../config/schema.ts";
+import { pct } from "../format.ts";
 import type { Alert } from "../monitor/evaluate.ts";
 import type { Health, HealthInput } from "../monitor/health.ts";
 
@@ -48,7 +49,6 @@ export function rebalancePolicy(config: Config, lltv: number, perpMaxLeverage: n
   };
 }
 
-const pct = (x: number) => `${(x * 100).toFixed(1)}%`;
 const usd = (x: number) => `${x.toFixed(2)} USD`;
 const hedgeChange = (shortDelta: number) => `${shortDelta >= 0 ? "short" : "buy back"} ${Math.abs(shortDelta).toFixed(4)}`;
 
