@@ -1,0 +1,406 @@
+"""Block-by-block rebalancing simulation of the wstETH long / ETH perp short.
+
+Each Ethereum block (12 s), Oct 2024 -> Oct 2026:
+  1. accrue Morpho borrow interest; at each hour boundary, Hyperliquid funding
+  2. mark the short to market (Binance ETHUSDT 1m mark close as Hyperliquid proxy)
+  3. deliver bridge transfers that have arrived
+  4. check liquidation: lending on the Morpho oracle, perp on the minute's mark high
+  5. apply the policy:
+       - emergency: a leg closer than its emergency distance -> shrink both legs now,
+         so that leg is back at its target using only its own equity
+       - trigger: a leg closer than its trigger distance (no transfer in flight) ->
+         re-centre both legs on their targets for the current total equity:
+           * Ethereum has the excess (price rose): resize both legs now, borrow the
+             excess and bridge it to Hyperliquid as margin
+           * Hyperliquid has the excess (price fell): withdraw it and bridge it to
+             Ethereum; on arrival repay debt, then resize both legs
+"Distance" is the price move left before liquidation:
+    lending  d_L = 1 - LTV / LLTV                (price fall, Morpho oracle)
+    perp     d_P = (margin / notional - mm) / (1 + mm)   (price rise, mark)
+
+Costs: gas (per-block base fee + tip) x gas units, size-dependent swap cost from live
+KyberSwap quotes, Hyperliquid taker fee, bridge fee. Morpho liquidation pays the
+liquidation incentive on the whole debt; Hyperliquid liquidation closes the short at
+the minute high and loses the maintenance margin.
+
+Usage:
+    python 4_simulate/rebalance_sim.py                 # main grid + baselines
+    python 4_simulate/rebalance_sim.py --quick         # a few scenarios
+"""
+
+import argparse
+import itertools
+import os
+import time
+
+import numpy as np
+import pandas as pd
+from numba import njit
+
+ROOT = os.path.join(os.path.dirname(__file__), "..")
+DATA = os.path.join(ROOT, "data")
+OUT = os.path.join(ROOT, "output", "rebalance")
+BLOCK_SECONDS = 12.0
+YEAR_SECONDS = 365 * 86400.0
+
+LLTV = 0.86
+LIF = 1 / (0.3 * LLTV + 0.7)  # Morpho liquidation incentive factor, capped at 1.15
+MAINT_MARGIN = 0.02           # Hyperliquid ETH: 25x max leverage -> 2% maintenance
+TAKER_FEE = 0.00045
+GAS_FLASH = 1_000_000          # flash-loan leverage/deleverage with swap
+GAS_SIMPLE = 150_000           # borrow, repay or CCTP burn
+TIP_GWEI = 2.0
+BRIDGE_FEE_USD = 5.0
+# One-way USDT <-> wstETH cost, KyberSwap round-trip quotes on 2026-10-13.
+SWAP_SIZES = np.array([0.0, 1e4, 1e5, 2.5e5, 5e5, 1e6, 2.5e6, 1e7])
+SWAP_BPS = np.array([1.4, 1.4, 2.1, 6.1, 11.1, 15.7, 26.1, 26.1 + (26.1 - 15.7) / 1.5e6 * 7.5e6])
+
+# Parameter vector layout (keeps the jitted signature simple).
+P_TRIG_L, P_TGT_L, P_EM_L, P_TRIG_P, P_TGT_P, P_EM_P, P_BRIDGE, P_MODE, P_SRC, P_SWAP_MULT, P_GAS_MULT, P_E0, P_RELEVER = range(13)
+N_PARAMS = 13
+MAX_EVENTS = 200_000
+EVENT_COLS = ["block_idx", "type", "amount", "collateral_usd", "debt", "margin", "short_usd", "dist_lending", "dist_perp"]
+EV_REBAL_ETH_SENDS, EV_REBAL_HL_SENDS, EV_ARRIVE_HL, EV_ARRIVE_ETH, EV_EMERG_L, EV_EMERG_P, EV_LIQ_L, EV_LIQ_P = 1, 2, 3, 4, 5, 6, 7, 8
+MODE_NORMAL, MODE_NONE, MODE_SHRINK_ONLY = 0, 1, 2
+STAT_NAMES = ["rebalances", "rebal_lending", "rebal_perp", "emergencies", "liq_lending", "liq_perp",
+              "usd_bridged", "usd_resized", "cost_gas", "cost_swap", "cost_perp_fees", "cost_bridge",
+              "liq_loss", "interest", "funding", "final_equity", "min_dist_lending", "min_dist_perp",
+              "avg_leverage", "min_leverage", "max_leverage", "rebal_relever", "n_events"]
+N_STATS = len(STAT_NAMES)
+
+
+@njit(cache=True)
+def swap_cost(usd, sizes, bps, mult):
+    return usd * np.interp(usd, sizes, bps) * 1e-4 * mult
+
+
+@njit(cache=True)
+def resize(Q, D, M, S, q_t, px_w, r_i, px_eth, gas_px, sizes, bps, swap_mult, st):
+    """Move the long to q_t wstETH (flash loan + swap at market) and match the short. Returns new Q, D, M, S."""
+    dq = q_t - Q
+    if abs(dq) * px_w < 1.0:
+        return Q, D, M, S
+    usd = abs(dq) * px_w
+    c_swap = swap_cost(usd, sizes, bps, swap_mult)
+    c_gas = GAS_FLASH * gas_px
+    D += dq * px_w + c_swap + c_gas
+    st[7] += usd
+    st[9] += c_swap
+    st[8] += c_gas
+    s_t = q_t * r_i
+    fee = abs(s_t - S) * px_eth * TAKER_FEE
+    st[10] += fee
+    return q_t, D, M - fee, s_t
+
+
+@njit(cache=True)
+def cap_q(q_t, Q, D, px_w, po_i, ltv_t):
+    """Largest long the lending leg can hold so that, after buying at the market price, the Morpho
+    oracle LTV is still at the target. Matters when the oracle lags the market."""
+    e_l = Q * px_w - D
+    denom = px_w - ltv_t * po_i
+    if q_t > Q and denom > 0:
+        q_max = e_l / denom
+        if q_t > q_max:
+            return max(q_max, Q)
+    return q_t
+
+
+@njit(cache=True)
+def log_event(ev, n_ev, i, typ, amt, Q, D, M, S, px_w, px_eth, d_l, d_p):
+    if n_ev < MAX_EVENTS:
+        ev[n_ev, 0], ev[n_ev, 1], ev[n_ev, 2] = i, typ, amt
+        ev[n_ev, 3], ev[n_ev, 4], ev[n_ev, 5], ev[n_ev, 6] = Q * px_w, D, M, S * px_eth
+        ev[n_ev, 7], ev[n_ev, 8] = d_l, d_p
+    return n_ev + 1
+
+
+@njit(cache=True)
+def simulate(po, po_mkt, mkc, mkh, r, basefee, fund, hour_idx, borrow_pb, day_idx, n_days, sizes, bps, p):
+    """po: Morpho oracle (LTV, liquidation). po_mkt: market wstETH price (trades, valuation). mkc/mkh: ETH mark close/high."""
+    n = len(po)
+    trig_l, tgt_l, em_l = p[P_TRIG_L], p[P_TGT_L], p[P_EM_L]
+    trig_p, tgt_p, em_p = p[P_TRIG_P], p[P_TGT_P], p[P_EM_P]
+    bridge_blocks, mode, src = int(p[P_BRIDGE]), int(p[P_MODE]), int(p[P_SRC])
+    swap_mult, gas_mult, e0, relever = p[P_SWAP_MULT], p[P_GAS_MULT], p[P_E0], p[P_RELEVER]
+    ltv_t = LLTV * (1 - tgt_l)
+    ltv_trig = LLTV * (1 - trig_l)
+    m_t = MAINT_MARGIN + tgt_p * (1 + MAINT_MARGIN)
+    m_trig = MAINT_MARGIN + trig_p * (1 + MAINT_MARGIN)
+    lev_t = 1.0 / (1 - ltv_t + m_t)
+
+    st = np.zeros(N_STATS)
+    ev = np.zeros((MAX_EVENTS, 9))
+    n_ev = 0
+    equity = np.zeros(n_days)
+    traj = np.zeros((n_days, 4))
+    st[16], st[17], st[19] = 1.0, 1e9, 1e9
+
+    # Open at targets (sized on market prices; debt set to the target LTV on the oracle).
+    n0 = e0 * lev_t
+    Q = n0 / po_mkt[0]
+    D = ltv_t * Q * po[0]
+    S = Q * r[0]
+    M = e0 - (Q * po_mkt[0] - D)
+    last_mk, last_hour = mkc[0], hour_idx[0]
+    t_amt, t_dest, t_arrive = 0.0, 0, 0
+    lev_sum, lev_cnt = 0.0, 0
+
+    for i in range(n):
+        px_eth, px_w = mkc[i], po_mkt[i]
+        gas_px = (basefee[i] + TIP_GWEI) * 1e-9 * px_eth * gas_mult
+
+        # 1. interest and funding
+        interest = D * borrow_pb[i] if D > 0 else 0.0
+        D += interest
+        st[13] += interest
+        if hour_idx[i] != last_hour:
+            pay = S * px_eth * fund[i]
+            M += pay
+            st[14] += pay
+            last_hour = hour_idx[i]
+        # 2. mark-to-market of the short
+        M -= S * (px_eth - last_mk)
+        last_mk = px_eth
+
+        # 3. arrivals
+        if t_dest != 0 and i >= t_arrive:
+            if t_dest == 2:
+                M += t_amt
+                n_ev = log_event(ev, n_ev, i, EV_ARRIVE_HL, t_amt, Q, D, M, S, px_w, px_eth, 0.0, 0.0)
+            else:
+                D -= t_amt
+                st[8] += GAS_SIMPLE * gas_px
+                e_tot = Q * px_w - D + M
+                q_t = cap_q(e_tot * lev_t / px_w, Q, D, px_w, po[i], ltv_t)
+                Q, D, M, S = resize(Q, D, M, S, q_t, px_w, r[i], px_eth, gas_px, sizes, bps, swap_mult, st)
+                n_ev = log_event(ev, n_ev, i, EV_ARRIVE_ETH, t_amt, Q, D, M, S, px_w, px_eth, 0.0, 0.0)
+            t_amt, t_dest = 0.0, 0
+
+        # 4. liquidations (lending on the oracle, perp on the minute high)
+        if Q > 0 and D > LLTV * Q * po[i]:
+            loss = D * (LIF - 1)
+            Q -= D * LIF / po[i]
+            D = 0.0
+            st[4] += 1
+            st[12] += loss
+            s_t = Q * r[i]
+            fee = abs(s_t - S) * px_eth * TAKER_FEE
+            M -= fee
+            st[10] += fee
+            S = s_t
+            n_ev = log_event(ev, n_ev, i, EV_LIQ_L, loss, Q, D, M, S, px_w, px_eth, 0.0, 0.0)
+        acct_h = M - S * (mkh[i] - px_eth)
+        if S > 0 and acct_h < MAINT_MARGIN * S * mkh[i]:
+            pen = MAINT_MARGIN * S * mkh[i]
+            M = max(acct_h - pen, 0.0)
+            st[5] += 1
+            st[12] += pen
+            S = 0.0
+            # the long is now unhedged: shrink it to what total equity supports and re-open the short
+            # (with no rebalancing policy the strategy just stops here, leaving the long unhedged)
+            if mode != MODE_NONE:
+                e_tot = Q * px_w - D + M
+                q_t = cap_q(e_tot * lev_t / px_w, Q, D, px_w, po[i], ltv_t)
+                Q, D, M, S = resize(Q, D, M, S, q_t, px_w, r[i], px_eth, gas_px, sizes, bps, swap_mult, st)
+            n_ev = log_event(ev, n_ev, i, EV_LIQ_P, pen, Q, D, M, S, px_w, px_eth, 0.0, 0.0)
+
+        # 5. distances
+        if Q <= 0:
+            continue
+        d_l = 1 - (D / (Q * po[i])) / LLTV
+        d_l_trig = d_l if src == 0 else 1 - (D / (Q * px_w)) / LLTV
+        d_p = (M / (S * px_eth) - MAINT_MARGIN) / (1 + MAINT_MARGIN) if S > 0 else 1.0
+        if d_l < st[16]:
+            st[16] = d_l
+        if d_p < st[17]:
+            st[17] = d_p
+
+        if mode != MODE_NONE:
+            if d_l_trig < em_l or d_l < em_l or d_p < em_p:
+                # emergency: shrink both legs just enough to put the endangered leg back at its trigger.
+                # Cash still in transit is not counted: a liquidation would come before it arrives.
+                if d_l_trig < em_l or d_l < em_l:
+                    e_l = Q * px_w - D
+                    q_t = e_l / (1 - ltv_trig) / px_w
+                    # the oracle LTV must also come back to the trigger (it can sit below the market)
+                    denom = px_w - ltv_trig * po[i]
+                    if denom > 0 and e_l / denom < q_t:
+                        q_t = e_l / denom
+                    typ = EV_EMERG_L
+                else:
+                    q_t = M / (m_trig * px_eth) / r[i]
+                    typ = EV_EMERG_P
+                if q_t < Q:
+                    st[3] += 1
+                    amt = (q_t - Q) * px_w
+                    Q, D, M, S = resize(Q, D, M, S, q_t, px_w, r[i], px_eth, gas_px, sizes, bps, swap_mult, st)
+                    n_ev = log_event(ev, n_ev, i, typ, amt, Q, D, M, S, px_w, px_eth, d_l, d_p)
+            elif mode == MODE_NORMAL and t_dest == 0:
+                e_l = Q * px_w - D
+                e_tot = e_l + M
+                lev = Q * px_w / e_tot
+                low_lev = relever > 0 and lev < lev_t * (1 - relever)
+                if d_l_trig < trig_l or d_p < trig_p or low_lev:
+                    st[0] += 1
+                    if d_l_trig < trig_l:
+                        st[1] += 1
+                    elif d_p < trig_p:
+                        st[2] += 1
+                    else:
+                        st[21] += 1
+                    n_t = e_tot * lev_t
+                    need_l = n_t * (1 - ltv_t)
+                    if e_l >= need_l:
+                        # Ethereum has the excess: resize both legs now, borrow the excess, bridge it to Hyperliquid
+                        q_t = cap_q(n_t / px_w, Q, D, px_w, po[i], ltv_t)
+                        Q, D, M, S = resize(Q, D, M, S, q_t, px_w, r[i], px_eth, gas_px, sizes, bps, swap_mult, st)
+                        # borrow the excess, but never past the target LTV on the oracle
+                        x = min((Q * px_w - D) - need_l, ltv_t * Q * po[i] - D)
+                        if x > BRIDGE_FEE_USD:
+                            D += x
+                            st[8] += 2 * GAS_SIMPLE * gas_px
+                            st[11] += BRIDGE_FEE_USD
+                            st[6] += x
+                            t_amt, t_dest, t_arrive = x - BRIDGE_FEE_USD, 2, i + bridge_blocks
+                            n_ev = log_event(ev, n_ev, i, EV_REBAL_ETH_SENDS, x, Q, D, M, S, px_w, px_eth, d_l, d_p)
+                    else:
+                        # Hyperliquid has the excess: withdraw it and bridge it to Ethereum
+                        x = M - m_t * n_t
+                        if x > BRIDGE_FEE_USD:
+                            M -= x
+                            st[11] += BRIDGE_FEE_USD
+                            st[6] += x
+                            t_amt, t_dest, t_arrive = x - BRIDGE_FEE_USD, 1, i + bridge_blocks
+                            n_ev = log_event(ev, n_ev, i, EV_REBAL_HL_SENDS, x, Q, D, M, S, px_w, px_eth, d_l, d_p)
+            elif mode == MODE_SHRINK_ONLY and (d_l_trig < trig_l or d_p < trig_p):
+                st[0] += 1
+                if d_l_trig < trig_l:
+                    st[1] += 1
+                    q_t = (Q * px_w - D) / (1 - ltv_t) / px_w
+                else:
+                    st[2] += 1
+                    q_t = M / (m_t * px_eth) / r[i]
+                if q_t < Q:
+                    Q, D, M, S = resize(Q, D, M, S, q_t, px_w, r[i], px_eth, gas_px, sizes, bps, swap_mult, st)
+
+        eq = Q * px_w - D + M + t_amt
+        d = day_idx[i]
+        equity[d] = eq
+        traj[d, 0], traj[d, 1], traj[d, 2], traj[d, 3] = Q * px_w, D, M, S * px_eth
+        if i % 300 == 0 and eq > 0:
+            lev = Q * px_w / eq
+            lev_sum += lev
+            lev_cnt += 1
+            if lev < st[19]:
+                st[19] = lev
+            if lev > st[20]:
+                st[20] = lev
+
+    st[15] = Q * po_mkt[n - 1] - D + M + t_amt
+    st[18] = lev_sum / max(lev_cnt, 1)
+    st[22] = n_ev
+    return st, equity, traj, ev[:min(n_ev, MAX_EVENTS)]
+
+
+def load_inputs():
+    z = np.load(os.path.join(DATA, "morpho", "oracle_wsteth_usdt_blocks.npz"))
+    meta = np.load(os.path.join(DATA, "morpho", "block_meta.npz"))
+    po = z["price"].astype(np.float64)
+    ts = meta["timestamp"]
+    basefee = meta["base_fee_gwei"].astype(np.float64)
+
+    mk = pd.read_csv(os.path.join(DATA, "binance", "ethusdt_mark_1m.csv"))
+    mk_t = ((pd.to_datetime(mk["time"], utc=True) - pd.Timestamp(0, tz="UTC")).dt.total_seconds()).to_numpy().astype(np.int64)
+    keep = (ts >= mk_t[0]) & (ts < mk_t[-1] + 60)
+    po, ts, basefee = po[keep], ts[keep], basefee[keep]
+    mi = np.clip(np.searchsorted(mk_t, ts, side="right") - 1, 0, len(mk_t) - 1)
+    mkc = mk["close"].to_numpy(float)[mi]
+    mkh = mk["high"].to_numpy(float)[mi]
+
+    r = np.interp(ts, meta["lido_day_ts"], meta["lido_steth_per_wsteth"])
+    po_mkt = mkc * r  # wstETH price implied by the market (ahead of the oracle)
+
+    f = pd.read_csv(os.path.join(DATA, "hyperliquid", "eth_funding.csv"))
+    f_hour = (f["time_ms"] // 3_600_000).to_numpy()
+    hour_idx = ts // 3600
+    fund_map = pd.Series(f["funding_rate"].to_numpy(), index=f_hour).groupby(level=0).sum()
+    fund = fund_map.reindex(hour_idx).fillna(0.0).to_numpy()
+
+    b = pd.read_csv(os.path.join(DATA, "morpho", "wsteth_usdt_ethereum_hourly.csv"))
+    apy = pd.Series(b["borrowApy"].to_numpy(), index=(b["time_s"] // 3600).to_numpy())
+    apy = apy[~apy.index.duplicated()].sort_index()
+    apy_b = apy.reindex(hour_idx, method="ffill").bfill().to_numpy()
+    borrow_pb = (1 + apy_b) ** (BLOCK_SECONDS / YEAR_SECONDS) - 1
+
+    day = (ts - ts[0]) // 86400
+    return dict(po=po, po_mkt=po_mkt, mkc=mkc, mkh=mkh, r=r, basefee=basefee, fund=fund, hour_idx=hour_idx,
+                borrow_pb=borrow_pb, day_idx=day.astype(np.int64), n_days=int(day[-1]) + 1, ts=ts)
+
+
+def run(inp, **kw):
+    p = np.zeros(N_PARAMS)
+    p[P_TRIG_L], p[P_TGT_L], p[P_EM_L] = kw["trig_l"], kw["tgt_l"], kw["em_l"]
+    p[P_TRIG_P], p[P_TGT_P], p[P_EM_P] = kw["trig_p"], kw["tgt_p"], kw["em_p"]
+    p[P_BRIDGE] = kw.get("bridge_min", 20) * 60 / BLOCK_SECONDS
+    p[P_MODE], p[P_SRC] = kw.get("mode", MODE_NORMAL), kw.get("src", 0)
+    p[P_SWAP_MULT], p[P_GAS_MULT], p[P_E0] = kw.get("swap_mult", 1.0), kw.get("gas_mult", 1.0), kw.get("e0", 1e6)
+    p[P_RELEVER] = kw.get("relever", 0.10)
+    st, equity, traj, ev = simulate(inp["po"], inp["po_mkt"], inp["mkc"], inp["mkh"], inp["r"], inp["basefee"], inp["fund"],
+                          inp["hour_idx"], inp["borrow_pb"], inp["day_idx"], inp["n_days"], SWAP_SIZES, SWAP_BPS, p)
+    res = dict(zip(STAT_NAMES, st))
+    years = (inp["ts"][-1] - inp["ts"][0]) / YEAR_SECONDS
+    e0 = p[P_E0]
+    res["years"] = years
+    res["return_ann"] = (res["final_equity"] / e0) ** (1 / years) - 1 if res["final_equity"] > 0 else -1.0
+    peak = np.maximum.accumulate(equity)
+    res["max_drawdown"] = float(np.min(equity / peak - 1))
+    res["rebalances_per_month"] = res["rebalances"] / (years * 12)
+    res["total_cost"] = res["cost_gas"] + res["cost_swap"] + res["cost_perp_fees"] + res["cost_bridge"]
+    res["cost_pct_per_year"] = res["total_cost"] / e0 / years
+    res["_traj"] = traj
+    res["_events"] = pd.DataFrame(ev, columns=EVENT_COLS)
+    return {**kw, **res}
+
+
+def scenarios(quick=False):
+    rows = []
+    # Baselines at the proposed levels (lending 12% -> 17%, perp 8% -> 11%).
+    base = dict(trig_l=0.173, tgt_l=0.237, em_l=0.081, trig_p=0.157, tgt_p=0.228, em_p=0.076)
+    rows.append({**base, "name": "B1 no rebalancing", "mode": MODE_NONE})
+    rows.append({**base, "name": "B2 single threshold", "tgt_l": 0.12, "tgt_p": 0.08})
+    rows.append({**base, "name": "B3 shrink only", "mode": MODE_SHRINK_ONLY})
+    trig_l = [0.173] if quick else [0.153, 0.173, 0.193]
+    gap_l = [0.064] if quick else [0.044, 0.064, 0.084]
+    trig_p = [0.157] if quick else [0.137, 0.157, 0.177]
+    gap_p = [0.071] if quick else [0.051, 0.071, 0.091]
+    for tl, gl, tp, gp in itertools.product(trig_l, gap_l, trig_p, gap_p):
+        rows.append(dict(name="grid", trig_l=tl, tgt_l=tl + gl, em_l=tl / 2, trig_p=tp, tgt_p=tp + gp, em_p=tp / 2))
+    return rows
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--quick", action="store_true")
+    args = parser.parse_args()
+    os.makedirs(OUT, exist_ok=True)
+    t0 = time.time()
+    inp = load_inputs()
+    print(f"inputs: {len(inp['po']):,} blocks loaded in {time.time() - t0:.0f}s")
+    results = []
+    for k, sc in enumerate(scenarios(args.quick)):
+        t1 = time.time()
+        results.append(run(inp, **sc))
+        if k < 2:
+            print(f"  scenario {k} ran in {time.time() - t1:.2f}s")
+    df = pd.DataFrame([{k: v for k, v in r.items() if not k.startswith("_")} for r in results])
+    df.to_csv(os.path.join(OUT, "grid_results.csv"), index=False)
+    cols = ["name", "trig_l", "tgt_l", "trig_p", "tgt_p", "rebalances_per_month", "emergencies", "liq_lending", "liq_perp",
+            "usd_bridged", "cost_pct_per_year", "min_dist_lending", "min_dist_perp", "avg_leverage", "return_ann", "max_drawdown"]
+    with pd.option_context("display.width", 250, "display.max_rows", 300, "display.float_format", lambda v: f"{v:,.4g}"):
+        print(df[cols].to_string(index=False))
+    print(f"\nWrote {os.path.join(OUT, 'grid_results.csv')} ({len(df)} scenarios, {time.time() - t0:.0f}s)")
+
+
+if __name__ == "__main__":
+    main()
