@@ -9,6 +9,8 @@
   "scripts": {
     "status": "tsx src/cli/status.ts",
     "test": "node --import tsx --test test/*.test.ts",
+    "test:live": "node --import tsx --test test/live/*.test.ts",
+    "test:fork": "node --import tsx --test test/fork/*.test.ts",
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {

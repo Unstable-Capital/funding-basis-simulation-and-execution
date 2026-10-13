@@ -10,6 +10,7 @@ import { installProxyFromEnv } from "../net/proxy.ts";
 import { loadConfig, ROOT, selectMarket } from "../config/load.ts";
 import { createChainClient, redactUrl, redactUrls } from "../chain/rpc.ts";
 import { loadStrategyWallet } from "../wallet/accounts.ts";
+import { createLendingMarket } from "../markets/index.ts";
 import { StateStore } from "../state/store.ts";
 import { createLogger } from "../log/logger.ts";
 
@@ -51,6 +52,14 @@ async function main() {
   }
   log.info("status.rpc", { endpoints: chain.endpoints.map((e) => ({ ...e, url: redactUrl(e.url) })) });
 
+  const lending = createLendingMarket(key, market, chain.client);
+  await lending.verify();
+  const m = await lending.readMarket();
+  const loanAmt = (x: bigint) => `${(Number(formatUnits(x, market.loan.decimals)) / 1e6).toFixed(1)}M ${market.loan.symbol}`;
+  console.log(`\nLending market (verified on-chain):`);
+  console.log(`  Supplied ${loanAmt(m.totalSupplyAssets)} · borrowed ${loanAmt(m.totalBorrowAssets)} · available ${loanAmt(m.availableAssets)} · utilization ${pct(m.utilization)}`);
+  console.log(`  Borrow APY ${pct(m.borrowApy)} · supply APY ${pct(m.supplyApy)} · oracle ${market.collateral.symbol} = ${m.collateralPrice.toFixed(2)} ${market.loan.symbol}`);
+
   const wallet = loadStrategyWallet(env);
   console.log(`\nStrategy wallet: ${wallet ? `${wallet.address}${wallet.signer ? " (can sign)" : " (read-only)"}` : "not configured (set STRATEGY_ADDRESS)"}`);
   if (wallet) {
@@ -60,6 +69,16 @@ async function main() {
       chain.client.readContract({ address: deposit.address, abi: erc20Abi, functionName: "balanceOf", args: [wallet.address] }),
     ]);
     console.log(`  ETH ${formatEther(eth)} · ${deposit.symbol} ${formatUnits(usdc, deposit.decimals)}`);
+    const pos = await lending.readPosition(wallet.address);
+    if (pos.collateral > 0n || pos.debt > 0n) {
+      console.log(
+        `  Position: ${formatUnits(pos.collateral, market.collateral.decimals)} ${market.collateral.symbol} collateral · ` +
+          `${formatUnits(pos.debt, market.loan.decimals)} ${market.loan.symbol} debt · LTV ${pct(pos.ltv)} · ` +
+          `health ${pos.healthFactor.toFixed(2)} · price fall to liquidation ${pct(pos.priceDropToLiquidation)}`,
+      );
+    } else {
+      console.log("  Position: none");
+    }
   }
 
   const hlAccount = env.HL_ACCOUNT_ADDRESS;
