@@ -7,3 +7,6 @@ __pycache__/
 node_modules/
 simulation/data/
 simulation/output/
+implementation/state/
+implementation/logs/
+implementation/config/local.json

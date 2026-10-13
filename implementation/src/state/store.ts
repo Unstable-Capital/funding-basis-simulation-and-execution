@@ -1,0 +1,41 @@
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { dirname } from "node:path";
+import { toJson } from "../log/logger.ts";
+
+export const STATE_VERSION = 1;
+
+export interface StrategyState {
+  version: number;
+  updatedAt: string;
+  /** Lifecycle of the position; later phases move it through these stages. */
+  stage: "idle" | "funded" | "long-open" | "hedged" | "closing";
+  market?: string;
+  notes?: string[];
+}
+
+export function emptyState(): StrategyState {
+  return { version: STATE_VERSION, updatedAt: new Date(0).toISOString(), stage: "idle" };
+}
+
+/** JSON state file written atomically (temp file + rename), so a crash never leaves it half-written. */
+export class StateStore {
+  constructor(readonly path: string) {}
+
+  load(): StrategyState {
+    if (!existsSync(this.path)) return emptyState();
+    const state = JSON.parse(readFileSync(this.path, "utf8")) as StrategyState;
+    if (state.version !== STATE_VERSION) {
+      throw new Error(`state file ${this.path} has version ${state.version}, expected ${STATE_VERSION}`);
+    }
+    return state;
+  }
+
+  save(state: StrategyState): StrategyState {
+    const next = { ...state, version: STATE_VERSION, updatedAt: new Date().toISOString() };
+    mkdirSync(dirname(this.path), { recursive: true });
+    const tmp = `${this.path}.${process.pid}.tmp`;
+    writeFileSync(tmp, `${toJson(next)}\n`);
+    renameSync(tmp, this.path);
+    return next;
+  }
+}

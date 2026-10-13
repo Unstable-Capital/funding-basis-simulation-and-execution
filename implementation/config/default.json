@@ -1,0 +1,56 @@
+{
+  "mode": "fork",
+  "chains": {
+    "ethereum": {
+      "chainId": 1,
+      "maxHeadAgeSeconds": 60
+    }
+  },
+  "markets": {
+    "morpho-wsteth-usdt-ethereum": {
+      "protocol": "morpho-blue",
+      "chain": "ethereum",
+      "marketId": "0xe7e9694b754c4d4f7e21faf7223f6fa71abaeb10296a4c43a54a7977149687d2",
+      "collateral": {
+        "symbol": "wstETH",
+        "address": "0x7f39C581F595B53c5cb19bD0b3f8dA6c935E2Ca0",
+        "decimals": 18
+      },
+      "loan": {
+        "symbol": "USDT",
+        "address": "0xdAC17F958D2ee523a2206206994597C13D831ec7",
+        "decimals": 6
+      },
+      "lltv": 0.86,
+      "hedge": {
+        "venue": "hyperliquid",
+        "coin": "ETH"
+      }
+    }
+  },
+  "strategy": {
+    "market": "morpho-wsteth-usdt-ethereum",
+    "depositAsset": {
+      "symbol": "USDC",
+      "address": "0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48",
+      "decimals": 6
+    },
+    "targetLeverage": 3,
+    "perpLeverage": 3
+  },
+  "bands": {
+    "warn": 0.15,
+    "rebalance": 0.12,
+    "emergency": 0.07
+  },
+  "hyperliquid": {
+    "apiUrl": "https://api.hyperliquid.xyz"
+  },
+  "monitor": {
+    "intervalSeconds": 30
+  },
+  "paths": {
+    "state": "state/state.json",
+    "logs": "logs"
+  }
+}

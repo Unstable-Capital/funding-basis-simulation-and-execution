@@ -1,0 +1,83 @@
+import { z } from "zod";
+
+const address = z.string().regex(/^0x[0-9a-fA-F]{40}$/, "expected a 0x-prefixed 20-byte address");
+const fraction = z.number().gt(0).lt(1);
+
+const token = z.object({
+  symbol: z.string().min(1),
+  address,
+  decimals: z.number().int().min(0).max(36),
+});
+
+const market = z.object({
+  protocol: z.enum(["morpho-blue"]),
+  chain: z.string().min(1),
+  marketId: z.string().regex(/^0x[0-9a-fA-F]{64}$/, "expected a 32-byte market id"),
+  collateral: token,
+  loan: token,
+  lltv: fraction,
+  hedge: z.object({ venue: z.enum(["hyperliquid"]), coin: z.string().min(1) }),
+});
+
+export const configSchema = z
+  .object({
+    mode: z.enum(["dry-run", "live"]),
+    chains: z.record(
+      z.string(),
+      z.object({ chainId: z.number().int().positive(), maxHeadAgeSeconds: z.number().positive() }),
+    ),
+    markets: z.record(z.string(), market),
+    strategy: z.object({
+      market: z.string().min(1),
+      depositAsset: token,
+      targetLeverage: z.number().gt(1),
+      perpLeverage: z.number().gt(0),
+    }),
+    // Fraction of adverse price move left before a leg is liquidated: below `warn` alert,
+    // below `rebalance` act, below `emergency` shrink immediately.
+    bands: z
+      .object({ warn: fraction, rebalance: fraction, emergency: fraction })
+      .refine((b) => b.warn > b.rebalance && b.rebalance > b.emergency, "bands must satisfy warn > rebalance > emergency"),
+    hyperliquid: z.object({ apiUrl: z.url() }),
+    monitor: z.object({ intervalSeconds: z.number().positive() }),
+    paths: z.object({ state: z.string().min(1), logs: z.string().min(1) }),
+  })
+  .superRefine((cfg, ctx) => {
+    const m = cfg.markets[cfg.strategy.market];
+    if (!m) {
+      ctx.addIssue({ code: "custom", path: ["strategy", "market"], message: `unknown market "${cfg.strategy.market}"` });
+      return;
+    }
+    if (!cfg.chains[m.chain]) {
+      ctx.addIssue({ code: "custom", path: ["markets", cfg.strategy.market, "chain"], message: `unknown chain "${m.chain}"` });
+    }
+    // Starting LTV (L - 1) / L must stay below LLTV, or the position opens liquidatable.
+    const startLtv = (cfg.strategy.targetLeverage - 1) / cfg.strategy.targetLeverage;
+    if (startLtv >= m.lltv) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["strategy", "targetLeverage"],
+        message: `leverage ${cfg.strategy.targetLeverage}x starts at LTV ${startLtv.toFixed(3)}, at or above LLTV ${m.lltv}`,
+      });
+    }
+  });
+
+export type Config = z.infer<typeof configSchema>;
+export type MarketConfig = z.infer<typeof market>;
+
+export const envSchema = z.object({
+  ETH_RPC_URLS: z
+    .string()
+    .min(1, "set ETH_RPC_URLS to at least one Ethereum RPC URL")
+    .transform((s) => s.split(",").map((u) => u.trim()).filter(Boolean))
+    .pipe(z.array(z.url()).min(1)),
+  STRATEGY_ADDRESS: address.optional().or(z.literal("").transform(() => undefined)),
+  STRATEGY_PRIVATE_KEY: z
+    .string()
+    .regex(/^0x[0-9a-fA-F]{64}$/, "expected a 0x-prefixed 32-byte private key")
+    .optional()
+    .or(z.literal("").transform(() => undefined)),
+  HL_ACCOUNT_ADDRESS: address.optional().or(z.literal("").transform(() => undefined)),
+});
+
+export type Env = z.infer<typeof envSchema>;
