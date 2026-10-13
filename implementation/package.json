@@ -14,10 +14,11 @@
     "open": "tsx src/cli/open.ts",
     "close": "tsx src/cli/close.ts",
     "monitor": "tsx src/cli/monitor.ts",
+    "rehearse": "tsx src/cli/rehearse.ts",
     "build:contracts": "cd contracts && forge build && cd .. && node scripts/export-artifact.mjs",
     "test": "node --import tsx --test test/*.test.ts",
     "test:live": "node --import tsx --test test/live/*.test.ts",
-    "test:fork": "node --import tsx --test test/fork/*.test.ts",
+    "test:fork": "node --import tsx --test --test-concurrency=1 test/fork/*.test.ts",
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
