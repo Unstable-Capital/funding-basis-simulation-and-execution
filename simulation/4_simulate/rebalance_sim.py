@@ -65,7 +65,7 @@ MODE_NORMAL, MODE_NONE, MODE_SHRINK_ONLY = 0, 1, 2
 STAT_NAMES = ["rebalances", "rebal_lending", "rebal_perp", "emergencies", "liq_lending", "liq_perp",
               "usd_bridged", "usd_resized", "cost_gas", "cost_swap", "cost_perp_fees", "cost_bridge",
               "liq_loss", "interest", "funding", "final_equity", "min_dist_lending", "min_dist_perp",
-              "avg_leverage", "min_leverage", "max_leverage", "rebal_relever", "n_events"]
+              "avg_leverage", "min_leverage", "max_leverage", "rebal_relever", "n_events", "staking"]
 N_STATS = len(STAT_NAMES)
 
 
@@ -159,6 +159,9 @@ def simulate(po, po_mkt, mkc, mkh, r, basefee, fund, hour_idx, borrow_pb, day_id
             M += pay
             st[14] += pay
             last_hour = hour_idx[i]
+        # staking: wstETH gains ETH via the Lido rate; the ETH-price part of the collateral move is hedged
+        if i > 0:
+            st[23] += Q * px_eth * (r[i] - r[i - 1])
         # 2. mark-to-market of the short
         M -= S * (px_eth - last_mk)
         last_mk = px_eth
@@ -170,6 +173,7 @@ def simulate(po, po_mkt, mkc, mkh, r, basefee, fund, hour_idx, borrow_pb, day_id
                 n_ev = log_event(ev, n_ev, i, EV_ARRIVE_HL, t_amt, Q, D, M, S, px_w, px_eth, 0.0, 0.0)
             else:
                 D -= t_amt
+                D += GAS_SIMPLE * gas_px  # repay transaction
                 st[8] += GAS_SIMPLE * gas_px
                 e_tot = Q * px_w - D + M
                 q_t = cap_q(e_tot * lev_t / px_w, Q, D, px_w, po[i], ltv_t)
@@ -258,7 +262,7 @@ def simulate(po, po_mkt, mkc, mkh, r, basefee, fund, hour_idx, borrow_pb, day_id
                         # borrow the excess, but never past the target LTV on the oracle
                         x = min((Q * px_w - D) - need_l, ltv_t * Q * po[i] - D)
                         if x > BRIDGE_FEE_USD:
-                            D += x
+                            D += x + 2 * GAS_SIMPLE * gas_px  # borrow + CCTP burn transactions
                             st[8] += 2 * GAS_SIMPLE * gas_px
                             st[11] += BRIDGE_FEE_USD
                             st[6] += x
@@ -357,6 +361,10 @@ def run(inp, **kw):
     res["max_drawdown"] = float(np.min(equity / peak - 1))
     res["rebalances_per_month"] = res["rebalances"] / (years * 12)
     res["total_cost"] = res["cost_gas"] + res["cost_swap"] + res["cost_perp_fees"] + res["cost_bridge"]
+    # everything not explained by the named components: hedge drift between rebalances (the short is
+    # resized only at rebalances while staking grows the long), oracle/market timing, rounding
+    res["residual"] = res["final_equity"] - e0 - (res["funding"] + res["staking"] - res["interest"]
+                                                  - res["total_cost"] - res["liq_loss"])
     res["cost_pct_per_year"] = res["total_cost"] / e0 / years
     res["_traj"] = traj
     res["_events"] = pd.DataFrame(ev, columns=EVENT_COLS)
