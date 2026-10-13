@@ -16,6 +16,8 @@ export interface StrategyState {
   executor?: string;
   /** Long leg as opened (base units as decimal strings). */
   long?: { openedAt: string; collateral: string; debt: string; txHash: string };
+  /** Short leg as opened (size in coins, average fill price in USDC). */
+  short?: { openedAt: string; coin: string; size: number; avgPrice: number };
 }
 
 /** JSON state file written atomically (temp file + rename), so a crash never leaves it half-written. */

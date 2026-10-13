@@ -1,4 +1,5 @@
-import { HttpTransport, InfoClient } from "@nktkas/hyperliquid";
+import { ExchangeClient, HttpTransport, InfoClient } from "@nktkas/hyperliquid";
+import { privateKeyToAccount } from "viem/accounts";
 import type { Address } from "viem";
 
 export type HyperliquidNetwork = "mainnet" | "testnet";
@@ -39,6 +40,11 @@ export interface PerpMarket {
 
 export function createInfoClient(network: HyperliquidNetwork): InfoClient {
   return new InfoClient({ transport: new HttpTransport({ isTestnet: network === "testnet" }) });
+}
+
+/** Client that signs Hyperliquid actions with `key` (the account's key or an API wallet approved for it). */
+export function createExchangeClient(network: HyperliquidNetwork, key: `0x${string}`): ExchangeClient {
+  return new ExchangeClient({ transport: new HttpTransport({ isTestnet: network === "testnet" }), wallet: privateKeyToAccount(key) });
 }
 
 export async function readAccount(info: InfoClient, user: Address): Promise<HyperliquidAccount> {

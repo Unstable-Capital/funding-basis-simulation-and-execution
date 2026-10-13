@@ -29,7 +29,7 @@ export const parseConfig = (raw: unknown): Config => parse(configSchema, raw, "c
 export const parseEnv = (raw: NodeJS.ProcessEnv): Env => parse(envSchema, raw, "environment");
 
 /**
- * Load config/default.json, overlaid by config/local.json when present, and the environment
+ * Load config/default.json, overlaid by config/local.json and then $LFA_CONFIG when present, and the environment
  * (from .env when present; variables already set in the shell win).
  */
 export function loadConfig(root = ROOT): { config: Config; env: Env } {
@@ -39,6 +39,8 @@ export function loadConfig(root = ROOT): { config: Config; env: Env } {
   let raw = readJson(join(root, "config/default.json"));
   const local = join(root, "config/local.json");
   if (existsSync(local)) raw = deepMerge(raw, readJson(local));
+  // One more override file, e.g. for a test run: LFA_CONFIG=/path/to/override.json.
+  if (process.env.LFA_CONFIG) raw = deepMerge(raw, readJson(process.env.LFA_CONFIG));
 
   return { config: parseConfig(raw), env: parseEnv(process.env) };
 }

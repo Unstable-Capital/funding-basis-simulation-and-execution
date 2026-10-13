@@ -24,7 +24,13 @@ const market = z.object({
   collateral: token,
   loan: token,
   lltv: fraction,
-  hedge: z.object({ venue: z.enum(["hyperliquid"]), coin: z.string().min(1) }),
+  // `rate`: a no-argument view on a contract returning hedge-coin units per collateral unit (WAD), e.g.
+  // wstETH.stEthPerToken(); without it one collateral unit hedges one coin (cbBTC → BTC).
+  hedge: z.object({
+    venue: z.enum(["hyperliquid"]),
+    coin: z.string().min(1),
+    rate: z.object({ address, method: z.string().regex(/^[A-Za-z_][A-Za-z0-9_]*$/) }).optional(),
+  }),
 });
 
 export const configSchema = z
@@ -39,7 +45,8 @@ export const configSchema = z
       market: z.string().min(1),
       depositAsset: token,
       targetLeverage: z.number().gt(1),
-      perpLeverage: z.number().gt(0),
+      // Hyperliquid only accepts whole-number leverage.
+      perpLeverage: z.number().int().min(1),
     }),
     // Fraction of adverse price move left before a leg is liquidated: below `warn` alert,
     // below `rebalance` act, below `emergency` shrink immediately.
@@ -98,6 +105,9 @@ export const envSchema = z.object({
   STRATEGY_ADDRESS: optionalEnv(address),
   STRATEGY_PRIVATE_KEY: optionalEnv(bytes32("private key").transform((k) => k as Hex)),
   HL_ACCOUNT_ADDRESS: optionalEnv(address),
+  // Key that signs Hyperliquid orders: the account's own key, or an API wallet approved for it (preferred:
+  // an API wallet can trade but not withdraw).
+  HL_SIGNER_PRIVATE_KEY: optionalEnv(bytes32("private key").transform((k) => k as Hex)),
 });
 
 export type Env = z.infer<typeof envSchema>;
