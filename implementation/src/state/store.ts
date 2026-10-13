@@ -12,6 +12,10 @@ export interface StrategyState {
   market?: string;
   /** Capital plan recorded when deposits were confirmed (USDC). */
   capital?: { lendingEquity: number; perpMargin: number; notional: number };
+  /** LeverageExecutor contract owned by the strategy wallet (deployed once, reused). */
+  executor?: string;
+  /** Long leg as opened (base units as decimal strings). */
+  long?: { openedAt: string; collateral: string; debt: string; txHash: string };
 }
 
 /** JSON state file written atomically (temp file + rename), so a crash never leaves it half-written. */

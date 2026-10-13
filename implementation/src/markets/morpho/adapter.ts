@@ -8,12 +8,23 @@ import { accrue, ORACLE_PRICE_SCALE, positionMetrics, ratio, rateToApy, toAssets
 /** Morpho Blue singleton; same address on Ethereum and Base. */
 export const MORPHO_BLUE: Address = "0xBBBBBbbBBb9cC5e90e3b3Af64bdAF62C37EEFFCb";
 
-interface MarketParams {
+export interface MarketParams {
   loanToken: Address;
   collateralToken: Address;
   oracle: Address;
   irm: Address;
   lltv: bigint;
+}
+
+/** The market's parameters, as Morpho's calls take them. */
+export async function readMarketParams(client: PublicClient, id: Hex): Promise<MarketParams> {
+  const [loanToken, collateralToken, oracle, irm, lltv] = await client.readContract({
+    address: MORPHO_BLUE,
+    abi: morphoBlueAbi,
+    functionName: "idToMarketParams",
+    args: [id],
+  });
+  return { loanToken, collateralToken, oracle, irm, lltv };
 }
 
 export class MorphoBlueMarket implements LendingMarket {
@@ -29,15 +40,7 @@ export class MorphoBlueMarket implements LendingMarket {
   }
 
   private async marketParams(): Promise<MarketParams> {
-    if (!this.params) {
-      const [loanToken, collateralToken, oracle, irm, lltv] = await this.client.readContract({
-        address: MORPHO_BLUE,
-        abi: morphoBlueAbi,
-        functionName: "idToMarketParams",
-        args: [this.id],
-      });
-      this.params = { loanToken, collateralToken, oracle, irm, lltv };
-    }
+    this.params ??= await readMarketParams(this.client, this.id);
     return this.params;
   }
 

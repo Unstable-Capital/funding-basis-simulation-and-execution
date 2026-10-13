@@ -48,6 +48,26 @@
     "minNotionalUsd": 10,
     "minGasEth": 0.001
   },
+  "execution": {
+    "slippageBps": 20,
+    "maxOracleDeviationBps": 75,
+    "gasMultiplier": 1.2,
+    "excludedSources": [
+      "metric-propamm",
+      "pmm-1",
+      "pmm-2",
+      "pmm-3",
+      "native-v1",
+      "native-v2",
+      "hashflow-v3",
+      "bebop",
+      "clipper",
+      "kyberswap-limit-order-v2",
+      "swaap-v2",
+      "dexalot",
+      "generic-arm"
+    ]
+  },
   "hyperliquid": {
     "network": "mainnet"
   },

@@ -10,3 +10,5 @@ simulation/output/
 implementation/state/
 implementation/logs/
 implementation/config/local.json
+implementation/contracts/out/
+implementation/contracts/cache/

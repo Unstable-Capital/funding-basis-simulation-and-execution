@@ -9,6 +9,9 @@
   "scripts": {
     "status": "tsx src/cli/status.ts",
     "deposits": "tsx src/cli/deposits.ts",
+    "open-long": "tsx src/cli/open-long.ts",
+    "close-long": "tsx src/cli/close-long.ts",
+    "build:contracts": "cd contracts && forge build && cd .. && node scripts/export-artifact.mjs",
     "test": "node --import tsx --test test/*.test.ts",
     "test:live": "node --import tsx --test test/live/*.test.ts",
     "test:fork": "node --import tsx --test test/fork/*.test.ts",

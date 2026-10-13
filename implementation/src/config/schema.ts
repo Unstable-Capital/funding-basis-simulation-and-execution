@@ -48,6 +48,17 @@ export const configSchema = z
       .refine((b) => b.warn > b.rebalance && b.rebalance > b.emergency, "bands must satisfy warn > rebalance > emergency"),
     // Fraction of each side's USDC held back for rebalancing; smallest leg worth opening; ETH kept for gas.
     capital: z.object({ reserveFraction: z.number().min(0).lt(1), minNotionalUsd: z.number().positive(), minGasEth: z.number().min(0) }),
+    // Max swap slippage in basis points. maxOracleDeviationBps: the least output a swap may deliver, valued at the
+    // Morpho oracle price, may fall at most this far below its input's value — the aggregator's calldata is opaque,
+    // so this bounds what a bad or tampered route can cost. Gas estimates are padded by gasMultiplier (Morpho
+    // accrual can be skipped in estimates). Aggregator sources priced by off-chain signed quotes can expire before
+    // inclusion and fail on a fork, so excluding them keeps rehearsals representative of live runs.
+    execution: z.object({
+      slippageBps: z.number().int().min(1).max(500),
+      maxOracleDeviationBps: z.number().int().min(1).max(1000),
+      gasMultiplier: z.number().min(1).max(3),
+      excludedSources: z.array(z.string().min(1)),
+    }),
     hyperliquid: z.object({ network: z.enum(["mainnet", "testnet"]) }),
     monitor: z.object({ intervalSeconds: z.number().positive() }),
     paths: z.object({ state: z.string().min(1), logs: z.string().min(1) }),
