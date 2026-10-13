@@ -6,8 +6,12 @@ Two prices matter for liquidation:
   - Hyperliquid ETH mark price (perp leg). Proxy: Binance ETHUSDT perp 1m mark-price
     candles, checked against Hyperliquid's own recent 1m candles.
 
-Windows do not overlap: each starts where the previous one ended (every W blocks
-for the oracle, every W minutes for the mark price). For each window:
+Both window types are computed:
+  - rolling: a window starts at every block (oracle) / every minute (mark), so
+    windows overlap; this finds the worst move over any stretch of length W.
+  - non_overlapping: each window starts where the previous one ended, so each
+    window is a separate stretch of time; this counts distinct events.
+For each window:
     max up   = highest price within the window / price at window start - 1
     max down = lowest price within the window / price at window start - 1
 A short is hurt by the up move, the lending leg by the down move.
@@ -31,6 +35,9 @@ OUT = os.path.join(ROOT, "output")
 WINDOWS = [("1 block", 1, None), ("1 min", 5, 1), ("10 min", 50, 10), ("1 hour", 300, 60), ("5 hours", 1500, 300)]  # label, blocks, minutes
 PCTS = [50, 90, 99, 99.9, 99.99]
 THRESHOLDS = [0.01, 0.02, 0.05, 0.10]
+MODES = {"rolling": False, "non_overlapping": True}
+DASH_THRESHOLDS = [1, 2, 5, 8, 12.8]
+DASH_BIN_STEP = {"1 block": 0.1, "1 min": 0.1, "10 min": 0.25, "1 hour": 0.5, "5 hours": 0.5}
 UP, DOWN, INK, MUTED, GRID = "#2a78d6", "#eb6834", "#0b0b0b", "#52514e", "#e4e3df"
 
 
@@ -46,30 +53,31 @@ def forward_extremes(high, low, start, w, step=1):
     return (hi[ok] / st[ok] - 1), (lo[ok] / st[ok] - 1)
 
 
-def oracle_moves():
+def oracle_moves(non_overlapping):
     z = np.load(os.path.join(DATA, "morpho", "oracle_wsteth_usdt_blocks.npz"))
     p = z["price"]
     out = {}
     for label, blocks, _ in WINDOWS:
-        # window = the start block plus the next `blocks` blocks; the next window starts at its last block
-        out[label] = forward_extremes(p, p, p, blocks + 1, step=blocks)
+        # window = the start block plus the next `blocks` blocks; a non-overlapping window starts at the previous one's last block
+        out[label] = forward_extremes(p, p, p, blocks + 1, step=blocks if non_overlapping else 1)
     info = {"points": len(p), "from": pd.Timestamp(int(z["start_timestamp"]), unit="s", tz="UTC"),
             "to": pd.Timestamp(int(z["end_timestamp"]), unit="s", tz="UTC"), "changes": int((np.diff(p) != 0).sum())}
     return out, info
 
 
-def mark_moves(path):
+def mark_moves(path, non_overlapping):
     df = pd.read_csv(path).sort_values("time")
     o, h, lo = (df[c].to_numpy(float) for c in ("open", "high", "low"))
     # 1m candles are the finest mark-price data, so there is no 1-block window here.
-    out = {label: forward_extremes(h, lo, o, minutes, step=minutes) for label, _, minutes in WINDOWS if minutes}
+    out = {label: forward_extremes(h, lo, o, minutes, step=minutes if non_overlapping else 1)
+           for label, _, minutes in WINDOWS if minutes}
     return out, {"points": len(df), "from": df.time.iloc[0], "to": df.time.iloc[-1]}
 
 
-def summarize(moves, source):
+def summarize(moves, source, mode):
     rows = []
     for label, (up, down) in moves.items():
-        row = {"source": source, "window": label, "samples": len(up),
+        row = {"mode": mode, "source": source, "window": label, "samples": len(up),
                "zero_move_share": float(np.mean((up == 0) & (down == 0)))}
         for q in PCTS:
             row[f"up_p{q}"] = float(np.percentile(up, q))
@@ -123,10 +131,43 @@ def plot(all_moves, path):
     plt.close(fig)
 
 
+def export_dashboard(results, out_dir):
+    """Histogram bins, stats and threshold counts for the price-move dashboard."""
+    hist, ex = [], []
+    for mode, srcs in results.items():
+        for label, _, _ in WINDOWS:
+            have = [s for s in srcs if label in srcs[s]]
+            lim = max(max(np.abs(srcs[s][label][0]).max(), np.abs(srcs[s][label][1]).max()) for s in have) * 100
+            step = DASH_BIN_STEP[label]
+            edges = np.arange(0, np.ceil(lim / step) * step + step, step)
+            for src in have:
+                up, dn = srcs[src][label]
+                for direction, vals in (("rise", up * 100), ("fall", -dn * 100)):
+                    counts, _ = np.histogram(vals, bins=edges)
+                    for i, k in enumerate(counts):
+                        if k:
+                            hist.append({"mode": mode, "source": src, "window": label, "direction": direction,
+                                         "bin": f"{mode}|{src}|{label}|{direction}|{i}", "from_pct": round(edges[i], 3),
+                                         "to_pct": round(edges[i + 1], 3), "windows": int(k), "share": k / len(up)})
+                for t in DASH_THRESHOLDS:
+                    ex.append({"mode": mode, "source": src, "window": label, "threshold_pct": t, "windows": len(up),
+                               "fall_count": int(np.sum(-dn * 100 >= t)), "rise_count": int(np.sum(up * 100 >= t)),
+                               "fall_share_pct": float(np.mean(-dn * 100 >= t) * 100), "rise_share_pct": float(np.mean(up * 100 >= t) * 100)})
+    os.makedirs(out_dir, exist_ok=True)
+    pd.DataFrame(hist).to_csv(os.path.join(out_dir, "histogram.csv"), index=False)
+    pd.DataFrame(ex).to_csv(os.path.join(out_dir, "exceedance.csv"), index=False)
+
+
 def main():
     os.makedirs(OUT, exist_ok=True)
-    oracle, oinfo = oracle_moves()
-    mark, minfo = mark_moves(os.path.join(DATA, "binance", "ethusdt_mark_1m.csv"))
+    results, stats_rows = {}, []
+    for mode, non_overlapping in MODES.items():
+        o_moves, oinfo = oracle_moves(non_overlapping)
+        m_moves, minfo = mark_moves(os.path.join(DATA, "binance", "ethusdt_mark_1m.csv"), non_overlapping)
+        results[mode] = {"oracle": o_moves, "mark": m_moves}
+        stats_rows += summarize(o_moves, "oracle", mode) + summarize(m_moves, "mark", mode)
+        plot({"Morpho wstETH/USDT oracle": o_moves, "ETH mark price (Binance proxy for Hyperliquid)": m_moves},
+             os.path.join(OUT, f"price_move_histograms_{mode}.png"))
     print(f"Morpho oracle: {oinfo['points']:,} blocks {oinfo['from']} -> {oinfo['to']}, {oinfo['changes']:,} price changes")
     print(f"ETH mark (Binance proxy): {minfo['points']:,} minutes {minfo['from']} -> {minfo['to']}")
 
@@ -137,10 +178,10 @@ def main():
     diff = (both.close_hl / both.close_bn - 1).abs() * 100
     print(f"Proxy check, {len(both):,} overlapping minutes: |HL close / Binance mark - 1| median {diff.median():.3f}%, "
           f"p99 {diff.quantile(.99):.3f}%, max {diff.max():.3f}%")
-    hl_moves, _ = mark_moves(os.path.join(DATA, "hyperliquid", "eth_candles_1m.csv"))
+    hl_moves, _ = mark_moves(os.path.join(DATA, "hyperliquid", "eth_candles_1m.csv"), False)
     bn_recent = bn[bn.time.isin(hl.time)]
     bn_recent.to_csv(os.path.join(OUT, "_tmp_bn_overlap.csv"), index=False)
-    bn_moves, _ = mark_moves(os.path.join(OUT, "_tmp_bn_overlap.csv"))
+    bn_moves, _ = mark_moves(os.path.join(OUT, "_tmp_bn_overlap.csv"), False)
     os.remove(os.path.join(OUT, "_tmp_bn_overlap.csv"))
     for label, _, minutes in WINDOWS[:4]:
         if not minutes:
@@ -149,16 +190,20 @@ def main():
               f"{np.percentile(bn_moves[label][0], 99) * 100:.3f}%; p1 fall HL {np.percentile(hl_moves[label][1], 1) * 100:.3f}% "
               f"vs {np.percentile(bn_moves[label][1], 1) * 100:.3f}%")
 
-    all_moves = {"Morpho wstETH/USDT oracle": oracle, "ETH mark price (Binance proxy for Hyperliquid)": mark}
-    stats = pd.DataFrame(summarize(oracle, "morpho_oracle") + summarize(mark, "eth_mark"))
+    stats = pd.DataFrame(stats_rows)
     stats.to_csv(os.path.join(OUT, "price_move_stats.csv"), index=False)
-    plot(all_moves, os.path.join(OUT, "price_move_histograms.png"))
+    dash_dir = os.path.join(OUT, "dashboard_moves")
+    export_dashboard(results, dash_dir)
+    dash_stats = stats.copy()
+    for c in [c for c in dash_stats.columns if c not in ("mode", "source", "window", "samples")]:
+        dash_stats[c] = (dash_stats[c] * 100).round(4)
+    dash_stats.to_csv(os.path.join(dash_dir, "stats.csv"), index=False)
 
-    show = stats[["source", "window", "zero_move_share", "down_p99", "down_p99.9", "down_max", "up_p99", "up_p99.9", "up_max"]].copy()
-    for c in show.columns[2:]:
-        show[c] = (show[c] * 100).map(lambda v: f"{v:+.2f}%" if c != "zero_move_share" else f"{v:.0f}%")
+    show = stats[["mode", "source", "window", "samples", "down_p99.9", "down_max", "up_p99.9", "up_max"]].copy()
+    for c in show.columns[4:]:
+        show[c] = (show[c] * 100).map(lambda v: f"{v:+.2f}%")
     print("\n" + show.to_string(index=False))
-    print(f"\nWrote {os.path.join(OUT, 'price_move_stats.csv')} and price_move_histograms.png")
+    print(f"\nWrote price_move_stats.csv, price_move_histograms_<mode>.png and {dash_dir}/")
 
 
 if __name__ == "__main__":
