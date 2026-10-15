@@ -17,11 +17,20 @@ exactly (timestamp = 1686789347 + 2 x block number), so each Ethereum step maps 
   l1fee    Base also charges an L1 data fee per transaction. Receipts of up to 6 Morpho
            transactions a day on the market give the fee actually paid, and their gas used ->
            data/base/morpho_tx_sample.csv.
+  l1generic  Before the market existed: one block a day, all its receipts, median L1 fee per gas
+           unit of transactions using 150k-600k gas (DeFi-sized) -> data/base/l1_fee_generic.csv.
+           Scaled to Morpho's ratio where both exist (the simulation does this).
+
+--gas-out names the gas file, so an earlier range can be fetched separately and joined
+(--start must then be a multiple of 6 blocks before the existing file's start).
 
 The API key is read from simulation/.env (ALCHEMY_API_KEY) and never printed.
 
 Usage:
     python 0_collect_data/fetch_base_chain_data.py oracle gas l1fee --start 2024-09-04 --end 2026-10-13
+    python 0_collect_data/fetch_base_chain_data.py oracle --start 2024-04-17      # the feed's whole life
+    python 0_collect_data/fetch_base_chain_data.py gas --start-block 11250000 --end-block 19309325 --gas-out gas_12s_2024h1.npz
+    python 0_collect_data/fetch_base_chain_data.py l1generic --start 2024-01-30 --end 2024-12-31
 """
 
 import argparse
@@ -150,7 +159,7 @@ def fetch_oracle(lo, hi, url):
     print(f"oracle: {len(df):,} answers -> {OUT}/btc_usd_rounds.csv")
 
 
-def fetch_gas(lo, hi, url):
+def fetch_gas(lo, hi, url, out_name="gas_12s.npz"):
     n = hi - lo + 1
     steps = n // 6
     base = np.zeros(steps * 6, np.float32)
@@ -173,10 +182,10 @@ def fetch_gas(lo, hi, url):
             if k % 1000 == 0:
                 print(f"  {k:,}/{len(starts):,} feeHistory calls, {time.time() - t0:.0f}s", flush=True)
     os.makedirs(OUT, exist_ok=True)
-    np.savez_compressed(os.path.join(OUT, "gas_12s.npz"), start_block=lo, step_blocks=6,
+    np.savez_compressed(os.path.join(OUT, out_name), start_block=lo, step_blocks=6,
                         base_fee_gwei=base.reshape(steps, 6).max(1), tips_gwei=tips.reshape(steps, 6, 3).max(1),
                         tip_percentiles=np.array([50, 75, 90]))
-    print(f"gas: {steps:,} 12-second steps from Base block {lo} -> {OUT}/gas_12s.npz ({time.time() - t0:.0f}s)")
+    print(f"gas: {steps:,} 12-second steps from Base block {lo} -> {OUT}/{out_name} ({time.time() - t0:.0f}s)")
 
 
 def fetch_l1fee(lo, hi, url, per_day=6):
@@ -209,18 +218,39 @@ def fetch_l1fee(lo, hi, url, per_day=6):
     print(df.groupby("kind")[["gas_used", "l1_fee_eth", "l2_fee_eth"]].median().to_string())
 
 
+def fetch_l1generic(lo, hi, url):
+    def day(b):
+        rc = rpc("eth_getBlockReceipts", [hex(b)], url)
+        per_gas = [int(r.get("l1Fee", "0x0"), 16) / int(r["gasUsed"], 16) for r in rc if 150_000 <= int(r["gasUsed"], 16) <= 600_000]
+        return {"block": b, "day": (BASE_GENESIS_TS + 2 * b) // 86400, "txs": len(per_gas),
+                "l1_gwei_per_gas": float(np.median(per_gas)) / 1e9 if per_gas else np.nan}  # wei per gas -> gwei
+    blocks = list(range(lo + 25_200, hi, 43_200))  # 14:00 UTC each day
+    with ThreadPoolExecutor(8) as ex:
+        rows = list(ex.map(day, blocks))
+    df = pd.DataFrame(rows)
+    df.to_csv(os.path.join(OUT, "l1_fee_generic.csv"), index=False)
+    print(f"l1generic: {len(df)} days -> {OUT}/l1_fee_generic.csv")
+    print(df.set_index(pd.to_datetime(df.day * 86400, unit="s")).l1_gwei_per_gas.resample("MS").median().to_string())
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("what", nargs="+", choices=["oracle", "gas", "l1fee"])
+    parser.add_argument("what", nargs="+", choices=["oracle", "gas", "l1fee", "l1generic"])
     parser.add_argument("--start", default="2024-09-04")
     parser.add_argument("--end", default="2026-10-13")
+    parser.add_argument("--start-block", type=int)
+    parser.add_argument("--end-block", type=int)
+    parser.add_argument("--gas-out", default="gas_12s.npz")
     args = parser.parse_args()
     url = rpc_url()
-    lo = block_at(pd.Timestamp(args.start, tz="UTC").timestamp())
-    hi = block_at(pd.Timestamp(args.end, tz="UTC").timestamp())
+    lo = args.start_block or block_at(pd.Timestamp(args.start, tz="UTC").timestamp())
+    hi = args.end_block or block_at(pd.Timestamp(args.end, tz="UTC").timestamp())
     print(f"Base blocks {lo:,} -> {hi:,}")
     for w in args.what:
-        {"oracle": fetch_oracle, "gas": fetch_gas, "l1fee": fetch_l1fee}[w](lo, hi, url)
+        if w == "gas":
+            fetch_gas(lo, hi, url, args.gas_out)
+        else:
+            {"oracle": fetch_oracle, "l1fee": fetch_l1fee, "l1generic": fetch_l1generic}[w](lo, hi, url)
 
 
 if __name__ == "__main__":

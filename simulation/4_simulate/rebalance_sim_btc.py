@@ -68,7 +68,7 @@ MARKETS = {
                       oracle="0xDddd...6b83", oracle_feeds="Chainlink WBTC/BTC x BTC/USD / USDC/USD", hourly="wbtc_usdc_ethereum_hourly.csv"),
     "cbbtc_usdc_base": dict(label="Morpho cbBTC -> USDC, Base", chain="base", pair="USDC/cbBTC", market_id="0x9103...1836",
                             oracle="0x663B...39B9", oracle_feeds="Chainlink BTC/USD on Base only", hourly="cbbtc_usdc_base_hourly.csv",
-                            fallback="cbbtc_usdc"),
+                            fallback="cbbtc_usdc", borrow_stand_in="wbtc_usdc_ethereum_hourly.csv"),
 }
 
 
@@ -101,15 +101,26 @@ def run(inp, **kw):
     return _rebind(R.run, simulate=simulate, SWAP_BPS=inp["swap_bps"])(inp, **kw)
 
 
-def load_inputs(market="wbtc_usdt", like_eth=True, start=None):
+def load_inputs(market="wbtc_usdt", like_eth=True, start=None, stand_ins=False):
     """Per-block inputs for a Bitcoin market. like_eth keeps only blocks the ETH simulation also
-    covers (same window); start (YYYY-MM-DD) drops earlier blocks."""
+    covers (same window); start (YYYY-MM-DD) drops earlier blocks.
+
+    A Base market starts when it opened (its borrow rate exists from then). stand_ins=True runs it
+    from the ETH window's start instead, filling what did not exist yet: the oracle before
+    Chainlink's BTC/USD feed on Base went live (17 Apr 2024) comes from Ethereum's WBTC -> USDC Morpho
+    oracle, the borrow rate before the market opened from Ethereum WBTC -> USDC, and the L1 data fee
+    before the Morpho sample from typical Base transactions scaled to Morpho's ratio. Gas is real
+    Base gas throughout."""
     m = MARKETS[market]
     meta = np.load(os.path.join(DATA, "morpho", "block_meta.npz"))
     tips = np.load(os.path.join(DATA, "morpho", "block_tips.npz"))
     ts = meta["timestamp"]
     if m["chain"] == "base":
-        po, basefee, base_tip75, base_tip90, base_l1 = base_chain_inputs(ts)
+        po, basefee, base_tip75, base_tip90, base_l1 = base_chain_inputs(ts, stand_ins)
+        if stand_ins:
+            eth_oracle = np.load(os.path.join(DATA, "morpho", "oracle_wbtc_usdc_blocks.npz"))
+            assert int(eth_oracle["start_block"]) == int(meta["start_block"]), "block ranges differ"
+            po = np.where(np.isnan(po) & ~np.isnan(basefee), eth_oracle["price"].astype(np.float64), po)
     else:
         z = np.load(os.path.join(DATA, "morpho", f"oracle_{market}_blocks.npz"))
         assert int(z["start_block"]) == int(meta["start_block"]) == int(tips["start_block"]), "block ranges differ"
@@ -123,6 +134,9 @@ def load_inputs(market="wbtc_usdt", like_eth=True, start=None):
         keep &= ~np.isnan(np.load(os.path.join(DATA, "morpho", "oracle_wsteth_usdt_blocks.npz"))["price"])
     if start:
         keep &= ts >= pd.Timestamp(start, tz="UTC").timestamp()
+    b = pd.read_csv(os.path.join(DATA, "morpho", m["hourly"]))
+    if m["chain"] == "base" and not stand_ins:
+        keep &= ts >= int(b["time_s"].min())  # from the market's opening
     pct = list(tips["percentiles"])
 
     def recent(col):
@@ -156,9 +170,13 @@ def load_inputs(market="wbtc_usdt", like_eth=True, start=None):
     fund_map = pd.Series(f["funding_rate"].to_numpy(), index=(f["time_ms"] // 3_600_000).to_numpy()).groupby(level=0).sum()
     fund = fund_map.reindex(hour_idx).fillna(0.0).to_numpy()
 
-    b = pd.read_csv(os.path.join(DATA, "morpho", m["hourly"]))
     apy = pd.Series(b["borrowApy"].to_numpy(), index=(b["time_s"] // 3600).to_numpy())
     apy = apy[~apy.index.duplicated()].sort_index()
+    if stand_ins and m.get("borrow_stand_in"):
+        s_in = pd.read_csv(os.path.join(DATA, "morpho", m["borrow_stand_in"]))
+        s_apy = pd.Series(s_in["borrowApy"].to_numpy(), index=(s_in["time_s"] // 3600).to_numpy())
+        s_apy = s_apy[~s_apy.index.duplicated()].sort_index()
+        apy = pd.concat([s_apy[s_apy.index < apy.index.min()], apy])
     apy_b = apy.reindex(hour_idx, method="ffill").bfill().to_numpy()
     borrow_pb = (1 + apy_b) ** (R.BLOCK_SECONDS / R.YEAR_SECONDS) - 1
     liq = pd.Series(b["liquidityAssetsUsd"].to_numpy(), index=(b["time_s"] // 3600).to_numpy())
@@ -175,27 +193,45 @@ def load_inputs(market="wbtc_usdt", like_eth=True, start=None):
 BASE_GENESIS_TS = 1686789347  # Base block n has timestamp 1686789347 + 2n
 
 
-def base_chain_inputs(ts):
+def base_gas_steps():
+    """Base gas per 12-second step: data/base/gas_12s.npz, preceded by gas_12s_early.npz when present."""
+    g = np.load(os.path.join(DATA, "base", "gas_12s.npz"))
+    start, base, tips = int(g["start_block"]), g["base_fee_gwei"], g["tips_gwei"]
+    early = os.path.join(DATA, "base", "gas_12s_early.npz")
+    if os.path.exists(early):
+        e = np.load(early)
+        if int(e["start_block"]) + 6 * len(e["base_fee_gwei"]) == start:
+            start, base, tips = int(e["start_block"]), np.concatenate([e["base_fee_gwei"], base]), np.concatenate([e["tips_gwei"], tips])
+    return start, int(g["step_blocks"]), base, tips, list(g["tip_percentiles"])
+
+
+def base_chain_inputs(ts, stand_ins=False):
     """Base oracle, base fee and tips (gwei) and the L1 data fee (gwei per gas unit) at each timestamp.
     NaN oracle price where the Base data does not reach."""
     blk = (ts - BASE_GENESIS_TS) // 2
     rounds = pd.read_csv(os.path.join(DATA, "base", "btc_usd_rounds.csv"))
+    rounds = rounds[rounds.answer > 0]  # the feed answered 0 for a while after its deployment
     rb, ra = rounds.block.to_numpy(), rounds.answer.to_numpy(float)
     k = np.searchsorted(rb, blk, side="right") - 1
     po = np.where(k >= 0, ra[np.clip(k, 0, None)], np.nan)
-    g = np.load(os.path.join(DATA, "base", "gas_12s.npz"))
-    step = (blk - int(g["start_block"])) // int(g["step_blocks"])
-    inside = (step >= 0) & (step < len(g["base_fee_gwei"]))
+    start, step_blocks, base, tips, pct = base_gas_steps()
+    step = (blk - start) // step_blocks
+    inside = (step >= 0) & (step < len(base))
     po[~inside] = np.nan
-    si = np.clip(step, 0, len(g["base_fee_gwei"]) - 1)
-    basefee = g["base_fee_gwei"].astype(np.float64)[si]
-    pct = list(g["tip_percentiles"])
+    si = np.clip(step, 0, len(base) - 1)
+    basefee = np.where(inside, base.astype(np.float64)[si], np.nan)
     # tip priced from the recent past, as on Ethereum: median of the last 25 steps (5 minutes)
-    t75 = pd.Series(g["tips_gwei"][:, pct.index(75)].astype(np.float64)).rolling(25, min_periods=1).median().to_numpy()[si]
-    t90 = pd.Series(g["tips_gwei"][:, pct.index(90)].astype(np.float64)).rolling(25, min_periods=1).median().to_numpy()[si]
+    t75 = pd.Series(tips[:, pct.index(75)].astype(np.float64)).rolling(25, min_periods=1).median().to_numpy()[si]
+    t90 = pd.Series(tips[:, pct.index(90)].astype(np.float64)).rolling(25, min_periods=1).median().to_numpy()[si]
     tx = pd.read_csv(os.path.join(DATA, "base", "morpho_tx_sample.csv"))
     tx["day"] = (BASE_GENESIS_TS + 2 * tx.block) // 86400
     l1 = (tx.l1_fee_eth / tx.gas_used * 1e9).groupby(tx.day).median()
+    generic = os.path.join(DATA, "base", "l1_fee_generic.csv")
+    if stand_ins and os.path.exists(generic):
+        gen = pd.read_csv(generic).dropna().set_index("day").l1_gwei_per_gas
+        both = l1.index.intersection(gen.index)
+        scale = float((l1[both] / gen[both]).median()) if len(both) else 1.0  # Morpho calldata per gas vs typical
+        l1 = pd.concat([gen[gen.index < l1.index.min()] * scale, l1])
     l1_gwei = l1.reindex(np.arange(l1.index.min(), l1.index.max() + 1)).ffill()
     l1_at = l1_gwei.reindex(ts // 86400).ffill().bfill().to_numpy()
     return po, basefee, t75, t90, l1_at
