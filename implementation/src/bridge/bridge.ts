@@ -41,7 +41,7 @@ import {
 } from "./cctp.ts";
 import { feeCap, type BridgeConfig, type BridgeEnv } from "./config.ts";
 import { checkOwnKey, findWithdrawalBurn, SELF_MINT_HOOK, sendWithdrawal, withdrawalInLedger } from "./hypercore.ts";
-import { BRIDGE_KIND, errorLine, once, resumeAll, transferFromJournal, TransferInFlightError, type Bridge, type BridgeQuote, type Direction, type Transfer } from "./types.ts";
+import { BRIDGE_KIND, errorLine, once, resumeAll, transferFromJournal, TransferInFlightError, transferOf, type Bridge, type BridgeQuote, type Direction, type Transfer } from "./types.ts";
 
 export interface HyperCoreBridgeDeps {
   network: BridgeNetwork;
@@ -318,7 +318,7 @@ export class HyperCoreBridge implements Bridge {
 
   /** This bridge's transfers: real routes on its network and EVM chain. */
   private owns(a: JournalAction): boolean {
-    return a.data.route !== "fake" && a.data.network === this.d.network && a.data.chain === this.d.chain;
+    return transferOf(a, this.d.chain, this.d.network);
   }
 
   private async reconcile(id: string): Promise<Transfer> {

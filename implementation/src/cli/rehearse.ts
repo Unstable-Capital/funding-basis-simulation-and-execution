@@ -1,6 +1,6 @@
 /**
  * Rehearse the whole lifecycle on one local fork of the market's chain, sending nothing real: fund the wallet on
- * the fork, open both legs, take one monitor reading with its rebalance decision, close both legs, and report what
+ * the fork, open both legs, take one monitor reading with its rebalancing plan, close both legs, and report what
  * the long's round trip cost. The short goes to a paper Hyperliquid (mode "fork" or "live") or to Hyperliquid
  * testnet (mode "testnet"), and is closed again.
  *
@@ -12,7 +12,7 @@ import { erc20Abi, formatEther, formatUnits, isAddressEqual, type Address } from
 import { pct, usd } from "../format.ts";
 import { computeHealth } from "../monitor/health.ts";
 import { readSnapshot, stakingRate } from "../monitor/snapshot.ts";
-import { decideRebalance, rebalancePolicy } from "../rebalance/decide.ts";
+import { planRebalance, rebalancePolicy } from "../rebalance/policy.ts";
 import { contextTargets, openContext, runCli } from "./context.ts";
 import { closePosition, openPosition } from "./lifecycle.ts";
 import { rehearseThenExecute } from "./venue.ts";
@@ -46,8 +46,8 @@ runCli(async () => {
       const policy = rebalancePolicy(config, await contextTargets(ctx));
       const h = computeHealth(snap.input);
       console.log(`  ${h.band}: long room ${pct(h.longRoom)} · short room ${pct(h.shortRoom)} · net delta ${pct(h.netDeltaRatio)} · leverage ${h.leverage.toFixed(2)}x on ${usd(h.equityUsd)} · carry ${pct(h.carryApr)} APR`);
-      const action = decideRebalance(snap.input, h, policy);
-      console.log(`  rebalance: ${action.kind} — ${action.reason}`);
+      const plan = planRebalance({ ...snap.legs, inFlight: false }, policy);
+      console.log(`  rebalance: ${plan.kind} — ${plan.reason}`);
     } finally {
       // Also after a failed reading, so that a testnet short is not left open.
       console.log("\n3. Close");

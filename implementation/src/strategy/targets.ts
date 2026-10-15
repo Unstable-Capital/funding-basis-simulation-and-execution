@@ -52,6 +52,8 @@ export interface Targets {
 }
 
 export const lendingDistance = (ltv: number, lltv: number) => 1 - ltv / lltv;
+/** LTV that leaves `distance` of price fall before liquidation (the inverse of lendingDistance). */
+export const ltvFor = (distance: number, lltv: number) => lltv * (1 - distance);
 /** `side` 1 for a short (liquidated on a rise); −1 for a long, liquidated on a fall, (margin / notional − mm) / (1 − mm) below the mark. */
 export const perpDistance = (marginRatio: number, mm: number, side: 1 | -1 = 1) => (marginRatio - mm) / (1 + side * mm);
 /** Perp margin over notional that leaves `distance` of price move before liquidation. */
@@ -60,7 +62,7 @@ export const perpMarginFor = (distance: number, mm: number) => mm + distance * (
 export function deriveTargets(rebalance: Config["rebalance"], lltv: number, perpMaxLeverage: number): Targets {
   const mm = maintenanceMargin(perpMaxLeverage);
   const { lending, perp } = rebalance;
-  const targetLtv = lltv * (1 - lending.target);
+  const targetLtv = ltvFor(lending.target, lltv);
   const perpMarginRatio = perpMarginFor(perp.target, mm);
   const room = 1 - targetLtv + perpMarginRatio;
   // 1e-9 keeps a float like 4.000000000000001 from rounding up to 5.

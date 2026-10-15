@@ -9,5 +9,5 @@
 export * from "./types.ts";
 export { HyperCoreBridge, type HyperCoreBridgeDeps } from "./bridge.ts";
 export { FakeBridge, forkUsdc, type FakeBridgeOptions } from "./fake.ts";
-export { BRIDGE_DEFAULTS, bridgeConfigSchema, bridgeEnvSchema, feeCap, type BridgeConfig, type BridgeEnv } from "./config.ts";
+export { BRIDGE_DEFAULTS, bridgeConfigSchema, bridgeEnvSchema, feeCap, feeCapUsd, type BridgeConfig, type BridgeEnv } from "./config.ts";
 export { bridgeAddresses, CCTP_CHAINS, type BridgeAddresses, type BridgeNetwork, type EvmChain } from "./addresses.ts";

@@ -1,7 +1,5 @@
 import { isAddressEqual, type Address } from "viem";
-import { maintenanceMargin, removalFloor, TAKER_FEE, type Fill, type HyperliquidAccount, type PerpMarket, type PerpOrder, type PerpTrader } from "./venue.ts";
-/** Smallest order that opens or grows a position, in USDC. */
-const MIN_ORDER_USD = 10;
+import { maintenanceMargin, MIN_ORDER_USD, removalFloor, TAKER_FEE, type Fill, type HyperliquidAccount, type PerpMarket, type PerpOrder, type PerpTrader } from "./venue.ts";
 
 interface Position {
   /** Signed size in coins; negative for a short. */
@@ -130,6 +128,12 @@ export class PaperHyperliquid implements PerpTrader {
   credit(usd: number, to: "perp" | "spot" = "perp"): void {
     if (to === "perp") this.free += usd;
     else this.spot += usd;
+  }
+
+  /** Take free perps USDC out of the account (a withdrawal, e.g. a transfer bridged back). */
+  debit(usd: number): void {
+    if (!(usd > 0 && usd <= this.free)) throw new Error(`Insufficient balance to withdraw ${usd} USDC.`);
+    this.free -= usd;
   }
 
   private grow(size: number) {

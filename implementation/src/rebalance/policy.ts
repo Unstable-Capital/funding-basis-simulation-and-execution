@@ -1,0 +1,457 @@
+/**
+ * The rebalancing policy: one reading of both legs → an ordered plan of steps. Pure: nothing here executes (the
+ * monitor computes the plan and alerts on it).
+ *
+ * It is simulate() in simulation/4_simulate/rebalance_sim.py (rebalance_sim_btc.py runs the same engine), decision
+ * for decision; test/replay.test.ts replays exported windows of the simulation through it:
+ *
+ * - emergency (lines 301–319): a leg below its emergency distance, even with a transfer in flight → shrink both legs
+ *   so that leg is back at its trigger on its own equity (the lending cut also brings the oracle LTV back).
+ * - re-centre (331–369): a leg below its trigger, or leverage below target × (1 − relever), and no transfer in flight
+ *   → both legs on their targets for the total equity, not counting money in transit; the side holding the excess
+ *   decides the direction (recentre()). A transfer goes only if it exceeds its fees.
+ * - arrival (223–237): bridged USDC landed → Hyperliquid margin, or on the chain: repay, then resize both legs.
+ *
+ * Rules "simulation" reproduce simulate() exactly (the replay). Rules "live" depart from it where we chose to or where
+ * Hyperliquid differs from the simulated venue (src/perp/paper.ts, measured on testnet):
+ *
+ * - Both legs in emergency: the larger cut (the smaller size), which fixes both at once; the simulation cuts for the
+ *   lending leg. A leg with no equity left closes both legs; the simulation sizes them below zero.
+ * - The simulation has one Hyperliquid balance; live, free perps USDC counts as perp equity and goes on the position
+ *   (first of all when the short is in emergency: that waits for no chain step).
+ * - Margin comes off a position only down to max(notional / leverage, 10% of notional) at its own leverage setting,
+ *   and removals keep room above that for the mark rising ADVERSE_MOVE before they execute.
+ * - Growing a short takes size × mark / leverage of free USDC at order time (Hyperliquid fills only what that covers,
+ *   and nothing below $10): surplus margin is moved out first, and the long grows no further than the short can
+ *   follow now. The rest of a short's growth waits for USDC being bridged in; with none coming, a re-centre (cause
+ *   "hedge") bridges the perp's share over.
+ * - Reducing a short releases the same share of its margin, less the taker fee, to free USDC: it is put back on the
+ *   position.
+ * - A short off collateral × ratio by more than monitor.maxNetDeltaRatio is adjusted alone (not simulated); when
+ *   Hyperliquid can do that on its own (a reduction always can), it does not wait for a transfer in flight.
+ * - Stablecoins in the chain's wallet (a transfer that landed, a deposit) are repaid and both legs resized, as on
+ *   arrival. Transfers below bridge.minTransferUsd are not sent.
+ *
+ * Steps on the lending chain come first, then the Hyperliquid steps that depend on them.
+ */
+import { feeCapUsd } from "../bridge/config.ts";
+import type { Direction } from "../bridge/types.ts";
+import type { Config } from "../config/schema.ts";
+import { pct, usd } from "../format.ts";
+import type { Alert } from "../monitor/evaluate.ts";
+import { MIN_ORDER_USD, removalFloor, TAKER_FEE } from "../perp/venue.ts";
+import { lendingDistance, ltvFor, perpDistance, perpMarginFor, type Targets } from "../strategy/targets.ts";
+
+/** One reading of both legs. */
+export interface PolicyState {
+  /** Collateral tokens (Q). */
+  collateral: number;
+  /** Debt in loan tokens, taken as USD (D). */
+  debt: number;
+  /** Morpho oracle price of one collateral token: LTV and the lending distance. */
+  oracle: number;
+  /** Hedge coin's Hyperliquid mark: the short's distance and value. */
+  mark: number;
+  /** Hedge-coin units per collateral token; the collateral's market price is mark × ratio (trades, equity). */
+  ratio: number;
+  /** Hedge coins shorted (S). */
+  short: number;
+  /** The short's isolated margin, unrealized PnL included (M). */
+  margin: number;
+  /** Free USDC in the Hyperliquid perps account, not on the position (0 in the simulation). */
+  freeMargin: number;
+  /**
+   * Stablecoins in the strategy's wallet on the chain (the loan token and bridged USDC, taken as USD): a transfer
+   * that landed and is not repaid yet, or a deposit. The simulation repays on arrival, so it has some only then.
+   */
+  wallet: number;
+  /** The short's isolated leverage setting; without a short, the target's (set before one is opened). */
+  perpLeverage?: number;
+  /** The short is cross-margined: refused, the plans move isolated margin. */
+  cross?: boolean;
+  /** A bridge transfer is in flight: only emergencies act. */
+  inFlight: boolean;
+}
+
+/** Collateral and short sizes are targets; USD amounts are moved as given. */
+export type Step =
+  /** The long to `collateral` tokens at the market price: grow = flash-loan open with no equity, shrink = close repaying debt with all of the proceeds. */
+  | { kind: "resizeLong"; collateral: number }
+  | { kind: "borrow"; usd: number }
+  /** Repay from the wallet's stablecoins. */
+  | { kind: "repay"; usd: number }
+  /** Send USDC between the chain's wallet and Hyperliquid perps; it lands later (planArrival). */
+  | { kind: "bridge"; direction: Direction; usd: number }
+  | { kind: "resizeShort"; size: number }
+  /** Isolated margin: free perps USDC onto the short (add), or off it (remove). */
+  | { kind: "addMargin"; usd: number }
+  | { kind: "removeMargin"; usd: number };
+
+export interface Plan {
+  kind: "none" | "emergency" | "recentre" | "arrival" | "hedge";
+  /**
+   * Emergency: the leg cut for ("both": the larger cut). Re-centre: what fired it, lending first, then perp, then
+   * leverage; live, "hedge": a short Hyperliquid cannot grow back to collateral × ratio on its own.
+   */
+  cause?: "lending" | "perp" | "both" | "leverage" | "hedge";
+  steps: Step[];
+  reason: string;
+}
+
+/** What steps cost in loan tokens (USD) beyond the amounts they move. */
+export interface Costs {
+  /** A resize trading `usd` of collateral: swap cost, added to the debt (the simulation books gas here too). */
+  resize(usd: number): number;
+  /** Repaying bridged USDC on arrival, added to the debt (the simulation: mint and repay gas). */
+  repay: number;
+  /** Fee on a transfer of `usd`, taken out of the amount. */
+  bridgeFee(usd: number, direction: Direction): number;
+}
+
+export interface Policy {
+  targets: Targets;
+  rules: "live" | "simulation";
+  /** Live: the short is adjusted alone when off collateral × ratio by more than this share of the larger leg. */
+  maxNetDeltaRatio: number;
+  /** Live: no smaller transfer (the bridge refuses it), and no smaller wallet balance is repaid. */
+  minTransferUsd: number;
+  costs: Costs;
+}
+
+/** resize() skips a long trade below $1 (and then leaves the short alone too); live, no short reduction below $1 either. */
+const MIN_RESIZE_USD = 1;
+/** Live: no margin moves below $1. */
+const MIN_MARGIN_MOVE_USD = 1;
+/**
+ * Live: how far the mark may rise between the reading and a Hyperliquid step. Margin removals leave room for it above
+ * the floor, growth asks for that much more free USDC, and margin released by a reduction is counted net of its loss.
+ */
+export const ADVERSE_MOVE = 0.005;
+
+/**
+ * The live policy. Gas is paid in ETH, not added to the debt, and swap costs are known only once quoted, so the plan
+ * counts neither; a transfer must beat the bridge's fee cap.
+ */
+export function rebalancePolicy(config: Config, targets: Targets): Policy {
+  return {
+    targets,
+    rules: "live",
+    maxNetDeltaRatio: config.monitor.maxNetDeltaRatio,
+    minTransferUsd: config.bridge.minTransferUsd,
+    costs: { resize: () => 0, repay: 0, bridgeFee: (x) => feeCapUsd(config.bridge, x) },
+  };
+}
+
+/** The collateral's market price: mark × ratio. */
+const price = (s: Pick<PolicyState, "mark" | "ratio">) => s.mark * s.ratio;
+const lendingEquity = (s: PolicyState) => s.collateral * price(s) - s.debt;
+const perpEquity = (s: PolicyState) => s.margin + s.freeMargin;
+/** Total equity: both legs and the wallet's stablecoins (money in transit is not counted). */
+export const equity = (s: PolicyState) => lendingEquity(s) + s.wallet + perpEquity(s);
+
+/** Distances from liquidation, as simulated (lines 272–274): the lending one at the oracle, the perp one at the mark. */
+export function distances(s: PolicyState, t: Targets): { lending: number; perp: number } {
+  return {
+    lending: s.collateral > 0 ? lendingDistance(s.debt / (s.collateral * s.oracle), t.lltv) : 1,
+    perp: s.short > 0 ? perpDistance(s.margin / (s.short * s.mark), t.maintenanceMargin) : 1,
+  };
+}
+
+/**
+ * cap_q (lines 120–130): the largest long the lending leg can grow to, buying at the market price, with the oracle LTV
+ * still at target. Matters when the oracle lags the market.
+ */
+export function capCollateral(q: number, s: Pick<PolicyState, "collateral" | "debt" | "oracle" | "mark" | "ratio">, t: Targets): number {
+  const px = price(s);
+  const denom = px - t.targetLtv * s.oracle;
+  if (q > s.collateral && denom > 0) {
+    const qMax = (s.collateral * px - s.debt) / denom;
+    if (q > qMax) return Math.max(qMax, s.collateral);
+  }
+  return q;
+}
+
+/** Refuse a reading no plan should be made on. */
+function check(s: PolicyState) {
+  const bad = Object.entries(s).filter(([, v]) => typeof v === "number" && !Number.isFinite(v));
+  if (bad.length > 0) throw new Error(`cannot plan a rebalance on a non-finite ${bad.map(([k]) => k).join(", ")}`);
+  if (!(s.oracle > 0 && s.mark > 0 && s.ratio > 0)) throw new Error("cannot plan a rebalance on a price or hedge ratio of zero");
+  if (s.short < 0) throw new Error("the hedge coin's perp position is a long, not a short: close it by hand");
+  if (s.cross) throw new Error("the short is cross-margined and the plans move isolated margin: make it isolated by hand");
+}
+
+export function planRebalance(s: PolicyState, p: Policy): Plan {
+  check(s);
+  const t = p.targets;
+  const live = p.rules === "live";
+  // Live: a short off collateral × ratio that Hyperliquid can fix on its own (a reduction always can).
+  const hedging = live && hedgeOff(s, p);
+  const fixable = hedging && perpSteps(s, p, s.collateral * s.ratio, {}).missing === 0;
+  if (!(s.collateral > 0)) {
+    // The simulation stops managing once the long is gone; live, a stray short is closed.
+    return live && s.short > 0 ? hedge(s, p) : { kind: "none", steps: [], reason: "no long position" };
+  }
+  const d = distances(s, t);
+  if (d.lending < t.lending.emergency || d.perp < t.perp.emergency) return emergency(s, p, d);
+  const leverage = (s.collateral * price(s)) / equity(s);
+  const cause =
+    d.lending < t.lending.trigger ? "lending" : d.perp < t.perp.trigger ? "perp" : t.relever > 0 && leverage < t.leverage * (1 - t.relever) ? "leverage" : null;
+  const state = `lending ${pct(d.lending)} · perp ${pct(d.perp)} from liquidation · leverage ${leverage.toFixed(2)}x (target ${t.leverage.toFixed(2)}x)`;
+  if (s.inFlight) {
+    if (fixable) return hedge(s, p);
+    return { kind: "none", steps: [], reason: `${state}${cause ? `: ${cause} past its trigger, waiting for the transfer in flight` : ""}` };
+  }
+  if (live && s.wallet >= p.minTransferUsd) return planArrival(s, p, "fromHyperCore", s.wallet);
+  if (cause) return recentre(s, p, d, cause, leverage);
+  if (hedging) return fixable ? hedge(s, p) : recentre(s, p, d, "hedge", leverage);
+  return { kind: "none", steps: [], reason: `${state}: within the triggers` };
+}
+
+/**
+ * Lines 301–319: shrink both legs so the endangered leg is back at its trigger using only its own equity. Lending:
+ * the long's equity at the trigger LTV, and also at the oracle (it can sit below the market). Perp: the perp equity
+ * at the trigger margin.
+ */
+function emergency(s: PolicyState, p: Policy, d: { lending: number; perp: number }): Plan {
+  const t = p.targets;
+  const live = p.rules === "live";
+  const px = price(s);
+  const lending = d.lending < t.lending.emergency;
+  const perp = d.perp < t.perp.emergency;
+  const ltvTrigger = ltvFor(t.lending.trigger, t.lltv);
+  const equityL = lendingEquity(s);
+  let qLending = equityL / (1 - ltvTrigger) / px;
+  const denom = px - ltvTrigger * s.oracle;
+  if (denom > 0 && equityL / denom < qLending) qLending = equityL / denom;
+  const qPerp = perpEquity(s) / (perpMarginFor(t.perp.trigger, t.maintenanceMargin) * s.mark) / s.ratio;
+  const cause = lending && perp && live ? "both" : lending ? "lending" : "perp";
+  const cut = cause === "both" ? Math.min(qLending, qPerp) : cause === "lending" ? qLending : qPerp;
+  // A leg with no equity left closes both legs (the simulation would size them below zero).
+  const q = live ? Math.max(0, cut) : cut;
+  const why =
+    cause === "both"
+      ? `lending at ${pct(d.lending)} and perp at ${pct(d.perp)}, both below their emergency distances: the larger cut`
+      : cause === "lending"
+        ? `lending at ${pct(d.lending)}, below its ${pct(t.lending.emergency)} emergency distance${perp ? " (perp too: the simulation cuts for lending)" : ""}`
+        : `perp at ${pct(d.perp)}, below its ${pct(t.perp.emergency)} emergency distance`;
+  // Live: free USDC goes onto an endangered short at once (it waits for no chain step), then the cut.
+  const first: Step[] = live && perp && s.freeMargin >= MIN_MARGIN_MOVE_USD ? [{ kind: "addMargin", usd: s.freeMargin }] : [];
+  const r = first.length > 0 ? { ...s, margin: s.margin + s.freeMargin, freeMargin: 0 } : s;
+  // A leg already within its cut needs no shrinking (live: free USDC may still go on the position).
+  const steps = q < s.collateral ? resize(r, p, q) : perpSteps(r, p, keep(r, p), {}).steps;
+  return plan("emergency", cause, [...first, ...steps], `${why}: back to the trigger`);
+}
+
+/**
+ * Lines 331–369: both legs on their targets for the total equity, notional = equity × leverage.
+ *
+ * - The chain holds the excess (its equity ≥ notional × (1 − target LTV); typically the price rose): resize both legs
+ *   now, growth capped so the oracle LTV stays at target (live: and so the short can follow); then borrow the excess,
+ *   never past the target LTV on the oracle, and bridge it to Hyperliquid.
+ * - Hyperliquid holds the excess (typically the price fell): withdraw down to m_t × notional and bridge it to the chain;
+ *   on arrival, repay and resize (planArrival).
+ */
+function recentre(s: PolicyState, p: Policy, d: { lending: number; perp: number }, cause: "lending" | "perp" | "leverage" | "hedge", leverage: number): Plan {
+  const t = p.targets;
+  const px = price(s);
+  const total = equity(s);
+  const notional = total * t.leverage;
+  const lendingNeed = notional * (1 - t.targetLtv);
+  const fired =
+    cause === "lending"
+      ? `lending at ${pct(d.lending)}, below its ${pct(t.lending.trigger)} trigger`
+      : cause === "perp"
+        ? `perp at ${pct(d.perp)}, below its ${pct(t.perp.trigger)} trigger`
+        : cause === "leverage"
+          ? `leverage ${leverage.toFixed(2)}x, below ${t.leverage.toFixed(2)}x × (1 − ${pct(t.relever)})`
+          : `short ${s.short.toFixed(6)} vs ${(s.collateral * s.ratio).toFixed(6)} of collateral × ratio, which Hyperliquid cannot grow it to now`;
+  const why = `${fired}: re-centre on ${usd(total)} × ${t.leverage.toFixed(2)}x`;
+
+  if (lendingEquity(s) >= lendingNeed) {
+    const q = capLong(notional / px, s, p);
+    const traded = Math.abs(q - s.collateral) * px;
+    const resized = traded >= MIN_RESIZE_USD;
+    // The long after the resize: its trade and costs go on the debt (resize(), line 110).
+    const collateral = resized ? q : s.collateral;
+    const debt = resized ? s.debt + (q - s.collateral) * px + p.costs.resize(traded) : s.debt;
+    const x = Math.min(collateral * px - debt - lendingNeed, t.targetLtv * collateral * s.oracle - debt);
+    const send = transferable(p, x, "toHyperCore");
+    const chain: Step[] = resized ? [{ kind: "resizeLong", collateral: q }] : [];
+    if (send) chain.push({ kind: "borrow", usd: x }, { kind: "bridge", direction: "toHyperCore", usd: x });
+    const perp = perpSteps(s, p, resized ? q * s.ratio : keep(s, p), {});
+    const rest = perp.missing > 0 ? (send ? "; the short grows the rest of the way on arrival" : `; Hyperliquid lacks ${usd(perp.missing)} to grow the short the rest of the way`) : "";
+    return plan("recentre", cause, [...chain, ...perp.steps], `${why}, the chain holds the excess${send ? "" : " (too little to bridge)"}${rest}`);
+  }
+  const perp = perpSteps(s, p, keep(s, p), { withdraw: perpEquity(s) - t.perpMarginRatio * notional });
+  const x = perp.withdrawn;
+  if (!transferable(p, x, "fromHyperCore")) {
+    // Live: nothing worth bridging, so both legs go as far towards target as each side can on its own (a relever
+    // whose long grew only as far as its short could follow finishes here once the margin has landed).
+    const steps = p.rules === "live" ? resize(s, p, capLong(notional / px, s, p)) : [];
+    return plan("recentre", cause, steps, `${why}, Hyperliquid holds the excess: ${usd(x)} is too little to bridge`);
+  }
+  return plan("recentre", cause, [...perp.steps, { kind: "bridge", direction: "fromHyperCore", usd: x }], `${why}, Hyperliquid holds the excess; on arrival repay, then resize both legs`);
+}
+
+/**
+ * Bridged USDC has landed (lines 223–237); `s` is the state once it has: in the chain's wallet (`wallet`), or free on
+ * Hyperliquid. On the chain: repay with it, then resize both legs for the total equity at this moment, growth capped
+ * so the oracle LTV stays at target. On Hyperliquid the simulation counts it as margin at once; live, the short goes
+ * to collateral × ratio (one that waited for it grows now), and the rest goes on the position.
+ */
+export function planArrival(s: PolicyState, p: Policy, direction: Direction, amount: number): Plan {
+  check(s);
+  if (!(Number.isFinite(amount) && amount > 0)) throw new Error(`cannot plan the arrival of ${amount} USDC`);
+  const live = p.rules === "live";
+  if (direction === "toHyperCore") {
+    const steps = live ? perpSteps(s, p, s.collateral * s.ratio, {}).steps : [];
+    return plan("arrival", undefined, steps, `${usd(amount)} arrived on Hyperliquid`);
+  }
+  const t = p.targets;
+  // Live: never more than the debt (Morpho reverts), and with the long gone only the repay (planRebalance closes a stray short).
+  const repay = live ? Math.min(amount, s.debt) : amount;
+  const repaid = { ...s, debt: s.debt - repay + p.costs.repay, wallet: s.wallet - repay };
+  const repaying: Step[] = repay > 0 ? [{ kind: "repay", usd: repay }] : [];
+  const why = `${usd(amount)} on the chain: repay, then resize both legs for the total equity`;
+  if (live && !(s.collateral > 0)) return plan("arrival", undefined, repaying, why);
+  const q = capLong((equity(repaid) * t.leverage) / price(repaid), repaid, p);
+  return plan("arrival", undefined, [...repaying, ...resize(repaid, p, q)], why);
+}
+
+/** resize() (lines 101–117): the long to `q` tokens at the market price and the short to q × ratio; nothing below $1. */
+function resize(s: PolicyState, p: Policy, q: number): Step[] {
+  if (Math.abs(q - s.collateral) * price(s) < MIN_RESIZE_USD) return perpSteps(s, p, keep(s, p), {}).steps;
+  return [{ kind: "resizeLong", collateral: q }, ...perpSteps(s, p, q * s.ratio, {}).steps];
+}
+
+/** cap_q, and live: no further than the short can follow now (the rest of the growth waits for a later re-centre). */
+function capLong(q: number, s: PolicyState, p: Policy): number {
+  const capped = capCollateral(q, s, p.targets);
+  if (p.rules === "simulation" || capped <= s.collateral) return capped;
+  const hl = isolated(s, p);
+  const growable = (s.freeMargin + hl.surplus(s.margin, s.short)) / hl.unit;
+  return Math.min(capped, Math.max(s.collateral, (s.short + growable) / s.ratio));
+}
+
+/** The short is off collateral × ratio by more than the tolerance, and by an order Hyperliquid takes. */
+const hedgeOff = (s: PolicyState, p: Policy) => {
+  const target = s.collateral * s.ratio;
+  const off = Math.abs(target - s.short);
+  return off > p.maxNetDeltaRatio * Math.max(target, s.short) && off * s.mark >= MIN_ORDER_USD;
+};
+
+/** The short when the long is not resized: live, back to collateral × ratio if off by more than the tolerance. */
+const keep = (s: PolicyState, p: Policy) => (p.rules === "live" && hedgeOff(s, p) ? s.collateral * s.ratio : s.short);
+
+/** Live only: the short alone back to collateral × ratio (staking drift, ADL, a Morpho liquidation, a stray short). */
+function hedge(s: PolicyState, p: Policy): Plan {
+  const target = s.collateral * s.ratio;
+  const perp = perpSteps(s, p, target, {});
+  return plan("hedge", undefined, perp.steps, `short ${s.short.toFixed(6)} vs ${target.toFixed(6)} of collateral × ratio, off by more than ${pct(p.maxNetDeltaRatio)}`);
+}
+
+/**
+ * Live: Hyperliquid's isolated margin at the short's leverage setting, the mark taken ADVERSE_MOVE higher: the margin
+ * a removal must leave on a short of `size` (the removal floor there, plus the loss getting there), what of `margin`
+ * can move out (none below $1), and the free USDC one more coin of short takes.
+ */
+function isolated(s: PolicyState, p: Policy) {
+  const lev = s.perpLeverage ?? p.targets.perpLeverage;
+  const moved = s.mark * (1 + ADVERSE_MOVE);
+  const floor = (size: number) => removalFloor(size * moved, lev) + size * (moved - s.mark);
+  const surplus = (margin: number, size: number) => {
+    const above = margin - floor(size);
+    return above >= MIN_MARGIN_MOVE_USD ? above : 0;
+  };
+  return { lev, floor, surplus, unit: moved / lev };
+}
+
+/**
+ * The Hyperliquid steps taking the short to `size` and leaving `withdraw` USDC free for a transfer; returns what can
+ * actually be withdrawn, and the free USDC the growth still lacks (`missing`: it grows only as far as it can now).
+ * Simulation: the short's resize, and the withdrawal as a margin removal (one balance). Live: Hyperliquid's
+ * isolated-margin rules (see the header), and every other free USDC goes on the position.
+ */
+function perpSteps(s: PolicyState, p: Policy, size: number, o: { withdraw?: number }): { steps: Step[]; withdrawn: number; missing: number } {
+  const withdraw = o.withdraw ?? 0;
+  if (p.rules === "simulation") {
+    const steps: Step[] = size !== s.short ? [{ kind: "resizeShort", size }] : [];
+    if (withdraw > 0) steps.push({ kind: "removeMargin", usd: withdraw });
+    return { steps, withdrawn: withdraw, missing: 0 };
+  }
+
+  const hl = isolated(s, p);
+  const steps: Step[] = [];
+  let { margin, freeMargin: free, short } = s;
+  let missing = 0;
+  if (size < short && (size === 0 || (short - size) * s.mark >= MIN_RESIZE_USD)) {
+    // Reducing releases the same share of the margin, after the taker fee, to free USDC (counted net of the loss
+    // the reduced part takes if the mark rises first).
+    const fee = (short - size) * s.mark * TAKER_FEE;
+    const released = (margin - fee) * (1 - size / short);
+    steps.push({ kind: "resizeShort", size });
+    margin -= fee + released;
+    free += Math.max(0, released - (short - size) * s.mark * ADVERSE_MOVE);
+    short = size;
+  } else if ((size - short) * s.mark >= MIN_ORDER_USD) {
+    // Surplus margin is moved out first; Hyperliquid fills only what free USDC covers, so grow only that far.
+    const surplus = hl.surplus(margin, short);
+    let grown = Math.min(size, short + (free + surplus) / hl.unit);
+    if ((grown - short) * s.mark < MIN_ORDER_USD) grown = short;
+    missing = (size - grown) * hl.unit;
+    if (grown > short) {
+      const take = (grown - short) * hl.unit;
+      const move = take > free ? Math.max(take - free, MIN_MARGIN_MOVE_USD) : 0;
+      if (move > 0) steps.push({ kind: "removeMargin", usd: move });
+      steps.push({ kind: "resizeShort", size: grown });
+      margin += -move + ((grown - short) * s.mark) / hl.lev - (grown - short) * s.mark * TAKER_FEE;
+      free += move - take;
+      short = grown;
+    }
+  }
+  // Everything free goes on the position, except what is withdrawn; margin comes off only down to the floor.
+  let withdrawn = Math.min(withdraw, free);
+  if (free - withdraw >= MIN_MARGIN_MOVE_USD && short > 0) {
+    steps.push({ kind: "addMargin", usd: free - withdraw });
+  } else if (withdraw > free) {
+    const remove = Math.min(withdraw - free, Math.max(0, margin - hl.floor(short)));
+    if (remove >= MIN_MARGIN_MOVE_USD) steps.push({ kind: "removeMargin", usd: remove });
+    withdrawn = free + (remove >= MIN_MARGIN_MOVE_USD ? remove : 0);
+  }
+  return { steps, withdrawn, missing: missing >= MIN_MARGIN_MOVE_USD ? missing : 0 };
+}
+
+/** A transfer goes only if it exceeds its fee (and, live, the bridge's minimum). */
+const transferable = (p: Policy, x: number, direction: Direction) => x > p.costs.bridgeFee(x, direction) && (p.rules === "simulation" || x >= p.minTransferUsd);
+
+function plan(kind: Plan["kind"], cause: Plan["cause"], steps: Step[], why: string): Plan {
+  const what = steps.length > 0 ? steps.map(describeStep).join(", ") : "nothing to do";
+  return { kind, ...(cause ? { cause } : {}), steps, reason: `${why} → ${what}` };
+}
+
+function describeStep(s: Step): string {
+  switch (s.kind) {
+    case "resizeLong":
+      return `long to ${s.collateral.toFixed(6)} collateral`;
+    case "borrow":
+      return `borrow ${usd(s.usd)}`;
+    case "repay":
+      return `repay ${usd(s.usd)}`;
+    case "bridge":
+      return `bridge ${usd(s.usd)} ${s.direction === "toHyperCore" ? "to Hyperliquid" : "to the chain"}`;
+    case "resizeShort":
+      return `short to ${s.size.toFixed(6)}`;
+    case "addMargin":
+      return `add ${usd(s.usd)} of margin`;
+    case "removeMargin":
+      return `remove ${usd(s.usd)} of margin`;
+  }
+}
+
+/** Alert when the plan changes kind (amounts move every tick); `prev` is the last plan's kind. */
+export function rebalanceAlert(prev: string, next: { kind: string; reason: string }): Alert | null {
+  if (next.kind === prev) return null;
+  if (next.kind === "failed") return { severity: "warn", text: `cannot plan a rebalance: ${next.reason}` };
+  if (next.kind === "none") return { severity: "info", text: `no rebalance needed: ${next.reason}` };
+  return { severity: next.kind === "emergency" ? "critical" : "warn", text: `rebalance needed (not executed automatically yet): ${next.reason}` };
+}

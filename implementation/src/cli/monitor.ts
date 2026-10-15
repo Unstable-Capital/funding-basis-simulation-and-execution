@@ -1,19 +1,23 @@
 /**
  * Watch both legs: price room before liquidation, hedge balance, leverage and carry. Alerts when the band
- * changes, the hedge drifts, or readings keep failing, and when the rebalance it would do changes. Read-only:
- * rebalancing is decided and alerted on, not executed.
+ * changes, the hedge drifts, or readings keep failing, and when the rebalancing plan changes. Read-only:
+ * rebalancing is planned (src/rebalance/policy.ts) and alerted on, not executed.
  *
  *   npm run monitor            # loop every monitor.intervalSeconds
  *   npm run monitor -- --once  # one reading, then exit
  */
+import { resolve } from "node:path";
 import { parseArgs } from "node:util";
+import { BRIDGE_KIND, transferOf } from "../bridge/types.ts";
 import { redactUrls } from "../chain/rpc.ts";
+import { ROOT } from "../config/load.ts";
 import { pct, usd } from "../format.ts";
 import { createAlerter } from "../monitor/alerts.ts";
 import { evaluate, initialMemory, recordFailure } from "../monitor/evaluate.ts";
 import { computeHealth } from "../monitor/health.ts";
 import { readSnapshot, stakingRate } from "../monitor/snapshot.ts";
-import { decideRebalance, rebalanceAlert, rebalancePolicy, type RebalanceAction } from "../rebalance/decide.ts";
+import { planRebalance, rebalanceAlert, rebalancePolicy, type Plan } from "../rebalance/policy.ts";
+import { Journal } from "../state/journal.ts";
 import { loadStrategyWallet } from "../wallet/accounts.ts";
 import { contextTargets, openContext, runCli } from "./context.ts";
 
@@ -31,8 +35,12 @@ runCli(async () => {
   const alerter = createAlerter(log, telegram);
   const stakingApy = stakingRate(market, (err) => log.warn("monitor.staking_apr_failed", { error: errorLine(err) }));
   const policy = rebalancePolicy(config, await contextTargets(ctx));
+  // A transfer of this market's bridge (the fake one outside mode live) that the journal has not closed: re-centres wait for it.
+  const bridge = config.mode === "live" ? "mainnet" : "fake";
+  const inFlight = () =>
+    new Journal(resolve(ROOT, config.paths.journal), { readOnly: true }).open(BRIDGE_KIND).some((a) => transferOf(a, market.chain, bridge));
   let memory = initialMemory();
-  let lastAction = "none";
+  let lastPlan = "none";
 
   // Never throws in the loop: a failed reading is counted and alerted on; only --once rethrows it.
   const tick = async () => {
@@ -50,21 +58,21 @@ runCli(async () => {
       memory = next;
       for (const a of alerts) await alerter.send(a.severity, a.text);
 
-      // Rebalancing is decided and alerted on, not executed yet. A failed decision is not a failed reading.
-      let action: RebalanceAction | { kind: "failed"; reason: string };
+      // Rebalancing is planned and alerted on, not executed yet. A failed plan is not a failed reading.
+      let plan: Plan | { kind: "failed"; reason: string };
       try {
-        action = decideRebalance(snap.input, h, policy);
+        plan = planRebalance({ ...snap.legs, inFlight: inFlight() }, policy);
       } catch (err) {
-        action = { kind: "failed", reason: errorLine(err) };
+        plan = { kind: "failed", reason: errorLine(err) };
       }
-      log.info("monitor.rebalance_decision", { ...action });
-      if (action.kind !== "none") console.log(`  would rebalance: ${action.reason}`);
-      const alert = rebalanceAlert(lastAction, action);
-      lastAction = action.kind;
+      log.info("monitor.rebalance_plan", { ...plan });
+      if (plan.kind !== "none") console.log(`  would rebalance: ${plan.reason}`);
+      const alert = rebalanceAlert(lastPlan, plan);
+      lastPlan = plan.kind;
       if (alert) await alerter.send(alert.severity, alert.text);
       try {
         const { band, room, tightestLeg, netDeltaRatio, leverage, carryApr } = h;
-        store.save({ ...store.load(), monitor: { at: snap.at, band, room, tightestLeg, netDeltaRatio, leverage, carryApr, rebalance: action.kind } });
+        store.save({ ...store.load(), monitor: { at: snap.at, band, room, tightestLeg, netDeltaRatio, leverage, carryApr, rebalance: plan.kind } });
       } catch (err) {
         log.warn("monitor.state_write_failed", { error: errorLine(err) }); // not a failed reading
       }

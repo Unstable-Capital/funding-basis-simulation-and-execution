@@ -50,3 +50,6 @@ export type BridgeEnv = z.infer<typeof bridgeEnvSchema>;
 /** The most a transfer of `amount` USDC base units may cost under this config, in base units. */
 export const feeCap = (c: Pick<BridgeConfig, "maxFeeUsd" | "maxFeeBps">, amount: bigint): bigint =>
   BigInt(Math.round(c.maxFeeUsd * 1e6)) + (amount * BigInt(Math.round(c.maxFeeBps * 100))) / 1_000_000n;
+
+/** feeCap in USD, for planning (the rebalancing policy sends a transfer only if it beats this). */
+export const feeCapUsd = (c: Pick<BridgeConfig, "maxFeeUsd" | "maxFeeBps">, usd: number) => c.maxFeeUsd + (usd * c.maxFeeBps) / 10_000;
