@@ -1,6 +1,7 @@
 import { resolve } from "node:path";
 import { createChainClient, redactUrls } from "../chain/rpc.ts";
-import { dataDir, loadConfig, rpcUrls, selectMarket, takeDataDirFlag } from "../config/load.ts";
+import { dataDir, existingDataDir, takeDataDirFlag } from "../config/data-dir.ts";
+import { loadConfig, rpcUrls, selectMarket } from "../config/load.ts";
 import { createLendingMarket } from "../markets/index.ts";
 import { installProxyFromEnv } from "../net/proxy.ts";
 import { HyperliquidVenue } from "../perp/hyperliquid.ts";
@@ -10,11 +11,13 @@ import { createLogger } from "../log/logger.ts";
 
 /**
  * Everything a CLI command needs: config, clients for both venues (the market's chain and Hyperliquid), state and
- * log, all from the data directory (`dataDir`; see config/load.ts). `perp` reads Hyperliquid testnet in mode
- * "testnet" and mainnet otherwise (a paper short is priced on mainnet); where orders go is `Venue.perp`.
+ * log, all from the data directory (`dataDir`, which must exist; see config/data-dir.ts), which it prints first.
+ * `perp` reads Hyperliquid testnet in mode "testnet" and mainnet otherwise (a paper short is priced on mainnet); where
+ * orders go is `Venue.perp`.
  */
 export async function openContext() {
-  const dir = dataDir();
+  const dir = existingDataDir(dataDir());
+  console.log(`Data directory: ${dir}`);
   const { config, env } = loadConfig(dir);
   // After loadConfig: the data directory's .env may set the proxy.
   const proxied = installProxyFromEnv();

@@ -12,6 +12,7 @@ import { requiredDeposits } from "../capital/plan.ts";
 import { startRehearsal } from "../chain/rehearsal.ts";
 import { viemChain } from "../chain/rpc.ts";
 import { sendCalls } from "../chain/send.ts";
+import { bindWallet } from "../config/data-dir.ts";
 import { deployExecutor, prepareRouters, verifyExecutor } from "../executor/executor.ts";
 import { usd } from "../format.ts";
 import { createLendingMarket, type Call, type LendingMarket } from "../markets/index.ts";
@@ -61,25 +62,42 @@ const once = <T>(f: () => Promise<T>) => {
 };
 
 /**
+ * What a run with --execute checks before its first live write (a transaction, the journal or state), and returns the
+ * strategy wallet: mode "live", STRATEGY_PRIVATE_KEY, no --fund; that this data directory knows the executor of an
+ * open position (one that does not would deploy and record a second executor); and that it is the strategy wallet's
+ * data directory (bindWallet in config/data-dir.ts), which the wallet's first live run claims and `rebind` moves.
+ */
+export async function claimLive(ctx: Context, opts: { fundUsd?: number; rebind?: boolean } = {}): Promise<{ address: Address; signer: PrivateKeyAccount }> {
+  const wallet = loadStrategyWallet(ctx.env);
+  if (ctx.config.mode !== "live") throw new Error('--execute needs mode "live" in config/local.json');
+  if (!wallet?.signer) throw new Error("--execute needs STRATEGY_PRIVATE_KEY");
+  if (opts.fundUsd !== undefined) throw new Error("--fund is for rehearsals only");
+  if (!ctx.store.load().executor) {
+    const p = await ctx.lending.readPosition(wallet.address);
+    if (p.collateral > 0n || p.debt > 0n) throw new Error(`this data directory (${ctx.dataDir}) has no record of the executor that opened the position; use the data directory that opened it`);
+  }
+  const { file, changed, previous } = bindWallet(wallet.address, ctx.dataDir, { rebind: opts.rebind });
+  if (changed) console.log(`Strategy wallet ${wallet.address} is bound to this data directory${previous ? `, no longer to ${previous}` : ""} (${file})`);
+  return { address: wallet.address, signer: wallet.signer };
+}
+
+/**
  * Run `body` first on a local fork of the market's chain with the strategy wallet impersonated (always), then, with
- * `execute`, for real. The real run needs mode "live" and STRATEGY_PRIVATE_KEY. `fundUsd` gives the wallet that
- * much of the deposit asset on the fork, and a paper short the margin it pairs with, or `fundPerpUsd` when given
+ * `execute`, for real, after {@link claimLive}'s checks (`rebind` goes with `execute`). `fundUsd` gives the wallet
+ * that much of the deposit asset on the fork, and a paper short the margin it pairs with, or `fundPerpUsd` when given
  * (rehearsals only). The executor contract recorded in state is reused when present; otherwise one is deployed (and,
  * for real, recorded).
  */
 export async function rehearseThenExecute(
   ctx: Context,
-  opts: { execute: boolean; fundUsd?: number; fundPerpUsd?: number },
+  opts: { execute: boolean; rebind?: boolean; fundUsd?: number; fundPerpUsd?: number },
   body: (v: Venue) => Promise<void>,
 ): Promise<void> {
   const wallet = loadStrategyWallet(ctx.env);
   const user = wallet?.address ?? (opts.fundUsd !== undefined ? disposableForkAccount.address : undefined);
   if (!user) throw new Error("set STRATEGY_ADDRESS (or pass --fund to rehearse with a test account)");
-  if (opts.execute) {
-    if (ctx.config.mode !== "live") throw new Error('--execute needs mode "live" in config/local.json');
-    if (!wallet?.signer) throw new Error("--execute needs STRATEGY_PRIVATE_KEY");
-    if (opts.fundUsd !== undefined) throw new Error("--fund is for rehearsals only");
-  }
+  if (opts.rebind && !opts.execute) throw new Error("--rebind goes with --execute");
+  const signer = opts.execute ? (await claimLive(ctx, opts)).signer : undefined;
   // The recorded executor belongs to the strategy wallet; a rehearsal as the test account deploys its own.
   const recorded = wallet ? (ctx.store.load().executor as Address | undefined) : undefined;
 
@@ -155,10 +173,10 @@ export async function rehearseThenExecute(
   } finally {
     r.stop();
   }
-  if (!opts.execute) return;
+  if (!signer) return;
 
   console.log("\n— Live —");
-  const live = liveWallet(ctx, wallet!.signer!);
+  const live = liveWallet(ctx, signer);
   const executor = await getExecutor(ctx.chain.client, live);
   if (executor !== recorded) {
     ctx.store.save({ ...ctx.store.load(), executor });

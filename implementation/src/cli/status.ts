@@ -13,12 +13,11 @@ import { loadStrategyWallet } from "../wallet/accounts.ts";
 import { openContext, runCli } from "./context.ts";
 
 runCli(async () => {
-  const { proxied, dataDir, config, env, key, market, chainCfg, chain, lending, perp, store, log } = await openContext();
+  const { proxied, config, env, key, market, chainCfg, chain, lending, perp, store, log } = await openContext();
   const perpMarket = await perp.readMarket(market.hedge.coin);
   const t = deriveTargets(config.rebalance, market.lltv, perpMarket.maxLeverage);
   const distances = (d: Distances) => `trigger ${pct(d.trigger)} → target ${pct(d.target)}, emergency ${pct(d.emergency)}`;
 
-  console.log(`Data directory: ${dataDir}`);
   console.log(`Mode: ${config.mode} (short on ${config.mode === "fork" ? "a paper Hyperliquid" : `Hyperliquid ${perp.network}`})${proxied ? " · outbound via proxy" : ""}`);
   console.log(`Market: ${key} — ${market.collateral.symbol} → ${market.loan.symbol} on ${market.chain}, LLTV ${pct(market.lltv)}`);
   console.log(`Price room before liquidation: lending ${distances(t.lending)} · perp ${distances(t.perp)}`);

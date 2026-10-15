@@ -1,14 +1,14 @@
 /**
  * The `lfa` binary: one entry point over the commands, which also run from source (`npm run status`, ...). Each
  * command takes its usual options, and every one takes `--data-dir` (or LFA_DATA_DIR): see dataDir in
- * config/load.ts. Minimal for now; P7b adds `run` (the daemon) and `demo`.
+ * config/data-dir.ts. Minimal for now; P7b adds `run` (the daemon) and `demo`.
  *
  *   lfa status
  *   lfa start --fund 1000 --data-dir /tmp/lfa-trial
  *   npx tsx src/cli/lfa.ts status    # the same from source
  */
 import { redactUrls } from "../chain/rpc.ts";
-import { dataDir, takeDataDirFlag } from "../config/load.ts";
+import { dataDir, takeDataDirFlag } from "../config/data-dir.ts";
 import pkg from "../../package.json" with { type: "json" };
 
 /** Replaced with the git commit by scripts/build.mjs; absent from source. */
@@ -21,6 +21,8 @@ const COMMANDS: Record<string, { about: string; load: () => Promise<unknown> }> 
   start: { about: "from stablecoins to a hedged position: bridge to the split, open both legs (rehearses; --execute)", load: () => import("./start.ts") },
   open: { about: "open the long and its short (rehearses; --execute)", load: () => import("./open.ts") },
   close: { about: "close both legs (rehearses; --execute)", load: () => import("./close.ts") },
+  "open-long": { about: "open the long alone (rehearses; --execute)", load: () => import("./open-long.ts") },
+  "close-long": { about: "close or shrink the long alone (--fraction; rehearses; --execute)", load: () => import("./close-long.ts") },
   monitor: { about: "watch both legs and alert (read-only; --once)", load: () => import("./monitor.ts") },
   rehearse: { about: "the whole lifecycle on a local fork, nothing sent (--equity)", load: () => import("./rehearse.ts") },
 };
@@ -32,11 +34,13 @@ const usage = () =>
     "Usage: lfa <command> [options] [--data-dir <dir>]",
     "",
     "Commands:",
-    ...Object.entries(COMMANDS).map(([name, c]) => `  ${name.padEnd(9)} ${c.about}`),
+    ...Object.entries(COMMANDS).map(([name, c]) => `  ${name.padEnd(11)} ${c.about}`),
     "",
     `Data directory: ${dataDir()}`,
-    "  config/local.json, .env, state/ and logs/. Set with --data-dir or LFA_DATA_DIR; the default is",
+    "  config/local.json, .env, state/ and logs/. Set with --data-dir or LFA_DATA_DIR (absolute); the default is",
     "  $XDG_DATA_HOME/lfa (~/.local/share/lfa) for the binary, the implementation directory from source.",
+    "  A strategy wallet has one: its first --execute binds it there (~/.local/state/lfa/<address>.json), and",
+    "  --execute from another is refused; after moving state/ with .env, --rebind moves the binding.",
   ].join("\n");
 
 function main() {

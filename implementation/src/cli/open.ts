@@ -13,12 +13,12 @@ import { equityToOpen, openPosition } from "./lifecycle.ts";
 import { liveTrader, rehearseThenExecute } from "./venue.ts";
 
 runCli(async () => {
-  const { values } = parseArgs({ options: { execute: { type: "boolean", default: false }, fund: { type: "boolean", default: false }, equity: { type: "string" } } });
+  const { values } = parseArgs({ options: { execute: { type: "boolean", default: false }, rebind: { type: "boolean", default: false }, fund: { type: "boolean", default: false }, equity: { type: "string" } } });
   const ctx = await openContext();
   const equityUsd = equityToOpen(ctx, values);
   if (values.execute) liveTrader(ctx); // fail on missing live prerequisites before rehearsing
 
-  await rehearseThenExecute(ctx, { execute: values.execute, fundUsd: values.fund ? equityUsd : undefined }, async (v) => {
+  await rehearseThenExecute(ctx, { execute: values.execute, rebind: values.rebind, fundUsd: values.fund ? equityUsd : undefined }, async (v) => {
     await openPosition(ctx, v, equityUsd);
   });
 });

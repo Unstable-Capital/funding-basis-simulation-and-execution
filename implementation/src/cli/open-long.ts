@@ -12,11 +12,11 @@ import { equityToOpen, openLong } from "./lifecycle.ts";
 import { rehearseThenExecute } from "./venue.ts";
 
 runCli(async () => {
-  const { values } = parseArgs({ options: { execute: { type: "boolean", default: false }, fund: { type: "boolean", default: false }, equity: { type: "string" } } });
+  const { values } = parseArgs({ options: { execute: { type: "boolean", default: false }, rebind: { type: "boolean", default: false }, fund: { type: "boolean", default: false }, equity: { type: "string" } } });
   const ctx = await openContext();
   const equityUsd = equityToOpen(ctx, values);
 
-  await rehearseThenExecute(ctx, { execute: values.execute, fundUsd: values.fund ? equityUsd : undefined }, async (v) => {
+  await rehearseThenExecute(ctx, { execute: values.execute, rebind: values.rebind, fundUsd: values.fund ? equityUsd : undefined }, async (v) => {
     const { exposure } = await openLong(ctx, v, equityUsd);
     const { coin } = ctx.market.hedge;
     if (v.live) console.log(`State is now "long-open". Nothing hedges it: short ${exposure.toFixed(6)} ${coin} yourself, or close it with \`npm run close -- --execute\`.`);

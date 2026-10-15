@@ -1,14 +1,15 @@
 /**
  * Build the binaries into dist/ (git-ignored): esbuild bundles each entry point and its dependencies into one
  * CommonJS file (Node's single-executable applications run only CommonJS), then each bundle is injected into a copy
- * of the Node that runs this script (postject, as Node's SEA docs do). Run it with Node 24: a binary embeds the Node
- * that built it. Nothing from the data directory (.env, config/local.json, state) goes in: config/default.json and
- * package.json are the only files the bundles import besides code.
+ * of the Node that runs this script (postject, as Node's SEA docs do). Run it with the Node in .node-version (24 LTS):
+ * a binary embeds the Node that built it, so the build refuses any other. Nothing from the data directory (.env,
+ * config/local.json, state) goes in: config/default.json and package.json are the only files the bundles import
+ * besides code.
  *
  *   npm run build   # dist/lfa, dist/swap-service, and their bundles dist/*.cjs
  */
 import { execFileSync, spawnSync } from "node:child_process";
-import { chmodSync, copyFileSync, mkdirSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, copyFileSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { join, resolve } from "node:path";
 import { build } from "esbuild";
@@ -29,9 +30,9 @@ function step(args) {
   }
 }
 
-const major = Number(process.versions.node.split(".")[0]);
-if (major < 24) {
-  console.error(`build: Node ${process.version} would be embedded in the binaries; run with Node 24 (PATH=~/.local/opt/node-v24.22.0-linux-x64/bin:$PATH)`);
+const NODE = readFileSync(join(ROOT, ".node-version"), "utf8").trim();
+if (process.versions.node !== NODE) {
+  console.error(`build: Node ${process.version} would be embedded in the binaries; run with Node ${NODE} (.node-version): PATH=~/.local/opt/node-v${NODE}-linux-x64/bin:$PATH`);
   process.exit(1);
 }
 
@@ -67,7 +68,7 @@ for (const [name, entry] of Object.entries(BINARIES)) {
 
   const blob = join(DIST, `${name}.blob`);
   const seaConfig = join(DIST, `${name}.sea-config.json`);
-  writeFileSync(seaConfig, JSON.stringify({ main: bundle, output: blob, disableExperimentalSEAWarning: true, useSnapshot: false, useCodeCache: false }));
+  writeFileSync(seaConfig, JSON.stringify({ main: bundle, output: blob, disableExperimentalSEAWarning: true }));
   step(["--experimental-sea-config", seaConfig]);
 
   const exe = join(DIST, name);

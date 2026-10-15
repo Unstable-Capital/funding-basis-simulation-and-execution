@@ -14,12 +14,12 @@ import { openContext, runCli } from "./context.ts";
 import { rehearseThenExecute } from "./venue.ts";
 
 runCli(async () => {
-  const { values } = parseArgs({ options: { execute: { type: "boolean", default: false }, fraction: { type: "string", default: "1" } } });
+  const { values } = parseArgs({ options: { execute: { type: "boolean", default: false }, rebind: { type: "boolean", default: false }, fraction: { type: "string", default: "1" } } });
   const fraction = Number(values.fraction);
   const ctx = await openContext();
   const { config, market, store, log } = ctx;
 
-  await rehearseThenExecute(ctx, { execute: values.execute }, async (v) => {
+  await rehearseThenExecute(ctx, { execute: values.execute, rebind: values.rebind }, async (v) => {
     const plan = await planClose({ ...v, config, market, fraction });
     console.log(`${fraction === 1 ? "Close" : `Shrink by ${pct(fraction)}`}: flash ${formatUnits(plan.flash, market.loan.decimals)} ${market.loan.symbol}, swap back ${formatUnits(plan.quote.amountIn, market.collateral.decimals)} ${market.collateral.symbol}: ${swapLine(plan.quote, market.loan.symbol)}`);
     const receipts = await v.send(plan.calls);

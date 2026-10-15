@@ -24,7 +24,7 @@
     "test:live": "node --import tsx --test test/live/*.test.ts",
     "test:fork": "node --import tsx --test --test-concurrency=1 test/fork/*.test.ts",
     "test:testnet": "node --import tsx --test --test-concurrency=1 test/testnet/*.test.ts",
-    "test:binary": "node scripts/build.mjs && node --import tsx --test --test-concurrency=1 test/binary/*.test.ts",
+    "test:binary": "npm run build && node --import tsx --test --test-concurrency=1 test/binary/*.test.ts",
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {

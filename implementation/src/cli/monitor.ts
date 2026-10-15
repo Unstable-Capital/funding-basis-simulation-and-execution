@@ -9,6 +9,7 @@
 import { parseArgs } from "node:util";
 import { BRIDGE_KIND, transferOf } from "../bridge/types.ts";
 import { redactUrls } from "../chain/rpc.ts";
+import { boundElsewhere } from "../config/data-dir.ts";
 import { pct, usd } from "../format.ts";
 import { createAlerter } from "../monitor/alerts.ts";
 import { evaluate, initialMemory, recordFailure } from "../monitor/evaluate.ts";
@@ -30,6 +31,12 @@ runCli(async () => {
   if (!user || !hlAccount) throw new Error("set STRATEGY_ADDRESS and HL_ACCOUNT_ADDRESS to monitor");
   const telegram = env.TELEGRAM_BOT_TOKEN && env.TELEGRAM_CHAT_ID ? { token: env.TELEGRAM_BOT_TOKEN, chatId: env.TELEGRAM_CHAT_ID } : undefined;
   console.log(`monitoring ${user} and Hyperliquid ${perp.network} ${hlAccount}; alerts to the log${telegram ? " and Telegram" : ""}`);
+  // Its readings are right from any directory, but not its view of transfers in flight (the journal).
+  const bound = boundElsewhere(user, ctx.dataDir);
+  if (bound) {
+    console.warn(`Warning: strategy wallet ${user} is bound to the data directory ${bound}; this one's journal does not see its transfers`);
+    log.warn("monitor.other_data_dir", { dataDir: ctx.dataDir, bound });
+  }
   const alerter = createAlerter(log, telegram);
   const stakingApy = stakingRate(market, (err) => log.warn("monitor.staking_apr_failed", { error: errorLine(err) }));
   const policy = rebalancePolicy(config, await contextTargets(ctx));

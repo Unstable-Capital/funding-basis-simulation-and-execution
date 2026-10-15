@@ -12,8 +12,8 @@ import { closePosition } from "./lifecycle.ts";
 import { liveTrader, rehearseThenExecute } from "./venue.ts";
 
 runCli(async () => {
-  const { values } = parseArgs({ options: { execute: { type: "boolean", default: false } } });
+  const { values } = parseArgs({ options: { execute: { type: "boolean", default: false }, rebind: { type: "boolean", default: false } } });
   const ctx = await openContext();
   if (values.execute) liveTrader(ctx); // fail on missing live prerequisites before rehearsing
-  await rehearseThenExecute(ctx, { execute: values.execute }, (v) => closePosition(ctx, v));
+  await rehearseThenExecute(ctx, { execute: values.execute, rebind: values.rebind }, (v) => closePosition(ctx, v));
 });

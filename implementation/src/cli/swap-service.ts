@@ -11,16 +11,16 @@ import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { parseEnv } from "node:util";
 import { serve } from "aggregator-service";
-import { dataDir, takeDataDirFlag } from "../config/load.ts";
+import { dataDir, existingDataDir, takeDataDirFlag } from "../config/data-dir.ts";
 import { swapServiceEnv } from "../swap/service-env.ts";
 
 try {
   takeDataDirFlag();
-  const envFile = join(dataDir(), ".env");
+  const envFile = join(existingDataDir(dataDir()), ".env");
   if (existsSync(envFile)) Object.assign(process.env, swapServiceEnv(parseEnv(readFileSync(envFile, "utf8"))));
   serve();
 } catch (err) {
-  // A bad setting (e.g. QUOTE_TIMEOUT_MS out of range) or an unreadable .env.
+  // A bad setting (e.g. QUOTE_TIMEOUT_MS out of range), a missing data directory or an unreadable .env.
   console.error(`swap-service: ${err instanceof Error ? err.message : String(err)}`);
   process.exit(1);
 }
