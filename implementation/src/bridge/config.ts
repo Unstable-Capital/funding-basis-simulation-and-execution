@@ -5,7 +5,7 @@ import { z } from "zod";
  * self-contained; the main schema embeds `bridgeConfigSchema` and defaults to `BRIDGE_DEFAULTS`. The fake bridge
  * is chosen by the top-level mode (fork, testnet), and the journal path belongs with the other state paths.
  */
-export const bridgeConfigSchema = z.object({
+export const bridgeConfigSchema = z.strictObject({
   // Route from the EVM chain (Base or Ethereum, a parameter of the bridge) to HyperCore. cctp-fast (seconds;
   // 1.3 bps from Base, 1 bp from Ethereum) is the one Circle documents for HyperCore; cctp-standard (~15–19 min,
   // Ethereum finality also for Base, no protocol fee) is accepted by Circle's fee API but not yet proven end to

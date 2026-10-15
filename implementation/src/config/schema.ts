@@ -1,5 +1,6 @@
 import { getAddress, type Hex } from "viem";
 import { z } from "zod";
+import { bridgeConfigSchema, bridgeEnvSchema } from "../bridge/config.ts";
 
 // Addresses are normalised to their checksummed form.
 const address = z
@@ -90,7 +91,11 @@ export const configSchema = z
       maxNetDeltaRatio: z.number().gt(0).lt(1),
       failuresBeforeAlert: z.number().int().min(1),
     }),
-    paths: z.strictObject({ state: z.string().min(1), logs: z.string().min(1) }),
+    // Moving USDC between the market's chain and Hyperliquid (src/bridge/config.ts); the fake bridge is used in
+    // fork and testnet modes.
+    bridge: bridgeConfigSchema,
+    // `journal`: the append-only step journal shared by every multi-step action (bridging, rebalancing, start-up).
+    paths: z.strictObject({ state: z.string().min(1), logs: z.string().min(1), journal: z.string().min(1) }),
   })
   .superRefine((cfg, ctx) => {
     const m = cfg.markets[cfg.strategy.market];
@@ -128,6 +133,7 @@ export const envSchema = z.object({
   // Key that signs Hyperliquid orders: the account's own key, or an API wallet approved for it (preferred:
   // an API wallet can trade but not withdraw).
   HL_SIGNER_PRIVATE_KEY: optionalEnv(bytes32("private key").transform((k) => k as Hex)),
+  ...bridgeEnvSchema.shape,
 });
 
 export type Env = z.infer<typeof envSchema>;

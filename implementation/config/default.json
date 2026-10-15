@@ -128,8 +128,16 @@
     "maxNetDeltaRatio": 0.02,
     "failuresBeforeAlert": 3
   },
+  "bridge": {
+    "mode": "cctp-fast",
+    "withdrawMint": "forwarded",
+    "maxFeeUsd": 5,
+    "maxFeeBps": 50,
+    "minTransferUsd": 10
+  },
   "paths": {
     "state": "state/state.json",
-    "logs": "logs"
+    "logs": "logs",
+    "journal": "state/journal.ndjson"
   }
 }
