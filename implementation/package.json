@@ -19,6 +19,7 @@
     "test": "node --import tsx --test test/*.test.ts",
     "test:live": "node --import tsx --test test/live/*.test.ts",
     "test:fork": "node --import tsx --test --test-concurrency=1 test/fork/*.test.ts",
+    "test:testnet": "node --import tsx --test --test-concurrency=1 test/testnet/*.test.ts",
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {

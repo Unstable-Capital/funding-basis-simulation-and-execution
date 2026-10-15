@@ -1,0 +1,186 @@
+import type { Address, Hex } from "viem";
+import { redactUrls } from "../chain/rpc.ts";
+import type { JournalAction } from "../state/journal.ts";
+import type { AcrossDeposit } from "./across.ts";
+import type { EvmChain } from "./addresses.ts";
+
+/**
+ * toHyperCore: from the EVM chain's wallet to HyperCore perps (every route credits the perps balance directly, so no
+ * spot → perps move follows); fromHyperCore: back to the wallet.
+ */
+export type Direction = "toHyperCore" | "fromHyperCore";
+export type Route = "cctp-fast" | "cctp-standard" | "across" | "cctp-withdraw" | "fake";
+
+/**
+ * pending: recorded, the source transaction or action not yet confirmed · sent: the source side is done (burn or
+ * deposit confirmed, HyperCore withdrawal accepted) · burned: a withdrawal's burn found on HyperEVM · attested:
+ * Circle signed the message · arrived: minted / filled on the destination · failed: nothing more will happen.
+ */
+export type TransferStatus = "pending" | "sent" | "burned" | "attested" | "arrived" | "failed";
+
+/** Journal kind for bridge transfers. */
+export const BRIDGE_KIND = "bridge";
+
+export interface BridgeQuote {
+  route: Route;
+  /** The EVM chain on the other side of HyperCore. */
+  chain: EvmChain;
+  direction: Direction;
+  /** USDC base units (6 decimals) taken on the source. */
+  amount: bigint;
+  /**
+   * The most the transfer may cost, in USDC base units: for a CCTP burn exactly the burn's maxFee (all of it is
+   * spent: the forwarder uses what the protocol fee leaves as destination gas and priority fee), for Across
+   * input − output, for a withdrawal Circle's forwarding fee.
+   */
+  fee: bigint;
+  etaSeconds: number;
+  /** Across: the validated deposit; send() uses it while fresh and re-quotes otherwise. */
+  across?: AcrossDeposit;
+  quotedAt: number;
+}
+
+export interface Transfer {
+  id: string;
+  route: Route;
+  chain: EvmChain;
+  direction: Direction;
+  amount: bigint;
+  fee: bigint;
+  recipient: Address;
+  status: TransferStatus;
+  /** EVM burn or deposit; for a HyperCore withdrawal, the CoreDepositWallet's burn on HyperEVM. */
+  sourceTx?: Hex;
+  /** HyperCore withdrawal: the action's nonce. */
+  hlNonce?: number;
+  /** Across deposit id. */
+  depositId?: string;
+  /** CCTP nonce Circle assigned, once attested. */
+  messageNonce?: Hex;
+  /** Mint or fill on the destination, when known. */
+  destinationTx?: Hex;
+  /** Why it failed, or a warning while in flight (e.g. a delayed attestation). */
+  note?: string;
+  startedAt: string;
+  updatedAt: string;
+}
+
+/**
+ * Moves USDC between the strategy's wallet on an EVM chain and its HyperCore perps balance. Every route moves
+ * USDC: on Base (cbBTC/USDC) that is the loan token itself; on Ethereum the wstETH/USDT market borrows USDT, so a
+ * USDT → USDC swap comes first and USDC arriving is swapped back before repaying (P4). Every step is journaled;
+ * after a restart, `resume` reconciles open transfers with chain and API state and never repeats a send.
+ */
+export interface Bridge {
+  /** Fee and timing for moving `amount` USDC base units; throws if the route refuses (fee cap, minimum, …). */
+  quote(amount: bigint, direction: Direction): Promise<BridgeQuote>;
+  /**
+   * Start the transfer; resolves once the source side is done (status "sent"), not on arrival. Throws
+   * {@link TransferInFlightError} when the transfer may still go through: poll status(error.transfer.id), never
+   * send it again. Any other error means nothing was bridged (a transfer already journaled is recorded as failed).
+   */
+  send(quote: BridgeQuote): Promise<Transfer>;
+  /** Re-check one transfer against chain/API state and advance its journal as far as it has got. */
+  status(id: string): Promise<Transfer>;
+  /** Re-check every transfer of this bridge the journal has not closed (run at start-up). */
+  resume(): Promise<Transfer[]>;
+  /** This bridge's transfers still in flight, from the journal (a transfer in flight blocks the next re-centre). */
+  inFlight(): Transfer[];
+}
+
+const STATUS_OF_STEP: Record<string, TransferStatus> = {
+  intent: "pending",
+  sending: "pending",
+  sent: "sent",
+  burned: "burned",
+  attested: "attested",
+  minting: "attested",
+  arrived: "arrived",
+  failed: "failed",
+};
+
+/** A transfer as its journal steps describe it. */
+export function transferFromJournal(a: JournalAction): Transfer {
+  const d = a.data as Record<string, string | number | undefined>;
+  const big = (v: unknown) => (v === undefined || v === null ? 0n : BigInt(v as string));
+  return {
+    id: a.id,
+    route: d.route as Route,
+    chain: d.chain as EvmChain,
+    direction: d.direction as Direction,
+    amount: big(d.amount),
+    fee: big(d.fee),
+    recipient: d.recipient as Address,
+    status: STATUS_OF_STEP[a.step] ?? "pending",
+    sourceTx: d.sourceTx as Hex | undefined,
+    hlNonce: d.hlNonce as number | undefined,
+    depositId: d.depositId as string | undefined,
+    messageNonce: d.messageNonce as Hex | undefined,
+    destinationTx: d.destinationTx as Hex | undefined,
+    // A later step clears a note with null.
+    note: (d.note as string | null | undefined) || undefined,
+    startedAt: a.startedAt,
+    updatedAt: a.updatedAt,
+  };
+}
+
+/** send() got past its write-ahead record and then lost sight of the transfer, which may still go through. */
+export class TransferInFlightError extends Error {
+  constructor(
+    readonly transfer: Transfer,
+    cause: unknown,
+  ) {
+    super(`bridge transfer ${transfer.id} is in flight (${errorLine(cause)}): poll its status, do not send it again`, { cause });
+  }
+}
+
+/** First line of an error, with URLs redacted (viem quotes RPC URLs, API keys included): for notes and logs. */
+export const errorLine = (err: unknown) => redactUrls((err instanceof Error ? err.message : String(err)).split("\n")[0]!);
+
+/** Re-check each of a bridge's open transfers in turn (resume()). */
+export async function resumeAll(b: Pick<Bridge, "inFlight" | "status">): Promise<Transfer[]> {
+  const out: Transfer[] = [];
+  for (const t of b.inFlight()) out.push(await b.status(t.id));
+  return out;
+}
+
+/** Run `check` for `id` unless one is already running, whose result is then shared: concurrent status() calls act once. */
+export function once<T>(running: Map<string, Promise<T>>, id: string, check: () => Promise<T>): Promise<T> {
+  let run = running.get(id);
+  if (!run) {
+    run = check().finally(() => running.delete(id));
+    running.set(id, run);
+  }
+  return run;
+}
+
+/**
+ * Poll `bridge.status` until the transfer arrives or fails. A failed check (an RPC or API hiccup) is retried at
+ * the next poll; on timeout this throws and the transfer stays journaled, to be resumed later.
+ */
+export async function waitForArrival(
+  bridge: Pick<Bridge, "status">,
+  id: string,
+  { pollMs = 10_000, timeoutMs = 30 * 60_000, onUpdate, onError }: { pollMs?: number; timeoutMs?: number; onUpdate?: (t: Transfer) => void; onError?: (err: Error) => void } = {},
+): Promise<Transfer> {
+  const deadline = Date.now() + timeoutMs;
+  let last: string | undefined;
+  let lastError: Error | undefined;
+  for (;;) {
+    try {
+      const t = await bridge.status(id);
+      lastError = undefined;
+      const seen = `${t.status}|${t.note ?? ""}`;
+      if (seen !== last) onUpdate?.(t);
+      last = seen;
+      if (t.status === "arrived" || t.status === "failed") return t;
+    } catch (err) {
+      lastError = err as Error;
+      onError?.(lastError);
+    }
+    if (Date.now() > deadline) {
+      throw new Error(`transfer ${id} not done after ${Math.round(timeoutMs / 1000)} s${lastError ? ` (last error: ${errorLine(lastError)})` : ""}`);
+    }
+    await new Promise((r) => setTimeout(r, pollMs));
+  }
+}
