@@ -33,6 +33,15 @@ MARKETS = {
         "chain_id": 1,
         "market_id": "0xe7e9694b754c4d4f7e21faf7223f6fa71abaeb10296a4c43a54a7977149687d2",
     },
+    # ETH collateral on Base (largest by supply, 2026-10-15): WETH has no staking yield; the wstETH market is ~$3M
+    "weth_usdc_base": {
+        "chain_id": 8453,
+        "market_id": "0x8793cf302b8ffd655ab97bd1c695dbd967807e8367a65cb2f4edaf1380ba1bda",
+    },
+    "wsteth_usdc_base": {
+        "chain_id": 8453,
+        "market_id": "0x13c42741a359ac4a8aa8287d2be109dcf28344484f91185f9a79bd5a805a55ae",
+    },
     "wsteth_usdc_ethereum": {
         "chain_id": 1,
         "market_id": "0xb323495f7e4148be5643a4ea4a8221eef163e4bccfdedc2a6f4696baacbc86cc",
