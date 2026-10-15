@@ -81,7 +81,9 @@ def main():
 
     head = int(rpc({"jsonrpc": "2.0", "id": 1, "method": "eth_blockNumber", "params": []})["result"], 16)
     start_ts = int(pd.Timestamp(args.start, tz="UTC").timestamp())
-    start = block_at(start_ts, head - 6_000_000, head)
+    # ~7,200 blocks a day; search far enough back for the requested start
+    days_back = (time.time() - start_ts) / 86400
+    start = block_at(start_ts, max(1, head - int(days_back * 7_300) - 100_000), head)
     print(f"blocks {start} -> {head} ({head - start + 1:,} blocks)")
 
     chunks = [list(range(b, min(b + BATCH, head + 1))) for b in range(start, head + 1, BATCH)]

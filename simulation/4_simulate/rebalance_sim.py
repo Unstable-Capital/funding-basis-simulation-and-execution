@@ -363,7 +363,8 @@ def load_inputs():
 
     mk = pd.read_csv(os.path.join(DATA, "binance", "ethusdt_mark_1m.csv"))
     mk_t = ((pd.to_datetime(mk["time"], utc=True) - pd.Timestamp(0, tz="UTC")).dt.total_seconds()).to_numpy().astype(np.int64)
-    keep = (ts >= mk_t[0]) & (ts < mk_t[-1] + 60)
+    # blocks covered by the mark data and after the oracle contract went live (price is NaN before)
+    keep = (ts >= mk_t[0]) & (ts < mk_t[-1] + 60) & ~np.isnan(po)
     tips = np.load(os.path.join(DATA, "morpho", "block_tips.npz"))
     pct = list(tips["percentiles"])
     # A bot prices its tip from recent blocks, not from the block it lands in (a single block's
