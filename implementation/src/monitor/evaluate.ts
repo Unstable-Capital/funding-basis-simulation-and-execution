@@ -1,9 +1,8 @@
 import { pct } from "../format.ts";
-import type { Band, Health } from "./health.ts";
+import { RANK, type Band, type Health } from "./health.ts";
 import type { Severity } from "./alerts.ts";
 
-const RANK: Record<Band, number> = { ok: 0, warn: 1, rebalance: 2, emergency: 3 };
-const SEVERITY: Record<Band, Severity> = { ok: "info", warn: "warn", rebalance: "warn", emergency: "critical" };
+const SEVERITY: Record<Band, Severity> = { ok: "info", rebalance: "warn", emergency: "critical" };
 
 export interface Alert {
   severity: Severity;
@@ -14,10 +13,11 @@ export interface Alert {
 export interface MonitorMemory {
   band: Band;
   deltaBreached: boolean;
+  markInsideTrigger: boolean;
   failures: number;
 }
 
-export const initialMemory = (): MonitorMemory => ({ band: "ok", deltaBreached: false, failures: 0 });
+export const initialMemory = (): MonitorMemory => ({ band: "ok", deltaBreached: false, markInsideTrigger: false, failures: 0 });
 
 /** Alerts for a new reading, and the memory to carry forward. Limits are `config.monitor`'s. */
 export function evaluate(
@@ -38,7 +38,13 @@ export function evaluate(
   } else if (!deltaBreached && prev.deltaBreached) {
     alerts.push({ severity: "info", text: `hedge back within ${pct(maxNetDeltaRatio)}` });
   }
-  return { alerts, next: { band: h.band, deltaBreached, failures: 0 } };
+  // The oracle decides liquidation and rebalancing; the mark only warns of where a lagging oracle is heading.
+  if (h.markInsideTrigger && !prev.markInsideTrigger) {
+    alerts.push({ severity: "warn", text: `at the perp mark the long has ${pct(h.longMarkRoom)} price room, inside its trigger; the Morpho oracle (${pct(h.longRoom)}) has not followed yet` });
+  } else if (!h.markInsideTrigger && prev.markInsideTrigger) {
+    alerts.push({ severity: "info", text: `mark warning cleared: the long has ${pct(h.longMarkRoom)} price room at the mark, ${pct(h.longRoom)} at the oracle` });
+  }
+  return { alerts, next: { band: h.band, deltaBreached, markInsideTrigger: h.markInsideTrigger, failures: 0 } };
 }
 
 /** Count a failed reading; alert once when the count reaches `threshold`. */

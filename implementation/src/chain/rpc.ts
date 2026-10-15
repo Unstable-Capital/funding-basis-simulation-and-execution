@@ -1,5 +1,5 @@
-import { createPublicClient, fallback, http, type PublicClient } from "viem";
-import { mainnet } from "viem/chains";
+import { createPublicClient, fallback, http, type Chain, type PublicClient } from "viem";
+import { base, mainnet } from "viem/chains";
 
 export interface EndpointHealth {
   url: string;
@@ -11,7 +11,14 @@ export interface EndpointHealth {
   error?: string;
 }
 
-const CHAINS = { 1: mainnet } as const;
+const CHAINS: Record<number, Chain> = { 1: mainnet, 8453: base };
+
+/** viem's definition of a supported chain. */
+export function viemChain(chainId: number): Chain {
+  const chain = CHAINS[chainId];
+  if (!chain) throw new Error(`chain ${chainId} is not supported`);
+  return chain;
+}
 
 /** Hide credentials and API keys embedded in RPC URLs before logging them. */
 export function redactUrl(url: string): string {
@@ -56,8 +63,7 @@ export function selectHealthy(results: EndpointHealth[], chainId: number, maxHea
 
 /** Probe all endpoints, then build a client that fails over across the healthy ones in priority order. */
 export async function createChainClient(urls: string[], chainId: number, maxHeadAgeSeconds: number) {
-  const chain = CHAINS[chainId as keyof typeof CHAINS];
-  if (!chain) throw new Error(`chain ${chainId} is not supported`);
+  const chain = viemChain(chainId);
   const endpoints = await Promise.all(urls.map((u) => checkEndpoint(u)));
   const healthy = selectHealthy(endpoints, chainId, maxHeadAgeSeconds);
   if (healthy.length === 0) {

@@ -1,56 +1,44 @@
-/**
- * How much of the deposited USDC to deploy on each leg.
- *
- * With lending equity E at lending leverage L, the long (and so the short) is L·E notional,
- * and the short at perp leverage p needs margin M = L·E / p. A fraction of each side's
- * balance is held back as a reserve for rebalancing; the side that runs out first sets the size.
- */
-export interface CapitalInput {
-  /** USDC available in the strategy wallet on Ethereum. */
-  lendingUsdc: number;
-  /** USDC on Hyperliquid free to margin the short (`freePerpUsdc`). */
-  perpUsdc: number;
-  leverage: number;
-  perpLeverage: number;
-  /** Fraction of each side kept back as a rebalancing reserve, e.g. 0.1. */
-  reserveFraction: number;
-}
+import { allocate, notionalForLendingEquity, shortMargin, sizeLegs, type Allocation, type Prices, type Targets } from "../strategy/targets.ts";
 
-export interface CapitalPlan {
-  /** USDC turned into the leveraged long (before leverage). */
-  lendingEquity: number;
-  /** USDC posted as margin for the short. */
-  perpMargin: number;
-  /** Size of each leg in USDC. */
-  notional: number;
-  /** USDC left on each side after deploying (reserve plus any excess). */
+/**
+ * How much of the deposited USDC to deploy on each leg, at the derived split (strategy/targets.ts): total equity E
+ * puts E × lendingShare into the long and the rest into the short's margin, for E × leverage of notional. All of it
+ * is deployed, as simulated (the gap between trigger and target is the reserve), except that Hyperliquid also keeps
+ * the MARGIN_BUFFER which opening the short checks for; with no transfer between the venues yet, the side that runs
+ * out first sets the size.
+ */
+export interface CapitalPlan extends Allocation {
+  /** USDC left on each side after deploying (on Hyperliquid, including the MARGIN_BUFFER headroom). */
   lendingIdle: number;
   perpIdle: number;
   /** Side whose balance capped the size. */
   limitedBy: "lending" | "perp";
 }
 
-export function planCapital(c: CapitalInput): CapitalPlan {
-  const ratio = c.leverage / c.perpLeverage; // perp margin needed per USDC of lending equity
-  const lendingCap = c.lendingUsdc * (1 - c.reserveFraction);
-  const perpCap = c.perpUsdc * (1 - c.reserveFraction);
-  const limitedBy = lendingCap * ratio <= perpCap ? "lending" : "perp";
-  const lendingEquity = limitedBy === "lending" ? lendingCap : perpCap / ratio;
-  const perpMargin = lendingEquity * ratio;
-  return {
-    lendingEquity,
-    perpMargin,
-    notional: lendingEquity * c.leverage,
-    lendingIdle: c.lendingUsdc - lendingEquity,
-    perpIdle: c.perpUsdc - perpMargin,
-    limitedBy,
-  };
+/** `lendingUsdc`: USDC in the strategy wallet; `perpUsdc`: USDC on Hyperliquid free to margin the short. */
+export function planCapital(c: { lendingUsdc: number; perpUsdc: number }, t: Targets): CapitalPlan {
+  const byLending = c.lendingUsdc / t.lendingShare;
+  // Each unit of total equity carries t.leverage of notional, whose short needs this much free USDC to open.
+  const byPerp = c.perpUsdc / shortMargin(t.leverage, t.perpMarginRatio, t.perpLeverage);
+  const a = allocate(t, Math.min(byLending, byPerp));
+  return { ...a, lendingIdle: c.lendingUsdc - a.lendingEquity, perpIdle: c.perpUsdc - a.perpMargin, limitedBy: byLending <= byPerp ? "lending" : "perp" };
 }
 
-/** Deposits needed on each side, reserves included, to open a leg of `notional` USDC. */
-export function requiredDeposits(notional: number, leverage: number, perpLeverage: number, reserveFraction: number) {
-  return {
-    lendingUsdc: notional / leverage / (1 - reserveFraction),
-    perpUsdc: notional / perpLeverage / (1 - reserveFraction),
-  };
+/** Deposits needed on each side to open legs of `notional` USDC. */
+export function requiredDeposits(notional: number, t: Targets) {
+  return { lendingUsdc: allocate(t, notional / t.leverage).lendingEquity, perpUsdc: shortMargin(notional, t.perpMarginRatio, t.perpLeverage) };
+}
+
+/**
+ * The lending equity to open with when Hyperliquid has `freePerpUsdc`: `equityUsd`, or less when the short it pairs
+ * with at these prices needs more than that. The deposit plan covers the short at oracle = market price; a gap
+ * between the two moves the notional a lending equity buys (by about LTV_t / (1 − LTV_t) times the gap), and only
+ * that is cut. A larger shortfall is left for the account check to refuse.
+ */
+export function equityForPerp(t: Targets, equityUsd: number, freePerpUsdc: number, p: Prices): number {
+  const margin = (notional: number) => shortMargin(notional, t.perpMarginRatio, t.perpLeverage);
+  if (margin(notionalForLendingEquity(t, equityUsd, p)) <= freePerpUsdc) return equityUsd;
+  // Within a cent, a plan made from this balance covers it; what fits stays a cent under it despite rounding.
+  if (freePerpUsdc + 0.01 < margin(equityUsd / (1 - t.targetLtv))) return equityUsd;
+  return sizeLegs(t, (freePerpUsdc - 0.01) / margin(1), p).lendingEquity;
 }

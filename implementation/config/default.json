@@ -3,10 +3,56 @@
   "chains": {
     "ethereum": {
       "chainId": 1,
-      "maxHeadAgeSeconds": 60
+      "maxHeadAgeSeconds": 60,
+      "rpcEnv": "ETH_RPC_URLS"
+    },
+    "base": {
+      "chainId": 8453,
+      "maxHeadAgeSeconds": 60,
+      "rpcEnv": "BASE_RPC_URLS"
     }
   },
   "markets": {
+    "morpho-cbbtc-usdc-base": {
+      "protocol": "morpho-blue",
+      "chain": "base",
+      "marketId": "0x9103c3b4e834476c9a62ea009ba2c884ee42e94e6e314a26f04d312434191836",
+      "collateral": {
+        "symbol": "cbBTC",
+        "address": "0xcbB7C0000aB88B473b1f5aFd9ef808440eed33Bf",
+        "decimals": 8
+      },
+      "loan": {
+        "symbol": "USDC",
+        "address": "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
+        "decimals": 6
+      },
+      "lltv": 0.86,
+      "depositAsset": {
+        "symbol": "USDC",
+        "address": "0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913",
+        "decimals": 6
+      },
+      "hedge": {
+        "venue": "hyperliquid",
+        "coin": "BTC",
+        "ratio": {
+          "type": "fixed",
+          "value": 1
+        }
+      },
+      "rebalance": {
+        "lending": {
+          "trigger": 0.12,
+          "gap": 0.08
+        },
+        "perp": {
+          "trigger": 0.15,
+          "gap": 0.08
+        },
+        "relever": 0.031
+      }
+    },
     "morpho-wsteth-usdt-ethereum": {
       "protocol": "morpho-blue",
       "chain": "ethereum",
@@ -22,34 +68,38 @@
         "decimals": 6
       },
       "lltv": 0.86,
+      "depositAsset": {
+        "symbol": "USDC",
+        "address": "0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48",
+        "decimals": 6
+      },
       "hedge": {
         "venue": "hyperliquid",
         "coin": "ETH",
-        "rate": {
+        "ratio": {
+          "type": "contract",
           "address": "0x7f39C581F595B53c5cb19bD0b3f8dA6c935E2Ca0",
           "method": "stEthPerToken"
         }
       },
-      "collateralYield": "lido"
+      "collateralYield": "lido",
+      "rebalance": {
+        "lending": {
+          "trigger": 0.12,
+          "gap": 0.08
+        },
+        "perp": {
+          "trigger": 0.15,
+          "gap": 0.08
+        },
+        "relever": 0.031
+      }
     }
   },
   "strategy": {
-    "market": "morpho-wsteth-usdt-ethereum",
-    "depositAsset": {
-      "symbol": "USDC",
-      "address": "0xA0b86991c6218b36c1d19D4a2e9Eb0cE3606eB48",
-      "decimals": 6
-    },
-    "targetLeverage": 3,
-    "perpLeverage": 3
-  },
-  "bands": {
-    "warn": 0.15,
-    "rebalance": 0.12,
-    "emergency": 0.07
+    "market": "morpho-cbbtc-usdc-base"
   },
   "capital": {
-    "reserveFraction": 0.1,
     "minNotionalUsd": 10,
     "minGasEth": 0.001
   },
@@ -73,17 +123,10 @@
       "generic-arm"
     ]
   },
-  "hyperliquid": {
-    "network": "mainnet"
-  },
   "monitor": {
     "intervalSeconds": 30,
     "maxNetDeltaRatio": 0.02,
     "failuresBeforeAlert": 3
-  },
-  "rebalance": {
-    "targetRoom": 0.2,
-    "leverageTolerance": 0.15
   },
   "paths": {
     "state": "state/state.json",

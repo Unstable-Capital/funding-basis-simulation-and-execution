@@ -1,6 +1,6 @@
 /**
  * Close (or shrink with --fraction) the leveraged long in one transaction. Always rehearses on a local
- * mainnet fork first; sends for real only with --execute (mode "live").
+ * fork of the market's chain first; sends for real only with --execute (mode "live").
  *
  *   npm run close-long                       # rehearse closing the whole position
  *   npm run close-long -- --fraction 0.25    # rehearse shrinking it by a quarter

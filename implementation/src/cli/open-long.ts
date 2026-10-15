@@ -1,6 +1,6 @@
 /**
  * Open the leveraged long alone, in one transaction (`npm run open` opens it hedged). Always rehearses on a
- * local mainnet fork first; sends for real only with --execute (mode "live", state "funded").
+ * local fork of the market's chain first; sends for real only with --execute (mode "live", state "funded").
  *
  *   npm run open-long                      # rehearse with the planned equity from `npm run deposits`
  *   npm run open-long -- --equity 1000 --fund   # rehearse 1000 USDC with fork-funded balances
@@ -19,6 +19,6 @@ runCli(async () => {
   await rehearseThenExecute(ctx, { execute: values.execute, fundUsd: values.fund ? equityUsd : undefined }, async (v) => {
     const { exposure } = await openLong(ctx, v, equityUsd);
     const { coin } = ctx.market.hedge;
-    if (v.live) console.log(`State is now "long-open". Nothing hedges it: short ${exposure.toFixed(4)} ${coin} yourself, or close it with \`npm run close -- --execute\`.`);
+    if (v.live) console.log(`State is now "long-open". Nothing hedges it: short ${exposure.toFixed(6)} ${coin} yourself, or close it with \`npm run close -- --execute\`.`);
   });
 });

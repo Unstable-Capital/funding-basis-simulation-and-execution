@@ -2,7 +2,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { z } from "zod";
-import { configSchema, envSchema, type Config, type Env, type MarketConfig } from "./schema.ts";
+import { configSchema, envSchema, type ChainConfig, type Config, type Env, type MarketConfig } from "./schema.ts";
 
 export const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
 
@@ -29,10 +29,10 @@ export const parseConfig = (raw: unknown): Config => parse(configSchema, raw, "c
 export const parseEnv = (raw: NodeJS.ProcessEnv): Env => parse(envSchema, raw, "environment");
 
 /**
- * Load config/default.json, overlaid by config/local.json and then $LFA_CONFIG when present, and the environment
- * (from .env when present; variables already set in the shell win).
+ * Load config/default.json, overlaid by config/local.json, then $LFA_CONFIG when present, then `override`, and the
+ * environment (from .env when present; variables already set in the shell win).
  */
-export function loadConfig(root = ROOT): { config: Config; env: Env } {
+export function loadConfig(root = ROOT, override?: unknown): { config: Config; env: Env } {
   const envFile = join(root, ".env");
   if (existsSync(envFile)) process.loadEnvFile(envFile);
 
@@ -41,14 +41,22 @@ export function loadConfig(root = ROOT): { config: Config; env: Env } {
   if (existsSync(local)) raw = deepMerge(raw, readJson(local));
   // One more override file, e.g. for a test run: LFA_CONFIG=/path/to/override.json.
   if (process.env.LFA_CONFIG) raw = deepMerge(raw, readJson(process.env.LFA_CONFIG));
+  if (override) raw = deepMerge(raw, override);
 
   return { config: parseConfig(raw), env: parseEnv(process.env) };
 }
 
-/** The lending market to trade. Placeholder for market selection: returns the configured default. */
-export function selectMarket(config: Config): { key: string; market: MarketConfig } {
+/** The lending market to trade and its chain. Placeholder for market selection: returns the configured default. */
+export function selectMarket(config: Config): { key: string; market: MarketConfig; chain: ChainConfig } {
   const key = config.strategy.market;
   const market = config.markets[key];
   if (!market) throw new Error(`unknown market "${key}"`);
-  return { key, market };
+  return { key, market, chain: config.chains[market.chain]! };
+}
+
+/** The chain's RPC URLs, from the environment variable its config names; throws when it is unset. */
+export function rpcUrls(env: Env, chain: ChainConfig): string[] {
+  const urls = env[chain.rpcEnv];
+  if (!urls?.length) throw new Error(`set ${chain.rpcEnv} to at least one RPC URL for chain ${chain.chainId}`);
+  return urls;
 }
