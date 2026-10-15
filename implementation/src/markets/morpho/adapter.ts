@@ -27,6 +27,37 @@ export async function readMarketParams(client: PublicClient, id: Hex): Promise<M
   return { loanToken, collateralToken, oracle, irm, lltv };
 }
 
+/**
+ * Morpho's market totals accrued to `block` (its timestamp), the oracle price, the IRM's borrow rate and, given `user`,
+ * their raw position, all read at that one block. The rate is the IRM's average over the accrual period, as Morpho
+ * uses; a market without an IRM accrues no interest.
+ */
+export async function readMorphoAt(client: PublicClient, id: Hex, params: MarketParams, block: { number: bigint; timestamp: bigint }, user?: Address) {
+  const at = { blockNumber: block.number };
+  const [raw, price, position] = await Promise.all([
+    client.readContract({ address: MORPHO_BLUE, abi: morphoBlueAbi, functionName: "market", args: [id], ...at }),
+    client.readContract({ address: params.oracle, abi: oracleAbi, functionName: "price", ...at }),
+    user && client.readContract({ address: MORPHO_BLUE, abi: morphoBlueAbi, functionName: "position", args: [id, user], ...at }),
+  ]);
+  const [totalSupplyAssets, totalSupplyShares, totalBorrowAssets, totalBorrowShares, lastUpdate, fee] = raw;
+  const stored: MarketTotals = { totalSupplyAssets, totalSupplyShares, totalBorrowAssets, totalBorrowShares, lastUpdate, fee };
+  const rate = params.irm === zeroAddress ? 0n : await client.readContract({ address: params.irm, abi: irmAbi, functionName: "borrowRateView", args: [params, stored], ...at });
+  return { params, totals: accrue(stored, rate, block.timestamp), rate, price, position };
+}
+
+/** A position from Morpho's `position` tuple: its debt (by shares, rounded up) at the accrued totals, and its metrics at `price`. */
+export function positionOf(position: readonly [bigint, bigint, bigint], totals: MarketTotals, price: bigint, lltv: bigint): PositionSnapshot {
+  const [, borrowShares, collateral] = position;
+  const debt = toAssetsUp(borrowShares, totals.totalBorrowAssets, totals.totalBorrowShares);
+  return { collateral, debt, borrowShares, ...positionMetrics(collateral, debt, price, lltv) };
+}
+
+/**
+ * What a repay of all the debt approves: Morpho pulls only what is owed at the mined block (by shares), so 0.1% over
+ * today's debt covers over an hour of interest even at the IRM's maximum rate (~800% APR).
+ */
+export const repayAllPull = (debt: bigint) => debt + debt / 1000n + 1n;
+
 export class MorphoBlueMarket implements LendingMarket {
   private params?: MarketParams;
   private readonly id: Hex;
@@ -63,23 +94,11 @@ export class MorphoBlueMarket implements LendingMarket {
 
   /**
    * Totals accrued to the latest block, plus the oracle price, the borrow rate and (given `user`) their
-   * position, all read at that one block. The rate is the IRM's average over the accrual period, as Morpho uses.
+   * position, all read at that one block.
    */
   private async state(user?: Address) {
-    const p = await this.marketParams();
     const block = await this.client.getBlock({ blockTag: "latest" });
-    const at = { blockNumber: block.number };
-    const [raw, price, position] = await Promise.all([
-      this.client.readContract({ address: MORPHO_BLUE, abi: morphoBlueAbi, functionName: "market", args: [this.id], ...at }),
-      this.client.readContract({ address: p.oracle, abi: oracleAbi, functionName: "price", ...at }),
-      user && this.client.readContract({ address: MORPHO_BLUE, abi: morphoBlueAbi, functionName: "position", args: [this.id, user], ...at }),
-    ]);
-    const [totalSupplyAssets, totalSupplyShares, totalBorrowAssets, totalBorrowShares, lastUpdate, fee] = raw;
-    const stored: MarketTotals = { totalSupplyAssets, totalSupplyShares, totalBorrowAssets, totalBorrowShares, lastUpdate, fee };
-    // A market without an IRM accrues no interest.
-    const rate =
-      p.irm === zeroAddress ? 0n : await this.client.readContract({ address: p.irm, abi: irmAbi, functionName: "borrowRateView", args: [p, stored], ...at });
-    return { params: p, totals: accrue(stored, rate, block.timestamp), rate, price, position };
+    return readMorphoAt(this.client, this.id, await this.marketParams(), block, user);
   }
 
   async readMarket(): Promise<MarketSnapshot> {
@@ -102,9 +121,7 @@ export class MorphoBlueMarket implements LendingMarket {
 
   async readPosition(user: Address): Promise<PositionSnapshot> {
     const { params, totals, price, position } = await this.state(user);
-    const [, borrowShares, collateral] = position!;
-    const debt = toAssetsUp(borrowShares, totals.totalBorrowAssets, totals.totalBorrowShares);
-    return { collateral, debt, borrowShares, ...positionMetrics(collateral, debt, price, params.lltv) };
+    return positionOf(position!, totals, price, params.lltv);
   }
 
   private call(description: string, data: Hex): Call {
@@ -151,11 +168,9 @@ export class MorphoBlueMarket implements LendingMarket {
     let pull: bigint;
     if (amount === "all") {
       // Repaying by shares clears the debt exactly, whatever interest accrues before the call is included.
-      // Approve 0.1% over today's debt: over an hour of interest even at the IRM's maximum rate (~800% APR).
-      // Morpho pulls only what is owed.
       const pos = await this.readPosition(user);
       shares = pos.borrowShares;
-      pull = pos.debt + pos.debt / 1000n + 1n;
+      pull = repayAllPull(pos.debt);
     } else {
       assets = amount;
       pull = amount;

@@ -3,6 +3,7 @@ import { ApiRequestError, ExchangeClient, HttpTransport, InfoClient, ValidationE
 import { getWalletAddress } from "@nktkas/hyperliquid/signing";
 import { privateKeyToAccount } from "viem/accounts";
 import { isAddressEqual, type Address, type Hex } from "viem";
+import { errorLine } from "../chain/rpc.ts";
 import { signedHlActionSchema, type SignedHlAction } from "../engine/types.ts";
 import { classifyRefusal, fenceResult, HlTransportError, type HlOrderStatus, type HlReply, type HlState, type KeyedHyperliquid, type KeyedOrder, type OrderReply, type SignedSend } from "./keyed.ts";
 import { hlNonceManager } from "./nonce.ts";
@@ -198,6 +199,31 @@ export class HyperliquidTrader extends HyperliquidVenue implements PerpTrader, K
     return (await this.readState(coin)).position?.rawMargin ?? 0;
   }
 
+  async fundingSince(coin: string, since: number): Promise<number> {
+    const entries = await this.info.userFunding({ user: this.account, startTime: Math.floor(since) });
+    return entries.filter((e) => e.delta.coin === coin).reduce((a, e) => a + Number(e.delta.usdc), 0);
+  }
+
+  /**
+   * From the Date header of an info reply: whole seconds, so Hyperliquid's time was in [date, date + 1 s) when it
+   * answered, before the reply reached us. local − Hyperliquid ≤ (received − date): overstated by up to 1 s and the
+   * round trip, never understated.
+   */
+  async clockSkew(): Promise<number> {
+    const base = (this.keeper?.inner as { apiUrl?: string | URL } | undefined)?.apiUrl ?? transport(this.network).apiUrl;
+    const res = await fetch(new URL("/info", base), {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ type: "userRole", user: this.account }),
+      signal: AbortSignal.timeout(10_000),
+    });
+    const received = Date.now();
+    await res.body?.cancel();
+    const date = Date.parse(res.headers.get("date") ?? "");
+    if (!Number.isFinite(date)) throw new Error(`Hyperliquid's reply (HTTP ${res.status}) carries no Date header`);
+    return received - date;
+  }
+
   async orderStatus(cloid: Hex): Promise<HlOrderStatus> {
     const s = await this.info.orderStatus({ user: this.account, oid: cloid });
     if (s.status !== "order") return { status: "unknownOid" };
@@ -209,8 +235,9 @@ export class HyperliquidTrader extends HyperliquidVenue implements PerpTrader, K
       cloid: o.cloid,
       side: o.side === "B" ? "buy" : "sell",
       origSize,
-      // Sizes have at most 8 decimals: rounded there, so 0.0003 − 0.0001 is 0.0002.
-      filled: status === "filled" ? origSize : Math.max(0, Number((origSize - Number(o.sz)).toFixed(8))),
+      // origSz − sz, the size left: status "filled" does not mean all of it (testnet, orders.testnet.test.ts 7: an
+      // IOC cut short by free USDC reads "filled" with sz the unfilled rest). Rounded to 8 decimals, the most sizes have.
+      filled: Math.max(0, Number((origSize - Number(o.sz)).toFixed(8))),
       venueStatus: status,
       timestamp: statusTimestamp,
     };
@@ -226,7 +253,7 @@ export class HyperliquidTrader extends HyperliquidVenue implements PerpTrader, K
     } catch (err) {
       if (err instanceof ApiRequestError) return { status: "refused", error: err.message };
       if (err instanceof ValidationError) throw err;
-      throw new HlTransportError(`order ${o.cloid}: ${errorText(err)}; its outcome is unknown`, { cause: err });
+      throw new HlTransportError(`order ${o.cloid}: ${errorLine(err)}; its outcome is unknown`, { cause: err });
     }
     const st = res.response.data.statuses[0];
     if (typeof st === "object" && "filled" in st) return { status: "filled", size: Number(st.filled.totalSz), avgPrice: Number(st.filled.avgPx), oid: st.filled.oid };
@@ -247,7 +274,7 @@ export class HyperliquidTrader extends HyperliquidVenue implements PerpTrader, K
     try {
       r = await this.keeping().resend(signed);
     } catch (err) {
-      throw new HlTransportError(`re-submitting nonce ${signed.nonce}: ${errorText(err)}`, { cause: err });
+      throw new HlTransportError(`re-submitting nonce ${signed.nonce}: ${errorLine(err)}`, { cause: err });
     }
     return replyOf(r);
   }
@@ -258,7 +285,7 @@ export class HyperliquidTrader extends HyperliquidVenue implements PerpTrader, K
       return "accepted";
     } catch (err) {
       if (err instanceof ApiRequestError) return fenceResult(classifyRefusal(err.message));
-      throw new HlTransportError(`noop fence at nonce ${nonce}: ${errorText(err)}`, { cause: err });
+      throw new HlTransportError(`noop fence at nonce ${nonce}: ${errorLine(err)}`, { cause: err });
     }
   }
 
@@ -283,9 +310,8 @@ export class HyperliquidTrader extends HyperliquidVenue implements PerpTrader, K
       // beforeSend refused it, or the SDK did before signing: nothing went out.
       if (!sent) throw err;
       if (err instanceof ApiRequestError) return classifyRefusal(err.message);
-      throw new HlTransportError(`${errorText(err)}; the signed action's outcome is unknown`, { cause: err });
+      throw new HlTransportError(`${errorLine(err)}; the signed action's outcome is unknown`, { cause: err });
     }
   }
 }
 
-const errorText = (err: unknown) => (err instanceof Error ? err.message : String(err)).split("\n")[0]!;

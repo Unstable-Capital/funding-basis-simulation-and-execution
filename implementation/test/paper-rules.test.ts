@@ -78,6 +78,21 @@ test("HL rule: every order under $10 is refused, reduce-only included; an order 
   }
 });
 
+test("HL default: a coin's setting starts cross 20x; an order under it opens a cross position (margin moves refused, the type fixed while it is open); isCross false makes it isolated", async () => {
+  const { hl } = venue();
+  assert.deepEqual((await state(hl)).leverage, { type: "cross", value: 20 });
+  await filled(ioc(hl, "sell", 0.0002));
+  assert.deepEqual((await state(hl)).leverage, { type: "cross", value: 20 });
+  assert.equal((await hl.readAccount(ME as Hex)).positions[0]!.leverage.type, "cross");
+  assert.deepEqual(await moveMargin(hl, 1), { status: "refused", error: "Cannot update margin for cross position." });
+  assert.deepEqual(await setLeverage(hl, 10), { status: "refused", error: "Cannot switch leverage type with open position." });
+  await filled(ioc(hl, "buy", 0.0002, { reduceOnly: true }));
+  assert.deepEqual(await setLeverage(hl, 10), { status: "ok" });
+  assert.deepEqual((await state(hl)).leverage, { type: "isolated", value: 10 });
+  await filled(ioc(hl, "sell", 0.0002));
+  assert.equal((await hl.readAccount(ME as Hex)).positions[0]!.leverage.type, "isolated");
+});
+
 test("HL rule: lowering leverage needs margin ≥ notional / new leverage on the position (no 10% floor) and moves no USDC; raising keeps the margin", async () => {
   const { hl } = venue();
   await setLeverage(hl, 20);
@@ -136,8 +151,25 @@ test("HL rule: growing with too little free USDC fills the whole lots it covers,
   await setLeverage(hl, 1);
   const r = await filled(ioc(hl, "sell", 0.0003)); // $24 at 1x with $10 free
   assert.equal(r.size, 0.00012); // 12 lots of $0.80
-  assert.ok((await free(hl)) < 0.8, "paper-rules.test.ts:137: (await free(hl)) < 0.8");
+  assert.ok((await free(hl)) < 0.8, "under one lot's margin left free");
   assert.deepEqual(await ioc(hl, "sell", 0.0002), { status: "refused", error: "Insufficient margin to place order." });
+});
+
+test("HL rule (orders.testnet 7): an IOC cut short by free USDC reads \"filled\" in orderStatus; what filled is origSz − sz, not origSz", async () => {
+  const { hl } = venue(10.009);
+  await setLeverage(hl, 1);
+  const c = cloid();
+  await filled(ioc(hl, "sell", 0.0003, { cloid: c }));
+  const st = await hl.orderStatus(c);
+  assert.ok(st.status === "order" && st.venueStatus === "filled" && st.origSize === 0.0003 && st.filled === 0.00012, JSON.stringify(st));
+});
+
+test("HL rule (orders.testnet 6): the $10 minimum is not valued at the limit price: a sell over $10 at the mark fills with its limit putting it under $10", async () => {
+  const { hl } = venue();
+  await setLeverage(hl, 10);
+  // 0.00013 BTC: $10.40 at the mark, $9.60 at a limit of 73,846.
+  const r = await filled(ioc(hl, "sell", 0.00013, { limitPrice: "73846" }));
+  assert.equal(r.size, 0.00013);
 });
 
 test("HL rule: reducing a share k at fill price P takes the fee off the margin, then releases k of the margin at P (realized PnL included); re-adding is exact", async () => {
@@ -177,14 +209,20 @@ test("HL rule: opening takes size × (mark × (1 + 1/lev) − fill) of free USDC
   close((await free(hl)) - 1_000, closedPnl - fee - c.size * c.avgPrice * TAKER_FEE);
 });
 
-test("HL rule: hourly funding settles into the isolated rawUsd, never free USDC", async () => {
-  const { hl } = venue();
+test("HL rule: hourly funding settles into the isolated rawUsd, never free USDC: −szi × the ORACLE price × rate, and into the userFunding ledger", async () => {
+  const { hl, clock } = venue();
   await setLeverage(hl, 10);
   await filled(ioc(hl, "sell", 0.00024));
   const [raw0, free0] = [(await pos(hl)).rawMargin, await free(hl)];
+  hl.setOracle(80_640); // testnet's oracle sat ~0.8% over its mark
+  const t0 = clock.t;
+  clock.t += 1_000;
   hl.payFunding(-0.000616); // shorts pay
-  close((await pos(hl)).rawMargin - raw0, -0.00024 * 80_000 * 0.000616);
+  const paid = 0.00024 * 80_640 * -0.000616;
+  close((await pos(hl)).rawMargin - raw0, paid);
   assert.equal(await free(hl), free0);
+  close(await hl.fundingSince("BTC", t0), paid);
+  assert.equal(await hl.fundingSince("BTC", clock.t + 1), 0);
 });
 
 // ── Cloids ───────────────────────────────────────────────────────────────────────────────────────────────────────
@@ -195,7 +233,7 @@ test("HL rule: an order is found by its cloid; a cloid never placed is unknownOi
   const c1 = cloid();
   const placed = await filled(ioc(hl, "sell", 0.0002, { cloid: c1 }));
   const found = await hl.orderStatus(c1);
-  assert.ok(found.status === "order" && found.oid === placed.oid && found.venueStatus === "filled" && found.filled === 0.0002, "paper-rules.test.ts:196: found.status === 'order' && found.oid === placed.oid && found.venueStatus === 'filled' && ");
+  assert.ok(found.status === "order" && found.oid === placed.oid && found.venueStatus === "filled" && found.filled === 0.0002, JSON.stringify(found));
   assert.deepEqual(await hl.orderStatus(cloid()), { status: "unknownOid" });
   const c3 = cloid();
   assert.equal((await ioc(hl, "sell", 0.0002, { cloid: c3, limitPrice: "82400" })).status, "refused");
@@ -207,7 +245,7 @@ test("HL rule: an order is found by its cloid; a cloid never placed is unknownOi
   const reused = await filled(ioc(hl, "buy", 0.0002, { cloid: c1, reduceOnly: true }));
   assert.equal((await state(hl)).position, null);
   const now = await hl.orderStatus(c1);
-  assert.ok(now.status === "order" && now.oid === reused.oid && reused.oid !== placed.oid, "paper-rules.test.ts:208: now.status === 'order' && now.oid === reused.oid && reused.oid !== placed.oid");
+  assert.ok(now.status === "order" && now.oid === reused.oid && reused.oid !== placed.oid, "the newer order under the reused cloid");
 });
 
 // ── Replays, expiry and nonces ───────────────────────────────────────────────────────────────────────────────────
@@ -274,6 +312,15 @@ test("HL rule: a nonce must be under now + 1 day − 120.5 s and at or above the
   assert.equal(await noop(base + 3), "accepted");
 });
 
+test("the venue's own clock judges expiresAfter (skewMs: ours runs ahead): an action signed to expire 5 s ago by our clock, 15 s ahead by its, is accepted; clockSkew reports the skew", async () => {
+  const clock = { t: T0 };
+  const hl = new PaperHyperliquid(ME, BTC, 1_000, { now: () => clock.t, skewMs: 20_000 });
+  assert.equal(await hl.clockSkew(), 20_000);
+  await setLeverage(hl, 10);
+  assert.equal((await filled(ioc(hl, "sell", 0.0002, { expiresAfter: clock.t - 5_000 }))).size, 0.0002);
+  assert.deepEqual(await ioc(hl, "sell", 0.0002, { expiresAfter: clock.t - 21_000 }), { status: "refused", error: "Action already expired" });
+});
+
 // ── The paper's faults ───────────────────────────────────────────────────────────────────────────────────────────
 
 test("paper faults: rejectNext refuses new actions (not fences); rejectUntil holds until its rung is reached; partialFill fills whole lots of a share", async () => {
@@ -296,7 +343,7 @@ test("paper faults: rejectNext refuses new actions (not fences); rejectUntil hol
   const c2 = cloid();
   assert.equal((await filled(ioc(hl, "sell", 0.00025, { cloid: c2 }))).size, 0.00012);
   const st = await hl.orderStatus(c2);
-  assert.ok(st.status === "order" && st.venueStatus === "canceled" && st.filled === 0.00012 && st.origSize === 0.00025, "paper-rules.test.ts:297: st.status === 'order' && st.venueStatus === 'canceled' && st.filled === 0.00012 && st.orig");
+  assert.ok(st.status === "order" && st.venueStatus === "canceled" && st.filled === 0.00012 && st.origSize === 0.00025, JSON.stringify(st));
 });
 
 test("paper faults: timeoutAfterApply applies then loses the reply; timeoutBeforeApply loses the request, or delivers it later as of then (visible after a lag); down fails reads too", async () => {
@@ -333,7 +380,7 @@ test("paper faults: timeoutAfterApply applies then loses the reply; timeoutBefor
   await hl.readState("BTC");
 });
 
-test("paper fromAccount mirrors a live account's market, free and spot USDC, position (deposit from marginUsed) and setting", async () => {
+test("paper fromAccount mirrors a live account's market, free and spot USDC, position (deposit from marginUsed) and setting (type too)", async () => {
   const market: PerpMarket = { ...BTC, mid: 79_990, mark: 80_000 };
   const account: HyperliquidAccount = {
     abstraction: "default",
@@ -351,4 +398,7 @@ test("paper fromAccount mirrors a live account's market, free and spot USDC, pos
   close(s.position!.rawMargin, 12 + 0.001 * 80_000);
   assert.equal((await paper.readMarket("BTC")).mid, 79_990);
   await assert.rejects(PaperHyperliquid.fromAccount({ ...real, readAccount: async () => ({ ...account, positions: [{ ...account.positions[0]!, leverage: { type: "cross", value: 9 } }] }) }, "BTC"), /cross-margined/);
+  // Without a position, the setting as a keyed trader reads it: Hyperliquid's default stays cross.
+  const flat = { ...real, readAccount: async () => ({ ...account, positions: [] }), readState: async () => ({ account, position: null, leverage: { type: "cross" as const, value: 20 } }) };
+  assert.deepEqual((await (await PaperHyperliquid.fromAccount(flat, "BTC", { now: () => T0 })).readState("BTC")).leverage, { type: "cross", value: 20 });
 });

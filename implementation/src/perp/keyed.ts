@@ -52,7 +52,10 @@ export type HlOrderStatus =
       origSize: number;
       /** What of origSize traded: origSize − the size left (an IOC's rest is cancelled). */
       filled: number;
-      /** Hyperliquid's processing status: filled, canceled, iocCancelRejected, minTradeNtlRejected, … */
+      /**
+       * Hyperliquid's processing status: filled, canceled, iocCancelRejected, minTradeNtlRejected, … "filled" does not
+       * mean all of origSize: an IOC cut short by free USDC reads "filled" (measured).
+       */
       venueStatus: string;
       timestamp: number;
     };
@@ -98,6 +101,16 @@ export interface KeyedHyperliquid extends PerpTrader {
   readState(coin: string): Promise<HlState>;
   /** The coin's rawUsd (0 without a position). */
   rawMargin(coin: string): Promise<number>;
+  /**
+   * Funding settled into the coin's position since `since` (ms), in USDC: + received, − paid (Hyperliquid's userFunding
+   * ledger, which shows an hour's entry ~20 s after it settled into rawUsd).
+   */
+  fundingSince(coin: string, since: number): Promise<number>;
+  /**
+   * How far the local clock runs ahead of Hyperliquid's, which judges `expiresAfter` (ms; negative: behind), at most:
+   * a measurement may overstate it, never understate it.
+   */
+  clockSkew(): Promise<number>;
   orderStatus(cloid: Hex): Promise<HlOrderStatus>;
   /** One IOC order: what filled, or the venue's refusal. Throws HlTransportError when the outcome is unknown. */
   placeOrder(o: KeyedOrder): Promise<OrderReply>;

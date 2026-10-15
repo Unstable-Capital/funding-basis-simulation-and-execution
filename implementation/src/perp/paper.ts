@@ -32,8 +32,9 @@ export interface ProcessedAction {
   at: number;
   ok: boolean;
   error?: string;
-  /** Orders: the cloid and what filled; margin moves: the amount. */
+  /** Orders: the cloid, the limit price and what filled; margin moves: the amount. */
   cloid?: Hex | null;
+  limitPrice?: string;
   filled?: number;
   usd?: number;
 }
@@ -65,8 +66,10 @@ export interface PaperFaults {
 }
 
 export interface PaperOptions {
-  /** The venue's clock: nonces, `expiresAfter` and order times. Default Date.now. */
+  /** The local clock: nonces signed here and the requests' times. Default Date.now. */
   now?: () => number;
+  /** How far the local clock runs ahead of the venue's, which judges `expiresAfter` and nonces (ms); default 0. */
+  skewMs?: number;
 }
 
 const DAY = 86_400_000;
@@ -77,9 +80,13 @@ const NONCE_WINDOW = 100;
 
 /**
  * A paper Hyperliquid for fork runs and tests (Hyperliquid itself cannot be forked): one account, one perp market,
- * isolated margin only, the mark set by the caller with `setMark`. It follows Hyperliquid's isolated-margin rules as R0b
- * measured them on testnet (test/testnet/HL-RULES.md; test/paper-rules.test.ts mirrors each row):
+ * the mark set by the caller with `setMark`. It follows Hyperliquid's isolated-margin rules as R0b measured them on
+ * testnet (test/testnet/HL-RULES.md; test/paper-rules.test.ts mirrors each row):
  *
+ * - The coin's setting starts at Hyperliquid's default, cross 20x (or the max, if lower); an `updateLeverage` with
+ *   `isCross: false` makes it isolated. A position takes the setting's type, and the type cannot change while one is
+ *   open. Margin is modelled as isolated only: a cross position is margined like an isolated one but reported as
+ *   cross (so a caller that opened one by mistake can see it), and refuses isolated-margin moves.
  * - Leverage is a whole number from 1 to the max. Raising it on an open position keeps the margin; lowering it needs
  *   the margin already on the position (unrealized PnL included) ≥ notional / new leverage.
  * - IOC orders fill at the mid (the book; the mark unless set apart) when their limit allows, in whole lots. Growing a
@@ -92,7 +99,8 @@ const NONCE_WINDOW = 100;
  * - Margin can be removed only while the margin with unrealized PnL stays ≥ max(notional / leverage, 10% of notional):
  *   unrealized profit is removable.
  * - Liquidated when equity (margin + unrealized PnL) falls below mm × notional (mm = 1 / (2 × max leverage)); the
- *   position and its margin are lost, as simulated. Hourly funding goes into the position's margin.
+ *   position and its margin are lost, as simulated. Hourly funding (payFunding) goes into the position's margin:
+ *   −size × the oracle price (the mark unless set apart with setOracle) × the rate, and into the funding ledger.
  *
  * Every action goes through one /exchange pipeline, as signed payloads with a nonce and an `expiresAfter`: a used
  * nonce is refused as a duplicate (whatever the payload), a nonce over now + 1 day or under the smallest of the 100
@@ -106,10 +114,15 @@ export class PaperHyperliquid implements PerpTrader, KeyedHyperliquid {
   private free: number;
   private spot = 0;
   private abstraction = "default";
-  /** Hyperliquid's default for a new asset is 20x (or the max, if lower). */
-  private leverage: number;
+  /** Hyperliquid's default for a new asset is cross 20x (or the max, if lower). */
+  private setting: { type: "isolated" | "cross"; value: number };
   private position: Position | null = null;
+  /** The oracle price funding is paid at; the mark while unset. */
+  private oracle?: number;
+  /** userFunding: each payment into the position, at the venue's time. */
+  private readonly fundings: { at: number; usdc: number }[] = [];
   private readonly clock: () => number;
+  private readonly skewMs: number;
 
   // The /exchange pipeline.
   private lastNonce = 0;
@@ -165,14 +178,15 @@ export class PaperHyperliquid implements PerpTrader, KeyedHyperliquid {
   ) {
     this.market = { ...market, mid: market.mark };
     this.free = usdc;
-    this.leverage = Math.min(20, market.maxLeverage);
+    this.setting = { type: "cross", value: Math.min(20, market.maxLeverage) };
     this.clock = o.now ?? Date.now;
+    this.skewMs = o.skewMs ?? 0;
   }
 
   /**
    * A paper copy of a live account's `coin` market and position: the mark and mid, free and spot USDC, the position's
-   * size, entry and margin (marginUsed + size × (entry − mark): its deposit), and its leverage setting. Other coins'
-   * positions are not copied.
+   * size, entry and margin (marginUsed + size × (entry − mark): its deposit), and its leverage setting (type and value).
+   * Other coins' positions are not copied; a cross position cannot be (its margin is the whole account).
    */
   static async fromAccount(real: PerpVenue & { account: Address; readState?: KeyedHyperliquid["readState"] }, coin: string, o: PaperOptions = {}): Promise<PaperHyperliquid> {
     const [market, account] = await Promise.all([real.readMarket(coin), real.readAccount(real.account)]);
@@ -183,17 +197,22 @@ export class PaperHyperliquid implements PerpTrader, KeyedHyperliquid {
     const p = account.positions.find((x) => x.coin === coin && x.size !== 0);
     if (p) {
       if (p.leverage.type !== "isolated") throw new Error(`the ${coin} position is cross-margined; the paper venue is isolated only`);
-      paper.leverage = p.leverage.value;
+      paper.setting = { ...p.leverage };
       paper.position = { size: p.size, entry: p.entryPrice, margin: p.marginUsed + p.size * (p.entryPrice - market.mark) };
     } else if (real.readState) {
       // Without a position the setting is read on its own (a keyed trader can).
-      paper.leverage = (await real.readState(coin)).leverage.value;
+      paper.setting = { ...(await real.readState(coin)).leverage };
     }
     return paper;
   }
 
   now(): number {
     return this.clock();
+  }
+
+  /** The venue's own clock. */
+  private hlNow(): number {
+    return this.clock() - this.skewMs;
   }
 
   // ── Reads ──────────────────────────────────────────────────────────────────────────────────────────────────────
@@ -209,7 +228,7 @@ export class PaperHyperliquid implements PerpTrader, KeyedHyperliquid {
     if (!isAddressEqual(user, this.account)) return { abstraction: "default", perpEquity: 0, withdrawable: 0, spotUsdc: 0, positions: [] };
     const p = this.position;
     const positions = p
-      ? [{ coin: this.market.coin, size: p.size, entryPrice: p.entry, liquidationPrice: this.liquidationPrice(p), marginUsed: this.equity(p), leverage: { type: "isolated" as const, value: this.leverage } }]
+      ? [{ coin: this.market.coin, size: p.size, entryPrice: p.entry, liquidationPrice: this.liquidationPrice(p), marginUsed: this.equity(p), leverage: { ...this.setting } }]
       : [];
     return { abstraction: this.abstraction, perpEquity: this.free + (p ? this.equity(p) : 0), withdrawable: this.free, spotUsdc: this.spot, positions };
   }
@@ -221,7 +240,7 @@ export class PaperHyperliquid implements PerpTrader, KeyedHyperliquid {
     return {
       account,
       position: p ? { size: p.size, entryPrice: p.entry, rawMargin: this.raw(p), margin: this.equity(p), liquidationPrice: this.liquidationPrice(p) } : null,
-      leverage: { type: "isolated", value: this.leverage },
+      leverage: { ...this.setting },
     };
   }
 
@@ -229,9 +248,20 @@ export class PaperHyperliquid implements PerpTrader, KeyedHyperliquid {
     return (await this.readState(coin)).position?.rawMargin ?? 0;
   }
 
+  async fundingSince(coin: string, since: number): Promise<number> {
+    this.reach();
+    if (coin !== this.market.coin) return 0;
+    return this.fundings.filter((f) => f.at >= since).reduce((a, f) => a + f.usdc, 0);
+  }
+
+  async clockSkew(): Promise<number> {
+    this.reach();
+    return this.skewMs;
+  }
+
   async orderStatus(cloid: Hex): Promise<HlOrderStatus> {
     this.reach();
-    const now = this.clock();
+    const now = this.hlNow();
     const o = this.orders.findLast((x) => x.cloid?.toLowerCase() === cloid.toLowerCase() && x.visibleAt <= now);
     if (!o) return { status: "unknownOid" };
     return { status: "order", oid: o.oid, cloid: o.cloid, side: o.side, origSize: o.origSize, filled: o.filled, venueStatus: o.status, timestamp: o.timestamp };
@@ -296,6 +326,16 @@ export class PaperHyperliquid implements PerpTrader, KeyedHyperliquid {
 
   // ── Test controls ──────────────────────────────────────────────────────────────────────────────────────────────
 
+  /** The oracle price funding is paid at; undefined: the mark. */
+  setOracle(price?: number): void {
+    this.oracle = price;
+  }
+
+  /** The market's current (forecast) hourly funding rate, as readMarket reports it. */
+  setFundingRate(rate: number): void {
+    this.market = { ...this.market, fundingRateHourly: rate };
+  }
+
   /** Move the mark (and the mid: the book, where IOC orders fill; `mid` sets it apart); liquidates below maintenance margin. */
   setMark(mark: number, mid = mark): void {
     this.market = { ...this.market, mark, mid };
@@ -303,9 +343,12 @@ export class PaperHyperliquid implements PerpTrader, KeyedHyperliquid {
     if (p && this.equity(p) < this.maintenance(p)) this.position = null;
   }
 
-  /** One hourly funding payment at `rate` (default: the market's current rate) and the mark. */
-  payFunding(rate = this.market.fundingRateHourly): void {
-    if (this.position) this.position.margin -= this.position.size * this.market.mark * rate;
+  /** One hourly funding payment at `rate` (default: the market's current rate): −size × the oracle price × rate. */
+  payFunding(rate = this.market.fundingRateHourly, price = this.oracle ?? this.market.mark): void {
+    if (!this.position) return;
+    const usdc = -this.position.size * price * rate;
+    this.position.margin += usdc;
+    this.fundings.push({ at: this.hlNow(), usdc });
   }
 
   /** Credit USDC to the account (a deposit or a bridged transfer arriving), to perps or spot. */
@@ -344,7 +387,7 @@ export class PaperHyperliquid implements PerpTrader, KeyedHyperliquid {
         continue;
       }
       this.inTransit.splice(i, 1);
-      this.process(t.signed, t.deliverAt, t.visibleAfterMs, true);
+      this.process(t.signed, t.deliverAt - this.skewMs, t.visibleAfterMs, true);
     }
   }
 
@@ -360,7 +403,7 @@ export class PaperHyperliquid implements PerpTrader, KeyedHyperliquid {
     }
     const after = this.armed.after;
     this.armed.after = undefined;
-    const reply = this.process(signed, this.clock(), after?.visibleAfterMs ?? 0, fresh);
+    const reply = this.process(signed, this.hlNow(), after?.visibleAfterMs ?? 0, fresh);
     if (after) throw new HlTransportError("paper Hyperliquid: the response was lost");
     return reply;
   }
@@ -379,21 +422,22 @@ export class PaperHyperliquid implements PerpTrader, KeyedHyperliquid {
     const smallest = this.highest.length >= NONCE_WINDOW ? this.highest[0]! : -Infinity;
     this.useNonce(nonce);
     if (nonce < smallest) return done({ ok: false, error: `Invalid nonce: nonce too low ${nonce} < ${smallest}` });
-    const cloid = type === "order" ? ((action.orders as { c?: Hex }[])[0]?.c ?? null) : undefined;
-    if (expiresAfter < at) return done({ ok: false, error: "Action already expired" }, cloid !== undefined ? { cloid } : {});
+    const order = type === "order" ? (action.orders as { c?: Hex; p: string }[])[0] : undefined;
+    const tags = order ? { cloid: order.c ?? null, limitPrice: order.p } : {};
+    if (expiresAfter < at) return done({ ok: false, error: "Action already expired" }, tags);
     this.armed.visibleAfterMs = visibleAfterMs;
     if (fresh && type !== "noop" && (this.armed.reject > 0 || this.armed.rejectUntil !== undefined)) {
       if (this.armed.reject > 0) this.armed.reject--;
       const error = "paper Hyperliquid: refused (armed fault)";
       if (type === "order") this.record(action, at, 0, 0, "rejected");
-      return done({ ok: false, error }, cloid !== undefined ? { cloid } : {});
+      return done({ ok: false, error }, tags);
     }
     switch (type) {
       case "noop":
         return done({ ok: true });
       case "order": {
         const r = this.applyOrder(action, at);
-        return done(r, { cloid, filled: r.ok ? r.fill!.size : 0 });
+        return done(r, { ...tags, filled: r.ok ? r.fill!.size : 0 });
       }
       case "updateIsolatedMargin": {
         const usd = Number(action.ntli) / 1e6;
@@ -401,7 +445,7 @@ export class PaperHyperliquid implements PerpTrader, KeyedHyperliquid {
         return done(error ? { ok: false, error } : { ok: true }, { usd });
       }
       case "updateLeverage": {
-        const error = this.applyLeverage(Number(action.asset), Number(action.leverage));
+        const error = this.applyLeverage(Number(action.asset), Number(action.leverage), action.isCross === true);
         return done(error ? { ok: false, error } : { ok: true });
       }
       default:
@@ -449,15 +493,16 @@ export class PaperHyperliquid implements PerpTrader, KeyedHyperliquid {
     // oversized reduce-only fills only the position; a plain one must be exactly its size, or it would open a dust flip).
     const closesAll = heldLots > 0 && reducing === heldLots && (o.r || growing === 0);
     if (lots * lot * mark < MIN_ORDER_USD && !closesAll) return refuse(`Order must have minimum value of $${MIN_ORDER_USD}.`, "minTradeNtlRejected");
-    if (this.armed.partial !== undefined) {
-      const fillable = Math.floor(lots * this.armed.partial + 1e-9);
+    const share = this.armed.partial;
+    if (share !== undefined) {
+      const fillable = Math.floor(lots * share + 1e-9);
       this.armed.partial = undefined;
       reducing = Math.min(reducing, fillable);
       growing = Math.min(growing, fillable - reducing);
       if (reducing + growing === 0) return refuse("Order could not immediately match against any resting orders.", "iocCancelRejected");
     }
     // Growth takes, per lot, mark / leverage plus the fill's distance on the wrong side of the mark.
-    const perLot = lot * (mark / this.leverage + dir * (mid - mark));
+    const perLot = lot * (mark / this.setting.value + dir * (mid - mark));
     if (growing > 0) growing = Math.min(growing, Math.floor(this.free / perLot + 1e-9));
     if (growing === 0 && reducing === 0) return refuse("Insufficient margin to place order.", "perpMarginRejected");
     // Sizes as the decimals Hyperliquid deals in (lots × 10^−szDecimals is not exact in binary floating point, and
@@ -465,28 +510,34 @@ export class PaperHyperliquid implements PerpTrader, KeyedHyperliquid {
     if (reducing > 0) this.reduce(round(reducing * lot, szDecimals), mid);
     if (growing > 0) this.grow(dir * round(growing * lot, szDecimals), mid);
     const size = round((reducing + growing) * lot, szDecimals);
-    const oid = this.record(action, at, size, mid, reducing + growing === lots ? "filled" : "canceled");
+    // Hyperliquid reports an IOC cut short by free USDC as "filled" (measured); one cut short by the book (a
+    // partialFill fault) as "canceled" (not measured).
+    const oid = this.record(action, at, size, mid, share !== undefined ? "canceled" : "filled");
     return { ok: true, fill: { size, avgPrice: mid, oid } };
   }
 
-  private applyLeverage(asset: number, leverage: number): string | undefined {
+  private applyLeverage(asset: number, leverage: number, isCross: boolean): string | undefined {
     if (asset !== this.market.asset) return `unknown asset ${asset}`;
     if (!Number.isInteger(leverage) || leverage < 1 || leverage > this.market.maxLeverage) return `Invalid leverage value ${leverage}`;
     const p = this.position;
-    if (p && leverage < this.leverage && this.equity(p) < this.notional(p) / leverage) {
+    const type = isCross ? "cross" : "isolated";
+    // Not measured: the paper venue keeps a position's margin type for its life.
+    if (p && type !== this.setting.type) return "Cannot switch leverage type with open position.";
+    if (p && leverage < this.setting.value && this.equity(p) < this.notional(p) / leverage) {
       return "Isolated position does not have sufficient margin available to decrease leverage. To decrease leverage, add margin to the position.";
     }
-    this.leverage = leverage;
+    this.setting = { type, value: leverage };
   }
 
   private applyMargin(asset: number, usd: number): string | undefined {
     if (asset !== this.market.asset) return `unknown asset ${asset}`;
     const p = this.position;
     if (!p) return "Cannot update margin for empty position.";
+    if (this.setting.type === "cross") return "Cannot update margin for cross position.";
     // Amounts are whole micro-USDC (ntli): an add rounded up within a micro-USDC of what is free takes all of it.
     if (usd > 0 && usd > this.free + 1e-6) return "Insufficient margin to add to the position.";
     // The floor counts the margin with unrealized PnL: unrealized profit is removable.
-    if (usd < 0 && this.equity(p) + usd < removalFloor(this.notional(p), this.leverage)) return "Position does not have sufficient margin for reduction.";
+    if (usd < 0 && this.equity(p) + usd < removalFloor(this.notional(p), this.setting.value)) return "Position does not have sufficient margin for reduction.";
     p.margin += usd;
     this.free = Math.max(0, this.free - usd);
   }
@@ -495,7 +546,7 @@ export class PaperHyperliquid implements PerpTrader, KeyedHyperliquid {
     const { mark, szDecimals } = this.market;
     const p = (this.position ??= { size: 0, entry: fill, margin: 0 });
     // Margined at the mark, plus what the fill was on the wrong side of it.
-    const take = Math.abs(size) * (mark / this.leverage + Math.sign(size) * (fill - mark));
+    const take = Math.abs(size) * (mark / this.setting.value + Math.sign(size) * (fill - mark));
     this.free -= take;
     p.margin += take - Math.abs(size) * fill * TAKER_FEE;
     p.entry = (Math.abs(p.size) * p.entry + Math.abs(size) * fill) / (Math.abs(p.size) + Math.abs(size));

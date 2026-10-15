@@ -2,28 +2,37 @@
  * Settling Hyperliquid keys (decision 5, keys table; R0b's measurements in test/testnet/HL-RULES.md):
  *
  * - **hlOrder**: `orderStatus(cloid)`. A record with something filled is applied; one with nothing filled (refused,
- *   unmatched) is none. `unknownOid` is pending until hlSettleAt(expiresAfter) (HL may show an order accepted just
- *   before its expiry that late), none after it: the order can no longer land, and the next attempt gets a new cloid.
+ *   unmatched) is none. `unknownOid` is pending until the settle horizon (HL may show an order accepted just before its
+ *   expiry that late), none after it: the order can no longer land, and the next attempt gets a new cloid.
  * - **hlMargin / hlLeverage**: before `expiresAfter`, the identical journaled payload is re-submitted: ok means it
  *   executed now; `duplicate nonce` means it was processed before (executed, refused or expired), so the effect is
  *   confirmed from state. Past `expiresAfter` (or when the re-submission is lost), a noop fences the nonce: accepted or
  *   too low means the action never landed and never will (none); duplicate means it was processed, confirmed from
- *   state: rawMargin against pre.rawMargin (+ usd), or the leverage setting against pre.leverage. Neither → unknown.
+ *   state: rawMargin against pre.rawMargin (+ usd), net of the funding settled since the key was signed, or the
+ *   isolated setting against pre.leverage. Neither → unknown.
+ *
+ * The settle horizon is hlSettleAt(expiresAfter), which allows Hyperliquid's clock to run up to hlClockSkewMs behind
+ * ours; a measured skew beyond that (`skewMs`) extends it.
  */
 import { EXECUTION, hlSettleAt, type ActionKey, type Settlement } from "../engine/types.ts";
 import { HlTransportError, type HlReply, type KeyedHyperliquid } from "../perp/keyed.ts";
 import { errorLine } from "../chain/rpc.ts";
+import { fundingSlack, hlLegs, readHl, type PollDeps } from "./snapshot.ts";
 
 export type HlOrderKey = Extract<ActionKey, { kind: "hlOrder" }>;
 export type HlSignedKey = Extract<ActionKey, { kind: "hlMargin" | "hlLeverage" }>;
 
-export interface HlKeyDeps {
+export interface HlKeyDeps extends PollDeps {
   hl: KeyedHyperliquid;
   coin: string;
-  now(): number;
-  sleep(ms: number): Promise<void>;
-  /** Pause between polls; default 1 s. */
-  pollMs?: number;
+  /** How far our clock runs ahead of Hyperliquid's (KeyedHyperliquid.clockSkew), asked only when a horizon decides. */
+  skewMs?: () => Promise<number>;
+}
+
+/** When a key's absence becomes final: hlSettleAt, extended by a measured clock skew beyond the one it allows. */
+async function horizon(expiresAfter: number, d: HlKeyDeps): Promise<number> {
+  const skew = d.skewMs ? await d.skewMs() : 0;
+  return hlSettleAt(expiresAfter) + Math.max(0, skew - EXECUTION.hlClockSkewMs);
 }
 
 /** With what filled, and whether the order was found (none and not found: never placed). */
@@ -41,13 +50,18 @@ export async function lookHlOrder(key: HlOrderKey, d: HlKeyDeps): Promise<OrderS
     if (st.filled > 0) return { status: "applied", note: `order ${st.oid} (${key.cloid}) filled ${st.filled} of ${st.origSize} (${st.venueStatus})`, filled: st.filled, found: true };
     return { status: "none", note: `order ${st.oid} (${key.cloid}) filled nothing (${st.venueStatus})`, filled: 0, found: true };
   }
-  const horizon = hlSettleAt(key.expiresAfter);
-  if (d.now() < horizon) return { status: "pending", note: `order ${key.cloid} not found yet; it could still show until ${new Date(horizon).toISOString()}` };
+  let until: number;
+  try {
+    until = await horizon(key.expiresAfter, d);
+  } catch (err) {
+    return { status: "unknown", note: `order ${key.cloid} not found, and Hyperliquid's clock cannot be checked: ${errorLine(err)}` };
+  }
+  if (d.now() < until) return { status: "pending", note: `order ${key.cloid} not found yet; it could still show until ${new Date(until).toISOString()}` };
   return { status: "none", note: `order ${key.cloid} never placed: unknownOid past its settle horizon`, filled: 0, found: false };
 }
 
 /**
- * Follow an order key to a known outcome: poll orderStatus until it shows, or until hlSettleAt passes (none). While
+ * Follow an order key to a known outcome: poll orderStatus until it shows, or until its horizon passes (none). While
  * Hyperliquid cannot be read, keep trying until hlSettleAt + hlReadAfterWriteMs, then give up: unknown.
  */
 export async function awaitHlOrder(key: HlOrderKey, d: HlKeyDeps): Promise<OrderSettlement> {
@@ -60,9 +74,6 @@ export async function awaitHlOrder(key: HlOrderKey, d: HlKeyDeps): Promise<Order
   }
 }
 
-/** How far a confirmed rawMargin may sit from the expected value (funding moves it hourly): $0.01, or 10% of the move. */
-const marginTolerance = (usd: number) => Math.max(0.01, 0.1 * Math.abs(usd));
-
 /** The move was processed (executed, or refused or expired): which, from state. Applied must show within hlReadAfterWriteMs. */
 async function confirm(key: HlSignedKey, d: HlKeyDeps, why: string): Promise<Settlement> {
   const until = d.now() + EXECUTION.hlReadAfterWriteMs;
@@ -70,18 +81,23 @@ async function confirm(key: HlSignedKey, d: HlKeyDeps, why: string): Promise<Set
     let verdict: "applied" | "none" | "other";
     let seen: string;
     try {
+      const r = await readHl(d.hl, d.coin, d.now);
       if (key.kind === "hlMargin") {
-        const raw = await d.hl.rawMargin(d.coin);
-        const moved = raw - key.pre.rawMargin;
-        const tol = marginTolerance(key.usd);
+        // pre.rawMargin was read just before the key was signed (its nonce is that time): funding since then moved it too.
+        const since = key.signed.nonce;
+        const funding = await d.hl.fundingSince(d.coin, since);
+        const raw = hlLegs(r).rawMargin!;
+        const moved = raw - key.pre.rawMargin - funding;
+        const tol = 0.01 + fundingSlack(r, since, r.at);
         const offApplied = Math.abs(moved - key.usd);
         const offNone = Math.abs(moved);
         verdict = offApplied <= tol && offApplied < offNone ? "applied" : offNone <= tol && offNone < offApplied ? "none" : "other";
-        seen = `rawMargin ${raw} (was ${key.pre.rawMargin}, move ${key.usd})`;
+        seen = `rawMargin ${raw} (was ${key.pre.rawMargin}, move ${key.usd}, funding since ${funding})`;
       } else {
-        const lev = (await d.hl.readState(d.coin)).leverage.value;
-        verdict = lev === key.leverage ? "applied" : lev === key.pre.leverage ? "none" : "other";
-        seen = `leverage ${lev}x (was ${key.pre.leverage}x, set ${key.leverage}x)`;
+        // The move sets isolated (isCross false in the payload): a cross setting of the same value did not apply it.
+        const { type, value } = r.state.leverage;
+        verdict = type === "isolated" && value === key.leverage ? "applied" : value === key.pre.leverage || type === "cross" ? "none" : "other";
+        seen = `leverage ${type} ${value}x (was ${key.pre.leverage}x, set isolated ${key.leverage}x)`;
       }
     } catch (err) {
       verdict = "other";
@@ -120,7 +136,13 @@ export async function settleSigned(key: HlSignedKey, d: HlKeyDeps): Promise<Sett
   } catch (err) {
     if (!(err instanceof HlTransportError)) throw err;
     // The fence's own outcome is unknown. Once the action can no longer land, state alone decides.
-    if (d.now() >= hlSettleAt(key.signed.expiresAfter)) return confirm(key, d, `${what}: past its settle horizon (the fence was lost)`);
+    let past = false;
+    try {
+      past = d.now() >= (await horizon(key.signed.expiresAfter, d));
+    } catch {
+      // Without Hyperliquid's clock, wait for the fence.
+    }
+    if (past) return confirm(key, d, `${what}: past its settle horizon (the fence was lost)`);
     return { status: "pending", note: `${what}: the noop fence was lost (${errorLine(err)}); settle again` };
   }
   if (fence === "accepted") return { status: "none", note: `${what}: fenced by a noop at its nonce; it never landed and never will` };
