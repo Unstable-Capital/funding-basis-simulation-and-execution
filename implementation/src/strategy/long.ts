@@ -3,11 +3,15 @@ import type { Config, MarketConfig } from "../config/schema.ts";
 import { prepareClose, prepareOpen, type ClosePlan, type OpenPlan } from "../executor/executor.ts";
 import { ORACLE_PRICE_SCALE, positionMetrics, ratio } from "../markets/morpho/math.ts";
 import type { LendingMarket } from "../markets/types.ts";
+import { hedgeRatio } from "./hedge.ts";
+import { notionalForLendingEquity, sizeLegs, type Targets } from "./targets.ts";
 
 export interface LongPlan {
   open: OpenPlan;
   equity: bigint;
   debt: bigint;
+  /** Collateral bought, in USD at its market price. */
+  notionalUsd: number;
   /** LTV and price room if the swaps return the quoted amount, and if they return only the minimum. */
   expected: { ltv: number; priceDropToLiquidation: number };
   worstCase: { ltv: number; priceDropToLiquidation: number };
@@ -26,10 +30,11 @@ function oracleShortfall(config: Config, what: string, minOut: bigint, input: bi
 }
 
 /**
- * Size and prepare the long leg: `equityUsd` of the deposit asset plus (L − 1)·equity of flash-borrowed
- * loan tokens, swapped into collateral. Stablecoins are taken 1:1. Blocks the plan if the user already has a
- * position, if the least collateral the contract will accept is worth too little at the oracle price, if the
- * worst case lands inside the warn band, or if the market lacks the liquidity to borrow the debt.
+ * Size and prepare the long leg: `equityUsd` of the deposit asset plus flash-borrowed loan tokens, swapped into
+ * collateral at its market price (the hedge coin's `mark` × the hedge ratio), with the debt at the target LTV on the
+ * Morpho oracle. Stablecoins are taken 1:1. Blocks the plan if the user already has a position, if the least
+ * collateral the contract will accept is worth too little at the oracle price, if the worst case lands inside the
+ * lending trigger, or if the market lacks the liquidity to borrow the debt.
  */
 export async function planLong(p: {
   config: Config;
@@ -39,21 +44,21 @@ export async function planLong(p: {
   executor: Address;
   user: Address;
   equityUsd: number;
+  targets: Targets;
+  mark: number;
 }): Promise<LongPlan> {
-  const { config, market } = p;
-  const L = config.strategy.targetLeverage;
-  const deposit = config.strategy.depositAsset;
+  const { config, market, targets } = p;
+  const deposit = market.depositAsset;
   const equity = parseUnits(p.equityUsd.toFixed(deposit.decimals), deposit.decimals);
-  const debt = parseUnits((p.equityUsd * (L - 1)).toFixed(market.loan.decimals), market.loan.decimals);
-
-  const [snapshot, existing, open] = await Promise.all([
-    p.lending.readMarket(),
-    p.lending.readPosition(p.user),
-    prepareOpen({
-      client: p.client, market, executor: p.executor, user: p.user,
-      equityToken: deposit.address, equity, debt, slippageBps: config.execution.slippageBps, excludedSources: config.execution.excludedSources,
-    }),
-  ]);
+  const [snapshot, existing, hedge] = await Promise.all([p.lending.readMarket(), p.lending.readPosition(p.user), hedgeRatio(p.client, market)]);
+  const prices = { mark: p.mark, ratio: hedge, oracle: snapshot.collateralPrice };
+  const notionalUsd = notionalForLendingEquity(targets, p.equityUsd, prices);
+  if (!(notionalUsd > 0 && Number.isFinite(notionalUsd))) throw new Error(`cannot size the long: oracle ${prices.oracle}, market price ${prices.mark * prices.ratio}`);
+  const debt = parseUnits(sizeLegs(targets, notionalUsd, prices).debt.toFixed(market.loan.decimals), market.loan.decimals);
+  const open = await prepareOpen({
+    client: p.client, market, executor: p.executor, user: p.user,
+    equityToken: deposit.address, equity, debt, slippageBps: config.execution.slippageBps, excludedSources: config.execution.excludedSources,
+  });
   const lltvWad = parseUnits(String(market.lltv), 18);
   const metrics = (collateral: bigint) => {
     const m = positionMetrics(collateral, debt, snapshot.oraclePrice, lltvWad);
@@ -68,11 +73,11 @@ export async function planLong(p: {
   const input = debt + parseUnits(p.equityUsd.toFixed(market.loan.decimals), market.loan.decimals);
   const shortfall = oracleShortfall(config, "swapping into collateral", atOracle(open.minCollateral, snapshot.oraclePrice), input);
   if (shortfall) issues.push(shortfall);
-  if (worstCase.priceDropToLiquidation < config.bands.warn) {
-    issues.push(`worst-case price room ${worstCase.priceDropToLiquidation.toFixed(4)} is inside the ${config.bands.warn} warn band`);
+  if (worstCase.priceDropToLiquidation < targets.lending.trigger) {
+    issues.push(`worst-case price room ${worstCase.priceDropToLiquidation.toFixed(4)} is inside the ${targets.lending.trigger} lending trigger`);
   }
   if (snapshot.availableAssets < debt) issues.push(`market has ${snapshot.availableAssets} ${market.loan.symbol} free to borrow, need ${debt}`);
-  return { open, equity, debt, expected, worstCase, issues };
+  return { open, equity, debt, notionalUsd, expected, worstCase, issues };
 }
 
 /** Prepare closing (`fraction` = 1) or shrinking the user's long; throws if the swap back could return too little. */

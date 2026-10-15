@@ -11,85 +11,88 @@ const fraction = z.number().gt(0).lt(1);
 // Empty env vars (as left by .env.example) count as unset.
 const optionalEnv = <T extends z.ZodType>(schema: T) => z.preprocess((v) => (v === "" ? undefined : v), schema.optional());
 
-const token = z.object({
+// Config objects are strict: a misspelt or outdated key (e.g. from an old config/local.json) is an error, not
+// silently dropped in favour of the default.
+const token = z.strictObject({
   symbol: z.string().min(1),
   address,
   decimals: z.number().int().min(0).max(36),
 });
 
-const market = z.object({
+// One side's rebalancing distances (price move left before liquidation, see strategy/targets.ts): act below
+// `trigger`, re-centre on target = trigger + gap, shrink at once below `emergency` (default trigger / 2).
+const side = z
+  .strictObject({ trigger: fraction, gap: z.number().gt(0), emergency: fraction.optional() })
+  .transform((s) => ({ ...s, emergency: s.emergency ?? s.trigger / 2, target: s.trigger + s.gap }))
+  .refine((s) => s.emergency < s.trigger && s.target < 1, "distances must satisfy 0 < emergency < trigger < trigger + gap < 1");
+
+// Rebalancing setup, as simulated: per side a trigger and a gap (the targets fix leverage and the capital split,
+// see strategy/targets.ts); both legs are re-levered when leverage falls below its target × (1 − relever).
+const rebalance = z.strictObject({ lending: side, perp: side, relever: fraction });
+
+const market = z.strictObject({
   protocol: z.enum(["morpho-blue"]),
   chain: z.string().min(1),
   marketId: bytes32("market id"),
   collateral: token,
   loan: token,
   lltv: fraction,
-  // `rate`: a no-argument view on a contract returning hedge-coin units per collateral unit (WAD), e.g.
-  // wstETH.stEthPerToken(); without it one collateral unit hedges one coin (cbBTC → BTC).
-  hedge: z.object({
+  // The stablecoin deposited on the market's chain and turned into the long (taken at 1 USD).
+  depositAsset: token,
+  // `ratio`: hedge-coin units per collateral unit. "contract": the token's official rate, a no-argument view returning
+  // a WAD (e.g. wstETH.stEthPerToken(), stETH taken 1:1 with ETH), never a market price; "fixed": a constant (1 for
+  // cbBTC → BTC).
+  hedge: z.strictObject({
     venue: z.enum(["hyperliquid"]),
     coin: z.string().min(1),
-    rate: z.object({ address, method: z.string().regex(/^[A-Za-z_][A-Za-z0-9_]*$/) }).optional(),
+    ratio: z.discriminatedUnion("type", [
+      z.strictObject({ type: z.literal("fixed"), value: z.number().positive() }),
+      z.strictObject({ type: z.literal("contract"), address, method: z.string().regex(/^[A-Za-z_][A-Za-z0-9_]*$/) }),
+    ]),
   }),
   // Yield the collateral earns by itself (counted in carry): "lido" = stETH staking APR.
   collateralYield: z.enum(["lido"]).optional(),
+  // The market's rebalancing setup: its LLTV and its hedge coin's maintenance margin differ, and each was simulated
+  // on its own.
+  rebalance,
 });
 
 export const configSchema = z
-  .object({
-    mode: z.enum(["dry-run", "live"]),
+  .strictObject({
+    // Where things run. "fork": the long on a local fork of the market's chain, the short on a paper Hyperliquid;
+    // "testnet": the short on Hyperliquid testnet instead; "live": the market's chain and Hyperliquid mainnet (sent
+    // only with --execute, after a rehearsal on a fork with a paper short).
+    mode: z.enum(["fork", "testnet", "live"]).refine(mode => mode === "fork", "Portfolio sample permits fork mode only"),
+    // rpcEnv: the environment variable listing the chain's RPC URLs.
     chains: z.record(
       z.string(),
-      z.object({ chainId: z.number().int().positive(), maxHeadAgeSeconds: z.number().positive() }),
+      z.strictObject({ chainId: z.number().int().positive(), maxHeadAgeSeconds: z.number().positive(), rpcEnv: z.enum(["ETH_RPC_URLS", "BASE_RPC_URLS"]) }),
     ),
     markets: z.record(z.string(), market),
-    strategy: z.object({
-      market: z.string().min(1),
-      depositAsset: token,
-      targetLeverage: z.number().gt(1),
-      // Hyperliquid only accepts whole-number leverage.
-      perpLeverage: z.number().int().min(1),
-    }),
-    // Fraction of adverse price move left before a leg is liquidated: below `warn` alert,
-    // below `rebalance` act, below `emergency` shrink immediately.
-    bands: z
-      .object({ warn: fraction, rebalance: fraction, emergency: fraction })
-      .refine((b) => b.warn > b.rebalance && b.rebalance > b.emergency, "bands must satisfy warn > rebalance > emergency"),
-    // Fraction of each side's USDC held back for rebalancing; smallest leg worth opening; ETH kept for gas.
-    capital: z.object({ reserveFraction: z.number().min(0).lt(1), minNotionalUsd: z.number().positive(), minGasEth: z.number().min(0) }),
+    strategy: z.strictObject({ market: z.string().min(1) }),
+    // Smallest leg worth opening; ETH kept for gas.
+    capital: z.strictObject({ minNotionalUsd: z.number().positive(), minGasEth: z.number().min(0) }),
     // Max swap slippage in basis points. maxOracleDeviationBps: the least output a swap may deliver, valued at the
     // Morpho oracle price, may fall at most this far below its input's value — the aggregator's calldata is opaque,
     // so this bounds what a bad or tampered route can cost. Gas estimates are padded by gasMultiplier (Morpho
     // accrual can be skipped in estimates). Aggregator sources priced by off-chain signed quotes can expire before
     // inclusion and fail on a fork, so excluding them keeps rehearsals representative of live runs.
-    execution: z.object({
+    execution: z.strictObject({
       slippageBps: z.number().int().min(1).max(500),
       maxOracleDeviationBps: z.number().int().min(1).max(1000),
       gasMultiplier: z.number().min(1).max(3),
       excludedSources: z.array(z.string().min(1)),
     }),
-    hyperliquid: z.object({ network: z.enum(["mainnet", "testnet"]) }),
     // maxNetDeltaRatio: alert when |long − short| exceeds this share of the long. failuresBeforeAlert: consecutive
     // failed reads before a critical alert.
-    monitor: z.object({
+    monitor: z.strictObject({
       intervalSeconds: z.number().positive(),
       maxNetDeltaRatio: z.number().gt(0).lt(1),
       failuresBeforeAlert: z.number().int().min(1),
     }),
-    // Rebalancing (alert-only for now): price room a leg is brought back to, and how far total leverage (notional
-    // over equity on both venues) may drift from what strategy.targetLeverage and perpLeverage give, as a fraction
-    // of it, before both legs are resized.
-    rebalance: z.object({ targetRoom: fraction, leverageTolerance: fraction }),
-    paths: z.object({ state: z.string().min(1), logs: z.string().min(1) }),
+    paths: z.strictObject({ state: z.string().min(1), logs: z.string().min(1) }),
   })
   .superRefine((cfg, ctx) => {
-    if (cfg.rebalance.targetRoom <= cfg.bands.warn) {
-      ctx.addIssue({ code: "custom", path: ["rebalance", "targetRoom"], message: "rebalance.targetRoom must be above bands.warn, or a rebalance would end inside the warn band" });
-    }
-    // Testnet pairs with a mainnet fork for testing; live trading must hedge on mainnet.
-    if (cfg.mode === "live" && cfg.hyperliquid.network !== "mainnet") {
-      ctx.addIssue({ code: "custom", path: ["hyperliquid", "network"], message: "live mode needs the mainnet Hyperliquid network" });
-    }
     const m = cfg.markets[cfg.strategy.market];
     if (!m) {
       ctx.addIssue({ code: "custom", path: ["strategy", "market"], message: `unknown market "${cfg.strategy.market}"` });
@@ -98,25 +101,24 @@ export const configSchema = z
     if (!cfg.chains[m.chain]) {
       ctx.addIssue({ code: "custom", path: ["markets", cfg.strategy.market, "chain"], message: `unknown chain "${m.chain}"` });
     }
-    // Starting LTV (L - 1) / L must stay below LLTV, or the position opens liquidatable.
-    const startLtv = (cfg.strategy.targetLeverage - 1) / cfg.strategy.targetLeverage;
-    if (startLtv >= m.lltv) {
-      ctx.addIssue({
-        code: "custom",
-        path: ["strategy", "targetLeverage"],
-        message: `leverage ${cfg.strategy.targetLeverage}x starts at LTV ${startLtv.toFixed(3)}, at or above LLTV ${m.lltv}`,
-      });
-    }
-  });
+  })
+  // The traded market's rebalancing setup (runs only once the market is known to exist).
+  .transform((cfg) => ({ ...cfg, rebalance: cfg.markets[cfg.strategy.market]!.rebalance }));
 
 export type Config = z.infer<typeof configSchema>;
 export type MarketConfig = z.infer<typeof market>;
+export type ChainConfig = Config["chains"][string];
+
+// A comma-separated list of RPC URLs, in priority order.
+const rpcUrls = z
+  .string()
+  .transform((s) => s.split(",").map((u) => u.trim()).filter(Boolean))
+  .pipe(z.array(z.url()));
 
 export const envSchema = z.object({
-  ETH_RPC_URLS: z
-    .string()
-    .transform((s) => s.split(",").map((u) => u.trim()).filter(Boolean))
-    .pipe(z.array(z.url()).min(1, "set ETH_RPC_URLS to at least one Ethereum RPC URL")),
+  // RPC URLs per chain (chains.<chain>.rpcEnv); only the traded market's chain needs them.
+  ETH_RPC_URLS: optionalEnv(rpcUrls),
+  BASE_RPC_URLS: optionalEnv(rpcUrls),
   STRATEGY_ADDRESS: optionalEnv(address),
   STRATEGY_PRIVATE_KEY: optionalEnv(bytes32("private key").transform((k) => k as Hex)),
   HL_ACCOUNT_ADDRESS: optionalEnv(address),

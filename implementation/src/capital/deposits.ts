@@ -1,12 +1,12 @@
-import type { InfoClient } from "@nktkas/hyperliquid";
 import { erc20Abi, formatEther, formatUnits, type Address, type PublicClient } from "viem";
-import type { Config } from "../config/schema.ts";
+import type { Config, MarketConfig } from "../config/schema.ts";
 import type { LendingMarket, PositionSnapshot } from "../markets/types.ts";
-import { readAccount, type HyperliquidAccount } from "../perp/hyperliquid.ts";
+import type { HyperliquidAccount, PerpVenue } from "../perp/venue.ts";
+import type { Targets } from "../strategy/targets.ts";
 import { planCapital, type CapitalPlan } from "./plan.ts";
 
 export interface DepositBalances {
-  /** Strategy wallet on Ethereum, in whole tokens. */
+  /** Strategy wallet on the market's chain, in whole tokens. */
   walletUsdc: number;
   walletEth: number;
   hyperliquid: HyperliquidAccount;
@@ -32,19 +32,19 @@ export const freePerpUsdc = (hl: HyperliquidAccount) => hl.withdrawable + hl.spo
 
 /** Read everything the deposit check needs from both venues. */
 export async function readDepositBalances(
-  config: Config,
+  market: MarketConfig,
   client: PublicClient,
   lending: LendingMarket,
-  info: InfoClient,
+  perp: PerpVenue,
   wallet: Address,
   hlAccount: Address,
 ): Promise<DepositBalances> {
-  const usdc = config.strategy.depositAsset;
+  const usdc = market.depositAsset;
   const [eth, walletUsdc, decimals, hyperliquid, lendingPosition] = await Promise.all([
     client.getBalance({ address: wallet }),
     client.readContract({ address: usdc.address, abi: erc20Abi, functionName: "balanceOf", args: [wallet] }),
     client.readContract({ address: usdc.address, abi: erc20Abi, functionName: "decimals" }),
-    readAccount(info, hlAccount),
+    perp.readAccount(hlAccount),
     lending.readPosition(wallet),
   ]);
   if (decimals !== usdc.decimals) throw new Error(`${usdc.symbol} has ${decimals} decimals, config says ${usdc.decimals}`);
@@ -56,13 +56,12 @@ export async function readDepositBalances(
   };
 }
 
-/** Check deposits on both sides against the configured leverage, reserves and minimums. */
-export function checkDeposits(config: Config, b: DepositBalances, hedgeCoin: string): DepositCheck {
-  const { targetLeverage, perpLeverage } = config.strategy;
-  const { reserveFraction, minNotionalUsd, minGasEth } = config.capital;
+/** Check deposits on both sides against the derived split (`t`) and the minimums. */
+export function checkDeposits(config: Config, t: Targets, b: DepositBalances, hedgeCoin: string): DepositCheck {
+  const { minNotionalUsd, minGasEth } = config.capital;
   const hl = b.hyperliquid;
   const perpUsdc = freePerpUsdc(hl);
-  const plan = planCapital({ lendingUsdc: b.walletUsdc, perpUsdc, leverage: targetLeverage, perpLeverage, reserveFraction });
+  const plan = planCapital({ lendingUsdc: b.walletUsdc, perpUsdc }, t);
 
   const issues: string[] = [];
   const notes: string[] = [];
@@ -76,9 +75,10 @@ export function checkDeposits(config: Config, b: DepositBalances, hedgeCoin: str
   // and liquidation price no longer describe its risk.
   if (hl.abstraction === "portfolioMargin") issues.push("the Hyperliquid account uses portfolio margin; switch it to a unified or standard account");
 
-  const excess = (idle: number, total: number) => total > 0 && idle / total > reserveFraction + 0.05;
-  if (excess(plan.lendingIdle, b.walletUsdc)) notes.push(`${plan.lendingIdle.toFixed(2)} USDC on Ethereum stays idle; the Hyperliquid side limits the size`);
-  if (excess(plan.perpIdle, perpUsdc)) notes.push(`${plan.perpIdle.toFixed(2)} USDC on Hyperliquid stays idle; the Ethereum side limits the size`);
+  // Until transfers between the venues exist, a side holding more than its share leaves the excess idle.
+  const excess = (idle: number, total: number) => total > 0 && idle / total > 0.05;
+  if (excess(plan.lendingIdle, b.walletUsdc)) notes.push(`${plan.lendingIdle.toFixed(2)} USDC in the strategy wallet stays idle; the Hyperliquid side limits the size`);
+  if (excess(plan.perpIdle, perpUsdc)) notes.push(`${plan.perpIdle.toFixed(2)} USDC on Hyperliquid stays idle; the lending side limits the size`);
   if (hl.spotUsdc > 0 && hl.abstraction !== "unifiedAccount") {
     notes.push(`${hl.spotUsdc.toFixed(2)} USDC is in the Hyperliquid spot account and will be moved to perps before opening`);
   }

@@ -8,35 +8,40 @@
 import { checkDeposits, freePerpUsdc, readDepositBalances } from "../capital/deposits.ts";
 import { requiredDeposits } from "../capital/plan.ts";
 import { pct, usd } from "../format.ts";
+import { MARGIN_BUFFER } from "../strategy/targets.ts";
 import { loadStrategyWallet } from "../wallet/accounts.ts";
-import { openContext, runCli } from "./context.ts";
+import { contextTargets, openContext, runCli } from "./context.ts";
 
 runCli(async () => {
-  const { config, env, key, market, chain, lending, info, store, log } = await openContext();
+  const ctx = await openContext();
+  const { config, env, key, market, chain, lending, perp, store, log } = ctx;
   const wallet = loadStrategyWallet(env);
   const hlAccount = env.HL_ACCOUNT_ADDRESS;
-  const { targetLeverage: L, perpLeverage: p } = config.strategy;
-  const { reserveFraction, minNotionalUsd } = config.capital;
+  const { minNotionalUsd } = config.capital;
+  const t = await contextTargets(ctx);
   if (!wallet || !hlAccount) {
-    const need = requiredDeposits(minNotionalUsd, L, p, reserveFraction);
+    const need = requiredDeposits(minNotionalUsd, t);
     console.log("Set STRATEGY_ADDRESS and HL_ACCOUNT_ADDRESS in .env first.");
-    console.log(`Smallest position (${usd(minNotionalUsd)} per leg) needs ${usd(need.lendingUsdc)} on Ethereum and ${usd(need.perpUsdc)} on Hyperliquid.`);
+    console.log(`Smallest position (${usd(minNotionalUsd)} per leg) needs ${usd(need.lendingUsdc)} on ${market.chain} and ${usd(need.perpUsdc)} on Hyperliquid.`);
     process.exitCode = 1;
     return;
   }
 
   await lending.verify();
-  const balances = await readDepositBalances(config, chain.client, lending, info, wallet.address, hlAccount);
-  const check = checkDeposits(config, balances, market.hedge.coin);
+  const balances = await readDepositBalances(market, chain.client, lending, perp, wallet.address, hlAccount);
+  const check = checkDeposits(config, t, balances, market.hedge.coin);
   const { plan } = check;
   const hl = balances.hyperliquid;
 
-  console.log(`Ethereum wallet ${wallet.address}: ${usd(balances.walletUsdc)} · ${balances.walletEth} ETH for gas`);
+  console.log(`Strategy wallet ${wallet.address} on ${market.chain}: ${usd(balances.walletUsdc)} · ${balances.walletEth} ETH for gas`);
   console.log(`Hyperliquid ${hlAccount} (${hl.abstraction}): ${usd(freePerpUsdc(hl))} free (perp withdrawable ${usd(hl.withdrawable)} · spot ${usd(hl.spotUsdc)})`);
-  console.log(`\nPlan at ${L}x lending / ${p}x perp, keeping ${pct(reserveFraction)} of each side in reserve:`);
-  console.log(`  Long:  ${usd(plan.lendingEquity)} equity → ${usd(plan.notional)} of ${market.collateral.symbol} on ${key}`);
-  console.log(`  Short: ${usd(plan.perpMargin)} margin → ${usd(plan.notional)} ${market.hedge.coin} short`);
-  console.log(`  Idle:  ${usd(plan.lendingIdle)} on Ethereum · ${usd(plan.perpIdle)} on Hyperliquid (size limited by the ${plan.limitedBy} side)`);
+  console.log(`\nPlan at the derived split, ${pct(t.lendingShare)} ${market.chain} / ${pct(1 - t.lendingShare)} Hyperliquid, ${t.leverage.toFixed(2)}x on total equity:`);
+  console.log(`  Long:  ${usd(plan.lendingEquity)} equity → ${usd(plan.notional)} of ${market.collateral.symbol} on ${key} at LTV ${pct(t.targetLtv)}`);
+  console.log(
+    `  Short: ${usd(plan.perpMargin)} margin (and ${pct(MARGIN_BUFFER - 1)} more free to open it) → ${usd(plan.notional)} ${market.hedge.coin} short, ` +
+      `${t.perpLeverage}x isolated topped up to ${pct(t.perpMarginRatio)} of notional`,
+  );
+  console.log(`  Idle:  ${usd(plan.lendingIdle)} on ${market.chain} · ${usd(plan.perpIdle)} on Hyperliquid (size limited by the ${plan.limitedBy} side)`);
   for (const n of check.notes) console.log(`  Note: ${n}`);
   for (const i of check.issues) console.log(`  Blocked: ${i}`);
   log.info("deposits.check", { ready: check.ready, plan, issues: check.issues, notes: check.notes });

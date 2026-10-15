@@ -1,4 +1,4 @@
-import type { Fill } from "../perp/hyperliquid.ts";
+import type { Fill } from "../perp/venue.ts";
 
 /** A short that fills less than this share of the long's exposure is unwound with the long. */
 const MIN_FILL_RATIO = 0.95;

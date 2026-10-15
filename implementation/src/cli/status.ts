@@ -7,21 +7,25 @@
 import { erc20Abi, formatEther, formatUnits } from "viem";
 import { redactUrl } from "../chain/rpc.ts";
 import { longAmounts, pct, usd } from "../format.ts";
-import { readAccount, readPerpMarket } from "../perp/hyperliquid.ts";
+import { deriveTargets, MARGIN_BUFFER, type Distances } from "../strategy/targets.ts";
 import { loadStrategyWallet } from "../wallet/accounts.ts";
 import { openContext, runCli } from "./context.ts";
 
 runCli(async () => {
-  const { proxied, config, env, key, market, chainCfg, chain, lending, info, store, log } = await openContext();
-  const { targetLeverage: L, perpLeverage: p } = config.strategy;
+  const { proxied, config, env, key, market, chainCfg, chain, lending, perp, store, log } = await openContext();
+  const perpMarket = await perp.readMarket(market.hedge.coin);
+  const t = deriveTargets(config.rebalance, market.lltv, perpMarket.maxLeverage);
+  const distances = (d: Distances) => `trigger ${pct(d.trigger)} → target ${pct(d.target)}, emergency ${pct(d.emergency)}`;
 
-  const startLtv = (L - 1) / L;
-  const lendingShare = 1 / (1 + L / p);
-  console.log(`Mode: ${config.mode}${proxied ? " (outbound via proxy)" : ""}`);
+  console.log(`Mode: ${config.mode} (short on ${config.mode === "fork" ? "a paper Hyperliquid" : `Hyperliquid ${perp.network}`})${proxied ? " · outbound via proxy" : ""}`);
   console.log(`Market: ${key} — ${market.collateral.symbol} → ${market.loan.symbol} on ${market.chain}, LLTV ${pct(market.lltv)}`);
-  console.log(`Leverage ${L}x: start LTV ${pct(startLtv)}, price fall to liquidation ${pct(1 - startLtv / market.lltv)}`);
-  console.log(`Hedge: ${market.hedge.coin} short on ${market.hedge.venue} (${config.hyperliquid.network}) at ${p}x; capital split ${pct(lendingShare)} lending / ${pct(1 - lendingShare)} perp margin`);
-  console.log(`Bands (price move left): warn < ${pct(config.bands.warn)}, rebalance < ${pct(config.bands.rebalance)}, emergency < ${pct(config.bands.emergency)}`);
+  console.log(`Price room before liquidation: lending ${distances(t.lending)} · perp ${distances(t.perp)}`);
+  console.log(`Derived: target LTV ${pct(t.targetLtv)} · ${market.hedge.coin} short margin ${pct(t.perpMarginRatio)} of notional (${t.perpLeverage}x isolated + top-up) · ${t.leverage.toFixed(2)}x on total equity`);
+  console.log(
+    `Capital split: ${pct(t.lendingShare)} on ${market.chain} / ${pct(1 - t.lendingShare)} on Hyperliquid (plus ${pct(MARGIN_BUFFER - 1)} of that to open the short); ` +
+      `re-lever below ${(t.leverage * (1 - t.relever)).toFixed(2)}x`,
+  );
+  for (const w of t.warnings) console.log(`Warning: ${w}`);
 
   console.log(`\nRPC endpoints (${market.chain}, max head age ${chainCfg.maxHeadAgeSeconds}s):`);
   for (const e of chain.endpoints) {
@@ -41,7 +45,7 @@ runCli(async () => {
   const wallet = loadStrategyWallet(env);
   console.log(`\nStrategy wallet: ${wallet ? `${wallet.address}${wallet.signer ? " (can sign)" : " (read-only)"}` : "not configured (set STRATEGY_ADDRESS)"}`);
   if (wallet) {
-    const deposit = config.strategy.depositAsset;
+    const deposit = market.depositAsset;
     const [eth, usdc, pos] = await Promise.all([
       chain.client.getBalance({ address: wallet.address }),
       chain.client.readContract({ address: deposit.address, abi: erc20Abi, functionName: "balanceOf", args: [wallet.address] }),
@@ -57,10 +61,9 @@ runCli(async () => {
 
   const hlAccount = env.HL_ACCOUNT_ADDRESS;
   console.log(`\nHyperliquid account: ${hlAccount ?? "not configured (set HL_ACCOUNT_ADDRESS)"}`);
-  const perp = await readPerpMarket(info, market.hedge.coin);
-  console.log(`  ${perp.coin} mid ${perp.mid} · max leverage ${perp.maxLeverage}x`);
+  console.log(`  ${perpMarket.coin} mid ${perpMarket.mid} · mark ${perpMarket.mark} · max leverage ${perpMarket.maxLeverage}x (${perp.network})`);
   if (hlAccount) {
-    const a = await readAccount(info, hlAccount);
+    const a = await perp.readAccount(hlAccount);
     console.log(`  ${a.abstraction} account · perp equity ${usd(a.perpEquity)} · withdrawable ${usd(a.withdrawable)} · free spot ${usd(a.spotUsdc)}`);
     for (const pos of a.positions) {
       console.log(`  Position: ${pos.coin} ${pos.size} @ ${pos.entryPrice} · liquidation ${pos.liquidationPrice ?? "none"} · ${pos.leverage.type} ${pos.leverage.value}x`);
