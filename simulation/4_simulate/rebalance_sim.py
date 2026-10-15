@@ -47,9 +47,15 @@ LLTV = 0.86
 LIF = 1 / (0.3 * LLTV + 0.7)  # Morpho liquidation incentive factor, capped at 1.15
 MAINT_MARGIN = 0.02           # Hyperliquid ETH: 25x max leverage -> 2% maintenance
 TAKER_FEE = 0.00045
-GAS_FLASH = 1_000_000          # flash-loan leverage/deleverage with swap
-GAS_SIMPLE = 150_000           # borrow, repay or CCTP burn
-TIP_GWEI = 2.0
+# Gas units per action. Measured on Morpho's wstETH/USDT market over the last year (median gasUsed):
+# bundled supplyCollateral+borrow ~297k, borrow ~256k, repay ~139k. The resize adds room for a
+# multi-hop aggregator swap inside the flash loan.
+GAS_RESIZE = 500_000           # flash-loan leverage/deleverage with swap
+GAS_BORROW = 260_000
+GAS_REPAY = 140_000
+GAS_BRIDGE = 150_000           # CCTP depositForBurn
+# Priority tip: 75th-percentile tip for normal rebalances, 90th for emergencies, each the median over
+# the previous 25 blocks (eth_feeHistory reward percentiles, data/morpho/block_tips.npz).
 BRIDGE_FEE_USD = 5.0
 # One-way USDT <-> wstETH cost, KyberSwap round-trip quotes on 2026-10-13.
 SWAP_SIZES = np.array([0.0, 1e4, 1e5, 2.5e5, 5e5, 1e6, 2.5e6, 1e7])
@@ -69,7 +75,7 @@ STAT_NAMES = ["rebalances", "rebal_lending", "rebal_perp", "emergencies", "liq_l
 N_STATS = len(STAT_NAMES)
 # Components tracked per day: (name, index in STAT_NAMES)
 DAILY_COMPONENTS = [("funding", 14), ("staking", 23), ("interest", 13), ("cost_gas", 8), ("cost_swap", 9),
-                    ("cost_perp_fees", 10), ("cost_bridge", 11), ("liq_loss", 12)]
+                    ("cost_perp_fees", 10), ("cost_bridge", 11), ("liq_loss", 12), ("usd_bridged", 6), ("usd_resized", 7)]
 DAILY_IDX = np.array([k for _, k in DAILY_COMPONENTS], dtype=np.int64)
 
 
@@ -86,7 +92,7 @@ def resize(Q, D, M, S, q_t, px_w, r_i, px_eth, gas_px, sizes, bps, swap_mult, st
         return Q, D, M, S
     usd = abs(dq) * px_w
     c_swap = swap_cost(usd, sizes, bps, swap_mult)
-    c_gas = GAS_FLASH * gas_px
+    c_gas = GAS_RESIZE * gas_px
     D += dq * px_w + c_swap + c_gas
     st[7] += usd
     st[9] += c_swap
@@ -120,7 +126,7 @@ def log_event(ev, n_ev, i, typ, amt, Q, D, M, S, px_w, px_eth, d_l, d_p):
 
 
 @njit(cache=True)
-def simulate(po, po_mkt, mkc, mkh, r, basefee, fund, hour_idx, borrow_pb, day_idx, n_days, sizes, bps, p, daily_idx):
+def simulate(po, po_mkt, mkc, mkh, r, basefee, tip75, tip90, fund, hour_idx, borrow_pb, day_idx, n_days, sizes, bps, p, daily_idx):
     """po: Morpho oracle (LTV, liquidation). po_mkt: market wstETH price (trades, valuation). mkc/mkh: ETH mark close/high."""
     n = len(po)
     trig_l, tgt_l, em_l = p[P_TRIG_L], p[P_TGT_L], p[P_EM_L]
@@ -154,7 +160,8 @@ def simulate(po, po_mkt, mkc, mkh, r, basefee, fund, hour_idx, borrow_pb, day_id
 
     for i in range(n):
         px_eth, px_w = mkc[i], po_mkt[i]
-        gas_px = (basefee[i] + TIP_GWEI) * 1e-9 * px_eth * gas_mult
+        gas_px = (basefee[i] + tip75[i]) * 1e-9 * px_eth * gas_mult      # USD per gas unit, normal action
+        gas_em = (basefee[i] + tip90[i]) * 1e-9 * px_eth * gas_mult      # USD per gas unit, urgent action
 
         # 1. interest and funding
         interest = D * borrow_pb[i] if D > 0 else 0.0
@@ -179,8 +186,8 @@ def simulate(po, po_mkt, mkc, mkh, r, basefee, fund, hour_idx, borrow_pb, day_id
                 n_ev = log_event(ev, n_ev, i, EV_ARRIVE_HL, t_amt, Q, D, M, S, px_w, px_eth, 0.0, 0.0)
             else:
                 D -= t_amt
-                D += GAS_SIMPLE * gas_px  # repay transaction
-                st[8] += GAS_SIMPLE * gas_px
+                D += GAS_REPAY * gas_px  # repay transaction
+                st[8] += GAS_REPAY * gas_px
                 e_tot = Q * px_w - D + M
                 q_t = cap_q(e_tot * lev_t / px_w, Q, D, px_w, po[i], ltv_t)
                 Q, D, M, S = resize(Q, D, M, S, q_t, px_w, r[i], px_eth, gas_px, sizes, bps, swap_mult, st)
@@ -212,7 +219,7 @@ def simulate(po, po_mkt, mkc, mkh, r, basefee, fund, hour_idx, borrow_pb, day_id
             if mode != MODE_NONE:
                 e_tot = Q * px_w - D + M
                 q_t = cap_q(e_tot * lev_t / px_w, Q, D, px_w, po[i], ltv_t)
-                Q, D, M, S = resize(Q, D, M, S, q_t, px_w, r[i], px_eth, gas_px, sizes, bps, swap_mult, st)
+                Q, D, M, S = resize(Q, D, M, S, q_t, px_w, r[i], px_eth, gas_em, sizes, bps, swap_mult, st)
             n_ev = log_event(ev, n_ev, i, EV_LIQ_P, pen, Q, D, M, S, px_w, px_eth, 0.0, 0.0)
 
         # 5. distances
@@ -244,7 +251,7 @@ def simulate(po, po_mkt, mkc, mkh, r, basefee, fund, hour_idx, borrow_pb, day_id
                 if q_t < Q:
                     st[3] += 1
                     amt = (q_t - Q) * px_w
-                    Q, D, M, S = resize(Q, D, M, S, q_t, px_w, r[i], px_eth, gas_px, sizes, bps, swap_mult, st)
+                    Q, D, M, S = resize(Q, D, M, S, q_t, px_w, r[i], px_eth, gas_em, sizes, bps, swap_mult, st)
                     n_ev = log_event(ev, n_ev, i, typ, amt, Q, D, M, S, px_w, px_eth, d_l, d_p)
             elif mode == MODE_NORMAL and t_dest == 0:
                 e_l = Q * px_w - D
@@ -268,8 +275,8 @@ def simulate(po, po_mkt, mkc, mkh, r, basefee, fund, hour_idx, borrow_pb, day_id
                         # borrow the excess, but never past the target LTV on the oracle
                         x = min((Q * px_w - D) - need_l, ltv_t * Q * po[i] - D)
                         if x > BRIDGE_FEE_USD:
-                            D += x + 2 * GAS_SIMPLE * gas_px  # borrow + CCTP burn transactions
-                            st[8] += 2 * GAS_SIMPLE * gas_px
+                            D += x + (GAS_BORROW + GAS_BRIDGE) * gas_px  # borrow + CCTP burn transactions
+                            st[8] += (GAS_BORROW + GAS_BRIDGE) * gas_px
                             st[11] += BRIDGE_FEE_USD
                             st[6] += x
                             t_amt, t_dest, t_arrive = x - BRIDGE_FEE_USD, 2, i + bridge_blocks
@@ -327,6 +334,14 @@ def load_inputs():
     mk = pd.read_csv(os.path.join(DATA, "binance", "ethusdt_mark_1m.csv"))
     mk_t = ((pd.to_datetime(mk["time"], utc=True) - pd.Timestamp(0, tz="UTC")).dt.total_seconds()).to_numpy().astype(np.int64)
     keep = (ts >= mk_t[0]) & (ts < mk_t[-1] + 60)
+    tips = np.load(os.path.join(DATA, "morpho", "block_tips.npz"))
+    pct = list(tips["percentiles"])
+    # A bot prices its tip from recent blocks, not from the block it lands in (a single block's
+    # percentile can be extreme when a few MEV transactions dominate it): median over the previous 25 blocks.
+    def recent(col):
+        raw = pd.Series(tips["tips_gwei"][:, pct.index(col)].astype(np.float64))
+        return raw.rolling(25, min_periods=1).median().to_numpy()[keep]
+    tip75, tip90 = recent(75), recent(90)
     po, ts, basefee = po[keep], ts[keep], basefee[keep]
     mi = np.clip(np.searchsorted(mk_t, ts, side="right") - 1, 0, len(mk_t) - 1)
     mkc = mk["close"].to_numpy(float)[mi]
@@ -348,7 +363,7 @@ def load_inputs():
     borrow_pb = (1 + apy_b) ** (BLOCK_SECONDS / YEAR_SECONDS) - 1
 
     day = (ts - ts[0]) // 86400
-    return dict(po=po, po_mkt=po_mkt, mkc=mkc, mkh=mkh, r=r, basefee=basefee, fund=fund, hour_idx=hour_idx,
+    return dict(po=po, po_mkt=po_mkt, mkc=mkc, mkh=mkh, r=r, basefee=basefee, tip75=tip75, tip90=tip90, fund=fund, hour_idx=hour_idx,
                 borrow_pb=borrow_pb, day_idx=day.astype(np.int64), n_days=int(day[-1]) + 1, ts=ts)
 
 
@@ -360,7 +375,8 @@ def run(inp, **kw):
     p[P_MODE], p[P_SRC] = kw.get("mode", MODE_NORMAL), kw.get("src", 0)
     p[P_SWAP_MULT], p[P_GAS_MULT], p[P_E0] = kw.get("swap_mult", 1.0), kw.get("gas_mult", 1.0), kw.get("e0", 1e6)
     p[P_RELEVER] = kw.get("relever", 0.10)
-    st, equity, traj, ev, comp = simulate(inp["po"], inp["po_mkt"], inp["mkc"], inp["mkh"], inp["r"], inp["basefee"], inp["fund"],
+    st, equity, traj, ev, comp = simulate(inp["po"], inp["po_mkt"], inp["mkc"], inp["mkh"], inp["r"], inp["basefee"],
+                                          inp["tip75"], inp["tip90"], inp["fund"],
                           inp["hour_idx"], inp["borrow_pb"], inp["day_idx"], inp["n_days"], SWAP_SIZES, SWAP_BPS, p, DAILY_IDX)
     res = dict(zip(STAT_NAMES, st))
     years = (inp["ts"][-1] - inp["ts"][0]) / YEAR_SECONDS
