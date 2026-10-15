@@ -1,8 +1,9 @@
 /**
- * Read-only status: config, RPC endpoints, lending market and position, Hyperliquid account, state.
+ * Read-only status: data directory, config, RPC endpoints, lending market and position, Hyperliquid account, state.
  * Sends no transactions.
  *
  *   npm run status
+ *   npm run status -- --data-dir /path/to/data     # any command takes --data-dir (or LFA_DATA_DIR)
  */
 import { erc20Abi, formatEther, formatUnits } from "viem";
 import { redactUrl } from "../chain/rpc.ts";
@@ -12,11 +13,12 @@ import { loadStrategyWallet } from "../wallet/accounts.ts";
 import { openContext, runCli } from "./context.ts";
 
 runCli(async () => {
-  const { proxied, config, env, key, market, chainCfg, chain, lending, perp, store, log } = await openContext();
+  const { proxied, dataDir, config, env, key, market, chainCfg, chain, lending, perp, store, log } = await openContext();
   const perpMarket = await perp.readMarket(market.hedge.coin);
   const t = deriveTargets(config.rebalance, market.lltv, perpMarket.maxLeverage);
   const distances = (d: Distances) => `trigger ${pct(d.trigger)} → target ${pct(d.target)}, emergency ${pct(d.emergency)}`;
 
+  console.log(`Data directory: ${dataDir}`);
   console.log(`Mode: ${config.mode} (short on ${config.mode === "fork" ? "a paper Hyperliquid" : `Hyperliquid ${perp.network}`})${proxied ? " · outbound via proxy" : ""}`);
   console.log(`Market: ${key} — ${market.collateral.symbol} → ${market.loan.symbol} on ${market.chain}, LLTV ${pct(market.lltv)}`);
   console.log(`Price room before liquidation: lending ${distances(t.lending)} · perp ${distances(t.perp)}`);

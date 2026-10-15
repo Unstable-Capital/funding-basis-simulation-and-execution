@@ -17,10 +17,9 @@
  */
 import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { join } from "node:path";
 import { parseArgs } from "node:util";
 import type { Bridge } from "../bridge/types.ts";
-import { ROOT } from "../config/load.ts";
 import { Journal } from "../state/journal.ts";
 import { follow, readLegs, recordStage, settleOpening, startPosition } from "../startup/start.ts";
 import { loadStrategyWallet } from "../wallet/accounts.ts";
@@ -40,7 +39,7 @@ runCli(async () => {
     // A read: nothing is bridged to an account the signer cannot act for.
     const trader = liveTrader(ctx);
     await trader.checkSigner();
-    const journal = new Journal(resolve(ROOT, ctx.config.paths.journal));
+    const journal = new Journal(ctx.path(ctx.config.paths.journal));
     live = { journal, bridge: liveBridge(ctx, journal) };
     // A transfer an earlier run left in flight is followed to its end first, so that the rehearsal sees the money
     // where it lands (the live run then waits for its start-up's transfer to show, and sends no other).

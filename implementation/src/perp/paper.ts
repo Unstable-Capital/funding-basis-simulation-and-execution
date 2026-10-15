@@ -76,12 +76,14 @@ export class PaperHyperliquid implements PerpTrader {
     if (reduceOnly && reducing === 0) throw new Error("Reduce only order would increase position.");
     let growing = reduceOnly ? 0 : lots - reducing;
     if (growing > 0 && lots * lot * mark < MIN_ORDER_USD) throw new Error(`Order must have minimum value of $${MIN_ORDER_USD}.`);
-    if (reducing > 0) this.reduce(reducing * lot);
+    // Sizes as the decimals Hyperliquid deals in (lots × 10^−szDecimals is not exact in binary floating point, and
+    // Node 22 and 24 even round 10 ** −5 differently): a full fill moves exactly the margin its order size implies.
+    if (reducing > 0) this.reduce(round(reducing * lot, szDecimals));
     if (growing > 0) {
       // Fill only what free USDC margins at the position's leverage.
       growing = Math.min(growing, Math.floor(this.free / ((lot * mark) / this.leverage) + 1e-9));
       if (growing === 0 && reducing === 0) throw new Error("Insufficient margin to place order.");
-      if (growing > 0) this.grow(dir * growing * lot);
+      if (growing > 0) this.grow(dir * round(growing * lot, szDecimals));
     }
     return { size: round((reducing + growing) * lot, szDecimals), avgPrice: mark };
   }

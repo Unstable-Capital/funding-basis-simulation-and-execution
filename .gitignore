@@ -13,3 +13,4 @@ implementation/config/local.json
 implementation/contracts/out/
 implementation/contracts/cache/
 .claude/
+implementation/dist/

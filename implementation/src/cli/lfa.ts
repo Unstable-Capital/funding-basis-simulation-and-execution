@@ -1,0 +1,67 @@
+/**
+ * The `lfa` binary: one entry point over the commands, which also run from source (`npm run status`, ...). Each
+ * command takes its usual options, and every one takes `--data-dir` (or LFA_DATA_DIR): see dataDir in
+ * config/load.ts. Minimal for now; P7b adds `run` (the daemon) and `demo`.
+ *
+ *   lfa status
+ *   lfa start --fund 1000 --data-dir /tmp/lfa-trial
+ *   npx tsx src/cli/lfa.ts status    # the same from source
+ */
+import { redactUrls } from "../chain/rpc.ts";
+import { dataDir, takeDataDirFlag } from "../config/load.ts";
+import pkg from "../../package.json" with { type: "json" };
+
+/** Replaced with the git commit by scripts/build.mjs; absent from source. */
+declare const LFA_BUILD: string | undefined;
+const build = typeof LFA_BUILD === "string" ? LFA_BUILD : "source";
+
+const COMMANDS: Record<string, { about: string; load: () => Promise<unknown> }> = {
+  status: { about: "read-only status: config, RPC endpoints, both legs, state", load: () => import("./status.ts") },
+  deposits: { about: "check the USDC on both sides and plan the position (state idle ↔ funded)", load: () => import("./deposits.ts") },
+  start: { about: "from stablecoins to a hedged position: bridge to the split, open both legs (rehearses; --execute)", load: () => import("./start.ts") },
+  open: { about: "open the long and its short (rehearses; --execute)", load: () => import("./open.ts") },
+  close: { about: "close both legs (rehearses; --execute)", load: () => import("./close.ts") },
+  monitor: { about: "watch both legs and alert (read-only; --once)", load: () => import("./monitor.ts") },
+  rehearse: { about: "the whole lifecycle on a local fork, nothing sent (--equity)", load: () => import("./rehearse.ts") },
+};
+
+const usage = () =>
+  [
+    `lfa ${pkg.version} (${build}, Node ${process.version})`,
+    "",
+    "Usage: lfa <command> [options] [--data-dir <dir>]",
+    "",
+    "Commands:",
+    ...Object.entries(COMMANDS).map(([name, c]) => `  ${name.padEnd(9)} ${c.about}`),
+    "",
+    `Data directory: ${dataDir()}`,
+    "  config/local.json, .env, state/ and logs/. Set with --data-dir or LFA_DATA_DIR; the default is",
+    "  $XDG_DATA_HOME/lfa (~/.local/share/lfa) for the binary, the implementation directory from source.",
+  ].join("\n");
+
+function main() {
+  takeDataDirFlag();
+  const command = process.argv[2];
+  if (command === undefined || command === "help" || command === "--help" || command === "-h") return void console.log(usage());
+  if (command === "version" || command === "--version") return void console.log(`lfa ${pkg.version} (${build}, Node ${process.version})`);
+  const c = Object.hasOwn(COMMANDS, command) ? COMMANDS[command] : undefined;
+  if (!c) {
+    console.error(`lfa: unknown command "${command}"\n\n${usage()}`);
+    process.exitCode = 2;
+    return;
+  }
+  // The command parses the rest of the arguments itself, as when run on its own.
+  process.argv.splice(2, 1);
+  // Importing the command runs it (runCli prints its errors); this catches only a failure to load it.
+  c.load().catch((err: unknown) => {
+    console.error(redactUrls(err instanceof Error ? err.message : String(err)));
+    process.exit(1);
+  });
+}
+
+try {
+  main();
+} catch (err) {
+  console.error(`lfa: ${err instanceof Error ? err.message : String(err)}`);
+  process.exit(2);
+}

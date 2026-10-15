@@ -1,6 +1,6 @@
 import { resolve } from "node:path";
 import { createChainClient, redactUrls } from "../chain/rpc.ts";
-import { loadConfig, ROOT, rpcUrls, selectMarket } from "../config/load.ts";
+import { dataDir, loadConfig, rpcUrls, selectMarket, takeDataDirFlag } from "../config/load.ts";
 import { createLendingMarket } from "../markets/index.ts";
 import { installProxyFromEnv } from "../net/proxy.ts";
 import { HyperliquidVenue } from "../perp/hyperliquid.ts";
@@ -10,16 +10,21 @@ import { createLogger } from "../log/logger.ts";
 
 /**
  * Everything a CLI command needs: config, clients for both venues (the market's chain and Hyperliquid), state and
- * log. `perp` reads Hyperliquid testnet in mode "testnet" and mainnet otherwise (a paper short is priced on
- * mainnet); where orders go is `Venue.perp`.
+ * log, all from the data directory (`dataDir`; see config/load.ts). `perp` reads Hyperliquid testnet in mode
+ * "testnet" and mainnet otherwise (a paper short is priced on mainnet); where orders go is `Venue.perp`.
  */
 export async function openContext() {
+  const dir = dataDir();
+  const { config, env } = loadConfig(dir);
+  // After loadConfig: the data directory's .env may set the proxy.
   const proxied = installProxyFromEnv();
-  const { config, env } = loadConfig();
   const { key, market, chain: chainCfg } = selectMarket(config);
   const chain = await createChainClient(rpcUrls(env, chainCfg), chainCfg.chainId, chainCfg.maxHeadAgeSeconds);
   return {
     proxied,
+    dataDir: dir,
+    /** A path from config (e.g. config.paths.journal), relative to the data directory. */
+    path: (p: string) => resolve(dir, p),
     config,
     env,
     key,
@@ -28,8 +33,8 @@ export async function openContext() {
     chain,
     lending: createLendingMarket(key, market, chain.client),
     perp: new HyperliquidVenue(config.mode === "testnet" ? "testnet" : "mainnet"),
-    store: new StateStore(resolve(ROOT, config.paths.state)),
-    log: createLogger({ dir: resolve(ROOT, config.paths.logs), stdout: false }),
+    store: new StateStore(resolve(dir, config.paths.state)),
+    log: createLogger({ dir: resolve(dir, config.paths.logs), stdout: false }),
   };
 }
 
@@ -40,9 +45,16 @@ export async function contextTargets(ctx: Context): Promise<Targets> {
   return deriveTargets(ctx.config.rebalance, ctx.market.lltv, (await ctx.perp.readMarket(ctx.market.hedge.coin)).maxLeverage);
 }
 
-/** Run a CLI entry point; print errors with RPC URLs redacted (viem quotes them, API key included). */
+/**
+ * Run a CLI entry point (no top-level await, so that it bundles to CommonJS for the binary): take `--data-dir` out of
+ * the arguments first, and print errors with RPC URLs redacted (viem quotes them, API key included).
+ */
 export function runCli(main: () => Promise<void>) {
-  main().catch((err) => {
+  const run = async () => {
+    takeDataDirFlag();
+    await main();
+  };
+  run().catch((err) => {
     console.error(redactUrls(err instanceof Error ? err.message : String(err)));
     process.exit(1);
   });

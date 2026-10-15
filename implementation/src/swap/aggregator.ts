@@ -5,7 +5,8 @@ import type { Config } from "../config/schema.ts";
 /**
  * The router (call target = spender) of every aggregator aggregator-service may return, per chain; the executor
  * allow-lists all of them. Each was checked on both chains by aggregator-service (2026-10-15), which pins the same
- * addresses (a unit test compares them with its adapters).
+ * addresses: a unit test compares this table with its exported ROUTERS, so a dependency bump cannot change the
+ * executor's allow-list unnoticed.
  */
 const ROUTER_ADDRESSES = {
   kyberswap: "0x6131B5fae19EA4f9D964eAc0408E4408b66337b5", // MetaAggregationRouterV2

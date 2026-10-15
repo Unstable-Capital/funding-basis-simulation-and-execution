@@ -16,11 +16,15 @@
     "close": "tsx src/cli/close.ts",
     "monitor": "tsx src/cli/monitor.ts",
     "rehearse": "tsx src/cli/rehearse.ts",
+    "lfa": "tsx src/cli/lfa.ts",
+    "swap-service": "tsx src/cli/swap-service.ts",
+    "build": "node scripts/build.mjs",
     "build:contracts": "cd contracts && forge build && cd .. && node scripts/export-artifact.mjs",
     "test": "node --import tsx --test test/*.test.ts",
     "test:live": "node --import tsx --test test/live/*.test.ts",
     "test:fork": "node --import tsx --test --test-concurrency=1 test/fork/*.test.ts",
     "test:testnet": "node --import tsx --test --test-concurrency=1 test/testnet/*.test.ts",
+    "test:binary": "node scripts/build.mjs && node --import tsx --test --test-concurrency=1 test/binary/*.test.ts",
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
@@ -31,6 +35,8 @@
   },
   "devDependencies": {
     "@types/node": "22.20.4",
+    "esbuild": "0.28.2",
+    "postject": "1.0.0-alpha.6",
     "tsx": "4.23.15",
     "typescript": "5.9.3"
   },

@@ -6,11 +6,9 @@
  *   npm run monitor            # loop every monitor.intervalSeconds
  *   npm run monitor -- --once  # one reading, then exit
  */
-import { resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { BRIDGE_KIND, transferOf } from "../bridge/types.ts";
 import { redactUrls } from "../chain/rpc.ts";
-import { ROOT } from "../config/load.ts";
 import { pct, usd } from "../format.ts";
 import { createAlerter } from "../monitor/alerts.ts";
 import { evaluate, initialMemory, recordFailure } from "../monitor/evaluate.ts";
@@ -38,7 +36,7 @@ runCli(async () => {
   // A transfer of this market's bridge (the fake one outside mode live) that the journal has not closed: re-centres wait for it.
   const bridge = config.mode === "live" ? "mainnet" : "fake";
   const inFlight = () =>
-    new Journal(resolve(ROOT, config.paths.journal), { readOnly: true }).open(BRIDGE_KIND).some((a) => transferOf(a, market.chain, bridge));
+    new Journal(ctx.path(config.paths.journal), { readOnly: true }).open(BRIDGE_KIND).some((a) => transferOf(a, market.chain, bridge));
   let memory = initialMemory();
   let lastPlan = "none";
 
