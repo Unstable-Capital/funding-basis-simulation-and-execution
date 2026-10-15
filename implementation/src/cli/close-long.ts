@@ -8,7 +8,7 @@
  */
 import { parseArgs } from "node:util";
 import { formatUnits } from "viem";
-import { longAmounts, pct } from "../format.ts";
+import { longAmounts, pct, swapLine } from "../format.ts";
 import { planClose } from "../strategy/long.ts";
 import { openContext, runCli } from "./context.ts";
 import { rehearseThenExecute } from "./venue.ts";
@@ -21,7 +21,7 @@ runCli(async () => {
 
   await rehearseThenExecute(ctx, { execute: values.execute }, async (v) => {
     const plan = await planClose({ ...v, config, market, fraction });
-    console.log(`${fraction === 1 ? "Close" : `Shrink by ${pct(fraction)}`}: flash ${formatUnits(plan.flash, market.loan.decimals)} ${market.loan.symbol}, swap back ${formatUnits(plan.quote.amountIn, market.collateral.decimals)} ${market.collateral.symbol}`);
+    console.log(`${fraction === 1 ? "Close" : `Shrink by ${pct(fraction)}`}: flash ${formatUnits(plan.flash, market.loan.decimals)} ${market.loan.symbol}, swap back ${formatUnits(plan.quote.amountIn, market.collateral.decimals)} ${market.collateral.symbol}: ${swapLine(plan.quote, market.loan.symbol)}`);
     const receipts = await v.send(plan.calls);
     console.log(`  Remaining: ${longAmounts(market, await v.lending.readPosition(v.user))}`);
     log.info("close_long", { live: v.live, fraction, txs: receipts.map((r) => r.transactionHash) });

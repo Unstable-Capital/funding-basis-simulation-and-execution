@@ -2,7 +2,7 @@ import { formatUnits } from "viem";
 import { freePerpUsdc } from "../capital/deposits.ts";
 import { equityForPerp } from "../capital/plan.ts";
 import { UnconfirmedTransactionError } from "../chain/send.ts";
-import { longAmounts, pct, usd } from "../format.ts";
+import { longAmounts, pct, swapLine, usd } from "../format.ts";
 import type { StrategyState } from "../state/store.ts";
 import { hedgeExposure, hedgeRatio } from "../strategy/hedge.ts";
 import { planClose, planLong } from "../strategy/long.ts";
@@ -32,9 +32,7 @@ export async function openLong(ctx: Context, v: Venue, equityUsd: number) {
   const targets = deriveTargets(config.rebalance, market.lltv, perpMarket.maxLeverage);
   const plan = await planLong({ ...v, config, market, equityUsd, targets, mark: perpMarket.mark });
   console.log(`Long on ${key}: ${usd(equityUsd)} equity + ${formatUnits(plan.debt, market.loan.decimals)} ${market.loan.symbol} flash-borrowed, ${usd(plan.notionalUsd)} of ${market.collateral.symbol}`);
-  for (const q of plan.open.quotes) {
-    console.log(`  swap ${q.amountInUsd.toFixed(2)} USD → ${q.amountOutUsd.toFixed(2)} USD of ${market.collateral.symbol} (cost ${pct(1 - q.amountOutUsd / q.amountInUsd)})`);
-  }
+  for (const q of plan.open.quotes) console.log(`  swap ${swapLine(q, market.collateral.symbol)}`);
   console.log(`  expected LTV ${pct(plan.expected.ltv)} (worst ${pct(plan.worstCase.ltv)}) · price room ${pct(plan.expected.priceDropToLiquidation)} (worst ${pct(plan.worstCase.priceDropToLiquidation)})`);
   for (const i of plan.issues) console.log(`  Blocked: ${i}`);
   if (plan.issues.length) throw new Error("long plan failed its safety checks; nothing sent");

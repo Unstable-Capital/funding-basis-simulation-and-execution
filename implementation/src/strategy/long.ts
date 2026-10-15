@@ -3,6 +3,7 @@ import type { Config, MarketConfig } from "../config/schema.ts";
 import { prepareClose, prepareOpen, type ClosePlan, type OpenPlan } from "../executor/executor.ts";
 import { ORACLE_PRICE_SCALE, positionMetrics, ratio } from "../markets/morpho/math.ts";
 import type { LendingMarket } from "../markets/types.ts";
+import { swapSettings } from "../swap/aggregator.ts";
 import { hedgeRatio } from "./hedge.ts";
 import { notionalForLendingEquity, sizeLegs, type Targets } from "./targets.ts";
 
@@ -55,32 +56,38 @@ export async function planLong(p: {
   const notionalUsd = notionalForLendingEquity(targets, p.equityUsd, prices);
   if (!(notionalUsd > 0 && Number.isFinite(notionalUsd))) throw new Error(`cannot size the long: oracle ${prices.oracle}, market price ${prices.mark * prices.ratio}`);
   const debt = parseUnits(sizeLegs(targets, notionalUsd, prices).debt.toFixed(market.loan.decimals), market.loan.decimals);
-  const open = await prepareOpen({
-    client: p.client, market, executor: p.executor, user: p.user,
-    equityToken: deposit.address, equity, debt, slippageBps: config.execution.slippageBps, excludedSources: config.execution.excludedSources,
-  });
   const lltvWad = parseUnits(String(market.lltv), 18);
   const metrics = (collateral: bigint) => {
     const m = positionMetrics(collateral, debt, snapshot.oraclePrice, lltvWad);
     return { ltv: m.ltv, priceDropToLiquidation: m.priceDropToLiquidation };
   };
-  const expected = metrics(open.expectedCollateral);
-  const worstCase = metrics(open.minCollateral);
+  // Inputs in loan units: the flash-borrowed debt plus the equity at 1:1.
+  const input = debt + parseUnits(p.equityUsd.toFixed(market.loan.decimals), market.loan.decimals);
+  // Judges the first quote and the re-quote right before the open is sent.
+  const check = (minCollateral: bigint) => {
+    const found: string[] = [];
+    const shortfall = oracleShortfall(config, "swapping into collateral", atOracle(minCollateral, snapshot.oraclePrice), input);
+    if (shortfall) found.push(shortfall);
+    const room = metrics(minCollateral).priceDropToLiquidation;
+    if (room < targets.lending.trigger) found.push(`worst-case price room ${room.toFixed(4)} is inside the ${targets.lending.trigger} lending trigger`);
+    return found;
+  };
+  const open = await prepareOpen({
+    client: p.client, market, executor: p.executor, user: p.user,
+    equityToken: deposit, equity, debt, swap: swapSettings(config), check,
+  });
 
   const issues: string[] = [];
   if (existing.collateral > 0n || existing.debt > 0n) issues.push(`${p.user} already has a position on this market; close it first`);
-  // Inputs in loan units: the flash-borrowed debt plus the equity at 1:1.
-  const input = debt + parseUnits(p.equityUsd.toFixed(market.loan.decimals), market.loan.decimals);
-  const shortfall = oracleShortfall(config, "swapping into collateral", atOracle(open.minCollateral, snapshot.oraclePrice), input);
-  if (shortfall) issues.push(shortfall);
-  if (worstCase.priceDropToLiquidation < targets.lending.trigger) {
-    issues.push(`worst-case price room ${worstCase.priceDropToLiquidation.toFixed(4)} is inside the ${targets.lending.trigger} lending trigger`);
-  }
+  issues.push(...open.issues);
   if (snapshot.availableAssets < debt) issues.push(`market has ${snapshot.availableAssets} ${market.loan.symbol} free to borrow, need ${debt}`);
-  return { open, equity, debt, notionalUsd, expected, worstCase, issues };
+  return { open, equity, debt, notionalUsd, expected: metrics(open.expectedCollateral), worstCase: metrics(open.minCollateral), issues };
 }
 
-/** Prepare closing (`fraction` = 1) or shrinking the user's long; throws if the swap back could return too little. */
+/**
+ * Prepare closing (`fraction` = 1) or shrinking the user's long; throws if the swap back could return too little
+ * (below the flash loan, or its minimum too far below the collateral's oracle value).
+ */
 export async function planClose(p: {
   config: Config;
   market: MarketConfig;
@@ -92,11 +99,9 @@ export async function planClose(p: {
 }): Promise<ClosePlan> {
   const [position, snapshot] = await Promise.all([p.lending.readPosition(p.user), p.lending.readMarket()]);
   if (position.collateral === 0n && position.debt === 0n) throw new Error(`${p.user} has no position on ${p.market.marketId}`);
-  const plan = await prepareClose({
-    client: p.client, market: p.market, executor: p.executor, user: p.user,
-    position, fraction: p.fraction, slippageBps: p.config.execution.slippageBps, excludedSources: p.config.execution.excludedSources,
+  return prepareClose({
+    client: p.client, market: p.market, executor: p.executor, user: p.user, position, fraction: p.fraction, swap: swapSettings(p.config),
+    // On the first quote and on the re-quote right before the close is sent.
+    check: (q) => [oracleShortfall(p.config, "swapping collateral back", q.minAmountOut, atOracle(q.amountIn, snapshot.oraclePrice))].filter((i) => i !== undefined),
   });
-  const shortfall = oracleShortfall(p.config, "swapping collateral back", plan.quote.minAmountOut, atOracle(plan.quote.amountIn, snapshot.oraclePrice));
-  if (shortfall) throw new Error(`${shortfall}; nothing sent`);
-  return plan;
 }

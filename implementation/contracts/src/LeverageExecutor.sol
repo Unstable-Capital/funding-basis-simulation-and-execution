@@ -26,9 +26,10 @@ interface IERC20 {
 }
 
 /// @notice Opens and closes a leveraged Morpho Blue position for its owner in one transaction, using a
-/// Morpho flash loan and DEX-aggregator swaps. The position belongs to the owner, who must authorize this
-/// contract on Morpho (`setAuthorization`). The contract keeps no funds between calls: everything left
-/// after a call is sent back to the owner.
+/// Morpho flash loan and DEX-aggregator swaps, and swaps the owner's tokens through the same allow-listed
+/// routers. The position belongs to the owner, who must authorize this contract on Morpho
+/// (`setAuthorization`). The contract keeps no funds between calls: everything left after a call is sent back
+/// to the owner.
 contract LeverageExecutor {
     /// @notice One swap: approve `router` for exactly `amountIn` of `tokenIn`, then call it with `data`.
     struct Swap {
@@ -107,6 +108,18 @@ contract LeverageExecutor {
         );
         _sweep(params.loanToken);
         _sweep(params.collateralToken);
+    }
+
+    /// @notice Pull each swap's `amountIn` of its `tokenIn` from the owner, run the swaps, require at least `minOut`
+    /// of `tokenOut` from them, and send it all to the owner with any input the routers left.
+    function swap(Swap[] calldata swaps, address tokenOut, uint256 minOut) external onlyOwner returns (uint256 out) {
+        for (uint256 i; i < swaps.length; ++i) {
+            _call(swaps[i].tokenIn, abi.encodeWithSelector(0x23b872dd, owner, address(this), swaps[i].amountIn)); // transferFrom
+        }
+        out = _swap(swaps, tokenOut);
+        if (out < minOut) revert InsufficientOutput(out, minOut);
+        _sweep(tokenOut);
+        for (uint256 i; i < swaps.length; ++i) _sweep(swaps[i].tokenIn);
     }
 
     /// @notice Send any balance of `token` held here to the owner.

@@ -9,7 +9,7 @@ import { createPublicClient, createTestClient, createWalletClient, encodeAbiPara
 const USDC_BALANCE_SLOT = 9n;
 
 /** A port no process listens on right now, from the OS (a random one could be another anvil's, which would answer for ours). */
-async function freePort(): Promise<number> {
+export async function freePort(): Promise<number> {
   const server = createServer();
   await new Promise<void>((resolve, reject) => server.once("error", reject).listen(0, "127.0.0.1", resolve));
   const { port } = server.address() as AddressInfo;
@@ -56,6 +56,10 @@ export async function startRehearsal(forkUrl: string, user: Address, chain: Chai
   const transport = http(anvil.url, { timeout: 180_000 });
   const client = createPublicClient({ chain, transport }) as PublicClient;
   const test = createTestClient({ chain, mode: "anvil", transport });
+  // Each block one block time after the last, from the fork head, instead of on the wall clock: cold fork state can
+  // make a send take a minute or more, and aggregator calldata (ParaSwap's especially) reverts when included minutes
+  // after its quote. Live, it is sent within seconds of its quote (see Call.refresh).
+  await test.setBlockTimestampInterval({ interval: Math.round((chain.blockTime ?? 12_000) / 1000) });
   await test.impersonateAccount({ address: user });
   const wallet = createWalletClient({ account: user, chain, transport });
   return {

@@ -74,16 +74,21 @@ export const configSchema = z
     // Smallest leg worth opening; ETH kept for gas.
     capital: z.strictObject({ minNotionalUsd: z.number().positive(), minGasEth: z.number().min(0) }),
     // Max swap slippage in basis points. maxOracleDeviationBps: the least output a swap may deliver, valued at the
-    // Morpho oracle price, may fall at most this far below its input's value — the aggregator's calldata is opaque,
-    // so this bounds what a bad or tampered route can cost. Gas estimates are padded by gasMultiplier (Morpho
-    // accrual can be skipped in estimates). Aggregator sources priced by off-chain signed quotes can expire before
-    // inclusion and fail on a fork, so excluding them keeps rehearsals representative of live runs.
-    execution: z.strictObject({
-      slippageBps: z.number().int().min(1).max(500),
-      maxOracleDeviationBps: z.number().int().min(1).max(1000),
-      gasMultiplier: z.number().min(1).max(3),
-      excludedSources: z.array(z.string().min(1)),
-    }),
+    // Morpho oracle price (stablecoins at 1:1), may fall at most this far below its input's value — the aggregator's
+    // calldata is opaque, so this bounds what a bad or tampered route can cost. Gas estimates are padded by
+    // gasMultiplier (Morpho accrual can be skipped in estimates). Swaps are quoted by the local aggregator-service
+    // at swapServiceUrl, or in-process by the same library when it does not answer; either way RFQ/PMM and other
+    // off-chain-priced sources are excluded (their quotes expire before inclusion and fail on a fork).
+    execution: z
+      .strictObject({
+        slippageBps: z.number().int().min(1).max(500),
+        maxOracleDeviationBps: z.number().int().min(1).max(1000),
+        gasMultiplier: z.number().min(1).max(3),
+        swapServiceUrl: z.url(),
+      })
+      // Otherwise every swap's minimum falls beyond the oracle bound, and every open and close (an emergency's
+      // included) is refused.
+      .refine((e) => e.slippageBps < e.maxOracleDeviationBps, { path: ["slippageBps"], message: "must be below maxOracleDeviationBps" }),
     // maxNetDeltaRatio: alert when |long − short| exceeds this share of the long. failuresBeforeAlert: consecutive
     // failed reads before a critical alert.
     monitor: z.strictObject({

@@ -32,5 +32,13 @@
     "@types/node": "22.20.4",
     "tsx": "4.23.15",
     "typescript": "5.9.3"
+  },
+  "peerDependencies": {
+    "aggregator-service": "*"
+  },
+  "peerDependenciesMeta": {
+    "aggregator-service": {
+      "optional": true
+    }
   }
 }

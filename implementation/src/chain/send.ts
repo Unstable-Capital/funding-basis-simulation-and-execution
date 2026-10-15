@@ -14,8 +14,9 @@ export interface SendOptions {
 export class UnconfirmedTransactionError extends Error {}
 
 /**
- * Send calls one at a time, in order: estimate gas (which also simulates and so surfaces reverts before
- * anything is sent), pad it, send, and require a successful receipt before the next call.
+ * Send calls one at a time, in order: rebuild a call's data if it says so (a fresh swap quote), estimate gas
+ * (which also simulates and so surfaces reverts before anything is sent), pad it, send, and require a successful
+ * receipt before the next call.
  */
 export async function sendCalls(
   client: PublicClient,
@@ -24,7 +25,8 @@ export async function sendCalls(
   { gasMultiplier = 1.3, onSent }: SendOptions = {},
 ): Promise<TransactionReceipt[]> {
   const receipts: TransactionReceipt[] = [];
-  for (const call of calls) {
+  for (const prepared of calls) {
+    const call = prepared.refresh ? { ...prepared, data: await prepared.refresh() } : prepared;
     const estimate = await client.estimateGas({ account: wallet.account, to: call.to, data: call.data });
     const gas = (estimate * BigInt(Math.round(gasMultiplier * 100))) / 100n;
     const hash = await wallet.sendTransaction({ to: call.to, data: call.data, gas });

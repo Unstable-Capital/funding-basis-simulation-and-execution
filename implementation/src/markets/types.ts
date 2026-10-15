@@ -6,6 +6,11 @@ export interface Call {
   to: Address;
   data: Hex;
   description: string;
+  /**
+   * Build `data` again right before sending: aggregator calldata goes stale within minutes, so a swap is quoted
+   * again (under the same checks, which may refuse it by throwing) once the calls before it have confirmed.
+   */
+  refresh?: () => Promise<Hex>;
 }
 
 /** Market-wide state, with interest accrued up to the block timestamp. Amounts are in loan-token base units. */

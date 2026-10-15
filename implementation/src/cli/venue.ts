@@ -5,7 +5,7 @@ import { requiredDeposits } from "../capital/plan.ts";
 import { startRehearsal } from "../chain/rehearsal.ts";
 import { viemChain } from "../chain/rpc.ts";
 import { sendCalls } from "../chain/send.ts";
-import { deployExecutor, verifyExecutor } from "../executor/executor.ts";
+import { deployExecutor, prepareRouters, verifyExecutor } from "../executor/executor.ts";
 import { usd } from "../format.ts";
 import { createLendingMarket, type Call, type LendingMarket } from "../markets/index.ts";
 import { HyperliquidTrader } from "../perp/hyperliquid.ts";
@@ -62,9 +62,16 @@ export async function rehearseThenExecute(
   // The recorded executor belongs to the strategy wallet; a rehearsal as the test account deploys its own.
   const recorded = wallet ? (ctx.store.load().executor as Address | undefined) : undefined;
 
+  const send = (client: PublicClient, signer: Wallet) => (calls: Call[]) =>
+    sendCalls(client, signer, calls, {
+      gasMultiplier: ctx.config.execution.gasMultiplier,
+      onSent: (c, r) => console.log(`  ✓ ${c.description} (gas ${r.gasUsed})`),
+    });
   const getExecutor = async (client: PublicClient, signer: Wallet) => {
     if (recorded && (await client.getCode({ address: recorded }))) {
       await verifyExecutor(client, recorded, user);
+      // An executor deployed before an aggregator router was added allows it first.
+      await send(client, signer)(await prepareRouters(client, recorded));
       return recorded;
     }
     return deployExecutor(client, signer);
@@ -75,11 +82,7 @@ export async function rehearseThenExecute(
     lending,
     user,
     executor,
-    send: (calls) =>
-      sendCalls(client, signer, calls, {
-        gasMultiplier: ctx.config.execution.gasMultiplier,
-        onSent: (c, r) => console.log(`  ✓ ${c.description} (gas ${r.gasUsed})`),
-      }),
+    send: send(client, signer),
     perp: once(perp),
   });
 
