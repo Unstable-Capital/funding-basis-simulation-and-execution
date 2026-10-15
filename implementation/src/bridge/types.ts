@@ -95,6 +95,8 @@ const STATUS_OF_STEP: Record<string, TransferStatus> = {
   burned: "burned",
   attested: "attested",
   minting: "attested",
+  // Forwarded and minted, held until Iris reports the mint transaction (a few minutes at most).
+  minted: "attested",
   arrived: "arrived",
   failed: "failed",
 };

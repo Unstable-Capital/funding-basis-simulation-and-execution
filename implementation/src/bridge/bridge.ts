@@ -3,11 +3,13 @@ import { ApiRequestError } from "@nktkas/hyperliquid/api/exchange";
 import {
   createPublicClient,
   encodeFunctionData,
+  erc20Abi,
   formatUnits,
   http,
   isAddressEqual,
   keccak256,
   parseEventLogs,
+  TransactionNotFoundError,
   TransactionReceiptNotFoundError,
   type Account,
   type Address,
@@ -81,6 +83,11 @@ const ALERT_AFTER_MS = { tx: 15 * 60_000, attestation: 60 * 60_000, mint: 30 * 6
 /** A nonce counts as used only this many blocks deep, where any node in sync also has the receipt of our own transaction. */
 const NONCE_DEPTH = 5n;
 const MANUAL = "CHECK MANUALLY";
+/** How long the RPC may take to show a mined approval before the burn or deposit is given up (nothing sent). */
+const APPROVAL_VISIBLE = { polls: 30, everyMs: 2_000 };
+/** How long a forwarded mint, its nonce used, waits for Iris to report the forwarder's transaction. */
+const FORWARD_TX_WAIT_MS = 3 * 60_000;
+const FORWARD_TX_NOTE = "minted; waiting for Iris to report the mint transaction";
 
 const usdc = (x: bigint) => `${formatUnits(x, 6)} USDC`;
 
@@ -98,8 +105,9 @@ interface SignedTx {
  *
  * Journal steps per transfer: intent → sending (write-ahead: the signed EVM transaction or the Hyperliquid nonce)
  * → sent (source tx / deposit id) → [burned (withdrawals: the burn on HyperEVM)] → attested (CCTP nonce) →
- * [minting (the signed mint)] → arrived; or failed. Each status() call reconciles from the last step against chain
- * or API state. A message that fails its checks holds the transfer, in flight, with a CHECK MANUALLY note.
+ * [minting (the signed self-mint) | minted (Circle's forwarder used the nonce; its transaction awaited from Iris)]
+ * → arrived; or failed. Each status() call reconciles from the last step against chain or API state. A message
+ * that fails its checks holds the transfer, in flight, with a CHECK MANUALLY note.
  */
 export class HyperCoreBridge implements Bridge {
   readonly addresses: BridgeAddresses;
@@ -219,16 +227,40 @@ export class HyperCoreBridge implements Bridge {
 
   private async sendFromEvm(id: string, q: BridgeQuote): Promise<void> {
     const a = this.addresses;
-    const { client, wallet, account, gasMultiplier } = this.d.evm;
+    const { client, wallet, account } = this.d.evm;
     if (!wallet) return this.fail(id, `no ${a.evm.name} signer (STRATEGY_PRIVATE_KEY)`);
     const call = this.sourceCall(q);
-    await sendCalls(client, wallet, await prepareApproval(client, a.evm.usdc, account, call.to, q.amount, "USDC"), { gasMultiplier });
+    const approvals = await prepareApproval(client, a.evm.usdc, account, call.to, q.amount, "USDC");
+    const minNonce = approvals.length ? await this.approve(approvals, call.to, q.amount) : 0;
     // Write-ahead: the signed transaction itself, so a restart looks it up by hash (or broadcasts it again)
     // instead of sending another.
-    const tx = await this.signCall(call);
+    const tx = await this.signCall(call, minNonce);
     this.step(id, "sending", { tx });
     await wallet.sendRawTransaction({ serializedTransaction: tx.raw });
     this.settleSource(this.transfer(id), await client.waitForTransactionReceipt({ hash: tx.hash }));
+  }
+
+  /**
+   * Send the approvals, then wait until the RPC shows them. A load-balanced RPC can answer the next reads from a node
+   * a block behind the receipt: the burn's simulation there sees no allowance (and fails), and its pending nonce is
+   * the approval's own (the burn would be rejected after its write-ahead step). Returns the nonce after the
+   * approval's, the lowest the burn may be signed at whichever node answers. Throws, nothing more sent, after ~60 s.
+   */
+  private async approve(calls: Call[], spender: Address, amount: bigint): Promise<number> {
+    const { client, wallet, account, gasMultiplier } = this.d.evm;
+    const { transactionHash: hash } = (await sendCalls(client, wallet!, calls, { gasMultiplier })).at(-1)!;
+    for (let i = 0; i < APPROVAL_VISIBLE.polls; i++) {
+      if (i > 0) await new Promise((r) => setTimeout(r, APPROVAL_VISIBLE.everyMs));
+      const [approval, allowance] = await Promise.all([
+        client.getTransaction({ hash }).catch((err: unknown) => {
+          if (err instanceof TransactionNotFoundError) return null;
+          throw err;
+        }),
+        client.readContract({ address: this.addresses.evm.usdc, abi: erc20Abi, functionName: "allowance", args: [account, spender] }),
+      ]);
+      if (approval && allowance >= amount) return approval.nonce + 1;
+    }
+    throw new Error(`the approval ${hash} was mined but the RPC has not shown it for ${(APPROVAL_VISIBLE.polls * APPROVAL_VISIBLE.everyMs) / 1000} s`);
   }
 
   /** The burn, built and checked against the pinned addresses, or the Across deposit, checked again before signing. */
@@ -354,6 +386,8 @@ export class HyperCoreBridge implements Bridge {
       case "attested":
       case "minting":
         return this.checkArrival(t, d);
+      case "minted":
+        return this.checkForwardTx(t);
     }
   }
 
@@ -438,16 +472,16 @@ export class HyperCoreBridge implements Bridge {
     const mint = d.mintTx ? await this.settleTx(d.mintTx as SignedTx) : undefined;
     if (typeof mint === "object" && mint.status === "success") return this.end(t.id, "arrived", { destinationTx: mint.transactionHash });
     const used = await client.readContract({ address: transmitter, abi: messageTransmitterV2Abi, functionName: "usedNonces", args: [t.messageNonce!] });
+    // The mint mode the withdrawal was sent with (its hook), not today's config.
+    const forwarded = toHyperCore || d.withdrawMint !== "self";
     if (used === 1n) {
-      const forwardTx = await this.iris
-        .messages(toHyperCore ? a.evm.domain : a.hyperEvm.domain, t.sourceTx!)
-        .then(([m]) => m?.forwardTxHash ?? undefined)
-        .catch(() => undefined);
-      return this.end(t.id, "arrived", { destinationTx: forwardTx });
+      // Circle's forwarder minted: its transaction is looked up next (Iris reports it seconds after the nonce is
+      // used). A withdrawal sent for a self-mint was minted by someone else (destinationCaller is zero).
+      if (forwarded) return this.step(t.id, "minted", { note: FORWARD_TX_NOTE });
+      return this.end(t.id, "arrived", {});
     }
     if (mint === "pending") return this.waiting(t.id, "the mint transaction is pending", ALERT_AFTER_MS.tx);
-    // The mint mode the withdrawal was sent with (its hook), not today's config.
-    if (toHyperCore || d.withdrawMint !== "self") return this.waiting(t.id, "waiting for Circle's forwarded mint", ALERT_AFTER_MS.mint);
+    if (forwarded) return this.waiting(t.id, "waiting for Circle's forwarded mint", ALERT_AFTER_MS.mint);
     // Self-mint, again if an earlier one reverted or was replaced: signed and journaled before it is broadcast.
     const { wallet } = this.d.evm;
     if (!wallet) return this.note(t.id, "attested; minting needs STRATEGY_PRIVATE_KEY");
@@ -460,6 +494,18 @@ export class HyperCoreBridge implements Bridge {
     await wallet.sendRawTransaction({ serializedTransaction: tx.raw });
     const receipt = await client.waitForTransactionReceipt({ hash: tx.hash });
     if (receipt.status === "success") this.end(t.id, "arrived", { destinationTx: tx.hash });
+  }
+
+  /**
+   * The forwarded mint happened: arrived with the forwarder's transaction once Iris reports it, so the record shows
+   * where the money landed, or without it (Iris lagging or down) a few minutes after the mint was seen.
+   */
+  private async checkForwardTx(t: Transfer): Promise<void> {
+    const a = this.addresses;
+    const [m] = await this.iris.messages(t.direction === "toHyperCore" ? a.evm.domain : a.hyperEvm.domain, t.sourceTx!).catch(() => []);
+    const destinationTx = (m?.forwardTxHash ?? undefined) as Hex | undefined;
+    if (destinationTx || this.atStepMs(t.id) >= FORWARD_TX_WAIT_MS) return this.end(t.id, "arrived", { destinationTx });
+    this.note(t.id, FORWARD_TX_NOTE);
   }
 
   private async checkAcrossFill(t: Transfer): Promise<void> {
@@ -477,14 +523,18 @@ export class HyperCoreBridge implements Bridge {
   // Helpers
   // ---------------------------------------------------------------------------------------------------------
 
-  /** Simulate `call` (estimateGas surfaces a revert) and sign it at the account's next nonce; nothing is broadcast. */
-  private async signCall(call: Call): Promise<SignedTx> {
+  /**
+   * Simulate `call` (estimateGas surfaces a revert) and sign it at the account's next nonce, at least `minNonce`
+   * (past a transaction of ours the RPC node answering may not have seen yet); nothing is broadcast.
+   */
+  private async signCall(call: Call, minNonce = 0): Promise<SignedTx> {
     const { client, account, gasMultiplier = 1.3 } = this.d.evm;
     const wallet = this.d.evm.wallet!;
-    const [nonce, estimate] = await Promise.all([
+    const [pending, estimate] = await Promise.all([
       client.getTransactionCount({ address: account, blockTag: "pending" }),
       client.estimateGas({ account: wallet.account, to: call.to, data: call.data }),
     ]);
+    const nonce = Math.max(pending, minNonce);
     const gas = (estimate * BigInt(Math.round(gasMultiplier * 100))) / 100n;
     const raw = await wallet.signTransaction(await wallet.prepareTransactionRequest({ to: call.to, data: call.data, gas, nonce }));
     return { nonce, hash: keccak256(raw), raw };
@@ -536,10 +586,14 @@ export class HyperCoreBridge implements Bridge {
 
   /** A routine note while waiting, or a call for a manual check once the transfer has sat at this step over `alertMs`. */
   private waiting(id: string, note: string, alertMs: number): void {
-    const a = this.d.journal.action(id)!;
-    const since = Date.parse(a.steps.find((s) => s.step === a.step)!.at);
     const span = alertMs >= 2 * 3_600_000 ? `${alertMs / 3_600_000} h` : `${alertMs / 60_000} min`;
-    this.note(id, Date.now() - since > alertMs ? `${MANUAL}: no progress for over ${span} (${note})` : note);
+    this.note(id, this.atStepMs(id) > alertMs ? `${MANUAL}: no progress for over ${span} (${note})` : note);
+  }
+
+  /** How long the transfer has been at its current step (since that step was first journaled). */
+  private atStepMs(id: string): number {
+    const a = this.d.journal.action(id)!;
+    return Date.now() - Date.parse(a.steps.find((s) => s.step === a.step)!.at);
   }
 }
 
