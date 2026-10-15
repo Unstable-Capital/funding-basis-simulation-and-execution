@@ -3,7 +3,7 @@ import type { Config, MarketConfig } from "../config/schema.ts";
 import { prepareClose, prepareOpen, type ClosePlan, type OpenPlan } from "../executor/executor.ts";
 import { ORACLE_PRICE_SCALE, positionMetrics, ratio } from "../markets/morpho/math.ts";
 import type { LendingMarket } from "../markets/types.ts";
-import { swapSettings, type SwapQuote } from "../swap/aggregator.ts";
+import type { SwapQuote, SwapSettings } from "../swap/aggregator.ts";
 import { hedgeRatio } from "./hedge.ts";
 import { notionalForLendingEquity, sizeLegs, type Targets } from "./targets.ts";
 
@@ -56,6 +56,8 @@ export async function planLong(p: {
   client: PublicClient;
   executor: Address;
   user: Address;
+  /** How the swaps are quoted: the venue's (Venue.swap), else swapSettings(config). */
+  swap: SwapSettings;
   equityUsd: number;
   targets: Targets;
   mark: number;
@@ -84,7 +86,7 @@ export async function planLong(p: {
   };
   const open = await prepareOpen({
     client: p.client, market, executor: p.executor, user: p.user,
-    equityToken: deposit, equity, debt, swap: swapSettings(config), check,
+    equityToken: deposit, equity, debt, swap: p.swap, check,
   });
 
   const issues: string[] = [];
@@ -105,12 +107,14 @@ export async function planClose(p: {
   client: PublicClient;
   executor: Address;
   user: Address;
+  /** How the swap is quoted: the venue's (Venue.swap), else swapSettings(config). */
+  swap: SwapSettings;
   fraction: number;
 }): Promise<ClosePlan> {
   const [position, snapshot] = await Promise.all([p.lending.readPosition(p.user), p.lending.readMarket()]);
   if (position.collateral === 0n && position.debt === 0n) throw new Error(`${p.user} has no position on ${p.market.marketId}`);
   return prepareClose({
-    client: p.client, market: p.market, executor: p.executor, user: p.user, position, fraction: p.fraction, swap: swapSettings(p.config),
+    client: p.client, market: p.market, executor: p.executor, user: p.user, position, fraction: p.fraction, swap: p.swap,
     // On the first quote and on the re-quote right before the close is sent.
     check: sellOracleCheck(p.config, snapshot.oraclePrice),
   });

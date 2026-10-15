@@ -10,7 +10,8 @@ interface IERC20Like {
 /// caller (the LeverageExecutor approves exactly that amount) and pays the output from this contract's own balance,
 /// which the fork funds. Installed with anvil_setCode (runtime code, no constructor).
 contract MockRouter {
-    /// @notice Whole `quoteToken` per whole `base` token, scaled by 1e18; 0 when unset. Storage slot 0.
+    /// @notice Whole `quoteToken` per whole `base` token, scaled by 1e18; 0 when unset. Storage slot 0, set only by
+    /// writing it (anvil_setStorageAt; src/fork/price.ts routerPriceSlot).
     mapping(address base => mapping(address quoteToken => uint256)) public priceWad;
 
     event Swapped(address indexed tokenIn, address indexed tokenOut, uint256 amountIn, uint256 amountOut, address recipient);
@@ -18,10 +19,6 @@ contract MockRouter {
     error NoPrice(address tokenIn, address tokenOut);
     error InsufficientOutput(uint256 received, uint256 minimum);
     error TokenCallFailed(address token);
-
-    function setPrice(address base, address quoteToken, uint256 price) external {
-        priceWad[base][quoteToken] = price;
-    }
 
     /// @notice What `swap` pays for `amountIn` of `tokenIn`, rounded down, both tokens' decimals respected: selling
     /// the base at its price, or buying it with the quote token.

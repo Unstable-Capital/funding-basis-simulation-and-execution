@@ -34,8 +34,8 @@ export interface SwapSettings {
   aggregators?: AggregatorName[];
   /**
    * Fork only: quote every swap with this instead of the aggregators (src/fork/scripted.ts, through the fork's
-   * MockRouter at the scripted price). Only the fork venue factory sets it (cli/venue.ts `venueSwap`); the testnet and
-   * live factories refuse it.
+   * MockRouter at the scripted price). Only a mode "fork" venue gets it (cli/venue.ts `venueSwap`); modes testnet
+   * and live refuse it.
    */
   scripted?: ScriptedQuoter;
 }
@@ -45,7 +45,6 @@ export interface SwapSettings {
  * fork's executor allow-lists.
  */
 export interface ScriptedQuoter {
-  readonly kind: "scripted";
   /** The call target and spender of every route it returns. */
   readonly router: Address;
   quote(req: QuoteRequest): Promise<SwapQuote>;

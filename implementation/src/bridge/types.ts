@@ -18,6 +18,13 @@ export type StandIn = "fake" | "testnet-float";
 export const isStandIn = (route: unknown): route is StandIn => route === "fake" || route === "testnet-float";
 
 /**
+ * The bridge a mode's runs move USDC with, as transferOf names it: mode live the real one on mainnet, mode testnet the
+ * testnet float, mode fork the fake one. (A fork rehearsal of a live run uses the fake one; its journal is not the
+ * live journal.)
+ */
+export const bridgeRouteFor = (mode: "fork" | "testnet" | "live"): BridgeNetwork | StandIn => (mode === "live" ? "mainnet" : mode === "testnet" ? "testnet-float" : "fake");
+
+/**
  * pending: recorded, the source transaction or action not yet confirmed · sent: the source side is done (burn or
  * deposit confirmed, HyperCore withdrawal accepted) · burned: a withdrawal's burn found on HyperEVM · attested:
  * Circle signed the message · arrived: minted / filled on the destination · failed: nothing more will happen.

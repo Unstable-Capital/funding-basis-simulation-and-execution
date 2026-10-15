@@ -2,13 +2,19 @@ import { ExchangeClient, HttpTransport, InfoClient } from "@nktkas/hyperliquid";
 import { ApiRequestError } from "@nktkas/hyperliquid/api/exchange";
 import { formatUnits, isAddressEqual, type Address, type Hex } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
+import { nextHlNonce } from "../perp/nonce.ts";
 import { Journal, type JournalAction } from "../state/journal.ts";
 import type { EvmChain } from "./addresses.ts";
 import { BRIDGE_KIND, errorLine, once, resumeAll, transferFromJournal, TransferInFlightError, transferOf, type Bridge, type BridgeQuote, type Direction, type Transfer } from "./types.ts";
 
 const ROUTE = "testnet-float";
-/** A class transfer missing from the ledger this long after its nonce was never applied (only we hold its signature). */
-export const FLOAT_SETTLE_MS = 60_000;
+/**
+ * How long after its nonce a class transfer Hyperliquid did not answer for, and the ledger does not show, is given
+ * up (the real bridge's horizon for a withdrawal): a debit then never applied; a credit, which a late request could
+ * still apply, is never sent again but failed for an operator (CHECK MANUALLY). Also how long an applied one waits
+ * for its ledger entry.
+ */
+export const FLOAT_SETTLE_MS = 15 * 60_000;
 /** How much earlier than its nonce Hyperliquid may date a class transfer (its clock against ours). */
 const CLOCK_SKEW_MS = 10_000;
 
@@ -105,14 +111,20 @@ const usd = (x: bigint) => formatUnits(x, 6);
  * the source, then "sent"), then mint on the fork once due. Both sides arrive less `fee`.
  *
  * Same interface and journal as the real bridge (route "testnet-float"), and the same rules: every Hyperliquid action
- * is journaled with its nonce before it is signed and settled from the account's ledger, never sent twice for one
- * nonce; a fork write is journaled with the wallet's balance before it and settled by that balance (one writer, so
- * nothing else moves it in between); an outcome send() cannot settle throws TransferInFlightError.
+ * is journaled with its nonce before it is signed and never sent twice for one nonce, and a credit whose outcome is
+ * unknown is never sent again; a fork write is journaled with the wallet's balance before it and settled by that
+ * balance (one writer, so nothing else moves it in between); an outcome send() cannot settle throws
+ * TransferInFlightError.
+ *
+ * The ledger shows a class transfer's amount, direction and time, not its nonce, so a transfer claims its entry (its
+ * sourceTx or destinationTx) before it moves on, and only one class transfer is open (sent and not yet claimed, or
+ * given up) at a time: a debit is not sent and a credit waits while another is open. An entry is then matched by
+ * amount and direction among the unclaimed ones dated from its nonce on; the one other writer is an operator topping
+ * up the float by hand (perps → spot), whose entry a lost debit of the same amount could take.
  */
 export class TestnetFloatBridge implements Bridge {
   private readonly now: () => number;
   private readonly delayMs: number;
-  private lastNonce = 0;
   /** As in the real bridge: status() leaves a transfer alone while send() runs, and concurrent checks act once. */
   private readonly active = new Set<string>();
   private readonly running = new Map<string, Promise<Transfer>>();
@@ -130,18 +142,15 @@ export class TestnetFloatBridge implements Bridge {
   async quote(amount: bigint, direction: Direction): Promise<BridgeQuote> {
     if (amount <= this.fee) throw new Error(`testnet float: ${amount} USDC base units do not cover the ${this.fee} fee`);
     const float = await this.o.hl.float();
-    const credit = amount - this.fee;
-    if (direction === "toHyperCore" && float < Number(usd(credit))) {
-      throw new Error(`testnet float: ${this.o.hl.account} holds ${float} USDC in spot (the float), short of the ${usd(credit)} this transfer credits to perps; move perps USDC to spot to top it up`);
-    }
+    if (direction === "toHyperCore") this.covers(float, amount - this.fee);
     return { route: ROUTE, chain: this.o.chain, direction, amount, fee: this.fee, etaSeconds: this.delayMs / 1000, quotedAt: this.now() };
   }
 
   async send(q: BridgeQuote): Promise<Transfer> {
     if (q.route !== ROUTE) throw new Error(`the testnet float bridge cannot send a ${q.route} quote`);
     if (q.chain !== this.o.chain) throw new Error(`testnet float: a ${q.chain} quote cannot be sent through the ${this.o.chain} bridge`);
-    const pending = this.inFlight().find((t) => t.status === "pending");
-    if (pending) throw new Error(`testnet float: transfer ${pending.id} has not left its source yet; follow it with status() before sending another`);
+    const busy = this.inFlight().find((t) => t.status === "pending" || (q.direction === "fromHyperCore" && this.classTransferOpen(t)));
+    if (busy) throw new Error(`testnet float: transfer ${busy.id} has not settled its source yet; follow it with status() before sending another`);
     const id = Journal.newId(BRIDGE_KIND);
     this.active.add(id);
     try {
@@ -155,6 +164,8 @@ export class TestnetFloatBridge implements Bridge {
 
   private async sendFromFork(id: string, q: BridgeQuote): Promise<void> {
     const { user, fork } = this.o;
+    // Again here, as the quote may be old: a burn the float cannot credit would sit "sent" until it is topped up.
+    this.covers(await this.o.hl.float(), q.amount - q.fee);
     const forkBefore = await fork.balance(user);
     if (forkBefore < q.amount) throw new Error(`testnet float: ${user} holds ${forkBefore} USDC base units on the fork, cannot send ${q.amount}`);
     this.step(id, "intent", { route: ROUTE, chain: this.o.chain, direction: q.direction, amount: q.amount, fee: q.fee, recipient: this.o.hl.account, forkBefore });
@@ -174,7 +185,7 @@ export class TestnetFloatBridge implements Bridge {
   private async sendFromHyperCore(id: string, q: BridgeQuote): Promise<void> {
     const debit = q.amount + (this.o.withdrawFee ?? 0n);
     const hlNonce = this.nextNonce();
-    // Write-ahead: the nonce, so a restart finds the class transfer in the ledger instead of sending another.
+    // Write-ahead: the nonce, so a restart settles the class transfer from the ledger instead of sending another.
     this.step(id, "intent", { route: ROUTE, chain: this.o.chain, direction: q.direction, amount: q.amount, fee: q.fee, recipient: this.o.user, hlNonce, debit });
     try {
       await this.o.hl.classTransfer({ usd: usd(debit), toPerp: false, nonce: hlNonce });
@@ -183,12 +194,10 @@ export class TestnetFloatBridge implements Bridge {
         this.end(id, "failed", { note: `Hyperliquid refused the class transfer to spot: ${err.message}; nothing moved` });
         throw err;
       }
-      // The answer was lost: the ledger says whether it applied; until it does, the transfer may still be in flight.
-      const found = await this.ledgerEntry(debit, false, hlNonce).catch(() => undefined);
-      if (!found) throw new TransferInFlightError(this.transfer(id), err);
-      this.step(id, "sent", { dueAt: this.now() + this.delayMs, sourceTx: found.hash });
-      return;
+      // The answer was lost: status() settles it from the ledger; until then it may still apply.
+      throw new TransferInFlightError(this.transfer(id), err);
     }
+    // Applied. Its ledger entry is claimed now, or by status() before the mint.
     const found = await this.ledgerEntry(debit, false, hlNonce).catch(() => undefined);
     this.step(id, "sent", { dueAt: this.now() + this.delayMs, ...(found && { sourceTx: found.hash }) });
   }
@@ -215,11 +224,33 @@ export class TestnetFloatBridge implements Bridge {
   // ---------------------------------------------------------------------------------------------------------
 
   private async advance(a: JournalAction): Promise<Transfer> {
-    const toHyperCore = a.data.direction === "toHyperCore";
-    if (a.step === "intent") await (toHyperCore ? this.settleBurn(a) : this.settleDebit(a));
-    else if (a.step === "sent" && this.now() >= Number(a.data.dueAt)) await (toHyperCore ? this.credit(a) : this.mint(a));
-    else if (a.step === "minting") await (toHyperCore ? this.settleCredit(a) : this.settleMint(a));
+    const due = a.step === "sent" && this.now() >= Number(a.data.dueAt);
+    if (a.data.direction === "toHyperCore") {
+      if (a.step === "intent") await this.settleBurn(a);
+      else if (due && !this.inFlight().some((t) => this.classTransferOpen(t))) await this.credit(a);
+      else if (a.step === "minting") await this.settleCredit(a);
+    } else {
+      if (a.step === "intent") await this.settleDebit(a);
+      else if (a.step === "sent" && (await this.claimDebit(a)) && due) await this.mint(a);
+      else if (a.step === "minting") await this.settleMint(a);
+    }
     return this.transfer(a.id);
+  }
+
+  /**
+   * Whether `t`'s class transfer is open: a debit not yet answered or settled, or applied with its ledger entry not
+   * claimed within FLOAT_SETTLE_MS; a credit until the transfer ends.
+   */
+  private classTransferOpen(t: Transfer): boolean {
+    if (t.direction === "toHyperCore") return t.status === "attested";
+    return t.status === "pending" || (t.status === "sent" && !t.sourceTx && this.now() < t.hlNonce! + FLOAT_SETTLE_MS);
+  }
+
+  /** Throws unless `float` USDC in spot covers a credit of `credit` base units to perps. */
+  private covers(float: number, credit: bigint): void {
+    if (float < Number(usd(credit))) {
+      throw new Error(`testnet float: ${this.o.hl.account} holds ${float} USDC in spot (the float), short of the ${usd(credit)} this transfer credits to perps; move perps USDC to spot to top it up`);
+    }
   }
 
   /** An intent left by a crash before its fork burn was recorded: the wallet's balance says whether it happened. */
@@ -230,7 +261,7 @@ export class TestnetFloatBridge implements Bridge {
     else this.end(a.id, "failed", { note: "CHECK MANUALLY: the fork wallet's USDC changed since the intent, so whether the burn happened is unknown" });
   }
 
-  /** An intent whose class transfer to spot was not seen to apply: the ledger settles it once FLOAT_SETTLE_MS passed. */
+  /** A debit not answered (lost, or a crash): sent once the ledger shows it; never applied once FLOAT_SETTLE_MS passed without. */
   private async settleDebit(a: JournalAction): Promise<void> {
     const nonce = Number(a.data.hlNonce);
     const found = await this.ledgerEntry(BigInt(a.data.debit as string), false, nonce);
@@ -238,7 +269,16 @@ export class TestnetFloatBridge implements Bridge {
     else if (this.now() >= nonce + FLOAT_SETTLE_MS) this.end(a.id, "failed", { note: `Hyperliquid never applied the class transfer to spot (nonce ${nonce}): nothing moved` });
   }
 
-  /** toHyperCore, due: credit perps from the float with a fresh nonce, journaled first. */
+  /** An applied debit claims its ledger entry before the mint; past FLOAT_SETTLE_MS without one the mint goes ahead. */
+  private async claimDebit(a: JournalAction): Promise<boolean> {
+    if (a.data.sourceTx) return true;
+    const nonce = Number(a.data.hlNonce);
+    const found = await this.ledgerEntry(BigInt(a.data.debit as string), false, nonce);
+    if (found) this.step(a.id, "sent", { sourceTx: found.hash });
+    return found !== undefined || this.now() >= nonce + FLOAT_SETTLE_MS;
+  }
+
+  /** toHyperCore, due and no other class transfer open: credit perps from the float with a fresh nonce, journaled first. */
   private async credit(a: JournalAction): Promise<void> {
     const credit = BigInt(a.data.amount as string) - BigInt(a.data.fee as string);
     const creditNonce = this.nextNonce();
@@ -248,22 +288,28 @@ export class TestnetFloatBridge implements Bridge {
     } catch (err) {
       // Refused: not applied, so the next check tries again with a new nonce. Unknown: the ledger settles it.
       if (err instanceof FloatRefused) this.step(a.id, "sent", { creditNonce: null, note: `Hyperliquid refused the credit from the float (${err.message}); retried at the next check` });
-      else this.step(a.id, "minting", { note: `credit outcome unknown (${errorLine(err)}); settled from the ledger at the next check` });
+      else this.step(a.id, "minting", { note: `credit outcome unknown (${errorLine(err)}); settled from the ledger` });
       return;
     }
-    const found = await this.ledgerEntry(credit, true, creditNonce).catch(() => undefined);
-    this.end(a.id, "arrived", { note: null, ...(found && { destinationTx: found.hash }) });
+    this.step(a.id, "minting", { credited: true });
+    await this.settleCredit(this.o.journal.action(a.id)!);
   }
 
-  /** A credit whose outcome is unknown: the ledger shows it, or after FLOAT_SETTLE_MS it never applied and is redone. */
+  /**
+   * A credit sent: arrived once its ledger entry is claimed. Past FLOAT_SETTLE_MS without one, an applied credit
+   * arrives anyway; an unknown one is failed for an operator, never sent again (a late request could still apply it).
+   */
   private async settleCredit(a: JournalAction): Promise<void> {
     const nonce = Number(a.data.creditNonce);
     const credit = BigInt(a.data.amount as string) - BigInt(a.data.fee as string);
     const found = await this.ledgerEntry(credit, true, nonce);
     if (found) this.end(a.id, "arrived", { note: null, destinationTx: found.hash });
-    else if (this.now() >= nonce + FLOAT_SETTLE_MS) {
-      this.step(a.id, "sent", { creditNonce: null, note: `the credit with nonce ${nonce} never reached the ledger; credited again` });
-      await this.credit(this.o.journal.action(a.id)!);
+    else if (this.now() < nonce + FLOAT_SETTLE_MS) return;
+    else if (a.data.credited) this.end(a.id, "arrived", { note: `Hyperliquid applied the credit (nonce ${nonce}), but its ledger entry was not found` });
+    else {
+      this.end(a.id, "failed", {
+        note: `CHECK MANUALLY: the credit to perps (nonce ${nonce}) went unanswered and is not in the ledger after ${FLOAT_SETTLE_MS / 60_000} min; not sent again, as it may still apply (the fork side was burned)`,
+      });
     }
   }
 
@@ -301,8 +347,8 @@ export class TestnetFloatBridge implements Bridge {
   }
 
   /**
-   * The ledger's class transfer of `amount` toward perps (`toPerp`) dated around `nonce`, not yet claimed by another
-   * float transfer's sourceTx or destinationTx.
+   * The ledger's class transfer of `amount` toward perps (`toPerp`) dated from `nonce` (less the clock skew) to
+   * FLOAT_SETTLE_MS after it, not yet claimed by a float transfer's sourceTx or destinationTx: the earliest.
    */
   private async ledgerEntry(amount: bigint, toPerp: boolean, nonce: number): Promise<ClassTransferEntry | undefined> {
     const claimed = new Set(
@@ -318,10 +364,9 @@ export class TestnetFloatBridge implements Bridge {
       .sort((x, y) => x.time - y.time)[0];
   }
 
-  /** A Hyperliquid nonce: the time in ms, never repeated by this bridge. */
+  /** The account's next Hyperliquid nonce, from the process's one allocator (perp/nonce.ts). */
   private nextNonce(): number {
-    this.lastNonce = Math.max(this.now(), this.lastNonce + 1);
-    return this.lastNonce;
+    return nextHlNonce(this.o.hl.account, this.now());
   }
 
   private step(id: string, step: string, data: Record<string, unknown>) {

@@ -2,6 +2,7 @@ import { ExchangeClient, HttpTransport, InfoClient } from "@nktkas/hyperliquid";
 import { getWalletAddress } from "@nktkas/hyperliquid/signing";
 import { privateKeyToAccount } from "viem/accounts";
 import { isAddressEqual, type Address } from "viem";
+import { hlNonceManager } from "./nonce.ts";
 import type { Fill, HyperliquidAccount, PerpMarket, PerpOrder, PerpTrader, PerpVenue } from "./venue.ts";
 
 export type HyperliquidNetwork = "mainnet" | "testnet";
@@ -63,8 +64,9 @@ export class HyperliquidTrader extends HyperliquidVenue implements PerpTrader {
     super(network, info);
   }
 
+  /** Signed with `key`, its nonces from the process's one allocator (perp/nonce.ts). */
   static fromKey(network: HyperliquidNetwork, account: Address, key: `0x${string}`): HyperliquidTrader {
-    return new HyperliquidTrader(network, account, new ExchangeClient({ transport: transport(network), wallet: privateKeyToAccount(key) }));
+    return new HyperliquidTrader(network, account, new ExchangeClient({ transport: transport(network), wallet: privateKeyToAccount(key), nonceManager: hlNonceManager }));
   }
 
   /** Orders are placed for the address that signs them, or for its master when the signer is an API wallet. */

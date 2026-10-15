@@ -7,7 +7,7 @@ import { HyperCoreBridge } from "../bridge/bridge.ts";
 import { FakeBridge, forkUsdc, type FakeBridgeOptions } from "../bridge/fake.ts";
 import { HL_WITHDRAW_FEE_USD } from "../bridge/hypercore.ts";
 import { hyperliquidFloat, TestnetFloatBridge } from "../bridge/testnet-float.ts";
-import type { Bridge } from "../bridge/types.ts";
+import { bridgeRouteFor, type Bridge } from "../bridge/types.ts";
 import { freePerpUsdc } from "../capital/deposits.ts";
 import { requiredDeposits } from "../capital/plan.ts";
 import { startRehearsal } from "../chain/rehearsal.ts";
@@ -19,6 +19,7 @@ import { installPriceKit, type PriceKit } from "../fork/price.ts";
 import { usd } from "../format.ts";
 import { createLendingMarket, type Call, type LendingMarket } from "../markets/index.ts";
 import { HyperliquidTrader } from "../perp/hyperliquid.ts";
+import { hlNonceManager } from "../perp/nonce.ts";
 import { PaperHyperliquid } from "../perp/paper.ts";
 import type { PerpTrader } from "../perp/venue.ts";
 import type { Journal } from "../state/journal.ts";
@@ -40,28 +41,18 @@ const REHEARSAL_BRIDGE_FEE = 250_000n;
 type Wallet = WalletClient<Transport, Chain, Account>;
 
 /**
- * The factory that built a venue: a rehearsal's is the config's mode (fork: a paper short; testnet: a Hyperliquid
- * testnet short; live: the fork rehearsal of a live run, on a paper short), the real run's is "live".
+ * How a venue quotes its swaps: the aggregators (swapSettings), or in mode "fork" only `scripted` (the fork price kit's
+ * quoter, src/fork/scripted.ts). Modes testnet and live (its rehearsal and the real run) refuse a scripted quoter:
+ * their prices must be real.
  */
-export type VenueKind = Config["mode"];
-
-/**
- * How a venue built by `kind`'s factory quotes its swaps: the aggregators (swapSettings), or, from the fork factory
- * only, `scripted` (the fork price kit's quoter, src/fork/scripted.ts). The testnet and live factories refuse a
- * scripted quoter: their prices must be real.
- */
-export function venueSwap(config: Config, kind: VenueKind, scripted?: ScriptedQuoter): SwapSettings {
-  if (scripted && (kind !== "fork" || config.mode !== "fork")) {
-    throw new Error(`the scripted quoter prices swaps on a mode "fork" rehearsal only; the ${kind} venue (mode "${config.mode}") quotes the aggregators`);
-  }
+export function venueSwap(config: Config, scripted?: ScriptedQuoter): SwapSettings {
+  if (scripted && config.mode !== "fork") throw new Error(`the scripted quoter prices swaps in mode "fork" only; mode "${config.mode}" quotes the aggregators`);
   return { ...swapSettings(config), ...(scripted && { scripted }) };
 }
 
 /** Where one run's transactions and orders go: the rehearsal (a local fork, a paper or testnet short), or live. */
 export interface Venue {
   live: boolean;
-  /** The factory that built it. */
-  kind: VenueKind;
   client: PublicClient;
   lending: LendingMarket;
   user: Address;
@@ -108,8 +99,8 @@ export async function rehearseThenExecute(
 ): Promise<void> {
   const wallet = loadStrategyWallet(ctx.env);
   const user = wallet?.address ?? (opts.fundUsd !== undefined ? disposableForkAccount.address : undefined);
-  const kind: VenueKind = ctx.config.mode;
-  if (opts.scripted && kind !== "fork") throw new Error(`the scripted price kit is for mode "fork" only, not mode "${kind}"`);
+  // Before anything runs: venueSwap would refuse it only once the kit is installed.
+  if (opts.scripted && ctx.config.mode !== "fork") throw new Error(`the scripted price kit is for mode "fork" only, not mode "${ctx.config.mode}"`);
   if (!user) throw new Error("set STRATEGY_ADDRESS (or pass --fund to rehearse with a test account)");
   if (opts.execute) {
     if (ctx.config.mode !== "live") throw new Error('--execute needs mode "live" in config/local.json');
@@ -134,12 +125,11 @@ export async function rehearseThenExecute(
     return deployExecutor(client, signer);
   };
   const venue = (
-    v: { live: boolean; kind: VenueKind; client: PublicClient; signer: Wallet; lending: LendingMarket; executor: Address; swap: SwapSettings; prices?: PriceKit },
+    v: { live: boolean; client: PublicClient; signer: Wallet; lending: LendingMarket; executor: Address; swap: SwapSettings; prices?: PriceKit },
     trader: () => Promise<PerpTrader>,
     bridge: (perp: PerpTrader, journal: Journal, fake?: FakeSettings) => Bridge,
   ): Venue => ({
     live: v.live,
-    kind: v.kind,
     client: v.client,
     lending: v.lending,
     user,
@@ -170,7 +160,7 @@ export async function rehearseThenExecute(
     const usdc = forkUsdc(r.test, r.client, deposit.address);
     const whole = (x: bigint) => Number(formatUnits(x, 6));
     const fakeBridge = (perp: PerpTrader, journal: Journal, fake?: FakeSettings) => {
-      if (kind === "testnet") return testnetFloat(ctx, journal, user, usdc, fake);
+      if (bridgeRouteFor(ctx.config.mode) === "testnet-float") return testnetFloat(ctx, journal, user, usdc, fake);
       const paper = perp instanceof PaperHyperliquid ? perp : undefined;
       return new FakeBridge({
         journal,
@@ -195,8 +185,8 @@ export async function rehearseThenExecute(
         })
       : undefined;
     if (prices) console.log(`(fork price kit: ${ctx.market.hedge.coin} at ${prices.price()} on the Morpho oracle, the swap router and the paper mark)`);
-    const swap = venueSwap(ctx.config, kind, prices?.quoter);
-    await body(venue({ live: false, kind, client: r.client, signer: r.wallet, lending, executor, swap, prices }, trader, fakeBridge));
+    const swap = venueSwap(ctx.config, prices?.quoter);
+    await body(venue({ live: false, client: r.client, signer: r.wallet, lending, executor, swap, prices }, trader, fakeBridge));
   } finally {
     r.stop();
   }
@@ -209,8 +199,8 @@ export async function rehearseThenExecute(
     ctx.store.save({ ...ctx.store.load(), executor });
     console.log(`Deployed executor ${executor}`);
   }
-  const swap = venueSwap(ctx.config, "live");
-  await body(venue({ live: true, kind: "live", client: ctx.chain.client, signer: live, lending: ctx.lending, executor, swap }, once(async () => liveTrader(ctx)), (_, journal) => liveBridge(ctx, journal)));
+  const swap = venueSwap(ctx.config);
+  await body(venue({ live: true, client: ctx.chain.client, signer: live, lending: ctx.lending, executor, swap }, once(async () => liveTrader(ctx)), (_, journal) => liveBridge(ctx, journal)));
 }
 
 /**
@@ -264,7 +254,7 @@ export function liveBridge(ctx: Context, journal: Journal): HyperCoreBridge {
     config: ctx.config.bridge,
     journal,
     evm: { client: ctx.chain.client, account: wallet.address, wallet: liveWallet(ctx, wallet.signer), gasMultiplier: ctx.config.execution.gasMultiplier },
-    hyperliquid: { info: new InfoClient({ transport }), account, exchange: new ExchangeClient({ transport, wallet: privateKeyToAccount(key) }) },
+    hyperliquid: { info: new InfoClient({ transport }), account, exchange: new ExchangeClient({ transport, wallet: privateKeyToAccount(key), nonceManager: hlNonceManager }) },
     env: ctx.env,
     log: ctx.log,
   });
