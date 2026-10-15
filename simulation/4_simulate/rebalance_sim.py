@@ -53,17 +53,20 @@ TAKER_FEE = 0.00045
 GAS_RESIZE = 500_000           # flash-loan leverage/deleverage with swap
 GAS_BORROW = 260_000
 GAS_REPAY = 140_000
-GAS_BRIDGE = 150_000           # CCTP depositForBurn
+GAS_BRIDGE = 150_000           # CCTP depositForBurn on Ethereum (sending to Hyperliquid)
+GAS_MINT = 150_000             # CCTP receiveMessage/mint on Ethereum (receiving from Hyperliquid)
 # Priority tip: 75th-percentile tip for normal rebalances, 90th for emergencies, each the median over
 # the previous 25 blocks (eth_feeHistory reward percentiles, data/morpho/block_tips.npz).
-BRIDGE_FEE_USD = 5.0
+BRIDGE_FEE_USD = 0.0           # CCTP standard: Circle charges no fee; costs are the burn and mint gas
+HL_WITHDRAW_FEE_USD = 1.0      # Hyperliquid withdrawal fee on money leaving Hyperliquid
 # One-way USDT <-> wstETH cost, KyberSwap round-trip quotes on 2026-10-13.
 SWAP_SIZES = np.array([0.0, 1e4, 1e5, 2.5e5, 5e5, 1e6, 2.5e6, 1e7])
 SWAP_BPS = np.array([1.4, 1.4, 2.1, 6.1, 11.1, 15.7, 26.1, 26.1 + (26.1 - 15.7) / 1.5e6 * 7.5e6])
 
 # Parameter vector layout (keeps the jitted signature simple).
-P_TRIG_L, P_TGT_L, P_EM_L, P_TRIG_P, P_TGT_P, P_EM_P, P_BRIDGE, P_MODE, P_SRC, P_SWAP_MULT, P_GAS_MULT, P_E0, P_RELEVER = range(13)
-N_PARAMS = 13
+(P_TRIG_L, P_TGT_L, P_EM_L, P_TRIG_P, P_TGT_P, P_EM_P, P_BRIDGE, P_MODE, P_SRC, P_SWAP_MULT, P_GAS_MULT, P_E0, P_RELEVER,
+ P_BRIDGE_FLAT, P_BRIDGE_BPS) = range(15)
+N_PARAMS = 15
 MAX_EVENTS = 200_000
 EVENT_COLS = ["block_idx", "type", "amount", "collateral_usd", "debt", "margin", "short_usd", "dist_lending", "dist_perp"]
 EV_REBAL_ETH_SENDS, EV_REBAL_HL_SENDS, EV_ARRIVE_HL, EV_ARRIVE_ETH, EV_EMERG_L, EV_EMERG_P, EV_LIQ_L, EV_LIQ_P = 1, 2, 3, 4, 5, 6, 7, 8
@@ -71,11 +74,12 @@ MODE_NORMAL, MODE_NONE, MODE_SHRINK_ONLY = 0, 1, 2
 STAT_NAMES = ["rebalances", "rebal_lending", "rebal_perp", "emergencies", "liq_lending", "liq_perp",
               "usd_bridged", "usd_resized", "cost_gas", "cost_swap", "cost_perp_fees", "cost_bridge",
               "liq_loss", "interest", "funding", "final_equity", "min_dist_lending", "min_dist_perp",
-              "avg_leverage", "min_leverage", "max_leverage", "rebal_relever", "n_events", "staking"]
+              "avg_leverage", "min_leverage", "max_leverage", "rebal_relever", "n_events", "staking", "gas_bridge_mint"]
 N_STATS = len(STAT_NAMES)
 # Components tracked per day: (name, index in STAT_NAMES)
 DAILY_COMPONENTS = [("funding", 14), ("staking", 23), ("interest", 13), ("cost_gas", 8), ("cost_swap", 9),
-                    ("cost_perp_fees", 10), ("cost_bridge", 11), ("liq_loss", 12), ("usd_bridged", 6), ("usd_resized", 7)]
+                    ("cost_perp_fees", 10), ("cost_bridge", 11), ("liq_loss", 12), ("usd_bridged", 6), ("usd_resized", 7),
+                    ("gas_bridge_mint", 24)]
 DAILY_IDX = np.array([k for _, k in DAILY_COMPONENTS], dtype=np.int64)
 
 
@@ -133,6 +137,7 @@ def simulate(po, po_mkt, mkc, mkh, r, basefee, tip75, tip90, fund, hour_idx, bor
     trig_p, tgt_p, em_p = p[P_TRIG_P], p[P_TGT_P], p[P_EM_P]
     bridge_blocks, mode, src = int(p[P_BRIDGE]), int(p[P_MODE]), int(p[P_SRC])
     swap_mult, gas_mult, e0, relever = p[P_SWAP_MULT], p[P_GAS_MULT], p[P_E0], p[P_RELEVER]
+    bridge_flat, bridge_bps = p[P_BRIDGE_FLAT], p[P_BRIDGE_BPS]
     ltv_t = LLTV * (1 - tgt_l)
     ltv_trig = LLTV * (1 - trig_l)
     m_t = MAINT_MARGIN + tgt_p * (1 + MAINT_MARGIN)
@@ -186,8 +191,9 @@ def simulate(po, po_mkt, mkc, mkh, r, basefee, tip75, tip90, fund, hour_idx, bor
                 n_ev = log_event(ev, n_ev, i, EV_ARRIVE_HL, t_amt, Q, D, M, S, px_w, px_eth, 0.0, 0.0)
             else:
                 D -= t_amt
-                D += GAS_REPAY * gas_px  # repay transaction
-                st[8] += GAS_REPAY * gas_px
+                D += (GAS_MINT + GAS_REPAY) * gas_px  # CCTP mint + repay transactions
+                st[8] += (GAS_MINT + GAS_REPAY) * gas_px
+                st[24] += GAS_MINT * gas_px
                 e_tot = Q * px_w - D + M
                 q_t = cap_q(e_tot * lev_t / px_w, Q, D, px_w, po[i], ltv_t)
                 Q, D, M, S = resize(Q, D, M, S, q_t, px_w, r[i], px_eth, gas_px, sizes, bps, swap_mult, st)
@@ -274,21 +280,23 @@ def simulate(po, po_mkt, mkc, mkh, r, basefee, tip75, tip90, fund, hour_idx, bor
                         Q, D, M, S = resize(Q, D, M, S, q_t, px_w, r[i], px_eth, gas_px, sizes, bps, swap_mult, st)
                         # borrow the excess, but never past the target LTV on the oracle
                         x = min((Q * px_w - D) - need_l, ltv_t * Q * po[i] - D)
-                        if x > BRIDGE_FEE_USD:
-                            D += x + (GAS_BORROW + GAS_BRIDGE) * gas_px  # borrow + CCTP burn transactions
+                        fee = bridge_flat + x * bridge_bps * 1e-4
+                        if x > fee:
+                            D += x + (GAS_BORROW + GAS_BRIDGE) * gas_px  # borrow + bridge transactions
                             st[8] += (GAS_BORROW + GAS_BRIDGE) * gas_px
-                            st[11] += BRIDGE_FEE_USD
+                            st[11] += fee
                             st[6] += x
-                            t_amt, t_dest, t_arrive = x - BRIDGE_FEE_USD, 2, i + bridge_blocks
+                            t_amt, t_dest, t_arrive = x - fee, 2, i + bridge_blocks
                             n_ev = log_event(ev, n_ev, i, EV_REBAL_ETH_SENDS, x, Q, D, M, S, px_w, px_eth, d_l, d_p)
                     else:
                         # Hyperliquid has the excess: withdraw it and bridge it to Ethereum
                         x = M - m_t * n_t
-                        if x > BRIDGE_FEE_USD:
+                        fee = bridge_flat + HL_WITHDRAW_FEE_USD + x * bridge_bps * 1e-4
+                        if x > fee:
                             M -= x
-                            st[11] += BRIDGE_FEE_USD
+                            st[11] += fee
                             st[6] += x
-                            t_amt, t_dest, t_arrive = x - BRIDGE_FEE_USD, 1, i + bridge_blocks
+                            t_amt, t_dest, t_arrive = x - fee, 1, i + bridge_blocks
                             n_ev = log_event(ev, n_ev, i, EV_REBAL_HL_SENDS, x, Q, D, M, S, px_w, px_eth, d_l, d_p)
             elif mode == MODE_SHRINK_ONLY and (d_l_trig < trig_l or d_p < trig_p):
                 st[0] += 1
@@ -371,10 +379,12 @@ def run(inp, **kw):
     p = np.zeros(N_PARAMS)
     p[P_TRIG_L], p[P_TGT_L], p[P_EM_L] = kw["trig_l"], kw["tgt_l"], kw["em_l"]
     p[P_TRIG_P], p[P_TGT_P], p[P_EM_P] = kw["trig_p"], kw["tgt_p"], kw["em_p"]
-    p[P_BRIDGE] = kw.get("bridge_min", 20) * 60 / BLOCK_SECONDS
+    p[P_BRIDGE] = max(1, round(kw.get("bridge_min", 20) * 60 / BLOCK_SECONDS))
     p[P_MODE], p[P_SRC] = kw.get("mode", MODE_NORMAL), kw.get("src", 0)
     p[P_SWAP_MULT], p[P_GAS_MULT], p[P_E0] = kw.get("swap_mult", 1.0), kw.get("gas_mult", 1.0), kw.get("e0", 1e6)
     p[P_RELEVER] = kw.get("relever", 0.10)
+    p[P_BRIDGE_FLAT] = kw.get("bridge_flat", BRIDGE_FEE_USD)
+    p[P_BRIDGE_BPS] = kw.get("bridge_bps", 0.0)
     st, equity, traj, ev, comp = simulate(inp["po"], inp["po_mkt"], inp["mkc"], inp["mkh"], inp["r"], inp["basefee"],
                                           inp["tip75"], inp["tip90"], inp["fund"],
                           inp["hour_idx"], inp["borrow_pb"], inp["day_idx"], inp["n_days"], SWAP_SIZES, SWAP_BPS, p, DAILY_IDX)
