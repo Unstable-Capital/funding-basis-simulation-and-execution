@@ -18,7 +18,7 @@ export async function freePort(): Promise<number> {
 }
 
 /** Start anvil (ANVIL_BIN or ~/.foundry/bin/anvil) forking `forkUrl` on a free port; resolves once it answers RPC. */
-async function startAnvil(forkUrl: string): Promise<{ url: string; stop: () => void }> {
+export async function startAnvil(forkUrl: string): Promise<{ url: string; stop: () => void }> {
   const local = join(homedir(), ".foundry/bin/anvil");
   const bin = process.env.ANVIL_BIN ?? (existsSync(local) ? local : undefined);
   if (!bin) throw new Error("anvil not found (set ANVIL_BIN or install Foundry to ~/.foundry/bin)");

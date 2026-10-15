@@ -1,5 +1,5 @@
 import type { Address, Hex } from "viem";
-import { redactUrls } from "../chain/rpc.ts";
+import { errorLine } from "../chain/rpc.ts";
 import type { JournalAction } from "../state/journal.ts";
 import type { AcrossDeposit } from "./across.ts";
 import type { BridgeNetwork, EvmChain } from "./addresses.ts";
@@ -140,8 +140,8 @@ export class TransferInFlightError extends Error {
   }
 }
 
-/** First line of an error, with URLs redacted (viem quotes RPC URLs, API keys included): for notes and logs. */
-export const errorLine = (err: unknown) => redactUrls((err instanceof Error ? err.message : String(err)).split("\n")[0]!);
+/** chain/rpc.ts's, for the bridge modules' imports. */
+export { errorLine };
 
 /** Re-check each of a bridge's open transfers in turn (resume()). */
 export async function resumeAll(b: Pick<Bridge, "inFlight" | "status">): Promise<Transfer[]> {

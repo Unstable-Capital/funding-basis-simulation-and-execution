@@ -1,0 +1,332 @@
+import {
+  keccak256,
+  parseTransaction,
+  TransactionReceiptNotFoundError,
+  type Account,
+  type Address,
+  type Chain,
+  type Hex,
+  type PublicClient,
+  type TransactionReceipt,
+  type Transport,
+  type WalletClient,
+} from "viem";
+import { EXECUTION, type ActionContext, type ActionKey, type KnownSettlement, type Settlement } from "../engine/types.ts";
+import type { Logger } from "../log/logger.ts";
+import type { Call } from "../markets/types.ts";
+import type { JournaledTx, NonceAllocator } from "./nonce.ts";
+import { errorLine } from "./rpc.ts";
+
+/** A Base transaction's key (decision 5): its nonce, the signed bytes, their hash and the deadline. */
+export type BaseTxKey = Extract<ActionKey, { kind: "baseTx" }>;
+
+/** What TxLane needs of the step's context: journal a key before acting, journal its outcome, and the urgency. */
+export type KeyContext = Pick<ActionContext, "record" | "settled" | "urgent">;
+
+/**
+ * Boundaries of one send, for drills (exec/actions maps its fault points onto them): around the intent's record,
+ * around the broadcast, and around the settlement journaled once a receipt is in.
+ */
+export type TxPoint = `${"before" | "after"}:${"intent" | "send" | "confirmed"}`;
+
+export interface TxLaneDeps {
+  /** Reads, receipts and the broadcast. */
+  client: PublicClient;
+  /** Signs locally (a private-key account): a transaction is journaled before it is broadcast. */
+  wallet: WalletClient<Transport, Chain, Account>;
+  /** The account's one allocator, shared with the bridge (chain/nonce.ts). */
+  nonces: NonceAllocator;
+  /** Pads the gas estimate (Morpho calls can under-estimate interest accrual); default 1.3. */
+  gasMultiplier?: number;
+  now?: () => number;
+  sleep?: (ms: number) => Promise<void>;
+  /** How often a send polls for its receipt; default 1 s (Base makes a block every 2 s). */
+  pollMs?: number;
+  /** How often a send that is not mined broadcasts its bytes again; default 10 s. */
+  rebroadcastMs?: number;
+  log?: Logger;
+}
+
+/** A send's known outcome; every key it recorded is settled. */
+export type TxOutcome =
+  /** Mined: success, or reverted (atomic: nothing changed but the gas). */
+  | { status: "success" | "reverted"; key: BaseTxKey; cancel?: BaseTxKey; receipt: TransactionReceipt; costWei: bigint; note: string }
+  /** It never happened: its cancel took the nonce (`receipt`: the cancel's, `costWei` its gas), or another transaction did. */
+  | { status: "cancelled"; key: BaseTxKey; cancel?: BaseTxKey; receipt?: TransactionReceipt; costWei: bigint; note: string };
+
+/** The simulation (gas estimate) refused the call: nothing was signed, journaled or sent. */
+export class TxRefusedError extends Error {}
+
+/** Neither the transaction nor its cancel mined by the cancel's deadline: both keys stay open, for TxLane.settle. */
+export class TxPendingError extends Error {
+  constructor(
+    readonly key: BaseTxKey,
+    readonly cancel: BaseTxKey | undefined,
+  ) {
+    super(`transaction ${key.hash} at nonce ${key.nonce}${cancel ? ` and its cancel ${cancel.hash}` : ""} not mined yet: the outcome is unknown; settle on resume`);
+  }
+}
+
+/** What took a nonce: one of our journaled transactions (`mined`), or one the journal does not know (`{}`). */
+type Seen = { mined?: { tx: JournaledTx; receipt: TransactionReceipt } };
+
+/** A nonce counts as taken by someone else only this many blocks deep, where any node in sync also has our own receipt. */
+const NONCE_DEPTH = 5n;
+/** A cancel is a 0-value send to ourselves. */
+const CANCEL_GAS = 21_000n;
+
+const deadlineMs = (urgent: boolean) => EXECUTION.baseDeadlineMs[urgent ? "urgent" : "normal"];
+/** × cancelFeeBump, and at least one wei more: a replacement must raise both fees. */
+const bumped = (fee: bigint) => {
+  const scaled = (fee * BigInt(Math.round(EXECUTION.cancelFeeBump * 100)) + 99n) / 100n;
+  return scaled > fee ? scaled : fee + 1n;
+};
+
+/**
+ * The journaled Base sender (decision 5, "Base tx"): estimate (which simulates) → sign with fee headroom (maxFeePerGas
+ * = 3 × base fee + tip, 10 × for emergencies) at the allocator's nonce → record {nonce, raw, hash, deadline} through
+ * the step's journal (fsynced) → broadcast. The receipt settles it. Before the deadline the same bytes are broadcast
+ * again; past it (120 s, 30 s urgent) a 0-value self-send at that nonce with both fees × 1.5 cancels it, recorded
+ * before its own broadcast, and whichever of the two mines settles both. Never a fee bump of the transaction itself,
+ * never a re-quote after signing (Call.refresh runs before the estimate). Hashes the bridge journaled count as ours.
+ */
+export class TxLane {
+  private readonly now: () => number;
+  private readonly sleep: (ms: number) => Promise<void>;
+  private chainChecked = false;
+
+  constructor(private readonly d: TxLaneDeps) {
+    this.now = d.now ?? Date.now;
+    this.sleep = d.sleep ?? ((ms) => new Promise((r) => setTimeout(r, ms)));
+    const signer = d.wallet.account;
+    if (signer.type !== "local") throw new Error(`txlane: the signer must be a local (private-key) account, not ${signer.type}`);
+    if (signer.address.toLowerCase() !== d.nonces.account.toLowerCase()) throw new Error(`txlane: the signer ${signer.address} is not the allocator's account ${d.nonces.account}`);
+  }
+
+  get account(): Address {
+    return this.d.wallet.account.address;
+  }
+
+  /**
+   * Send `call` as one key of the step: estimate, sign, record, broadcast, then follow it to a known outcome, settling
+   * every key it recorded. Throws TxRefusedError (nothing sent) when the simulation refuses it, and TxPendingError
+   * (its keys open) when neither it nor its cancel mined by the cancel's deadline.
+   */
+  async send(call: Call, ctx: KeyContext & { at?: (p: TxPoint) => void | Promise<void> }): Promise<TxOutcome> {
+    const { client, wallet, gasMultiplier = 1.3 } = this.d;
+    await this.checkChain();
+    // P4's re-quote of a swap belongs here, before the estimate and the signature: never after.
+    const data = call.refresh ? await call.refresh() : call.data;
+    let estimate: bigint;
+    try {
+      estimate = await client.estimateGas({ account: wallet.account, to: call.to, data });
+    } catch (err) {
+      throw new TxRefusedError(`${call.description}: refused by its simulation (${errorLine(err)}); nothing was sent`, { cause: err });
+    }
+    const gas = (estimate * BigInt(Math.round(gasMultiplier * 100))) / 100n;
+    const fees = await this.fees(ctx.urgent);
+    const key = await this.d.nonces.withNonce(async (nonce) => {
+      const raw = await this.sign({ to: call.to, data, gas, nonce, ...fees });
+      const k: BaseTxKey = { kind: "baseTx", nonce, raw, hash: keccak256(raw), deadline: this.now() + deadlineMs(ctx.urgent) };
+      await ctx.at?.("before:intent");
+      await this.record(k, ctx);
+      return k;
+    });
+    await ctx.at?.("after:intent");
+    this.d.log?.info("txlane.signed", { description: call.description, nonce: key.nonce, hash: key.hash, maxFeePerGas: fees.maxFeePerGas, deadline: new Date(key.deadline).toISOString() });
+    await ctx.at?.("before:send");
+    await this.broadcast(key.raw);
+    await ctx.at?.("after:send");
+    return this.follow(key, ctx);
+  }
+
+  /**
+   * On resume: where a recorded key stands, journaling a known outcome through ctx.settled. Not mined: before its
+   * deadline the same bytes go out again; past it, the cancel (an existing one, or a new one recorded through
+   * ctx.record before its broadcast). A cancel's own key is only broadcast again. Pending until one of them mines.
+   */
+  async settle(key: BaseTxKey, ctx: KeyContext): Promise<Settlement> {
+    await this.checkChain();
+    const known = await this.look(key);
+    if (known) {
+      ctx.settled(key, known.settlement);
+      return known.settlement;
+    }
+    if (key.cancelOf) {
+      await this.broadcast(key.raw);
+      return { status: "pending", note: `cancel at nonce ${key.nonce} not mined yet; broadcast again` };
+    }
+    const [cancel] = await this.cancelsOf(key);
+    if (cancel) {
+      await this.broadcast(cancel.raw);
+      return { status: "pending", note: `cancelled at nonce ${key.nonce} by ${cancel.hash}; waiting for one of the two to mine` };
+    }
+    if (this.now() < key.deadline) {
+      await this.broadcast(key.raw);
+      return { status: "pending", note: `not mined; the same bytes broadcast again, ${Math.ceil((key.deadline - this.now()) / 1000)} s before its deadline` };
+    }
+    const c = await this.cancel(key, ctx);
+    return { status: "pending", note: `past its deadline: cancel ${c.hash} broadcast at nonce ${key.nonce}` };
+  }
+
+  /** Follow a broadcast key to a known outcome: rebroadcast, cancel at the deadline, settle whichever mines. */
+  private async follow(key: BaseTxKey, ctx: KeyContext & { at?: (p: TxPoint) => void | Promise<void> }): Promise<TxOutcome> {
+    const { pollMs = 1_000, rebroadcastMs = 10_000 } = this.d;
+    let [cancel] = await this.cancelsOf(key);
+    let lastBroadcast = this.now();
+    for (;;) {
+      let seen: Seen | undefined;
+      try {
+        seen = await this.lookAll(key);
+      } catch (err) {
+        // A failed read is retried at the next poll; the deadline still applies.
+        this.d.log?.warn("txlane.read", { hash: key.hash, error: errorLine(err) });
+      }
+      if (seen) {
+        await ctx.at?.("before:confirmed");
+        const outcome = this.settleAll(key, cancel, seen, ctx);
+        await ctx.at?.("after:confirmed");
+        return outcome;
+      }
+      const now = this.now();
+      if (!cancel && now >= key.deadline) {
+        cancel = await this.cancel(key, ctx);
+        lastBroadcast = now;
+        continue;
+      }
+      if (cancel && now >= cancel.deadline) throw new TxPendingError(key, cancel);
+      if (now - lastBroadcast >= rebroadcastMs) {
+        await this.broadcast((cancel ?? key).raw);
+        lastBroadcast = now;
+      }
+      await this.sleep(pollMs);
+    }
+  }
+
+  /**
+   * The known outcome of nonce `key.nonce`, if any: the receipt of whichever of our journaled transactions at it mined
+   * (the key, its cancel, a bridge transaction), or the nonce taken by one the journal does not know. The nonce
+   * NONCE_DEPTH blocks deep is read first, then the receipts (the bridge's settleTx order): a transaction counted
+   * there mined that many blocks before the receipts were asked for, so any node in sync has its receipt if it is ours.
+   */
+  private async lookAll(key: BaseTxKey): Promise<Seen | undefined> {
+    const { client } = this.d;
+    const head = await client.getBlockNumber({ cacheTime: 0 });
+    const used = await client.getTransactionCount({ address: this.account, blockNumber: head > NONCE_DEPTH ? head - NONCE_DEPTH : 0n });
+    const ours = await this.d.nonces.at(key.nonce);
+    // Another signer's or chain's key (a rotated key, a moved market): this account's nonce says nothing about it.
+    if (!ours.some((t) => t.hash === key.hash)) throw new Error(`txlane: ${key.hash} is not a journaled transaction of ${this.account} on this chain; settle it by hand`);
+    const receipts = await Promise.all(ours.map(async (tx) => ({ tx, receipt: await this.receipt(tx.hash) })));
+    const mined = receipts.find((r) => r.receipt);
+    if (mined) return { mined: { tx: mined.tx, receipt: mined.receipt! } };
+    return used > key.nonce ? {} : undefined;
+  }
+
+  /** One key's known settlement, if its nonce's outcome is known. */
+  private async look(key: BaseTxKey): Promise<{ settlement: KnownSettlement } | undefined> {
+    const seen = await this.lookAll(key);
+    return seen && { settlement: this.settlementOf(key, seen) };
+  }
+
+  private settlementOf(key: BaseTxKey, seen: Seen): KnownSettlement {
+    const n = key.nonce;
+    if (!seen.mined) return { status: "none", note: `nonce ${n} went to a transaction not in the journal; ${key.hash} can never land` };
+    const { tx, receipt } = seen.mined;
+    const block = Number(receipt.blockNumber);
+    if (tx.hash === key.hash) {
+      if (receipt.status !== "success") return { status: "none", note: `${key.cancelOf ? "cancel" : "transaction"} ${key.hash} reverted in block ${block}` };
+      return { status: "applied", note: key.cancelOf ? `cancel mined in block ${block}: ${key.cancelOf} never lands` : `mined in block ${block}`, block };
+    }
+    if (tx.cancelOf === key.hash) return { status: "none", note: `cancelled: ${tx.hash} took nonce ${n} in block ${block}` };
+    if (key.cancelOf === tx.hash) return { status: "none", note: `${tx.hash} mined first at nonce ${n} (block ${block}); the cancel never lands` };
+    return { status: "none", note: `nonce ${n} went to ${tx.hash} (${tx.source} ${tx.ref}) in block ${block}` };
+  }
+
+  /** Settle the key and its cancel from what took their nonce. The mined one is journaled first. */
+  private settleAll(key: BaseTxKey, cancel: BaseTxKey | undefined, seen: Seen, ctx: KeyContext): TxOutcome {
+    const keys = !cancel ? [key] : seen.mined?.tx.hash === cancel.hash ? [cancel, key] : [key, cancel];
+    const settled = new Map(keys.map((k) => [k.hash, this.settlementOf(k, seen)]));
+    for (const k of keys) ctx.settled(k, settled.get(k.hash)!);
+    const own = settled.get(key.hash)!;
+    const receipt = seen.mined?.receipt;
+    const costWei = receipt && (seen.mined!.tx.hash === key.hash || seen.mined!.tx.hash === cancel?.hash) ? gasCost(receipt) : 0n;
+    this.d.log?.[own.status === "applied" ? "info" : "warn"]("txlane.settled", { hash: key.hash, nonce: key.nonce, status: own.status, note: own.note });
+    if (seen.mined?.tx.hash === key.hash) return { status: receipt!.status === "success" ? "success" : "reverted", key, cancel, receipt: receipt!, costWei, note: own.note };
+    return { status: "cancelled", key, cancel, receipt: seen.mined?.tx.hash === cancel?.hash ? receipt : undefined, costWei, note: own.note };
+  }
+
+  /** The cancel of `key`: a 0-value self-send at its nonce with both fees × 1.5, recorded before it is broadcast. */
+  private async cancel(key: BaseTxKey, ctx: KeyContext): Promise<BaseTxKey> {
+    const tx = parseTransaction(key.raw);
+    const maxFeePerGas = bumped(tx.maxFeePerGas ?? tx.gasPrice ?? 0n);
+    const maxPriorityFeePerGas = bumped(tx.maxPriorityFeePerGas ?? tx.gasPrice ?? 0n);
+    // Deterministic bytes: a cancel made again after a crash before its record is the same transaction.
+    const raw = await this.sign({ to: this.account, data: "0x", gas: CANCEL_GAS, nonce: key.nonce, maxFeePerGas, maxPriorityFeePerGas });
+    const cancel: BaseTxKey = { kind: "baseTx", nonce: key.nonce, raw, hash: keccak256(raw), deadline: this.now() + deadlineMs(ctx.urgent), cancelOf: key.hash };
+    await this.record(cancel, ctx);
+    this.d.log?.warn("txlane.cancel", { hash: key.hash, cancel: cancel.hash, nonce: key.nonce, maxFeePerGas });
+    await this.broadcast(raw);
+    return cancel;
+  }
+
+  /** The journaled cancels of `key`, oldest first. */
+  private async cancelsOf(key: BaseTxKey): Promise<BaseTxKey[]> {
+    return (await this.d.nonces.at(key.nonce)).filter((t) => t.source === "txlane" && t.cancelOf === key.hash).map((t) => this.keyOf(t));
+  }
+
+  /** Journal the key through the step (fsynced), and refuse to go on unless the allocator now sees it. */
+  private async record(key: BaseTxKey, ctx: KeyContext): Promise<void> {
+    ctx.record(key);
+    if (!(await this.d.nonces.at(key.nonce)).some((t) => t.hash === key.hash)) {
+      throw new Error(`txlane: record() did not journal ${key.hash} in the allocator's journal as an episode intent; nothing was broadcast`);
+    }
+  }
+
+  private keyOf(t: JournaledTx): BaseTxKey {
+    return { kind: "baseTx", nonce: t.nonce, raw: t.raw, hash: t.hash, deadline: t.deadline ?? 0, ...(t.cancelOf ? { cancelOf: t.cancelOf } : {}) };
+  }
+
+  private async fees(urgent: boolean): Promise<{ maxFeePerGas: bigint; maxPriorityFeePerGas: bigint }> {
+    const { client } = this.d;
+    const [block, tip] = await Promise.all([client.getBlock({ blockTag: "latest" }), client.estimateMaxPriorityFeePerGas()]);
+    const multiple = BigInt(EXECUTION.baseFeeMultiple[urgent ? "urgent" : "normal"]);
+    return { maxFeePerGas: multiple * (block.baseFeePerGas ?? 0n) + tip, maxPriorityFeePerGas: tip };
+  }
+
+  private async sign(tx: { to: Address; data: Hex; gas: bigint; nonce: number; maxFeePerGas: bigint; maxPriorityFeePerGas: bigint }): Promise<Hex> {
+    const { wallet } = this.d;
+    return wallet.account.signTransaction!({ ...tx, type: "eip1559", chainId: wallet.chain.id, value: 0n }, { serializer: wallet.chain.serializers?.transaction });
+  }
+
+  /** Broadcast signed bytes. A refusal (already known, nonce too low, underpriced) is not an outcome: the chain settles it. */
+  private async broadcast(raw: Hex): Promise<void> {
+    try {
+      await this.d.client.sendRawTransaction({ serializedTransaction: raw });
+    } catch (err) {
+      this.d.log?.warn("txlane.broadcast", { hash: keccak256(raw), error: errorLine(err) });
+    }
+  }
+
+  private async receipt(hash: Hex): Promise<TransactionReceipt | undefined> {
+    try {
+      return await this.d.client.getTransactionReceipt({ hash });
+    } catch (err) {
+      if (err instanceof TransactionReceiptNotFoundError) return undefined;
+      throw err;
+    }
+  }
+
+  /** The client and the signer must be on one chain (an anvil fork keeps its chain id). */
+  private async checkChain(): Promise<void> {
+    if (this.chainChecked) return;
+    const id = await this.d.client.getChainId();
+    if (id !== this.d.wallet.chain.id) throw new Error(`txlane: the client is on chain ${id}, the signer on ${this.d.wallet.chain.id}`);
+    this.chainChecked = true;
+  }
+}
+
+/** Gas paid by a receipt, with the OP-stack L1 data fee where the chain reports it. */
+function gasCost(r: TransactionReceipt): bigint {
+  const l1Fee = (r as { l1Fee?: bigint | null }).l1Fee ?? 0n;
+  return r.gasUsed * r.effectiveGasPrice + l1Fee;
+}

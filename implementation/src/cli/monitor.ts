@@ -8,7 +8,7 @@
  */
 import { parseArgs } from "node:util";
 import { BRIDGE_KIND, transferOf } from "../bridge/types.ts";
-import { redactUrls } from "../chain/rpc.ts";
+import { errorLine, redactUrls } from "../chain/rpc.ts";
 import { boundElsewhere } from "../config/data-dir.ts";
 import { pct, usd } from "../format.ts";
 import { createAlerter } from "../monitor/alerts.ts";
@@ -19,8 +19,6 @@ import { planRebalance, rebalanceAlert, rebalancePolicy, type Plan } from "../re
 import { Journal } from "../state/journal.ts";
 import { loadStrategyWallet } from "../wallet/accounts.ts";
 import { contextTargets, openContext, runCli } from "./context.ts";
-
-const errorLine = (err: unknown) => redactUrls((err instanceof Error ? err.message : String(err)).split("\n")[0]!);
 
 runCli(async () => {
   const { values } = parseArgs({ options: { once: { type: "boolean", default: false } } });
