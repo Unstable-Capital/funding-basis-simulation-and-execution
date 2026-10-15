@@ -10,3 +10,6 @@ export const leverageExecutorBytecode = "${out.bytecode.object}" as const;
 `;
 writeFileSync(new URL("../src/executor/artifact.ts", import.meta.url), ts);
 console.log(`wrote src/executor/artifact.ts (${out.bytecode.object.length / 2 - 1} bytes of bytecode)`);
+
+// The fork-only mocks compile in the same `forge build`: export them too, so the two never drift.
+await import("./export-mock-artifacts.mjs");

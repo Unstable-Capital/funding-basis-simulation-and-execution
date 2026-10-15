@@ -33,6 +33,22 @@ export interface SwapSettings {
   slippageBps: number;
   /** Ask only these aggregators (default: every one enabled). */
   aggregators?: AggregatorName[];
+  /**
+   * Fork only: quote every swap with this instead of the aggregators (src/fork/scripted.ts, through the fork's
+   * MockRouter at the scripted price). Only a mode "fork" venue gets it (cli/venue.ts `venueSwap`); modes testnet
+   * and live refuse it.
+   */
+  scripted?: ScriptedQuoter;
+}
+
+/**
+ * A stand-in for the aggregators on a fork (src/fork/scripted.ts): routes through its own `router`, which only a
+ * fork's executor allow-lists.
+ */
+export interface ScriptedQuoter {
+  /** The call target and spender of every route it returns. */
+  readonly router: Address;
+  quote(req: QuoteRequest): Promise<SwapQuote>;
 }
 
 export const swapSettings = (config: Config): SwapSettings => ({ serviceUrl: config.execution.swapServiceUrl, slippageBps: config.execution.slippageBps });
@@ -51,8 +67,11 @@ export interface SwapRequest {
   executor: Address;
 }
 
-/** A route the executor can run, and who quoted it: the service, or the library in-process when the service did not answer. */
-export type SwapQuote = Route & { via: "service" | "library"; fallbackReason?: string };
+/**
+ * A route the executor can run, and who quoted it: the service, the library in-process when the service did not
+ * answer, or on a fork the scripted quoter (aggregator "scripted").
+ */
+export type SwapQuote = Omit<Route, "aggregator"> & { aggregator: AggregatorName | "scripted"; via: "service" | "library" | "scripted"; fallbackReason?: string };
 
 /**
  * The quote request: the executor is sender and recipient, and the decimals are always given (ParaSwap needs them
@@ -106,13 +125,24 @@ const reason = (err: unknown) => {
 /**
  * Quote a swap for the executor through the local aggregator-service, or in-process with the same library when the
  * service is down, slow, failing or has no usable route, so a swap (an emergency included) never depends on a second
- * process. `local` is the in-process quoter (replaced in tests).
+ * process. `local` is the in-process quoter (replaced in tests). With `s.scripted` (a fork only) that quoter answers
+ * instead, and no aggregator is asked.
  */
 export async function quoteSwap(s: SwapSettings, r: SwapRequest, local: (req: QuoteRequest) => Promise<QuoteResult> = quoteInProcess): Promise<SwapQuote> {
   const req = quoteRequest(s, r);
+  if (s.scripted) return checkScripted(req, s.scripted.router, await s.scripted.quote(req));
   try {
     return { ...selectRoute(req, await quoteViaService(s.serviceUrl, req, SERVICE_TIMEOUT_MS)), via: "service" };
   } catch (err) {
     return { ...selectRoute(req, await local(req)), via: "library", fallbackReason: reason(err) };
   }
+}
+
+/** The scripted quoter's route, held to what the executor relies on, as selectRoute holds the aggregators'. */
+function checkScripted(req: QuoteRequest, router: Address, q: SwapQuote): SwapQuote {
+  const ok =
+    q.aggregator === "scripted" && q.via === "scripted" && isAddressEqual(q.router, router) && isAddressEqual(q.spender, router) && q.value === 0n &&
+    isAddressEqual(q.tokenIn, req.tokenIn) && isAddressEqual(q.tokenOut, req.tokenOut) && q.amountIn === req.amountIn && q.minAmountOut <= q.amountOut;
+  if (!ok) throw new Error(`the scripted quoter returned a route the executor cannot use for ${req.amountIn} of ${req.tokenIn} → ${req.tokenOut}`);
+  return q;
 }

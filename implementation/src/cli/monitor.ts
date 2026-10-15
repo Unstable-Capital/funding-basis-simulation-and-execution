@@ -7,7 +7,7 @@
  *   npm run monitor -- --once  # one reading, then exit
  */
 import { parseArgs } from "node:util";
-import { BRIDGE_KIND, transferOf } from "../bridge/types.ts";
+import { BRIDGE_KIND, bridgeRouteFor, transferOf } from "../bridge/types.ts";
 import { errorLine, redactUrls } from "../chain/rpc.ts";
 import { boundElsewhere } from "../config/data-dir.ts";
 import { pct, usd } from "../format.ts";
@@ -38,8 +38,8 @@ runCli(async () => {
   const alerter = createAlerter(log, telegram);
   const stakingApy = stakingRate(market, (err) => log.warn("monitor.staking_apr_failed", { error: errorLine(err) }));
   const policy = rebalancePolicy(config, await contextTargets(ctx));
-  // A transfer of this market's bridge (the fake one outside mode live) that the journal has not closed: re-centres wait for it.
-  const bridge = config.mode === "live" ? "mainnet" : "fake";
+  // A transfer of this market's bridge (a stand-in outside mode live) that the journal has not closed: re-centres wait for it.
+  const bridge = bridgeRouteFor(config.mode);
   const inFlight = () =>
     new Journal(ctx.path(config.paths.journal), { readOnly: true }).open(BRIDGE_KIND).some((a) => transferOf(a, market.chain, bridge));
   let memory = initialMemory();

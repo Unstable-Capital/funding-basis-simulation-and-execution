@@ -9,7 +9,20 @@ import type { BridgeNetwork, EvmChain } from "./addresses.ts";
  * spot → perps move follows); fromHyperCore: back to the wallet.
  */
 export type Direction = "toHyperCore" | "fromHyperCore";
-export type Route = "cctp-fast" | "cctp-standard" | "across" | "cctp-withdraw" | "fake";
+export type Route = "cctp-fast" | "cctp-standard" | "across" | "cctp-withdraw" | StandIn;
+/**
+ * The bridges standing in for the real one outside mode live (their transfers carry no network): the fake one (mode
+ * fork, fake.ts) and the testnet float (mode testnet, testnet-float.ts).
+ */
+export type StandIn = "fake" | "testnet-float";
+export const isStandIn = (route: unknown): route is StandIn => route === "fake" || route === "testnet-float";
+
+/**
+ * The bridge a mode's runs move USDC with, as transferOf names it: mode live the real one on mainnet, mode testnet the
+ * testnet float, mode fork the fake one. (A fork rehearsal of a live run uses the fake one; its journal is not the
+ * live journal.)
+ */
+export const bridgeRouteFor = (mode: "fork" | "testnet" | "live"): BridgeNetwork | StandIn => (mode === "live" ? "mainnet" : mode === "testnet" ? "testnet-float" : "fake");
 
 /**
  * pending: recorded, the source transaction or action not yet confirmed · sent: the source side is done (burn or
@@ -21,9 +34,9 @@ export type TransferStatus = "pending" | "sent" | "burned" | "attested" | "arriv
 /** Journal kind for bridge transfers. */
 export const BRIDGE_KIND = "bridge";
 
-/** A journaled transfer of the bridge for EVM `chain`: the fake one (modes fork and testnet), or a real route on `network`. */
-export const transferOf = (a: JournalAction, chain: string, network: BridgeNetwork | "fake") =>
-  a.data.chain === chain && (network === "fake" ? a.data.route === "fake" : a.data.route !== "fake" && a.data.network === network);
+/** A journaled transfer of the bridge for EVM `chain`: a stand-in (by its route), or a real route on `network`. */
+export const transferOf = (a: JournalAction, chain: string, network: BridgeNetwork | StandIn) =>
+  a.data.chain === chain && (isStandIn(network) ? a.data.route === network : !isStandIn(a.data.route) && a.data.network === network);
 
 export interface BridgeQuote {
   route: Route;

@@ -3,7 +3,9 @@ const traderActor = disposableAccountFromKey(generateDisposableKey()).address;
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import type { ExchangeClient, InfoClient } from "@nktkas/hyperliquid";
+import { generatePrivateKey, privateKeyToAccount } from "viem/accounts";
 import { HyperliquidTrader, HyperliquidVenue } from "../src/perp/hyperliquid.ts";
+import { hlNonceManager, nextHlNonce } from "../src/perp/nonce.ts";
 import { planPerpOrder } from "../src/perp/venue.ts";
 import { planShort } from "../src/strategy/short.ts";
 
@@ -64,4 +66,17 @@ test("an IOC that comes back resting is an error, not an empty fill", async () =
   const exchange = { order: async () => ({ response: { data: { statuses: [{ resting: { oid: 7 } }] } } }) } as unknown as ExchangeClient;
   const trader = new HyperliquidTrader("mainnet", traderActor, exchange, info);
   await assert.rejects(trader.order(o), /unexpected status.*resting/);
+});
+
+test("one Hyperliquid nonce allocator per signer: the time, never repeated, whatever the address's case; the trader's SDK client draws from it", () => {
+  const key = generatePrivateKey();
+  const signer = privateKeyToAccount(key).address;
+  const now = Date.now();
+  const first = nextHlNonce(signer, now);
+  assert.equal(first, now);
+  assert.deepEqual([nextHlNonce(signer.toLowerCase(), now), nextHlNonce(signer, now - 5_000), hlNonceManager(signer)], [now + 1, now + 2, Math.max(Date.now(), now + 3)]);
+  // Another signer's nonces are its own.
+  assert.equal(nextHlNonce(privateKeyToAccount(generatePrivateKey()).address, now), now);
+  const trader = HyperliquidTrader.fromKey("testnet", signer, key);
+  assert.equal((trader as unknown as { exchange: ExchangeClient }).exchange.config_.nonceManager, hlNonceManager);
 });

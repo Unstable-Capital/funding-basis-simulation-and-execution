@@ -1,5 +1,6 @@
 import { encodeFunctionData, type Account, type Address, type Chain, type Hex, type PublicClient, type Transport, type WalletClient } from "viem";
 import type { MarketConfig } from "../config/schema.ts";
+import type { LongResizer } from "../engine/types.ts";
 import { prepareApproval } from "../markets/approval.ts";
 import { morphoBlueAbi } from "../markets/morpho/abi.ts";
 import { MORPHO_BLUE, readMarketParams } from "../markets/morpho/adapter.ts";
@@ -60,9 +61,10 @@ export const toSwap = (q: SwapQuote) => ({ router: q.router, tokenIn: q.tokenIn,
 
 /**
  * The executor call with `data`; right before it is sent (see Call.refresh) its swaps are quoted again by `quote`,
- * under the same checks, and a fresh quote with issues refuses the call.
+ * under the same checks. A fresh quote with issues refuses the call; an accepted one goes to `accepted`, which updates
+ * the plan, so that once the call is sent the plan describes it as signed.
  */
-function requotedCall(executor: Address, description: string, data: Hex, quote: () => Promise<{ data: Hex; issues: string[] }>): Call {
+function requotedCall<Q extends { data: Hex; issues: string[] }>(executor: Address, description: string, data: Hex, quote: () => Promise<Q>, accepted: (q: Q) => void): Call {
   return {
     to: executor,
     data,
@@ -70,11 +72,13 @@ function requotedCall(executor: Address, description: string, data: Hex, quote: 
     refresh: async () => {
       const q = await quote();
       if (q.issues.length) throw new Error(`re-quoted ${description} refused: ${q.issues.join("; ")}; not sent`);
+      accepted(q);
       return q.data;
     },
   };
 }
 
+/** Updated by the re-quote right before the open is sent (see requotedCall): once sent, it describes the signed open. */
 export interface OpenPlan {
   calls: Call[];
   quotes: SwapQuote[];
@@ -117,18 +121,76 @@ export async function prepareOpen(p: {
     return { quotes, expectedCollateral: quotes.reduce((s, q) => s + q.amountOut, 0n), minCollateral, issues: p.check?.(minCollateral) ?? [], data };
   };
   const { data, ...first } = await quoteOpen();
-  const calls: Call[] = [
+  const plan: OpenPlan = { calls: [], ...first };
+  plan.calls = [
     ...(await prepareAuthorization(p.client, p.user, p.executor)),
     ...(await prepareApproval(p.client, p.equityToken.address, p.user, p.executor, p.equity, "equity")),
-    requotedCall(p.executor, `open long: ${p.equity} equity + ${p.debt} flash-borrowed ${p.market.loan.symbol} → ${p.market.collateral.symbol}`, data, quoteOpen),
+    requotedCall(p.executor, `open long: ${p.equity} equity + ${p.debt} flash-borrowed ${p.market.loan.symbol} → ${p.market.collateral.symbol}`, data, quoteOpen, (q) =>
+      Object.assign(plan, { quotes: q.quotes, expectedCollateral: q.expectedCollateral, minCollateral: q.minCollateral }),
+    ),
   ];
-  return { calls, ...first };
+  return plan;
 }
 
+/**
+ * A close's calls, and its swap's quote with the terms derived from it. The re-quote right before the close is sent
+ * replaces the quote and the terms (see requotedCall): once sent, they describe the signed close.
+ */
 export interface ClosePlan {
   calls: Call[];
   quote: SwapQuote;
   flash: bigint;
+  /** The debt repaid: `repayAssets` loan base units, or all of it by shares when `repayShares` > 0. */
+  repayAssets: bigint;
+  repayShares: bigint;
+}
+
+/** What one close call repays, given its swap's quote. */
+type CloseTerms = Pick<ClosePlan, "flash" | "repayAssets" | "repayShares">;
+
+/**
+ * The executor `close` call selling `collateral` (see prepareClose and prepareShrink): the swap is quoted, `terms`
+ * sets the flash loan and the repayment from the quote, `check` judges it, and the same happens again right before
+ * the call is sent (see Call.refresh). Throws on the first quote's issues.
+ */
+async function prepareCloseCall(p: {
+  client: PublicClient;
+  market: MarketConfig;
+  executor: Address;
+  user: Address;
+  collateral: bigint;
+  swap: SwapSettings;
+  check?: (q: SwapQuote) => string[];
+  /** The terms for a quote, and what is wrong with it. */
+  terms: (q: SwapQuote) => CloseTerms & { issues: string[] };
+  describe: (t: CloseTerms) => string;
+}): Promise<ClosePlan> {
+  const [params, chainId] = await Promise.all([readMarketParams(p.client, p.market.marketId as Hex), p.client.getChainId()]);
+  const quoteClose = async () => {
+    const quote = await quoteSwap(p.swap, {
+      chainId,
+      tokenIn: { address: params.collateralToken, decimals: p.market.collateral.decimals },
+      tokenOut: { address: params.loanToken, decimals: p.market.loan.decimals },
+      amountIn: p.collateral,
+      executor: p.executor,
+    });
+    const { issues: wrong, ...terms } = p.terms(quote);
+    const issues = [...wrong, ...(p.check?.(quote) ?? [])];
+    const data = encodeFunctionData({
+      abi: leverageExecutorAbi,
+      functionName: "close",
+      args: [params, terms.flash, terms.repayAssets, terms.repayShares, p.collateral, [toSwap(quote)], quote.minAmountOut],
+    });
+    return { planned: { quote, ...terms }, issues, data };
+  };
+  const first = await quoteClose();
+  if (first.issues.length) throw new Error(`${first.issues.join("; ")}; nothing sent`);
+  const plan: ClosePlan = { calls: [], ...first.planned };
+  plan.calls = [
+    ...(await prepareAuthorization(p.client, p.user, p.executor)),
+    requotedCall(p.executor, p.describe(first.planned), first.data, quoteClose, (q) => Object.assign(plan, q.planned)),
+  ];
+  return plan;
 }
 
 /**
@@ -136,7 +198,7 @@ export interface ClosePlan {
  * share of the debt, withdraw the same share of collateral, swap it back (the contract requires at least the
  * quote's minimum out) and repay the flash loan. Leftover loan tokens are returned to the user. The swap is quoted
  * for the client's chain, and again right before the close is sent (see Call.refresh); every quote must return at
- * least the flash loan and pass `check`.
+ * least the flash loan and pass `check`. To shrink by an amount with every proceed repaying debt, see prepareShrink.
  */
 export async function prepareClose(p: {
   client: PublicClient;
@@ -149,7 +211,6 @@ export async function prepareClose(p: {
   check?: (q: SwapQuote) => string[];
 }): Promise<ClosePlan> {
   if (!(p.fraction > 0 && p.fraction <= 1)) throw new Error(`fraction must be in (0, 1], got ${p.fraction}`);
-  const [params, chainId] = await Promise.all([readMarketParams(p.client, p.market.marketId as Hex), p.client.getChainId()]);
   // In millionths; a fraction that rounds to 1 is a full close (repaying "all" by assets can overshoot the shares).
   const ppm = BigInt(Math.round(p.fraction * 1e6));
   const full = ppm === 1_000_000n;
@@ -159,32 +220,78 @@ export async function prepareClose(p: {
   const repayShares = full ? p.position.borrowShares : 0n;
   // A full repay by shares owes a little more interest by the time it lands; flash a 0.1% buffer.
   const flash = full ? p.position.debt + p.position.debt / 1000n + 1n : repayAssets;
-  const quoteClose = async () => {
-    const quote = await quoteSwap(p.swap, {
-      chainId,
-      tokenIn: { address: params.collateralToken, decimals: p.market.collateral.decimals },
-      tokenOut: { address: params.loanToken, decimals: p.market.loan.decimals },
-      amountIn: collateral,
-      executor: p.executor,
-    });
-    const issues = p.check?.(quote) ?? [];
-    if (quote.minAmountOut < flash) issues.unshift(`swapping ${collateral} collateral returns at least ${quote.minAmountOut}, less than the ${flash} needed to repay`);
-    const data = encodeFunctionData({
-      abi: leverageExecutorAbi,
-      functionName: "close",
-      args: [params, flash, repayAssets, repayShares, collateral, [toSwap(quote)], quote.minAmountOut],
-    });
-    return { quote, issues, data };
-  };
-  const first = await quoteClose();
-  if (first.issues.length) throw new Error(`${first.issues.join("; ")}; nothing sent`);
-  const description = full
-    ? `close long: repay all debt, withdraw ${collateral} ${p.market.collateral.symbol}`
-    : `shrink long by ${(p.fraction * 100).toFixed(1)}%: repay ${repayAssets} ${p.market.loan.symbol}, withdraw ${collateral} ${p.market.collateral.symbol}`;
-  const calls = [...(await prepareAuthorization(p.client, p.user, p.executor)), requotedCall(p.executor, description, first.data, quoteClose)];
-  return { calls, quote: first.quote, flash };
+  return prepareCloseCall({
+    ...p,
+    collateral,
+    terms: (q) => ({
+      flash,
+      repayAssets,
+      repayShares,
+      issues: q.minAmountOut < flash ? [`swapping ${collateral} collateral returns at least ${q.minAmountOut}, less than the ${flash} needed to repay`] : [],
+    }),
+    describe: () =>
+      full
+        ? `close long: repay all debt, withdraw ${collateral} ${p.market.collateral.symbol}`
+        : `shrink long by ${(p.fraction * 100).toFixed(1)}%: repay ${repayAssets} ${p.market.loan.symbol}, withdraw ${collateral} ${p.market.collateral.symbol}`,
+  });
 }
 
+/**
+ * LongResizer.prepareGrow: grow the long with the executor's `open`, flash-borrowing `debt` loan base units and
+ * swapping them, plus `equity` (default 0) of the loan token pulled from the wallet, into at least the quotes'
+ * minimum collateral, supplied for the user, then borrowing `debt` back. Zero equity needs room under the LLTV, so
+ * opening from no collateral (goal start) takes equity. `check` (buyOracleCheck) is required: it judges the first
+ * quote and the re-quote right before the open is sent.
+ */
+export async function prepareGrow(p: Parameters<LongResizer["prepareGrow"]>[0]): Promise<OpenPlan> {
+  const equity = p.equity ?? 0n;
+  if (!p.check) throw new Error("grow long: an oracle-deviation check is required");
+  if (p.debt <= 0n) throw new Error(`grow long: debt must be positive (Morpho refuses an empty flash loan), got ${p.debt}`);
+  if (equity < 0n) throw new Error(`grow long: equity must not be negative, got ${equity}`);
+  return prepareOpen({ ...p, equityToken: { address: p.market.loan.address, decimals: p.market.loan.decimals }, equity });
+}
+
+/**
+ * LongResizer.prepareShrink: sell exactly `collateral` base units with the executor's `close`, every proceed the quote
+ * guarantees repaying debt: flash = repayAssets = the quote's minimum out while it is below `position.debt`, so only
+ * the swap's surplus over its minimum reaches the wallet (prepareClose with a fraction returns about a quarter). From
+ * the debt up, all of it is repaid by shares (borrowShares, read here) on a flash of the debt plus 0.1%, as in a full
+ * close, and the rest reaches the wallet; the remaining collateral stays. The terms are derived again from the
+ * re-quote right before the close is sent (the ClosePlan then describes the signed close). `check` (sellOracleCheck)
+ * is required: the terms put no floor under the price.
+ */
+export async function prepareShrink(p: Parameters<LongResizer["prepareShrink"]>[0]): Promise<ClosePlan> {
+  const { collateral, position, market } = p;
+  if (!p.check) throw new Error("shrink long: an oracle-deviation check is required");
+  if (collateral <= 0n) throw new Error(`shrink long: collateral to sell must be positive, got ${collateral}`);
+  if (collateral > position.collateral) throw new Error(`shrink long: cannot sell ${collateral} ${market.collateral.symbol} base units of a position holding ${position.collateral}`);
+  // Only this wallet's own repays and borrows move its shares (one writer), so one read serves every re-quote.
+  const [, borrowShares] = await p.client.readContract({ address: MORPHO_BLUE, abi: morphoBlueAbi, functionName: "position", args: [market.marketId as Hex, p.user] });
+  // The close always repays, and Morpho refuses a repay of nothing.
+  if (borrowShares === 0n) throw new Error("shrink long: the long has no debt to repay; the executor's close cannot sell collateral alone");
+  return prepareCloseCall({
+    ...p,
+    terms: (q) => {
+      // Repaying the whole debt by assets could round to more shares than the user owes: by shares, with the flash a
+      // 0.1% buffer over the debt for the interest until it lands (only the repayment must come back from the swap).
+      const all = q.minAmountOut >= position.debt;
+      return {
+        flash: all ? position.debt + position.debt / 1000n + 1n : q.minAmountOut,
+        repayAssets: all ? 0n : q.minAmountOut,
+        repayShares: all ? borrowShares : 0n,
+        issues: q.minAmountOut === 0n ? [`selling ${collateral} collateral is quoted to return nothing`] : [],
+      };
+    },
+    describe: (t) =>
+      `shrink long: sell ${collateral} ${market.collateral.symbol} base units, ` +
+      (t.repayShares > 0n ? `repay all the debt (the rest of the quote's minimum to the wallet)` : `repay ${t.repayAssets} ${market.loan.symbol} (all the quote's minimum)`),
+  });
+}
+
+/** The resize API the engine's ensureLong uses (engine/types.ts LongResizer). */
+export const longResizer: LongResizer = { prepareGrow, prepareShrink };
+
+/** Updated by the re-quote right before the swap is sent (see requotedCall): once sent, `quote` is the signed one. */
 export interface SwapPlan {
   calls: Call[];
   quote: SwapQuote;
@@ -222,9 +329,10 @@ export async function prepareSwap(p: {
   };
   const first = await quoteThis();
   if (first.issues.length) throw new Error(`${first.issues.join("; ")}; nothing sent`);
-  const calls = [
+  const plan: SwapPlan = { calls: [], quote: first.quote };
+  plan.calls = [
     ...(await prepareApproval(p.client, p.tokenIn.address, p.user, p.executor, p.amountIn, p.tokenIn.symbol)),
-    requotedCall(p.executor, `swap ${p.amountIn} ${p.tokenIn.symbol} base units → ${p.tokenOut.symbol}`, first.data, quoteThis),
+    requotedCall(p.executor, `swap ${p.amountIn} ${p.tokenIn.symbol} base units → ${p.tokenOut.symbol}`, first.data, quoteThis, (q) => (plan.quote = q.quote)),
   ];
-  return { calls, quote: first.quote };
+  return plan;
 }

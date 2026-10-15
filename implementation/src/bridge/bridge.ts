@@ -25,6 +25,7 @@ import { sendCalls } from "../chain/send.ts";
 import type { Logger } from "../log/logger.ts";
 import { prepareApproval } from "../markets/approval.ts";
 import type { Call } from "../markets/types.ts";
+import { nextHlNonce } from "../perp/nonce.ts";
 import { Journal, type JournalAction } from "../state/journal.ts";
 import { checkAcrossDeposit, fetchAcrossQuote, fetchAcrossStatus, spokePoolAbi, validateAcrossQuote, type AcrossStatus } from "./across.ts";
 import { bridgeAddresses, type BridgeAddresses, type BridgeNetwork, type EvmChain } from "./addresses.ts";
@@ -44,7 +45,7 @@ import {
 } from "./cctp.ts";
 import { feeCap, type BridgeConfig, type BridgeEnv } from "./config.ts";
 import { checkOwnKey, findWithdrawalBurn, SELF_MINT_HOOK, sendWithdrawal, withdrawalInLedger } from "./hypercore.ts";
-import { BRIDGE_KIND, errorLine, once, resumeAll, transferFromJournal, TransferInFlightError, transferOf, type Bridge, type BridgeQuote, type Direction, type Transfer } from "./types.ts";
+import { BRIDGE_KIND, errorLine, isStandIn, once, resumeAll, transferFromJournal, TransferInFlightError, transferOf, type Bridge, type BridgeQuote, type Direction, type Transfer } from "./types.ts";
 
 export interface HyperCoreBridgeDeps {
   network: BridgeNetwork;
@@ -195,7 +196,7 @@ export class HyperCoreBridge implements Bridge {
    * retrying after an error must not bridge the same money twice.
    */
   async send(quote: BridgeQuote): Promise<Transfer> {
-    if (quote.route === "fake") throw new Error("a fake quote cannot be sent through the real bridge");
+    if (isStandIn(quote.route)) throw new Error(`a ${quote.route} quote cannot be sent through the real bridge`);
     if (quote.chain !== this.d.chain) throw new Error(`bridge: a ${quote.chain} quote cannot be sent through the ${this.d.chain} bridge`);
     if (Date.now() - quote.quotedAt > QUOTE_MAX_AGE_MS) throw new Error("bridge: the quote is more than 5 minutes old; quote again");
     const cap = feeCap(this.d.config, quote.amount);
@@ -310,7 +311,8 @@ export class HyperCoreBridge implements Bridge {
     if (!exchange) return this.fail(id, "no Hyperliquid signer");
     await checkOwnKey(exchange, account);
     const hyperEvmFromBlock = await this.hyperEvm.getBlockNumber();
-    const hlNonce = Date.now();
+    // The account signs (checkOwnKey): its nonce from the process's one allocator, never one of its other actions'.
+    const hlNonce = nextHlNonce(account);
     // Write-ahead: the action's nonce, so a restart finds the withdrawal instead of sending another.
     this.step(id, "sending", { hlNonce, hyperEvmFromBlock });
     try {
