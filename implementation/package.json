@@ -12,6 +12,7 @@
     "open-long": "tsx src/cli/open-long.ts",
     "close-long": "tsx src/cli/close-long.ts",
     "open": "tsx src/cli/open.ts",
+    "start": "tsx src/cli/start.ts",
     "close": "tsx src/cli/close.ts",
     "monitor": "tsx src/cli/monitor.ts",
     "rehearse": "tsx src/cli/rehearse.ts",

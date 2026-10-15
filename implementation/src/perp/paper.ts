@@ -132,6 +132,12 @@ export class PaperHyperliquid implements PerpTrader {
     else this.spot += usd;
   }
 
+  /** Take USDC out of the free perp balance (a withdrawal, e.g. a bridged transfer leaving). */
+  withdraw(usd: number): void {
+    if (!(usd > 0 && usd <= this.free + 1e-9)) throw new Error(`Insufficient balance to withdraw ${usd} USDC.`);
+    this.free = Math.max(0, this.free - usd);
+  }
+
   private grow(size: number) {
     const { mark, szDecimals } = this.market;
     const p = (this.position ??= { size: 0, entry: mark, margin: 0 });

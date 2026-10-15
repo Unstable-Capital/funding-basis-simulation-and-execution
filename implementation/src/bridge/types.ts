@@ -156,6 +156,9 @@ export function once<T>(running: Map<string, Promise<T>>, id: string, check: () 
   return run;
 }
 
+/** How a transfer is polled until it arrives. */
+export type WaitOptions = { pollMs?: number; timeoutMs?: number };
+
 /**
  * Poll `bridge.status` until the transfer arrives or fails. A failed check (an RPC or API hiccup) is retried at
  * the next poll; on timeout this throws and the transfer stays journaled, to be resumed later.
@@ -163,7 +166,7 @@ export function once<T>(running: Map<string, Promise<T>>, id: string, check: () 
 export async function waitForArrival(
   bridge: Pick<Bridge, "status">,
   id: string,
-  { pollMs = 10_000, timeoutMs = 30 * 60_000, onUpdate, onError }: { pollMs?: number; timeoutMs?: number; onUpdate?: (t: Transfer) => void; onError?: (err: Error) => void } = {},
+  { pollMs = 10_000, timeoutMs = 30 * 60_000, onUpdate, onError }: WaitOptions & { onUpdate?: (t: Transfer) => void; onError?: (err: Error) => void } = {},
 ): Promise<Transfer> {
   const deadline = Date.now() + timeoutMs;
   let last: string | undefined;

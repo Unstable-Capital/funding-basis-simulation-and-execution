@@ -11,6 +11,12 @@ import type { BridgeAddresses } from "./addresses.ts";
  * fee (1.20 USDC to Ethereum, 0.20 to Base); any other data becomes the hookData and we mint ourselves.
  */
 
+/**
+ * Hyperliquid's fee per withdrawal, charged on top of the amount (measured on mainnet, 2026-10-15: withdrawing
+ * 5 USDC took 6 from the account), so the perps balance must hold both.
+ */
+export const HL_WITHDRAW_FEE_USD = 1;
+
 /** Gas for the destination call, as in Circle's example. */
 const WITHDRAW_GAS_LIMIT = 200_000;
 /** Non-empty hook data: opts out of Circle's forwarding, so we call receiveMessage on the EVM chain ourselves. */
@@ -60,7 +66,7 @@ export async function sendWithdrawal(exchange: ExchangeClient, p: WithdrawParams
 
 /**
  * Whether Hyperliquid accepted the withdrawal: its ledger then has an entry with the action's nonce (a "send" of
- * the amount to the USDC system address, plus a small HyperCore fee).
+ * the amount to the USDC system address, plus HL_WITHDRAW_FEE_USD).
  */
 export async function withdrawalInLedger(info: InfoClient, account: Address, nonce: number): Promise<boolean> {
   const updates = await info.userNonFundingLedgerUpdates({ user: account, startTime: nonce - 60_000 });

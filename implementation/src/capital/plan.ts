@@ -4,7 +4,7 @@ import { allocate, notionalForLendingEquity, shortMargin, sizeLegs, type Allocat
  * How much of the deposited USDC to deploy on each leg, at the derived split (strategy/targets.ts): total equity E
  * puts E × lendingShare into the long and the rest into the short's margin, for E × leverage of notional. All of it
  * is deployed, as simulated (the gap between trigger and target is the reserve), except that Hyperliquid also keeps
- * the MARGIN_BUFFER which opening the short checks for; with no transfer between the venues yet, the side that runs
+ * the MARGIN_BUFFER which opening the short checks for; without a transfer between the venues, the side that runs
  * out first sets the size.
  */
 export interface CapitalPlan extends Allocation {
@@ -27,6 +27,12 @@ export function planCapital(c: { lendingUsdc: number; perpUsdc: number }, t: Tar
 /** Deposits needed on each side to open legs of `notional` USDC. */
 export function requiredDeposits(notional: number, t: Targets) {
   return { lendingUsdc: allocate(t, notional / t.leverage).lendingEquity, perpUsdc: shortMargin(notional, t.perpMarginRatio, t.perpLeverage) };
+}
+
+/** Where `totalUsd` of stablecoins should sit to be deployed in full: the deposits of the largest position they fund. */
+export function splitDeposits(totalUsd: number, t: Targets) {
+  const perNotional = requiredDeposits(1, t);
+  return requiredDeposits(totalUsd / (perNotional.lendingUsdc + perNotional.perpUsdc), t);
 }
 
 /**

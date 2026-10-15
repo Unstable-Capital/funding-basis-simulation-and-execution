@@ -1,7 +1,7 @@
 import type { Fill } from "../perp/venue.ts";
 
 /** A short that fills less than this share of the long's exposure is unwound with the long. */
-const MIN_FILL_RATIO = 0.95;
+export const MIN_FILL_RATIO = 0.95;
 
 /**
  * Open both legs in order: the long first (the slower, on-chain leg), then a short sized to its exposure.
