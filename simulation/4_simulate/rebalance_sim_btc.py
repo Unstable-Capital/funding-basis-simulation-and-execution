@@ -4,13 +4,20 @@ BTC perp short on Hyperliquid.
 It runs the same engine as rebalance_sim.py (imported, not copied), with the Bitcoin inputs:
   - lending market: Morpho WBTC -> USDT on Ethereum by default (created in the same block as the
     wstETH -> USDT market, so both run over the same blocks); also cbBTC -> USDC and WBTC -> USDC
-  - Morpho oracle read at every block (Chainlink BTC/USD, x WBTC/BTC and / USDT/USD or USDC/USD
-    depending on the market; cbBTC -> USDC uses BTC/USD alone)
+    on Ethereum, and cbBTC -> USDC on Base (from September 2024)
+  - Morpho oracle per block (Chainlink BTC/USD, x WBTC/BTC and / USDT/USD or USDC/USD depending on
+    the market; the cbBTC -> USDC markets use BTC/USD alone). On Base, the oracle is rebuilt from
+    every answer of Chainlink's BTC/USD feed on Base, taken at each 12-second step
   - no staking: the collateral earns nothing, so the Lido rate is a constant 1
   - Hyperliquid BTC allows 40x, so the maintenance margin is 1.25% (ETH: 25x, 2%)
-  - swap cost per size from KyberSwap round-trip quotes for the market's own tokens (15 Oct 2026)
+  - swap cost per size: average of the KyberSwap round-trip snapshots in data/swaps/quotes.csv
+    for the market's own chain and tokens (fallback: one snapshot, 15 Oct 2026)
   - perp and trade price: Binance BTCUSDT perp 1m mark; funding: Hyperliquid BTC hourly
-Gas, tips, bridge and policy rules are identical to the ETH simulation.
+  - gas on Ethereum: as in the ETH simulation. On Base: Base's base fee and priority fee for the
+    block (max over each 12-second step), plus the L1 data fee per transaction measured on real
+    Morpho transactions that day, spread over the transaction's gas
+The time step stays one Ethereum block (12 s) for every market, so a "1 block" reaction delay is
+12 seconds on Base too (Base makes a block every 2 s). Policy rules are identical.
 
 The engine reads its constants (LLTV, maintenance margin) as globals; this module recompiles it
 with the Bitcoin values instead of editing it, so the ETH simulation is untouched and both pick
@@ -18,7 +25,7 @@ up any later change to the engine.
 
 Usage:
     python 4_simulate/rebalance_sim_btc.py                       # grid at $1M, WBTC -> USDT
-    python 4_simulate/rebalance_sim_btc.py --market cbbtc_usdc
+    python 4_simulate/rebalance_sim_btc.py --market cbbtc_usdc_base
 """
 
 import argparse
@@ -40,10 +47,11 @@ LLTV = 0.86
 LIF = 1 / (0.3 * LLTV + 0.7)
 MAINT_MARGIN = 0.0125          # Hyperliquid BTC: 40x max leverage (below $150M notional) -> 1.25%
 SWAP_SIZES = R.SWAP_SIZES      # 0, 10k, 100k, 250k, 500k, 1M, 2.5M, 10M
-# One-way cost = half the KyberSwap stable -> BTC token -> stable round-trip loss, 15 Oct 2026 04:55 UTC
-# (same method as the wstETH curve; wstETH re-quoted at the same time: 0.7 / 1.8 / 6.3 / 8.2 / 12.4 / 24.0 bps).
+# Fallback one-way cost (half the KyberSwap stable -> BTC token -> stable round-trip loss), one snapshot
+# on 15 Oct 2026 04:55 UTC, for markets without averaged quotes in data/swaps/quotes.csv.
 _QUOTES = {"wbtc_usdt": [1.9, 4.5, 8.1, 12.0, 22.5, 46.3], "wbtc_usdc": [2.9, 4.8, 7.6, 12.8, 22.5, 40.6],
            "cbbtc_usdc": [2.1, 5.2, 9.1, 14.7, 27.2, 57.9]}
+QUOTE_SIZES = [10_000, 100_000, 250_000, 500_000, 1_000_000, 2_500_000]
 
 
 def swap_bps(q):
@@ -52,15 +60,31 @@ def swap_bps(q):
 
 
 MARKETS = {
-    "wbtc_usdt": dict(label="Morpho WBTC -> USDT, Ethereum", market_id="0xa921...df99", oracle="0x008b...E1ef",
-                      oracle_feeds="Chainlink WBTC/BTC x BTC/USD / USDT/USD", hourly="wbtc_usdt_ethereum_hourly.csv"),
-    "cbbtc_usdc": dict(label="Morpho cbBTC -> USDC, Ethereum", market_id="0x64d6...fc64", oracle="0xA6D6...182a",
-                       oracle_feeds="Chainlink BTC/USD only", hourly="cbbtc_usdc_ethereum_hourly.csv"),
-    "wbtc_usdc": dict(label="Morpho WBTC -> USDC, Ethereum", market_id="0x3a85...ee49", oracle="0xDddd...6b83",
-                      oracle_feeds="Chainlink WBTC/BTC x BTC/USD / USDC/USD", hourly="wbtc_usdc_ethereum_hourly.csv"),
+    "wbtc_usdt": dict(label="Morpho WBTC -> USDT, Ethereum", chain="ethereum", pair="USDT/WBTC", market_id="0xa921...df99",
+                      oracle="0x008b...E1ef", oracle_feeds="Chainlink WBTC/BTC x BTC/USD / USDT/USD", hourly="wbtc_usdt_ethereum_hourly.csv"),
+    "cbbtc_usdc": dict(label="Morpho cbBTC -> USDC, Ethereum", chain="ethereum", pair="USDC/cbBTC", market_id="0x64d6...fc64",
+                       oracle="0xA6D6...182a", oracle_feeds="Chainlink BTC/USD only", hourly="cbbtc_usdc_ethereum_hourly.csv"),
+    "wbtc_usdc": dict(label="Morpho WBTC -> USDC, Ethereum", chain="ethereum", pair="USDC/WBTC", market_id="0x3a85...ee49",
+                      oracle="0xDddd...6b83", oracle_feeds="Chainlink WBTC/BTC x BTC/USD / USDC/USD", hourly="wbtc_usdc_ethereum_hourly.csv"),
+    "cbbtc_usdc_base": dict(label="Morpho cbBTC -> USDC, Base", chain="base", pair="USDC/cbBTC", market_id="0x9103...1836",
+                            oracle="0x663B...39B9", oracle_feeds="Chainlink BTC/USD on Base only", hourly="cbbtc_usdc_base_hourly.csv",
+                            fallback="cbbtc_usdc"),
 }
-for _k, _m in MARKETS.items():
-    _m["swap_bps"] = swap_bps(_QUOTES[_k])
+
+
+def market_swap_curve(market):
+    """One-way bps over SWAP_SIZES: mean of the snapshots in data/swaps/quotes.csv for the market's
+    chain and pair, else the single fallback snapshot. Returns (curve, number of snapshots)."""
+    m = MARKETS[market]
+    path = os.path.join(DATA, "swaps", "quotes.csv")
+    if os.path.exists(path):
+        q = pd.read_csv(path)
+        q = q[(q.chain == m["chain"]) & (q.pair == m["pair"])].dropna(subset=["one_way_bps"])
+        if len(q) and set(QUOTE_SIZES) <= set(q.size_usd):
+            mean = q.groupby("size_usd").one_way_bps.mean()
+            # a small trade can quote slightly better than the reference price: never count a swap as a gain
+            return swap_bps([max(0.0, float(mean[s])) for s in QUOTE_SIZES]), int(q["at"].nunique())
+    return swap_bps(_QUOTES[m.get("fallback", market)]), 1
 
 
 def _rebind(fn, **overrides):
@@ -81,13 +105,16 @@ def load_inputs(market="wbtc_usdt", like_eth=True, start=None):
     """Per-block inputs for a Bitcoin market. like_eth keeps only blocks the ETH simulation also
     covers (same window); start (YYYY-MM-DD) drops earlier blocks."""
     m = MARKETS[market]
-    z = np.load(os.path.join(DATA, "morpho", f"oracle_{market}_blocks.npz"))
     meta = np.load(os.path.join(DATA, "morpho", "block_meta.npz"))
     tips = np.load(os.path.join(DATA, "morpho", "block_tips.npz"))
-    assert int(z["start_block"]) == int(meta["start_block"]) == int(tips["start_block"]), "block ranges differ"
-    po = z["price"].astype(np.float64)
     ts = meta["timestamp"]
-    basefee = meta["base_fee_gwei"].astype(np.float64)
+    if m["chain"] == "base":
+        po, basefee, base_tip75, base_tip90, base_l1 = base_chain_inputs(ts)
+    else:
+        z = np.load(os.path.join(DATA, "morpho", f"oracle_{market}_blocks.npz"))
+        assert int(z["start_block"]) == int(meta["start_block"]) == int(tips["start_block"]), "block ranges differ"
+        po = z["price"].astype(np.float64)
+        basefee = meta["base_fee_gwei"].astype(np.float64)
 
     mk = pd.read_csv(os.path.join(DATA, "binance", "btcusdt_mark_1m.csv"))
     mk_t = ((pd.to_datetime(mk["time"], utc=True) - pd.Timestamp(0, tz="UTC")).dt.total_seconds()).to_numpy().astype(np.int64)
@@ -101,8 +128,13 @@ def load_inputs(market="wbtc_usdt", like_eth=True, start=None):
     def recent(col):
         raw = pd.Series(tips["tips_gwei"][:, pct.index(col)].astype(np.float64))
         return raw.rolling(25, min_periods=1).median().to_numpy()[keep]
-    tip75, tip90 = recent(75), recent(90)
-    congest_gwei = float(np.percentile(basefee[~np.isnan(np.load(os.path.join(DATA, "morpho", "oracle_wsteth_usdt_blocks.npz"))["price"])], 99))
+    if m["chain"] == "base":
+        # the L1 data fee is paid per transaction; it is carried here as gwei per gas unit
+        tip75, tip90 = (base_tip75 + base_l1)[keep], (base_tip90 + base_l1)[keep]
+        congest_gwei = float(np.nanpercentile(basefee[keep], 99))  # top 1% of Base base fees
+    else:
+        tip75, tip90 = recent(75), recent(90)
+        congest_gwei = float(np.percentile(basefee[~np.isnan(np.load(os.path.join(DATA, "morpho", "oracle_wsteth_usdt_blocks.npz"))["price"])], 99))
     po, ts, basefee = po[keep], ts[keep], basefee[keep]
     mi = np.clip(np.searchsorted(mk_t, ts, side="right") - 1, 0, len(mk_t) - 1)
     mkc = mk["close"].to_numpy(float)[np.clip(mi - 1, 0, None)]
@@ -134,9 +166,39 @@ def load_inputs(market="wbtc_usdt", like_eth=True, start=None):
 
     day = (ts - ts[0]) // 86400
     mk_bars = (mk_t, mk["high"].to_numpy(float), mk["low"].to_numpy(float))  # for rebalance_sim.alert_signal
+    curve, n_snap = market_swap_curve(market)
     return dict(po=po, po_mkt=po_mkt, mkc=mkc, mkh=mkh, r=r, mk_bars=mk_bars, basefee=basefee, tip75=tip75, tip90=tip90, fund=fund,
                 hour_idx=hour_idx, congest_gwei=congest_gwei, borrow_pb=borrow_pb, day_idx=day.astype(np.int64),
-                n_days=int(day[-1]) + 1, ts=ts, swap_bps=m["swap_bps"], market=market, available_usd=liq, eth_px=eth)
+                n_days=int(day[-1]) + 1, ts=ts, swap_bps=curve, swap_snapshots=n_snap, market=market, available_usd=liq, eth_px=eth)
+
+
+BASE_GENESIS_TS = 1686789347  # Base block n has timestamp 1686789347 + 2n
+
+
+def base_chain_inputs(ts):
+    """Base oracle, base fee and tips (gwei) and the L1 data fee (gwei per gas unit) at each timestamp.
+    NaN oracle price where the Base data does not reach."""
+    blk = (ts - BASE_GENESIS_TS) // 2
+    rounds = pd.read_csv(os.path.join(DATA, "base", "btc_usd_rounds.csv"))
+    rb, ra = rounds.block.to_numpy(), rounds.answer.to_numpy(float)
+    k = np.searchsorted(rb, blk, side="right") - 1
+    po = np.where(k >= 0, ra[np.clip(k, 0, None)], np.nan)
+    g = np.load(os.path.join(DATA, "base", "gas_12s.npz"))
+    step = (blk - int(g["start_block"])) // int(g["step_blocks"])
+    inside = (step >= 0) & (step < len(g["base_fee_gwei"]))
+    po[~inside] = np.nan
+    si = np.clip(step, 0, len(g["base_fee_gwei"]) - 1)
+    basefee = g["base_fee_gwei"].astype(np.float64)[si]
+    pct = list(g["tip_percentiles"])
+    # tip priced from the recent past, as on Ethereum: median of the last 25 steps (5 minutes)
+    t75 = pd.Series(g["tips_gwei"][:, pct.index(75)].astype(np.float64)).rolling(25, min_periods=1).median().to_numpy()[si]
+    t90 = pd.Series(g["tips_gwei"][:, pct.index(90)].astype(np.float64)).rolling(25, min_periods=1).median().to_numpy()[si]
+    tx = pd.read_csv(os.path.join(DATA, "base", "morpho_tx_sample.csv"))
+    tx["day"] = (BASE_GENESIS_TS + 2 * tx.block) // 86400
+    l1 = (tx.l1_fee_eth / tx.gas_used * 1e9).groupby(tx.day).median()
+    l1_gwei = l1.reindex(np.arange(l1.index.min(), l1.index.max() + 1)).ffill()
+    l1_at = l1_gwei.reindex(ts // 86400).ffill().bfill().to_numpy()
+    return po, basefee, t75, t90, l1_at
 
 
 PER_BLOCK = ("po", "po_mkt", "mkc", "mkh", "r", "basefee", "tip75", "tip90", "fund", "hour_idx", "borrow_pb", "ts", "eth_px")
