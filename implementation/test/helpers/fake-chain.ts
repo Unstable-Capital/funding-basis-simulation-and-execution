@@ -22,7 +22,10 @@ interface Mined {
 
 export interface FakeChainOptions {
   chainId?: number;
-  /** The current base fee: every block's, except one mined with `nextBaseFee` or mine({ baseFee }) set. */
+  /**
+   * The base fee every block reports (eth_getBlockByNumber). A block mined with mine({ baseFee }) includes only what
+   * pays that one instead (a spike, for inclusion only: blocks still report this).
+   */
   baseFee?: bigint;
   /** What eth_maxPriorityFeePerGas answers. */
   tip?: bigint;
@@ -50,8 +53,6 @@ export class FakeChain {
   baseFee: bigint;
   tip: bigint;
   automine: boolean;
-  /** The base fee of the next block only. */
-  nextBaseFee?: bigint;
   head = 100n;
   readonly pool = new Map<string, FakeChainTx>();
   readonly mined = new Map<Hex, Mined>();
@@ -60,6 +61,8 @@ export class FakeChain {
   readonly calls: string[] = [];
   /** Called with each offered transaction before the pool decides (e.g. to check what was journaled by then). */
   onBroadcast?: (tx: FakeChainTx) => void;
+  /** Runs before each JSON-RPC call is answered: it may move the chain, hold the call, or throw (a failed call). */
+  onRequest?: (method: string, params: unknown[]) => void | Promise<void>;
 
   constructor(private readonly o: FakeChainOptions = {}) {
     this.chainId = o.chainId ?? 8453;
@@ -102,8 +105,7 @@ export class FakeChain {
 
   /** Mine one block: each sender's transactions in nonce order while they pay the block's base fee. */
   mine({ baseFee }: { baseFee?: bigint } = {}): FakeChainTx[] {
-    const fee = baseFee ?? this.nextBaseFee ?? this.baseFee;
-    this.nextBaseFee = undefined;
+    const fee = baseFee ?? this.baseFee;
     const block = this.head + 1n;
     const included: FakeChainTx[] = [];
     const senders = new Set([...this.pool.values()].map((t) => t.from.toLowerCase() as Address));
@@ -196,6 +198,7 @@ export class FakeChain {
 
   async request(method: string, params: unknown[] = []): Promise<unknown> {
     this.calls.push(method);
+    await this.onRequest?.(method, params);
     switch (method) {
       case "eth_chainId":
         return hex(this.chainId);

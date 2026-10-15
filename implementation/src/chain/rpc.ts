@@ -35,6 +35,9 @@ export function redactUrl(url: string): string {
 /** Redact every URL in free text: viem error messages quote the full RPC URL, API key included. */
 export const redactUrls = (text: string) => text.replace(/https?:\/\/[^\s"'`]+/g, redactUrl);
 
+/** First line of an error, with URLs redacted (viem quotes RPC URLs, API keys included): for notes and logs. */
+export const errorLine = (err: unknown) => redactUrls((err instanceof Error ? err.message : String(err)).split("\n")[0]!);
+
 export async function checkEndpoint(url: string, timeoutMs = 8000): Promise<EndpointHealth> {
   const client = createPublicClient({ transport: http(url, { timeout: timeoutMs, retryCount: 0 }) });
   const started = Date.now();
@@ -107,7 +110,6 @@ export interface PinnedReaderOptions {
 }
 
 const isRevert = (err: unknown) => err instanceof BaseError && err.walk((e) => e instanceof ContractFunctionRevertedError || e instanceof ExecutionRevertedError) !== null;
-const firstLine = (err: unknown) => redactUrls((err instanceof Error ? err.message : String(err)).split("\n")[0]!);
 
 /**
  * Base reads at or after a minimum block: our last receipt's, so a read never sees the chain from before our own
@@ -142,7 +144,7 @@ export class PinnedReader {
         try {
           head = await client.getBlockNumber({ cacheTime: 0 });
         } catch (err) {
-          why.push(`${name}: ${firstLine(err)}`);
+          why.push(`${name}: ${errorLine(err)}`);
           continue;
         }
         if (head < min) {
@@ -153,7 +155,7 @@ export class PinnedReader {
           return { value: await read({ client, blockNumber: head, endpoint: name }), blockNumber: head, endpoint: name };
         } catch (err) {
           if (isRevert(err)) throw err;
-          why.push(`${name}: ${firstLine(err)}`);
+          why.push(`${name}: ${errorLine(err)}`);
         }
       }
       if (this.now() >= deadline) throw new StaleReadError(`no RPC endpoint answered at or after block ${min} within ${waitMs / 1000} s (${why.join("; ")})`);

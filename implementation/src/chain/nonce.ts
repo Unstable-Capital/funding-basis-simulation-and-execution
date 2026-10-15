@@ -1,4 +1,4 @@
-import type { Address, Hex, PublicClient } from "viem";
+import { isAddressEqual, parseTransaction, recoverTransactionAddress, type Address, type Hex, type PublicClient, type TransactionSerialized } from "viem";
 import type { BridgeNetwork, EvmChain } from "../bridge/addresses.ts";
 import { BRIDGE_KIND, transferOf } from "../bridge/types.ts";
 import { EPISODE_KIND, parseEpisodeStep } from "../engine/types.ts";
@@ -31,14 +31,19 @@ export interface NonceAllocatorOptions {
 
 /**
  * The one nonce source of an account (SERVICE-PLAN decision 5, keys table): TxLane and the bridge both take their
- * nonces here. next = max(the RPC's pending nonce, the highest nonce journaled by TxLane or the bridge + 1), so a
- * transaction journaled but never broadcast (a crash between the two), or broadcast to a node that lost it, keeps
- * its nonce: its owner rebroadcasts or cancels it on resume, and nothing else is ever signed at it.
+ * nonces here. next = max(the RPC's pending nonce, the highest nonce journaled by TxLane or the bridge + 1, counting
+ * only transactions this account signed for this chain), so a transaction journaled but never broadcast (a crash
+ * between the two), or broadcast to a node that lost it, keeps its nonce: its owner rebroadcasts or cancels it on
+ * resume, and nothing else is ever signed at it.
  *
  * Allocation is serialized in-process per journal and account (every allocator on the same Journal shares one lock):
  * `withNonce` holds it while the caller signs and journals, so two senders never sign at one nonce.
  */
 export class NonceAllocator {
+  /** Whether each journaled transaction (by hash) was signed by this account for this chain: its bytes never change. */
+  private readonly ours = new Map<Hex, boolean>();
+  private chainId?: number;
+
   constructor(readonly o: NonceAllocatorOptions) {}
 
   get account(): Address {
@@ -49,25 +54,35 @@ export class NonceAllocator {
     return this.o.journal;
   }
 
-  /** Every signed transaction of this account in the journal, oldest first: TxLane's keys, then the bridge's. */
-  journaled(): JournaledTx[] {
-    return [...txlaneTxs(this.o.journal), ...bridgeTxs(this.o.journal, this.o.bridge)];
+  /**
+   * Every signed transaction of this account on the client's chain in the journal, oldest first: TxLane's keys, then
+   * the bridge's. Another signer's (a rotated key) or another chain's (a market moved) would put a nonce gap ahead of
+   * every new transaction.
+   */
+  async journaled(): Promise<JournaledTx[]> {
+    const all = [...txlaneTxs(this.o.journal), ...bridgeTxs(this.o.journal, this.o.bridge)];
+    const unknown = all.filter((t) => !this.ours.has(t.hash));
+    if (unknown.length > 0) {
+      this.chainId ??= await this.o.client.getChainId();
+      for (const t of unknown) this.ours.set(t.hash, await signedBy(t.raw, this.chainId, this.o.account));
+    }
+    return all.filter((t) => this.ours.get(t.hash));
   }
 
   /** The journaled transactions at `nonce`: the candidates for what took it. */
-  at(nonce: number): JournaledTx[] {
-    return this.journaled().filter((t) => t.nonce === nonce);
+  async at(nonce: number): Promise<JournaledTx[]> {
+    return (await this.journaled()).filter((t) => t.nonce === nonce);
   }
 
   /** The highest journaled nonce, or −1. */
-  highestJournaled(): number {
-    return this.journaled().reduce((m, t) => Math.max(m, t.nonce), -1);
+  async highestJournaled(): Promise<number> {
+    return (await this.journaled()).reduce((m, t) => Math.max(m, t.nonce), -1);
   }
 
   /** max(pending, highest journaled + 1, min). Not reserved: sign at it only inside {@link withNonce}. */
   async next(min = 0): Promise<number> {
     const pending = await this.o.client.getTransactionCount({ address: this.o.account, blockTag: "pending" });
-    return Math.max(pending, this.highestJournaled() + 1, min);
+    return Math.max(pending, (await this.highestJournaled()) + 1, min);
   }
 
   /**
@@ -91,6 +106,16 @@ function serialized<T>(journal: Journal, account: Address, f: () => Promise<T>):
   // The next caller waits for this one to settle, whatever its outcome.
   byAccount.set(key, run.catch(() => undefined));
   return run;
+}
+
+/** Whether `raw` is a transaction signed by `account` for `chainId` (bytes that do not parse never went out). */
+async function signedBy(raw: Hex, chainId: number, account: Address): Promise<boolean> {
+  try {
+    if (parseTransaction(raw).chainId !== chainId) return false;
+    return isAddressEqual(await recoverTransactionAddress({ serializedTransaction: raw as TransactionSerialized }), account);
+  } catch {
+    return false;
+  }
 }
 
 const isTx = (v: unknown): v is { nonce: number; hash: Hex; raw: Hex } =>

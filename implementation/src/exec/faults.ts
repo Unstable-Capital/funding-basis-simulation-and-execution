@@ -4,6 +4,7 @@ import {
   NO_FAULTS,
   RECOVERY_LEVELS,
   STEP_KINDS,
+  STEP_VENUE,
   type EpisodeEntry,
   type FaultKind,
   type FaultPoint,
@@ -17,13 +18,28 @@ import {
 /** `<kind>@<point>[×<n>][ until:<rung>]`; `x` or `*` may stand for `×` (a shell-friendly spelling). */
 const SPEC = /^(?<kind>[A-Za-z]+)@(?<point>[A-Za-z:.]+?)(?:[×x*](?<times>\d+))?(?:\s+until:(?<until>\S+))?$/;
 
-/** Points at or before the external call: a refusal there is truthful (nothing was sent). */
-const BEFORE_SEND = /^(?:(?:before|after):[A-Za-z]+\.(?:quote|intent)|before:[A-Za-z]+\.send)$/;
+const POINT = /^(?<side>before|after):(?<kind>[A-Za-z]+)\.(?<phase>[a-z]+)$/;
+const isBase = (kind: string) => (STEP_VENUE as Record<string, string>)[kind] === "base";
 
 /**
- * LFA_FAULTS → the specs it arms, each validated by faultSpecSchema. Also refused: a `reject` after the external call
- * (a refusal there would claim nothing happened when it may have: the engine would act again), and a `minOutBump`
- * anywhere but `after:resizeLong.quote` (the only step with a swap minimum, refused by the estimate's simulation).
+ * Where a reject is truthful (nothing was sent): at or before the external call, and for a Base step before its
+ * intent. TxLane signs a Base tx at its allocated nonce and journals it at the intent: a reject from there on would
+ * either settle a journaled nonce that never gets used (every later Base transaction, the bridge's too, waits behind
+ * the gap) or leave the key open for resume to broadcast, so the rejected action happens anyway.
+ */
+function rejectRefusal(point: FaultSpec["point"]): string | undefined {
+  const { side, kind, phase } = POINT.exec(point)!.groups!;
+  if (phase === "quote" || (side === "before" && phase === "intent")) return undefined;
+  if (phase === "sent" || phase === "confirmed" || (side === "after" && phase === "send")) return `a reject means nothing was sent, so it must come at or before before:${kind}.send, not at ${point}`;
+  if (isBase(kind!)) return `a reject on a Base step must come at or before before:${kind}.intent (its tx is signed at its nonce and journaled there), not at ${point}`;
+  return undefined;
+}
+
+/**
+ * LFA_FAULTS → the specs it arms, each validated by faultSpecSchema. A bare step kind is `before:<kind>.send`, except a
+ * `minOutBump` (`after:<kind>.quote`) and a `reject` of a Base step (`before:<kind>.intent`). Also refused: a `reject`
+ * where nothing-sent would be untrue (rejectRefusal), and a `minOutBump` anywhere but `after:resizeLong.quote` (the
+ * only step with a swap minimum, refused by the estimate's simulation).
  */
 export const parseFaults = ((spec: string): FaultSpec[] => {
   const items = spec
@@ -36,7 +52,13 @@ export const parseFaults = ((spec: string): FaultSpec[] => {
     if (!m) throw new Error(`LFA_FAULTS: "${item}" is not <kind>@<point>[×<n>][ until:<recovery|L0…L5>]`);
     const g = m.groups!;
     const bare = (STEP_KINDS as string[]).includes(g.point!);
-    const point = bare ? (g.kind === "minOutBump" ? `after:${g.point}.quote` : `before:${g.point}.send`) : g.point;
+    const point = !bare
+      ? g.point
+      : g.kind === "minOutBump"
+        ? `after:${g.point}.quote`
+        : g.kind === "reject" && isBase(g.point!)
+          ? `before:${g.point}.intent`
+          : `before:${g.point}.send`;
     const parsed = faultSpecSchema.safeParse({
       kind: g.kind,
       point,
@@ -45,7 +67,8 @@ export const parseFaults = ((spec: string): FaultSpec[] => {
     });
     if (!parsed.success) throw new Error(`LFA_FAULTS: "${item}": ${parsed.error.issues.map((i) => `${i.path.join(".") || "spec"}: ${i.message}`).join("; ")}`);
     const f = parsed.data;
-    if (f.kind === "reject" && !BEFORE_SEND.test(f.point)) throw new Error(`LFA_FAULTS: "${item}": a reject means nothing was sent, so it must come at or before before:<kind>.send, not at ${f.point}`);
+    const refusal = f.kind === "reject" ? rejectRefusal(f.point) : undefined;
+    if (refusal) throw new Error(`LFA_FAULTS: "${item}": ${refusal}`);
     if (f.kind === "minOutBump" && f.point !== "after:resizeLong.quote") throw new Error(`LFA_FAULTS: "${item}": minOutBump applies only at after:resizeLong.quote (the swap's minimum), not at ${f.point}`);
     return f;
   });

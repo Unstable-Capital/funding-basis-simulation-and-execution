@@ -1,8 +1,7 @@
 import type { Hex } from "viem";
+import type { BaseTxKey } from "../../src/chain/txlane.ts";
 import { configHash, EPISODE_KIND, episodeEntrySchema, episodeStep, type ActionKey, type KnownSettlement } from "../../src/engine/types.ts";
 import { Journal, type JournalEntry } from "../../src/state/journal.ts";
-
-export type BaseTxKey = Extract<ActionKey, { kind: "baseTx" }>;
 
 /** A simulated crash: thrown at a chosen point, after which a test "restarts" from the journal. */
 export class Crash extends Error {}
