@@ -35,8 +35,8 @@ runCli(async () => {
   const alerter = createAlerter(log, telegram);
   const stakingApy = stakingRate(market, (err) => log.warn("monitor.staking_apr_failed", { error: errorLine(err) }));
   const policy = rebalancePolicy(config, await contextTargets(ctx));
-  // A transfer of this market's bridge (the fake one outside mode live) that the journal has not closed: re-centres wait for it.
-  const bridge = config.mode === "live" ? "mainnet" : "fake";
+  // A transfer of this market's bridge (a stand-in outside mode live) that the journal has not closed: re-centres wait for it.
+  const bridge = config.mode === "live" ? "mainnet" : config.mode === "testnet" ? "testnet-float" : "fake";
   const inFlight = () =>
     new Journal(resolve(ROOT, config.paths.journal), { readOnly: true }).open(BRIDGE_KIND).some((a) => transferOf(a, market.chain, bridge));
   let memory = initialMemory();

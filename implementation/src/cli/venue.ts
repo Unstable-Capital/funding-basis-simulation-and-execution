@@ -6,13 +6,16 @@ import { CCTP_CHAINS, type EvmChain } from "../bridge/addresses.ts";
 import { HyperCoreBridge } from "../bridge/bridge.ts";
 import { FakeBridge, forkUsdc, type FakeBridgeOptions } from "../bridge/fake.ts";
 import { HL_WITHDRAW_FEE_USD } from "../bridge/hypercore.ts";
+import { hyperliquidFloat, TestnetFloatBridge } from "../bridge/testnet-float.ts";
 import type { Bridge } from "../bridge/types.ts";
 import { freePerpUsdc } from "../capital/deposits.ts";
 import { requiredDeposits } from "../capital/plan.ts";
 import { startRehearsal } from "../chain/rehearsal.ts";
 import { viemChain } from "../chain/rpc.ts";
 import { sendCalls } from "../chain/send.ts";
+import type { Config } from "../config/schema.ts";
 import { deployExecutor, prepareRouters, verifyExecutor } from "../executor/executor.ts";
+import { installPriceKit, type PriceKit } from "../fork/price.ts";
 import { usd } from "../format.ts";
 import { createLendingMarket, type Call, type LendingMarket } from "../markets/index.ts";
 import { HyperliquidTrader } from "../perp/hyperliquid.ts";
@@ -20,6 +23,7 @@ import { PaperHyperliquid } from "../perp/paper.ts";
 import type { PerpTrader } from "../perp/venue.ts";
 import type { Journal } from "../state/journal.ts";
 import { deriveTargets } from "../strategy/targets.ts";
+import { swapSettings, type ScriptedQuoter, type SwapSettings } from "../swap/aggregator.ts";
 import { loadStrategyWallet } from "../wallet/accounts.ts";
 import type { Context } from "./context.ts";
 
@@ -35,20 +39,49 @@ const REHEARSAL_BRIDGE_FEE = 250_000n;
 
 type Wallet = WalletClient<Transport, Chain, Account>;
 
+/**
+ * The factory that built a venue: a rehearsal's is the config's mode (fork: a paper short; testnet: a Hyperliquid
+ * testnet short; live: the fork rehearsal of a live run, on a paper short), the real run's is "live".
+ */
+export type VenueKind = Config["mode"];
+
+/**
+ * How a venue built by `kind`'s factory quotes its swaps: the aggregators (swapSettings), or, from the fork factory
+ * only, `scripted` (the fork price kit's quoter, src/fork/scripted.ts). The testnet and live factories refuse a
+ * scripted quoter: their prices must be real.
+ */
+export function venueSwap(config: Config, kind: VenueKind, scripted?: ScriptedQuoter): SwapSettings {
+  if (scripted && (kind !== "fork" || config.mode !== "fork")) {
+    throw new Error(`the scripted quoter prices swaps on a mode "fork" rehearsal only; the ${kind} venue (mode "${config.mode}") quotes the aggregators`);
+  }
+  return { ...swapSettings(config), ...(scripted && { scripted }) };
+}
+
 /** Where one run's transactions and orders go: the rehearsal (a local fork, a paper or testnet short), or live. */
 export interface Venue {
   live: boolean;
+  /** The factory that built it. */
+  kind: VenueKind;
   client: PublicClient;
   lending: LendingMarket;
   user: Address;
   executor: Address;
+  /** How it quotes swaps (see {@link venueSwap}): the aggregators, or with `scripted` on a fork the price kit's router. */
+  swap: SwapSettings;
+  /**
+   * The fork price kit (mode "fork" with `scripted` only): moves the Morpho oracle, the router behind `swap` and the
+   * paper short's mark together.
+   */
+  prices?: PriceKit;
   /** Send calls in order as `user` (see sendCalls), printing each one. */
   send(calls: Call[]): Promise<TransactionReceipt[]>;
   /** Where the short trades, created on first use (one instance per run): see {@link rehearsalPerp} and {@link liveTrader}. */
   perp(): Promise<PerpTrader>;
   /**
    * What moves USDC between `user` and the perp account, journaled in `journal` (the process's one writer): on a
-   * rehearsal a fake bridge (`fake` sets its delay, clock or fee), live the real one ({@link liveBridge}).
+   * rehearsal a fake bridge (`fake` sets its delay, clock or fee), in mode "testnet" the testnet float
+   * ({@link TestnetFloatBridge}: burn or mint on the fork, Hyperliquid testnet's own USDC between spot and perps),
+   * live the real one ({@link liveBridge}).
    */
   bridge(journal: Journal, fake?: FakeSettings): Promise<Bridge>;
 }
@@ -65,15 +98,18 @@ const once = <T>(f: () => Promise<T>) => {
  * `execute`, for real. The real run needs mode "live" and STRATEGY_PRIVATE_KEY. `fundUsd` gives the wallet that
  * much of the deposit asset on the fork, and a paper short the margin it pairs with, or `fundPerpUsd` when given
  * (rehearsals only). The executor contract recorded in state is reused when present; otherwise one is deployed (and,
- * for real, recorded).
+ * for real, recorded). `scripted` (mode "fork" only) installs the fork price kit on the rehearsal: the venue's swaps
+ * then fill at the kit's price (Venue.prices), pinned at first to the fork's oracle price.
  */
 export async function rehearseThenExecute(
   ctx: Context,
-  opts: { execute: boolean; fundUsd?: number; fundPerpUsd?: number },
+  opts: { execute: boolean; fundUsd?: number; fundPerpUsd?: number; scripted?: boolean },
   body: (v: Venue) => Promise<void>,
 ): Promise<void> {
   const wallet = loadStrategyWallet(ctx.env);
   const user = wallet?.address ?? (opts.fundUsd !== undefined ? disposableForkAccount.address : undefined);
+  const kind: VenueKind = ctx.config.mode;
+  if (opts.scripted && kind !== "fork") throw new Error(`the scripted price kit is for mode "fork" only, not mode "${kind}"`);
   if (!user) throw new Error("set STRATEGY_ADDRESS (or pass --fund to rehearse with a test account)");
   if (opts.execute) {
     if (ctx.config.mode !== "live") throw new Error('--execute needs mode "live" in config/local.json');
@@ -98,26 +134,22 @@ export async function rehearseThenExecute(
     return deployExecutor(client, signer);
   };
   const venue = (
-    live: boolean,
-    client: PublicClient,
-    signer: Wallet,
-    lending: LendingMarket,
-    executor: Address,
-    perp: () => Promise<PerpTrader>,
+    v: { live: boolean; kind: VenueKind; client: PublicClient; signer: Wallet; lending: LendingMarket; executor: Address; swap: SwapSettings; prices?: PriceKit },
+    trader: () => Promise<PerpTrader>,
     bridge: (perp: PerpTrader, journal: Journal, fake?: FakeSettings) => Bridge,
-  ): Venue => {
-    const trader = once(perp);
-    return {
-      live,
-      client,
-      lending,
-      user,
-      executor,
-      send: send(client, signer),
-      perp: trader,
-      bridge: async (journal, fake) => bridge(await trader(), journal, fake),
-    };
-  };
+  ): Venue => ({
+    live: v.live,
+    kind: v.kind,
+    client: v.client,
+    lending: v.lending,
+    user,
+    executor: v.executor,
+    swap: v.swap,
+    ...(v.prices && { prices: v.prices }),
+    send: send(v.client, v.signer),
+    perp: trader,
+    bridge: async (journal, fake) => bridge(await trader(), journal, fake),
+  });
 
   console.log(`— Rehearsal on a local fork of ${ctx.market.chain} —`);
   const r = await startRehearsal(ctx.chain.healthy[0]!.url, user, viemChain(ctx.chainCfg.chainId));
@@ -133,11 +165,12 @@ export async function rehearseThenExecute(
     }
     const executor = await getExecutor(r.client, r.wallet);
     // The fake bridge burns or mints the deposit asset (USDC) in the fork wallet and debits (with Hyperliquid's
-    // withdrawal fee) or credits a paper Hyperliquid; on testnet only the fork side moves (the testnet account's own
-    // test USDC stands in for the rest).
+    // withdrawal fee) or credits a paper Hyperliquid. In mode testnet the testnet float does the same against
+    // Hyperliquid testnet: its spot USDC stands in for USDC outside Hyperliquid.
     const usdc = forkUsdc(r.test, r.client, deposit.address);
     const whole = (x: bigint) => Number(formatUnits(x, 6));
     const fakeBridge = (perp: PerpTrader, journal: Journal, fake?: FakeSettings) => {
+      if (kind === "testnet") return testnetFloat(ctx, journal, user, usdc, fake);
       const paper = perp instanceof PaperHyperliquid ? perp : undefined;
       return new FakeBridge({
         journal,
@@ -151,7 +184,19 @@ export async function rehearseThenExecute(
       });
     };
     const lending = createLendingMarket(ctx.key, ctx.market, r.client);
-    await body(venue(false, r.client, r.wallet, lending, executor, () => rehearsalPerp(ctx, user, opts.fundUsd, opts.fundPerpUsd), fakeBridge));
+    const trader = once(() => rehearsalPerp(ctx, user, opts.fundUsd, opts.fundPerpUsd));
+    const prices = opts.scripted
+      ? await installPriceKit({
+          client: r.client, test: r.test, market: ctx.market, executor, owner: user,
+          paper: async () => {
+            const perp = await trader();
+            return perp instanceof PaperHyperliquid ? perp : undefined;
+          },
+        })
+      : undefined;
+    if (prices) console.log(`(fork price kit: ${ctx.market.hedge.coin} at ${prices.price()} on the Morpho oracle, the swap router and the paper mark)`);
+    const swap = venueSwap(ctx.config, kind, prices?.quoter);
+    await body(venue({ live: false, kind, client: r.client, signer: r.wallet, lending, executor, swap, prices }, trader, fakeBridge));
   } finally {
     r.stop();
   }
@@ -164,7 +209,29 @@ export async function rehearseThenExecute(
     ctx.store.save({ ...ctx.store.load(), executor });
     console.log(`Deployed executor ${executor}`);
   }
-  await body(venue(true, ctx.chain.client, live, ctx.lending, executor, async () => liveTrader(ctx), (_, journal) => liveBridge(ctx, journal)));
+  const swap = venueSwap(ctx.config, "live");
+  await body(venue({ live: true, kind: "live", client: ctx.chain.client, signer: live, lending: ctx.lending, executor, swap }, once(async () => liveTrader(ctx)), (_, journal) => liveBridge(ctx, journal)));
+}
+
+/**
+ * The bridge of a mode "testnet" rehearsal: the fork wallet's USDC against Hyperliquid testnet's own, spot as the float
+ * (see TestnetFloatBridge), at the rehearsal's fees. Needs the account's own key: class transfers move its USDC.
+ */
+export function testnetFloat(ctx: Context, journal: Journal, user: Address, usdc: ReturnType<typeof forkUsdc>, fake?: FakeSettings): TestnetFloatBridge {
+  const { HL_ACCOUNT_ADDRESS: account, HL_SIGNER_PRIVATE_KEY: key } = ctx.env;
+  if (ctx.config.mode !== "testnet") throw new Error('the testnet float bridges mode "testnet" only');
+  if (!account || !key) throw new Error('the testnet float needs HL_ACCOUNT_ADDRESS and HL_SIGNER_PRIVATE_KEY (the account\'s own key)');
+  return new TestnetFloatBridge({
+    journal,
+    chain: bridgeChain(ctx),
+    user,
+    fork: usdc,
+    hl: hyperliquidFloat(account, key),
+    fee: fake?.fee ?? REHEARSAL_BRIDGE_FEE,
+    withdrawFee: BigInt(HL_WITHDRAW_FEE_USD * 1e6),
+    // Never a fake clock: the clock signs Hyperliquid nonces, which must be near real time.
+    delayMs: fake?.delayMs ?? 1_000,
+  });
 }
 
 /** Signs for the strategy wallet on the market's chain, over its healthy RPCs. */

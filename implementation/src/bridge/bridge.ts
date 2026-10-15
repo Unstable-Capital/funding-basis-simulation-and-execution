@@ -191,6 +191,7 @@ export class HyperCoreBridge implements Bridge {
    */
   async send(quote: BridgeQuote): Promise<Transfer> {
     if (quote.route === "fake") throw new Error("a fake quote cannot be sent through the real bridge");
+    if (quote.route === "testnet-float") throw new Error("a testnet-float quote cannot be sent through the real bridge");
     if (quote.chain !== this.d.chain) throw new Error(`bridge: a ${quote.chain} quote cannot be sent through the ${this.d.chain} bridge`);
     if (Date.now() - quote.quotedAt > QUOTE_MAX_AGE_MS) throw new Error("bridge: the quote is more than 5 minutes old; quote again");
     const cap = feeCap(this.d.config, quote.amount);

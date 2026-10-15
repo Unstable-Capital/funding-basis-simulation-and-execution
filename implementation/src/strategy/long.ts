@@ -3,7 +3,7 @@ import type { Config, MarketConfig } from "../config/schema.ts";
 import { prepareClose, prepareOpen, type ClosePlan, type OpenPlan } from "../executor/executor.ts";
 import { ORACLE_PRICE_SCALE, positionMetrics, ratio } from "../markets/morpho/math.ts";
 import type { LendingMarket } from "../markets/types.ts";
-import { swapSettings } from "../swap/aggregator.ts";
+import { swapSettings, type SwapQuote } from "../swap/aggregator.ts";
 import { hedgeRatio } from "./hedge.ts";
 import { notionalForLendingEquity, sizeLegs, type Targets } from "./targets.ts";
 
@@ -29,6 +29,18 @@ function oracleShortfall(config: Config, what: string, minOut: bigint, input: bi
   const max = config.execution.maxOracleDeviationBps / 10_000;
   if (shortfall > max) return `${what} may return ${(shortfall * 100).toFixed(2)}% less than its oracle value, more than the ${(max * 100).toFixed(2)}% allowed`;
 }
+
+/**
+ * The oracle-deviation check of swaps into collateral (prepareOpen's and prepareGrow's `check`): the least collateral
+ * the quotes accept, valued at the Morpho oracle price, may fall at most maxOracleDeviationBps below `input`, the loan
+ * base units swapped (the flash-borrowed debt plus any equity at 1:1).
+ */
+export const buyOracleCheck = (config: Config, oraclePrice: bigint, input: bigint) => (minCollateral: bigint): string[] =>
+  [oracleShortfall(config, "swapping into collateral", atOracle(minCollateral, oraclePrice), input)].filter((i) => i !== undefined);
+
+/** The oracle-deviation check of a sale of collateral (prepareClose's and prepareShrink's `check`): its minimum out against the collateral's oracle value. */
+export const sellOracleCheck = (config: Config, oraclePrice: bigint) => (q: SwapQuote): string[] =>
+  [oracleShortfall(config, "swapping collateral back", q.minAmountOut, atOracle(q.amountIn, oraclePrice))].filter((i) => i !== undefined);
 
 /**
  * Size and prepare the long leg: `equityUsd` of the deposit asset plus flash-borrowed loan tokens, swapped into
@@ -65,9 +77,7 @@ export async function planLong(p: {
   const input = debt + parseUnits(p.equityUsd.toFixed(market.loan.decimals), market.loan.decimals);
   // Judges the first quote and the re-quote right before the open is sent.
   const check = (minCollateral: bigint) => {
-    const found: string[] = [];
-    const shortfall = oracleShortfall(config, "swapping into collateral", atOracle(minCollateral, snapshot.oraclePrice), input);
-    if (shortfall) found.push(shortfall);
+    const found = buyOracleCheck(config, snapshot.oraclePrice, input)(minCollateral);
     const room = metrics(minCollateral).priceDropToLiquidation;
     if (room < targets.lending.trigger) found.push(`worst-case price room ${room.toFixed(4)} is inside the ${targets.lending.trigger} lending trigger`);
     return found;
@@ -102,6 +112,6 @@ export async function planClose(p: {
   return prepareClose({
     client: p.client, market: p.market, executor: p.executor, user: p.user, position, fraction: p.fraction, swap: swapSettings(p.config),
     // On the first quote and on the re-quote right before the close is sent.
-    check: (q) => [oracleShortfall(p.config, "swapping collateral back", q.minAmountOut, atOracle(q.amountIn, snapshot.oraclePrice))].filter((i) => i !== undefined),
+    check: sellOracleCheck(p.config, snapshot.oraclePrice),
   });
 }
