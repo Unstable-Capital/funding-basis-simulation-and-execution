@@ -30,6 +30,11 @@ export interface DepositCheck {
  */
 export const freePerpUsdc = (hl: HyperliquidAccount) => hl.withdrawable + hl.spotUsdc;
 
+/** `owner`'s balance of `token`, in whole tokens. */
+export async function tokenBalance(client: PublicClient, token: { address: Address; decimals: number }, owner: Address): Promise<number> {
+  return Number(formatUnits(await client.readContract({ address: token.address, abi: erc20Abi, functionName: "balanceOf", args: [owner] }), token.decimals));
+}
+
 /** Read everything the deposit check needs from both venues. */
 export async function readDepositBalances(
   market: MarketConfig,
@@ -75,7 +80,8 @@ export function checkDeposits(config: Config, t: Targets, b: DepositBalances, he
   // and liquidation price no longer describe its risk.
   if (hl.abstraction === "portfolioMargin") issues.push("the Hyperliquid account uses portfolio margin; switch it to a unified or standard account");
 
-  // Until transfers between the venues exist, a side holding more than its share leaves the excess idle.
+  // Without a transfer between the venues (`npm run start` bridges a gap of at least bridge.minTransferUsd), a side
+  // holding more than its share leaves the excess idle.
   const excess = (idle: number, total: number) => total > 0 && idle / total > 0.05;
   if (excess(plan.lendingIdle, b.walletUsdc)) notes.push(`${plan.lendingIdle.toFixed(2)} USDC in the strategy wallet stays idle; the Hyperliquid side limits the size`);
   if (excess(plan.perpIdle, perpUsdc)) notes.push(`${plan.perpIdle.toFixed(2)} USDC on Hyperliquid stays idle; the lending side limits the size`);

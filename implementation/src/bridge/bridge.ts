@@ -161,7 +161,7 @@ export class HyperCoreBridge implements Bridge {
     const a = this.addresses;
     // The CoreDepositWallet sets the burn's maxFee itself: Circle's fixed service fee (1.20 USDC to Ethereum,
     // 0.20 to other chains, docs: concepts/forwarding-service). Iris's forwarding fee estimate is used when higher.
-    // Self-minting pays the EVM chain's gas in ETH instead. HyperCore also charges ~0.001 USDC per withdrawal.
+    // Self-minting pays the EVM chain's gas in ETH instead. Hyperliquid also takes HL_WITHDRAW_FEE_USD on top.
     let fee = 0n;
     if (this.d.config.withdrawMint === "forwarded") {
       const fees = await this.iris.fees(a.hyperEvm.domain, a.evm.domain, { forward: true });

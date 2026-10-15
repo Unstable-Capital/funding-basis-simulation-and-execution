@@ -8,7 +8,8 @@
  *   npm run rehearse -- --equity 5000
  */
 import { parseArgs } from "node:util";
-import { erc20Abi, formatEther, formatUnits, isAddressEqual, type Address } from "viem";
+import { formatEther, isAddressEqual } from "viem";
+import { tokenBalance } from "../capital/deposits.ts";
 import { pct, usd } from "../format.ts";
 import { computeHealth } from "../monitor/health.ts";
 import { readSnapshot, stakingRate } from "../monitor/snapshot.ts";
@@ -28,11 +29,9 @@ runCli(async () => {
   // Never `execute`: the body runs on the fork only, and the short never goes to Hyperliquid mainnet.
   await rehearseThenExecute(ctx, { execute: false, fundUsd: equityUsd }, async (v) => {
     const perp = await v.perp();
-    const balanceOf = async (token: { address: Address; decimals: number }) =>
-      Number(formatUnits(await v.client.readContract({ address: token.address, abi: erc20Abi, functionName: "balanceOf", args: [v.user] }), token.decimals));
     // Stablecoins in the wallet: the deposit asset plus the loan token a close returns, at 1:1 (once if the same token).
     const sameToken = isAddressEqual(market.loan.address, deposit.address);
-    const stables = async () => (await balanceOf(deposit)) + (sameToken ? 0 : await balanceOf(market.loan));
+    const stables = async () => (await tokenBalance(v.client, deposit, v.user)) + (sameToken ? 0 : await tokenBalance(v.client, market.loan, v.user));
     const ethBefore = await v.client.getBalance({ address: v.user });
     const stablesBefore = await stables();
 
