@@ -1,0 +1,131 @@
+import { ExchangeClient, type InfoClient } from "@nktkas/hyperliquid";
+import { getWalletAddress } from "@nktkas/hyperliquid/signing";
+import { decodeFunctionData, formatUnits, getAddress, isAddressEqual, keccak256, parseAbi, stringToHex, toFunctionSelector, toHex, toRlp, type Address, type Hex, type PublicClient } from "viem";
+import type { BridgeAddresses } from "./addresses.ts";
+
+/**
+ * HyperCore → EVM chain (Base, Ethereum) through CCTP (https://developers.circle.com/cctp/howtos/withdraw-usdc-from-hypercore-to-evm):
+ * the HyperCore action sendToEvmWithData has HyperCore call Circle's CoreDepositWallet on HyperEVM (a system
+ * transaction), which burns the USDC toward the destination domain. With empty data the burn carries Circle's
+ * forwarding hook (our address and the Hyperliquid nonce) and Circle mints on the destination, charging a fixed
+ * fee (1.20 USDC to Ethereum, 0.20 to Base); any other data becomes the hookData and we mint ourselves.
+ */
+
+/** Gas for the destination call, as in Circle's example. */
+const WITHDRAW_GAS_LIMIT = 200_000;
+/** Non-empty hook data: opts out of Circle's forwarding, so we call receiveMessage on the EVM chain ourselves. */
+export const SELF_MINT_HOOK: Hex = stringToHex("lfa-self-mint");
+
+/**
+ * Withdrawals move money out of the account, which an API wallet cannot sign: refuse anything but the
+ * account's own key before sending.
+ */
+export async function checkOwnKey(exchange: ExchangeClient, account: Address): Promise<void> {
+  const config = exchange.config_;
+  if (!("wallet" in config)) throw new Error("HyperCore withdrawals need a single-wallet exchange client");
+  const signer = getAddress(await getWalletAddress(config.wallet));
+  if (!isAddressEqual(signer, account)) throw new Error(`HyperCore withdrawals must be signed by the account's own key: signer ${signer} is not ${account}`);
+}
+
+export interface WithdrawParams {
+  /** USDC base units (6 decimals). */
+  amount: bigint;
+  /** EVM address the USDC is minted to. */
+  recipient: Address;
+  /** CCTP domain of the destination (0 = Ethereum, 6 = Base; the same on their Sepolia testnets). */
+  destinationDomain: number;
+  /** "0x" for Circle's forwarded mint, {@link SELF_MINT_HOOK} to mint ourselves. */
+  data: Hex;
+  /**
+   * The action's nonce (ms timestamp), chosen by the caller and journaled before sending, so a restart can look
+   * the withdrawal up instead of sending it again.
+   */
+  nonce: number;
+}
+
+/** Send sendToEvmWithData from the perps balance with the caller's nonce. Throws if Hyperliquid rejects it. */
+export async function sendWithdrawal(exchange: ExchangeClient, p: WithdrawParams): Promise<void> {
+  const client = new ExchangeClient({ ...exchange.config_, nonceManager: () => p.nonce });
+  await client.sendToEvmWithData({
+    token: "USDC",
+    amount: formatUnits(p.amount, 6),
+    sourceDex: "", // perps
+    destinationRecipient: p.recipient,
+    addressEncoding: "hex",
+    destinationChainId: p.destinationDomain,
+    gasLimit: WITHDRAW_GAS_LIMIT,
+    data: p.data,
+  });
+}
+
+/**
+ * Whether Hyperliquid accepted the withdrawal: its ledger then has an entry with the action's nonce (a "send" of
+ * the amount to the USDC system address, plus a small HyperCore fee).
+ */
+export async function withdrawalInLedger(info: InfoClient, account: Address, nonce: number): Promise<boolean> {
+  const updates = await info.userNonFundingLedgerUpdates({ user: account, startTime: nonce - 60_000 });
+  return updates.some((u) => "nonce" in u.delta && u.delta.nonce === nonce);
+}
+
+export const coreDepositWalletAbi = parseAbi([
+  // Called by HyperCore (a system transaction) for sendToEvmWithData; burns toward the destination domain.
+  "function coreReceiveWithData(address from, bytes32 destinationRecipient, uint32 destinationChainId, uint256 amount, uint64 nonce, bytes data)",
+]);
+const CORE_RECEIVE_WITH_DATA = toFunctionSelector(coreDepositWalletAbi[0]);
+
+/** A HyperEVM system transaction as eth_getSystemTxsByBlockNumber returns it. */
+export interface SystemTx {
+  hash: Hex;
+  from: Address;
+  to: Address | null;
+  nonce: Hex;
+  gasPrice: Hex;
+  gas: Hex;
+  value: Hex;
+  input: Hex;
+  chainId: Hex;
+}
+
+/**
+ * Hash of a HyperEVM system transaction as Circle's Iris (and HyperEVM indexers) know it: the legacy transaction
+ * "signed" with v = chainId × 2 + 36, r = 1, s = the system sender. Hyperliquid's public RPC reports another hash
+ * (r = s = 0) and serves no receipts or logs for system transactions, so this is how a withdrawal's burn is
+ * matched to its Iris message. The offline tests use a synthetic withdrawal.
+ */
+export function systemTxHash(tx: SystemTx): Hex {
+  const n = (h: Hex): Hex => (BigInt(h) === 0n ? "0x" : toHex(BigInt(h)));
+  return keccak256(toRlp([n(tx.nonce), n(tx.gasPrice), n(tx.gas), tx.to ?? "0x", n(tx.value), tx.input, toHex(BigInt(tx.chainId) * 2n + 36n), "0x01", tx.from]));
+}
+
+export interface HyperEvmBurn {
+  /** The burn's transaction hash as Iris indexes it ({@link systemTxHash}). */
+  txHash: Hex;
+  blockNumber: bigint;
+  amount: bigint;
+}
+
+/**
+ * Look for a withdrawal's burn on HyperEVM: the system transaction in which HyperCore calls the CoreDepositWallet's
+ * coreReceiveWithData for `account` with the withdrawal's Hyperliquid nonce (an exact match), in blocks from
+ * `fromBlock` up to the head, at most `maxBlocks` of them (one RPC call per block; the burn usually lands a few
+ * blocks after the withdrawal). Returns the burn if found, and the next block to scan otherwise.
+ */
+export async function findWithdrawalBurn(
+  hyperEvm: PublicClient,
+  a: BridgeAddresses,
+  p: { fromBlock: bigint; account: Address; nonce: number; maxBlocks?: bigint },
+): Promise<{ burn: HyperEvmBurn | null; next: bigint }> {
+  const head = await hyperEvm.getBlockNumber();
+  const last = p.fromBlock + (p.maxBlocks ?? 100n) - 1n;
+  const request = hyperEvm.request as unknown as (args: { method: string; params: unknown[] }) => Promise<SystemTx[] | null>;
+  let block = p.fromBlock;
+  for (; block <= head && block <= last; block++) {
+    const txs = (await request({ method: "eth_getSystemTxsByBlockNumber", params: [toHex(block)] })) ?? [];
+    for (const tx of txs) {
+      if (!tx.to || !isAddressEqual(tx.to, a.hyperEvm.coreDepositWallet) || !tx.input.startsWith(CORE_RECEIVE_WITH_DATA)) continue;
+      const [from, , , amount, nonce] = decodeFunctionData({ abi: coreDepositWalletAbi, data: tx.input }).args;
+      if (isAddressEqual(from, p.account) && nonce === BigInt(p.nonce)) return { burn: { txHash: systemTxHash(tx), blockNumber: block, amount }, next: block + 1n };
+    }
+  }
+  return { burn: null, next: block };
+}

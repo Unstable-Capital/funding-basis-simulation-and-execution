@@ -1,0 +1,548 @@
+import type { ExchangeClient, InfoClient } from "@nktkas/hyperliquid";
+import { ApiRequestError } from "@nktkas/hyperliquid/api/exchange";
+import {
+  createPublicClient,
+  encodeFunctionData,
+  formatUnits,
+  http,
+  isAddressEqual,
+  keccak256,
+  parseEventLogs,
+  TransactionReceiptNotFoundError,
+  type Account,
+  type Address,
+  type Chain,
+  type Hex,
+  type PublicClient,
+  type TransactionReceipt,
+  type Transport,
+  type WalletClient,
+} from "viem";
+import { sendCalls } from "../chain/send.ts";
+import type { Logger } from "../log/logger.ts";
+import { prepareApproval } from "../markets/approval.ts";
+import type { Call } from "../markets/types.ts";
+import { Journal, type JournalAction } from "../state/journal.ts";
+import { checkAcrossDeposit, fetchAcrossQuote, fetchAcrossStatus, spokePoolAbi, validateAcrossQuote, type AcrossStatus } from "./across.ts";
+import { bridgeAddresses, type BridgeAddresses, type BridgeNetwork, type EvmChain } from "./addresses.ts";
+import {
+  burnToHyperCoreCall,
+  cctpFee,
+  checkBurnCall,
+  checkHyperCoreBurnMessage,
+  checkWithdrawalMessage,
+  createIris,
+  decodeMessage,
+  FINALITY,
+  isAttested,
+  messageTransmitterV2Abi,
+  type Iris,
+  type Speed,
+} from "./cctp.ts";
+import { feeCap, type BridgeConfig, type BridgeEnv } from "./config.ts";
+import { checkOwnKey, findWithdrawalBurn, SELF_MINT_HOOK, sendWithdrawal, withdrawalInLedger } from "./hypercore.ts";
+import { BRIDGE_KIND, errorLine, once, resumeAll, transferFromJournal, TransferInFlightError, type Bridge, type BridgeQuote, type Direction, type Transfer } from "./types.ts";
+
+export interface HyperCoreBridgeDeps {
+  network: BridgeNetwork;
+  /** The EVM side: Base (the cbBTC/USDC market) or Ethereum. */
+  chain: EvmChain;
+  config: BridgeConfig;
+  /** The process's one writable journal. */
+  journal: Journal;
+  /**
+   * That chain (mainnet or testnet, or an anvil fork of it): `account` is the strategy wallet, `wallet` its signer.
+   * Transactions are signed before they are broadcast, so the signer must sign locally (a private-key account).
+   */
+  evm: { client: PublicClient; account: Address; wallet?: WalletClient<Transport, Chain, Account>; gasMultiplier?: number };
+  /** On the bridge's network. `exchange` must sign with the account's own key: withdrawals cannot be signed by an API wallet. */
+  hyperliquid: { info: InfoClient; account: Address; exchange?: ExchangeClient };
+  /** Read-only HyperEVM client; defaults to config.hyperEvmRpcUrl or the network's public RPC. */
+  hyperEvm?: PublicClient;
+  env?: BridgeEnv;
+  log?: Logger;
+  /** External APIs, replaceable in tests. */
+  apis?: {
+    iris?: Iris;
+    acrossQuote?: (p: { inputToken: Address; amount: bigint; depositor: Address; recipient: Address }) => Promise<unknown>;
+    acrossStatus?: (depositId: string) => Promise<AcrossStatus | null>;
+  };
+}
+
+/** A quote older than this is refused by send(); Across deposits are re-quoted after a minute. */
+const QUOTE_MAX_AGE_MS = 5 * 60_000;
+const ACROSS_REQUOTE_MS = 60_000;
+/** A HyperCore withdrawal neither in the ledger nor burned on HyperEVM this long after its nonce never happened. */
+const WITHDRAWAL_GIVE_UP_MS = 15 * 60_000;
+/** HyperEVM blocks (~1 s each) searched for a withdrawal's burn before asking for a manual check. */
+const BURN_SCAN_BLOCKS = 3600n;
+/** How long a transfer may wait at one step before asking for a manual check (an Across refund follows a 2 h fill deadline). */
+const ALERT_AFTER_MS = { tx: 15 * 60_000, attestation: 60 * 60_000, mint: 30 * 60_000, across: 8 * 60 * 60_000 };
+/** A nonce counts as used only this many blocks deep, where any node in sync also has the receipt of our own transaction. */
+const NONCE_DEPTH = 5n;
+const MANUAL = "CHECK MANUALLY";
+
+const usdc = (x: bigint) => `${formatUnits(x, 6)} USDC`;
+
+/** An EVM transaction signed at a pinned nonce: journaled before it is broadcast, then looked up by hash. */
+interface SignedTx {
+  nonce: number;
+  hash: Hex;
+  raw: Hex;
+}
+
+/**
+ * The real bridge between the strategy's wallet on an EVM chain (Base or Ethereum; Base Sepolia or Sepolia on
+ * testnet) and its HyperCore perps balance: CCTP fast/standard or Across to HyperCore, CCTP back. See types.ts
+ * for the interface and addresses.ts for every pinned address.
+ *
+ * Journal steps per transfer: intent → sending (write-ahead: the signed EVM transaction or the Hyperliquid nonce)
+ * → sent (source tx / deposit id) → [burned (withdrawals: the burn on HyperEVM)] → attested (CCTP nonce) →
+ * [minting (the signed mint)] → arrived; or failed. Each status() call reconciles from the last step against chain
+ * or API state. A message that fails its checks holds the transfer, in flight, with a CHECK MANUALLY note.
+ */
+export class HyperCoreBridge implements Bridge {
+  readonly addresses: BridgeAddresses;
+  private readonly hyperEvm: PublicClient;
+  private readonly iris: Iris;
+  /** Transfers this process is sending right now: status() must not reconcile them under send()'s feet. */
+  private readonly active = new Set<string>();
+  /** status() checks running now, shared by concurrent callers so that each step is taken once. */
+  private readonly running = new Map<string, Promise<Transfer>>();
+  private readonly checked = { evm: false, hyperEvm: false };
+  /** Next HyperEVM block to scan for each withdrawal's burn (in memory: a restart rescans from the journaled start). */
+  private readonly burnScan = new Map<string, bigint>();
+
+  constructor(private readonly d: HyperCoreBridgeDeps) {
+    this.addresses = bridgeAddresses(d.network, d.chain);
+    // A testnet bridge handed a mainnet exchange client would sign a real withdrawal.
+    for (const [name, client] of [["info", d.hyperliquid.info], ["exchange", d.hyperliquid.exchange]] as const) {
+      const testnet = client?.config_.transport.isTestnet;
+      if (client && testnet !== (d.network === "testnet")) throw new Error(`bridge: the Hyperliquid ${name} client is on ${testnet ? "testnet" : "mainnet"}, not ${d.network}`);
+    }
+    const signer = d.evm.wallet?.account;
+    if (signer && !isAddressEqual(signer.address, d.evm.account)) throw new Error(`bridge: the ${d.chain} signer ${signer.address} is not the account ${d.evm.account}`);
+    // Each transaction is signed and journaled before it is broadcast, which a node-held (or impersonated) account cannot do.
+    if (signer && signer.type !== "local") throw new Error(`bridge: the ${d.chain} signer must be a local (private-key) account, not ${signer.type}`);
+    this.hyperEvm = d.hyperEvm ?? (createPublicClient({ transport: http(d.config.hyperEvmRpcUrl ?? this.addresses.hyperEvm.rpcUrl, { timeout: 15_000 }) }) as PublicClient);
+    this.iris = d.apis?.iris ?? createIris(this.addresses.iris);
+  }
+
+  // ---------------------------------------------------------------------------------------------------------
+  // Quote
+  // ---------------------------------------------------------------------------------------------------------
+
+  async quote(amount: bigint, direction: Direction): Promise<BridgeQuote> {
+    const min = BigInt(Math.round(this.d.config.minTransferUsd * 1e6));
+    if (amount < min) throw new Error(`bridge: ${usdc(amount)} is below the minimum transfer of ${usdc(min)}`);
+    const q = direction === "toHyperCore" ? await this.quoteToHyperCore(amount) : await this.quoteFromHyperCore(amount);
+    const cap = feeCap(this.d.config, amount);
+    if (q.fee > cap) throw new Error(`bridge: ${q.route} fee up to ${usdc(q.fee)} for ${usdc(amount)} is above the cap of ${usdc(cap)}`);
+    return q;
+  }
+
+  private async quoteToHyperCore(amount: bigint): Promise<BridgeQuote> {
+    const a = this.addresses;
+    const base = { chain: this.d.chain, direction: "toHyperCore" as const, amount, quotedAt: Date.now() };
+    if (this.d.config.mode === "across") {
+      const p = { inputToken: a.evm.usdc, amount, depositor: this.d.evm.account, recipient: this.d.hyperliquid.account };
+      const raw = await (this.d.apis?.acrossQuote ?? ((x) => fetchAcrossQuote(a, x, { apiKey: this.d.env?.ACROSS_API_KEY, integratorId: this.d.env?.ACROSS_INTEGRATOR_ID })))(p);
+      const across = validateAcrossQuote(a, raw, { ...p, maxFee: feeCap(this.d.config, amount) });
+      return { ...base, route: "across", fee: across.fee, etaSeconds: across.expectedFillSeconds, across };
+    }
+    const speed: Speed = this.d.config.mode === "cctp-fast" ? "fast" : "standard";
+    const fees = await this.iris.fees(a.evm.domain, a.hyperEvm.domain, { forward: true, hyperCoreDeposit: true });
+    // Attestation in seconds (fast) or after Ethereum finality, ~15–19 min (standard, also for Base, an L2), then
+    // the forwarder's HyperEVM transaction. The fee is the burn's maxFee.
+    return { ...base, route: this.d.config.mode, fee: cctpFee(amount, fees, FINALITY[speed], true).maxFee, etaSeconds: speed === "fast" ? 60 : 20 * 60 };
+  }
+
+  private async quoteFromHyperCore(amount: bigint): Promise<BridgeQuote> {
+    const a = this.addresses;
+    // The CoreDepositWallet sets the burn's maxFee itself: Circle's fixed service fee (1.20 USDC to Ethereum,
+    // 0.20 to other chains, docs: concepts/forwarding-service). Iris's forwarding fee estimate is used when higher.
+    // Self-minting pays the EVM chain's gas in ETH instead. HyperCore also charges ~0.001 USDC per withdrawal.
+    let fee = 0n;
+    if (this.d.config.withdrawMint === "forwarded") {
+      const fees = await this.iris.fees(a.hyperEvm.domain, a.evm.domain, { forward: true });
+      const service = a.evm.key === "ethereum" ? 1_200_000n : 200_000n;
+      const estimate = cctpFee(amount, fees, FINALITY.standard, true).maxFee;
+      fee = estimate > service ? estimate : service;
+    }
+    // HyperEVM burns attest in ~5 s; the forwarded mint followed ~20 s later on testnet.
+    return { route: "cctp-withdraw", chain: this.d.chain, direction: "fromHyperCore", amount, fee, etaSeconds: 60, quotedAt: Date.now() };
+  }
+
+  // ---------------------------------------------------------------------------------------------------------
+  // Send
+  // ---------------------------------------------------------------------------------------------------------
+
+  /**
+   * See {@link Bridge.send}. Refused while another transfer of this bridge has not left its source yet: a caller
+   * retrying after an error must not bridge the same money twice.
+   */
+  async send(quote: BridgeQuote): Promise<Transfer> {
+    if (quote.route === "fake") throw new Error("a fake quote cannot be sent through the real bridge");
+    if (quote.chain !== this.d.chain) throw new Error(`bridge: a ${quote.chain} quote cannot be sent through the ${this.d.chain} bridge`);
+    if (Date.now() - quote.quotedAt > QUOTE_MAX_AGE_MS) throw new Error("bridge: the quote is more than 5 minutes old; quote again");
+    const cap = feeCap(this.d.config, quote.amount);
+    if (quote.fee > cap) throw new Error(`bridge: a fee up to ${usdc(quote.fee)} is above the cap of ${usdc(cap)}`);
+    const pending = this.inFlight().find((t) => t.status === "pending");
+    if (pending) throw new Error(`bridge: transfer ${pending.id} has not left its source yet; follow it with status() before sending another`);
+    // The SpokePool rejects stale quote timestamps and the relayer prices the fill now: refresh an old Across quote.
+    const q = quote.route === "across" && Date.now() - quote.quotedAt > ACROSS_REQUOTE_MS ? await this.quote(quote.amount, quote.direction) : quote;
+    await this.checkEvmChain();
+    if (q.direction === "fromHyperCore") await this.checkHyperEvmChain();
+    const id = Journal.newId(BRIDGE_KIND);
+    const fromHyperCore = q.direction === "fromHyperCore";
+    const recipient = fromHyperCore ? this.d.evm.account : this.d.hyperliquid.account;
+    this.active.add(id);
+    try {
+      this.step(id, "intent", { network: this.d.network, route: q.route, chain: q.chain, direction: q.direction, amount: q.amount, fee: q.fee, recipient, ...(fromHyperCore ? { withdrawMint: this.d.config.withdrawMint } : {}) });
+      if (fromHyperCore) await this.sendFromHyperCore(id, q);
+      else await this.sendFromEvm(id, q);
+    } catch (err) {
+      const a = this.d.journal.action(id);
+      if (a && !a.done) {
+        // Before the write-ahead step nothing can have left (an approval at most); after it, the transfer may go through.
+        if (a.step !== "intent") throw new TransferInFlightError(this.transfer(id), err);
+        this.fail(id, `nothing was bridged: ${errorLine(err)}`);
+      }
+      throw err;
+    } finally {
+      this.active.delete(id);
+    }
+    const t = this.transfer(id);
+    if (t.status === "failed") throw new Error(`bridge transfer ${id} failed: ${t.note}`);
+    return t;
+  }
+
+  private async sendFromEvm(id: string, q: BridgeQuote): Promise<void> {
+    const a = this.addresses;
+    const { client, wallet, account, gasMultiplier } = this.d.evm;
+    if (!wallet) return this.fail(id, `no ${a.evm.name} signer (STRATEGY_PRIVATE_KEY)`);
+    const call = this.sourceCall(q);
+    await sendCalls(client, wallet, await prepareApproval(client, a.evm.usdc, account, call.to, q.amount, "USDC"), { gasMultiplier });
+    // Write-ahead: the signed transaction itself, so a restart looks it up by hash (or broadcasts it again)
+    // instead of sending another.
+    const tx = await this.signCall(call);
+    this.step(id, "sending", { tx });
+    await wallet.sendRawTransaction({ serializedTransaction: tx.raw });
+    this.settleSource(this.transfer(id), await client.waitForTransactionReceipt({ hash: tx.hash }));
+  }
+
+  /** The burn, built and checked against the pinned addresses, or the Across deposit, checked again before signing. */
+  private sourceCall(q: BridgeQuote): Call {
+    const a = this.addresses;
+    const recipient = this.d.hyperliquid.account;
+    if (q.route === "across") {
+      const expect = { inputToken: a.evm.usdc, amount: q.amount, depositor: this.d.evm.account, recipient, maxFee: feeCap(this.d.config, q.amount) };
+      return checkAcrossDeposit(a, q.across!.call, expect).call;
+    }
+    const p = { amount: q.amount, maxFee: q.fee, speed: (q.route === "cctp-fast" ? "fast" : "standard") as Speed, recipient };
+    const call = burnToHyperCoreCall(a, p);
+    checkBurnCall(a, call, p);
+    return call;
+  }
+
+  /** A mined burn or deposit: "sent" with what it emitted, or failed if it reverted (its nonce is spent: it can never land). */
+  private settleSource(t: Transfer, receipt: TransactionReceipt): void {
+    if (receipt.status !== "success") return this.fail(t.id, `the ${t.route === "across" ? "deposit" : "burn"} ${receipt.transactionHash} reverted; nothing was bridged`);
+    this.step(t.id, "sent", this.sourceFromReceipt(t, receipt));
+  }
+
+  /** The deposit id, or the burn's message checked: an event missing or not checking out asks for a manual check. */
+  private sourceFromReceipt(t: Transfer, receipt: TransactionReceipt): Record<string, unknown> {
+    const a = this.addresses;
+    const sourceTx = receipt.transactionHash;
+    if (t.route === "across") {
+      const [dep] = parseEventLogs({ abi: spokePoolAbi, eventName: "FundsDeposited", logs: receipt.logs }).filter((l) => isAddressEqual(l.address, a.across!.spokePool));
+      return dep ? { sourceTx, depositId: dep.args.depositId.toString() } : { sourceTx, note: `${MANUAL}: the deposit emitted no FundsDeposited event` };
+    }
+    const [sent] = parseEventLogs({ abi: messageTransmitterV2Abi, eventName: "MessageSent", logs: receipt.logs }).filter((l) => isAddressEqual(l.address, a.evm.messageTransmitter));
+    try {
+      if (!sent) throw new Error("the burn emitted no MessageSent event");
+      checkHyperCoreBurnMessage(a, decodeMessage(sent.args.message), { recipient: t.recipient, amount: t.amount, maxFee: t.fee });
+    } catch (err) {
+      return { sourceTx, note: `${MANUAL}: ${errorLine(err)}` };
+    }
+    return { sourceTx };
+  }
+
+  private async sendFromHyperCore(id: string, q: BridgeQuote): Promise<void> {
+    const { exchange, account } = this.d.hyperliquid;
+    if (!exchange) return this.fail(id, "no Hyperliquid signer");
+    await checkOwnKey(exchange, account);
+    const hyperEvmFromBlock = await this.hyperEvm.getBlockNumber();
+    const hlNonce = Date.now();
+    // Write-ahead: the action's nonce, so a restart finds the withdrawal instead of sending another.
+    this.step(id, "sending", { hlNonce, hyperEvmFromBlock });
+    try {
+      await sendWithdrawal(exchange, {
+        amount: q.amount,
+        recipient: this.d.evm.account,
+        destinationDomain: this.addresses.evm.domain,
+        data: this.d.config.withdrawMint === "forwarded" ? "0x" : SELF_MINT_HOOK,
+        nonce: hlNonce,
+      });
+    } catch (err) {
+      // Hyperliquid answered with a rejection: nothing moved. Anything else (a timeout) may have gone through.
+      if (err instanceof ApiRequestError) return this.fail(id, `Hyperliquid rejected the withdrawal: ${err.message}`);
+      throw err;
+    }
+    this.step(id, "sent", {});
+  }
+
+  // ---------------------------------------------------------------------------------------------------------
+  // Status / resume
+  // ---------------------------------------------------------------------------------------------------------
+
+  inFlight(): Transfer[] {
+    return this.d.journal
+      .open(BRIDGE_KIND)
+      .filter((a) => this.owns(a))
+      .map(transferFromJournal);
+  }
+
+  resume(): Promise<Transfer[]> {
+    return resumeAll(this);
+  }
+
+  async status(id: string): Promise<Transfer> {
+    const action = this.d.journal.action(id);
+    if (!action || action.kind !== BRIDGE_KIND) throw new Error(`no bridge transfer ${id} in the journal`);
+    if (!this.owns(action)) throw new Error(`transfer ${id} belongs to another bridge (${[action.data.route, action.data.network, action.data.chain].filter(Boolean).join(" ")})`);
+    if (action.done || this.active.has(id)) return transferFromJournal(action);
+    return once(this.running, id, () => this.reconcile(id));
+  }
+
+  /** This bridge's transfers: real routes on its network and EVM chain. */
+  private owns(a: JournalAction): boolean {
+    return a.data.route !== "fake" && a.data.network === this.d.network && a.data.chain === this.d.chain;
+  }
+
+  private async reconcile(id: string): Promise<Transfer> {
+    await this.checkEvmChain();
+    // Each pass moves at most one step; stop when the step stays the same (a new note is not progress).
+    for (let i = 0; i < 6; i++) {
+      const before = this.d.journal.action(id)!;
+      await this.advance(before.step, transferFromJournal(before), before.data);
+      const after = this.d.journal.action(id)!;
+      if (after.done || after.step === before.step) break;
+    }
+    return this.transfer(id);
+  }
+
+  private async advance(step: string, t: Transfer, d: Record<string, unknown>): Promise<void> {
+    const a = this.addresses;
+    const toHyperCore = t.direction === "toHyperCore";
+    switch (step) {
+      case "intent":
+        // Stopped before the write-ahead step: nothing was broadcast but maybe an approval.
+        return this.fail(t.id, "stopped before anything was sent; nothing was bridged");
+      case "sending":
+        return toHyperCore ? this.reconcileEvmSend(t, d) : this.reconcileWithdrawalSend(t, d);
+      case "sent":
+        if (!toHyperCore) {
+          if (!(await this.findBurn(t, d))) this.note(t.id, "waiting for the burn on HyperEVM");
+          return;
+        }
+        if (t.route === "across") return this.checkAcrossFill(t);
+        return this.checkAttestation(t, a.evm.domain);
+      case "burned":
+        return this.checkAttestation(t, a.hyperEvm.domain);
+      case "attested":
+      case "minting":
+        return this.checkArrival(t, d);
+    }
+  }
+
+  /** The burn or deposit was signed and journaled, its receipt was not: look it up by hash. */
+  private async reconcileEvmSend(t: Transfer, d: Record<string, unknown>): Promise<void> {
+    const tx = d.tx as SignedTx;
+    const state = await this.settleTx(tx);
+    if (state === "pending") return this.waiting(t.id, "the transaction is still pending", ALERT_AFTER_MS.tx);
+    if (state === "replaced") return this.fail(t.id, `nonce ${tx.nonce} went to another transaction, so this one can never land; nothing was bridged`);
+    this.settleSource(t, state);
+  }
+
+  /**
+   * Where a journaled transaction stands: its receipt once mined; "replaced" once its nonce went to another
+   * transaction (it can never land); otherwise "pending", after broadcasting it again (the same signed bytes:
+   * harmless if it was sent, and it completes a send interrupted before its broadcast).
+   */
+  private async settleTx(tx: SignedTx): Promise<TransactionReceipt | "pending" | "replaced"> {
+    const { client, wallet, account } = this.d.evm;
+    // The nonce a few blocks deep first, then the receipt: one mined that long ago is on any node in sync.
+    const head = await client.getBlockNumber();
+    const used = await client.getTransactionCount({ address: account, blockNumber: head > NONCE_DEPTH ? head - NONCE_DEPTH : 0n });
+    const receipt = await client.getTransactionReceipt({ hash: tx.hash }).catch((err: unknown) => {
+      if (err instanceof TransactionReceiptNotFoundError) return null;
+      throw err;
+    });
+    if (receipt) return receipt;
+    if (used > tx.nonce) return "replaced";
+    await wallet?.sendRawTransaction({ serializedTransaction: tx.raw }).catch(() => undefined);
+    return "pending";
+  }
+
+  /** A withdrawal's nonce was recorded but not Hyperliquid's answer: look for it in the ledger and on HyperEVM. */
+  private async reconcileWithdrawalSend(t: Transfer, d: Record<string, unknown>): Promise<void> {
+    const nonce = Number(d.hlNonce);
+    if (await withdrawalInLedger(this.d.hyperliquid.info, this.d.hyperliquid.account, nonce)) return this.step(t.id, "sent", {});
+    if (await this.findBurn(t, d)) return;
+    if (Date.now() - nonce > WITHDRAWAL_GIVE_UP_MS) return this.fail(t.id, "Hyperliquid has no record of the withdrawal and nothing was burned; nothing left HyperCore");
+    return this.note(t.id, "waiting for the withdrawal to show in the ledger");
+  }
+
+  /** The CoreDepositWallet's burn of a withdrawal, on HyperEVM. Returns whether it was found. */
+  private async findBurn(t: Transfer, d: Record<string, unknown>): Promise<boolean> {
+    await this.checkHyperEvmChain();
+    const start = BigInt(d.hyperEvmFromBlock as string);
+    const fromBlock = this.burnScan.get(t.id) ?? start;
+    if (fromBlock > start + BURN_SCAN_BLOCKS) {
+      this.note(t.id, `${MANUAL}: no burn on HyperEVM within ${BURN_SCAN_BLOCKS} blocks of the withdrawal`);
+      return false;
+    }
+    const { burn, next } = await findWithdrawalBurn(this.hyperEvm, this.addresses, { fromBlock, account: this.d.hyperliquid.account, nonce: t.hlNonce! });
+    this.burnScan.set(t.id, next);
+    if (!burn) return false;
+    if (t.status === "pending") this.step(t.id, "sent", {});
+    this.step(t.id, "burned", { sourceTx: burn.txHash, burnAmount: burn.amount });
+    return true;
+  }
+
+  private async checkAttestation(t: Transfer, sourceDomain: number): Promise<void> {
+    const [m] = await this.iris.messages(sourceDomain, t.sourceTx!);
+    if (!m) return this.waiting(t.id, "Circle has not indexed the burn yet", ALERT_AFTER_MS.attestation);
+    if (!isAttested(m)) return this.waiting(t.id, `attestation ${m.status}${m.delayReason ? ` (${m.delayReason})` : ""}`, ALERT_AFTER_MS.attestation);
+    const message = decodeMessage(m.message as Hex);
+    try {
+      if (t.direction === "toHyperCore") checkHyperCoreBurnMessage(this.addresses, message, { recipient: t.recipient, amount: t.amount, maxFee: t.fee });
+      else checkWithdrawalMessage(this.addresses, message, { recipient: t.recipient, amount: t.amount });
+    } catch (err) {
+      // Held here, in flight: a message that does not check out is never counted as arrived, nor minted.
+      return this.note(t.id, `${MANUAL}: ${errorLine(err)}`);
+    }
+    // Kept for a self-mint (destinationCaller is zero on withdrawals, so anyone may submit it).
+    const forMint = t.direction === "fromHyperCore" ? { message: m.message, attestation: m.attestation } : {};
+    this.step(t.id, "attested", { messageNonce: message.nonce, feeExecuted: message.body.feeExecuted, ...forMint });
+  }
+
+  private async checkArrival(t: Transfer, d: Record<string, unknown>): Promise<void> {
+    const a = this.addresses;
+    const toHyperCore = t.direction === "toHyperCore";
+    const [client, transmitter] = toHyperCore ? [this.hyperEvm, a.hyperEvm.messageTransmitter] : [this.d.evm.client, a.evm.messageTransmitter];
+    if (toHyperCore) await this.checkHyperEvmChain();
+    // Our own mint, if one was sent, is settled before the nonce is read: a mint landing in between is not sent again.
+    const mint = d.mintTx ? await this.settleTx(d.mintTx as SignedTx) : undefined;
+    if (typeof mint === "object" && mint.status === "success") return this.end(t.id, "arrived", { destinationTx: mint.transactionHash });
+    const used = await client.readContract({ address: transmitter, abi: messageTransmitterV2Abi, functionName: "usedNonces", args: [t.messageNonce!] });
+    if (used === 1n) {
+      const forwardTx = await this.iris
+        .messages(toHyperCore ? a.evm.domain : a.hyperEvm.domain, t.sourceTx!)
+        .then(([m]) => m?.forwardTxHash ?? undefined)
+        .catch(() => undefined);
+      return this.end(t.id, "arrived", { destinationTx: forwardTx });
+    }
+    if (mint === "pending") return this.waiting(t.id, "the mint transaction is pending", ALERT_AFTER_MS.tx);
+    // The mint mode the withdrawal was sent with (its hook), not today's config.
+    if (toHyperCore || d.withdrawMint !== "self") return this.waiting(t.id, "waiting for Circle's forwarded mint", ALERT_AFTER_MS.mint);
+    // Self-mint, again if an earlier one reverted or was replaced: signed and journaled before it is broadcast.
+    const { wallet } = this.d.evm;
+    if (!wallet) return this.note(t.id, "attested; minting needs STRATEGY_PRIVATE_KEY");
+    const tx = await this.signCall({
+      to: a.evm.messageTransmitter,
+      data: encodeFunctionData({ abi: messageTransmitterV2Abi, functionName: "receiveMessage", args: [d.message as Hex, d.attestation as Hex] }),
+      description: `CCTP mint of ${usdc(t.amount)} to ${t.recipient}`,
+    });
+    this.step(t.id, "minting", { mintTx: tx });
+    await wallet.sendRawTransaction({ serializedTransaction: tx.raw });
+    const receipt = await client.waitForTransactionReceipt({ hash: tx.hash });
+    if (receipt.status === "success") this.end(t.id, "arrived", { destinationTx: tx.hash });
+  }
+
+  private async checkAcrossFill(t: Transfer): Promise<void> {
+    if (!t.depositId) return; // the deposit emitted no event: already flagged for a manual check
+    const status = await (this.d.apis?.acrossStatus ?? ((id) => fetchAcrossStatus(this.addresses, id, { apiKey: this.d.env?.ACROSS_API_KEY })))(t.depositId);
+    const wait = (note: string) => this.waiting(t.id, note, ALERT_AFTER_MS.across);
+    if (!status) return wait("Across has not indexed the deposit yet");
+    if (status.status === "filled") return this.end(t.id, "arrived", { destinationTx: status.fillTx ?? undefined });
+    if (status.status === "refunded") return this.fail(t.id, `Across did not fill the deposit; refunded on ${this.addresses.evm.name}${status.depositRefundTxHash ? ` (${status.depositRefundTxHash})` : ""}`);
+    if (status.status === "expired") return wait(`fill deadline passed; Across refunds the USDC to the ${this.addresses.evm.name} wallet`);
+    return wait(`Across: ${status.status}`);
+  }
+
+  // ---------------------------------------------------------------------------------------------------------
+  // Helpers
+  // ---------------------------------------------------------------------------------------------------------
+
+  /** Simulate `call` (estimateGas surfaces a revert) and sign it at the account's next nonce; nothing is broadcast. */
+  private async signCall(call: Call): Promise<SignedTx> {
+    const { client, account, gasMultiplier = 1.3 } = this.d.evm;
+    const wallet = this.d.evm.wallet!;
+    const [nonce, estimate] = await Promise.all([
+      client.getTransactionCount({ address: account, blockTag: "pending" }),
+      client.estimateGas({ account: wallet.account, to: call.to, data: call.data }),
+    ]);
+    const gas = (estimate * BigInt(Math.round(gasMultiplier * 100))) / 100n;
+    const raw = await wallet.signTransaction(await wallet.prepareTransactionRequest({ to: call.to, data: call.data, gas, nonce }));
+    return { nonce, hash: keccak256(raw), raw };
+  }
+
+  /** Pinned addresses must be used on the chains they belong to (an anvil fork keeps its chain id). */
+  private async checkEvmChain(): Promise<void> {
+    if (this.checked.evm) return;
+    const id = await this.d.evm.client.getChainId();
+    if (id !== this.addresses.evm.chainId) throw new Error(`bridge: the ${this.d.chain} client is on chain ${id}, expected ${this.addresses.evm.name} (${this.addresses.evm.chainId})`);
+    this.checked.evm = true;
+  }
+
+  private async checkHyperEvmChain(): Promise<void> {
+    if (this.checked.hyperEvm) return;
+    const id = await this.hyperEvm.getChainId();
+    if (id !== this.addresses.hyperEvm.chainId) throw new Error(`bridge: the HyperEVM client is on chain ${id}, expected ${this.addresses.hyperEvm.chainId}`);
+    this.checked.hyperEvm = true;
+  }
+
+  private transfer(id: string): Transfer {
+    return transferFromJournal(this.d.journal.action(id)!);
+  }
+
+  /** Journal a step. Progress clears the last note; only note() and steps that bring their own set one. */
+  private step(id: string, step: string, data: Record<string, unknown>, final = false): void {
+    const entry = "note" in data ? data : { note: null, ...data };
+    this.d.journal.append(id, BRIDGE_KIND, step, entry, final);
+    const manual = typeof entry.note === "string" && entry.note.startsWith(MANUAL);
+    this.d.log?.[manual ? "error" : step === "failed" ? "warn" : "info"]("bridge.step", { id, step, ...forLog(entry) });
+  }
+
+  private end(id: string, step: "arrived" | "failed", data: Record<string, unknown>): void {
+    this.step(id, step, data, true);
+  }
+
+  private fail(id: string, note: string): void {
+    this.end(id, "failed", { note });
+  }
+
+  /** Record a changed in-flight note under the current step (journaled only when it changes). */
+  private note(id: string, note: string): void {
+    const a = this.d.journal.action(id)!;
+    const current = a.data.note;
+    // A routine note never hides one asking for a manual check.
+    if (current === note || (typeof current === "string" && current.startsWith(MANUAL) && !note.startsWith(MANUAL))) return;
+    this.step(id, a.step, { note });
+  }
+
+  /** A routine note while waiting, or a call for a manual check once the transfer has sat at this step over `alertMs`. */
+  private waiting(id: string, note: string, alertMs: number): void {
+    const a = this.d.journal.action(id)!;
+    const since = Date.parse(a.steps.find((s) => s.step === a.step)!.at);
+    const span = alertMs >= 2 * 3_600_000 ? `${alertMs / 3_600_000} h` : `${alertMs / 60_000} min`;
+    this.note(id, Date.now() - since > alertMs ? `${MANUAL}: no progress for over ${span} (${note})` : note);
+  }
+}
+
+/** Log-friendly step data: no message, attestation or signed-transaction bytes. */
+const forLog = (d: Record<string, unknown>) =>
+  Object.fromEntries(Object.entries(d).filter(([k]) => k !== "message" && k !== "attestation").map(([k, v]) => [k, k === "tx" || k === "mintTx" ? (v as SignedTx).hash : v]));
