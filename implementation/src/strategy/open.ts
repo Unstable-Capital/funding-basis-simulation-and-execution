@@ -1,3 +1,4 @@
+import { UnconfirmedTransactionError } from "../chain/send.ts";
 import type { Fill } from "../perp/venue.ts";
 
 /** A short that fills less than this share of the long's exposure is unwound with the long. */
@@ -53,5 +54,54 @@ async function unwind(steps: HedgedSteps, cause?: unknown) {
     await steps.closeLong();
   } catch (e) {
     throw fail("The short is closed but closing the long failed", e as Error);
+  }
+}
+
+/** What a chain-first close does on the venues; closePosition (cli/lifecycle.ts) wires them, tests fake them. */
+export interface CloseSteps {
+  /**
+   * Close the long and resolve once its receipt is in; false when there is none. Throws, nothing more done, when the
+   * close is refused (a wallet transaction still pending, its quote or re-quote fails a check, its simulation reverts)
+   * or is not confirmed.
+   */
+  closeLong(): Promise<boolean>;
+  /**
+   * Once the long's close is confirmed: record and report it. Its failure (a read, a write) does not undo the close,
+   * so it is logged and the buy-back goes ahead.
+   */
+  afterLong?(): Promise<void>;
+  /** Buy back whatever short the account holds (reduce-only); null when there is none. */
+  closeShort(): Promise<Fill | null>;
+}
+
+/**
+ * Close both legs chain first (decision 5, principle 5; flat's order): the long's close confirmed on the chain, and
+ * only then the short bought back. A long close that fails leaves the short in place, so the position stays hedged
+ * (and the error says so); once its receipt is in, the long counts as closed whatever follows, and a buy-back that
+ * fails then says UNHEDGED.
+ */
+export async function closeChainFirst(steps: CloseSteps, log: (line: string) => void = (line) => console.log(line)): Promise<{ long: boolean; short: Fill | null }> {
+  let long: boolean;
+  try {
+    long = await steps.closeLong();
+  } catch (err) {
+    // Sent but not confirmed, the close may still land (then the short is all that is left, to be bought back): a
+    // second close must wait for its outcome (decision 5: an unknown outcome is never resent).
+    if (err instanceof UnconfirmedTransactionError) {
+      throw new Error(
+        `the long's close was sent but not confirmed and may still land, so the short was left in place: wait until that transaction is mined or dropped, then run the close again (it closes what is left): ${err.message}`,
+        { cause: err },
+      );
+    }
+    throw new Error(`closing the long failed, so the short was left in place (the position is still hedged): ${(err as Error).message}`, { cause: err });
+  }
+  if (long && steps.afterLong) {
+    await steps.afterLong().catch((err: Error) => log(`  The long's close is confirmed, but reading or recording it afterwards failed (${err.message}): buying back the short.`));
+  }
+  try {
+    return { long, short: await steps.closeShort() };
+  } catch (err) {
+    if (!long) throw err;
+    throw new Error(`UNHEDGED — the long is closed but buying back the short failed; run the close again (it closes what is left): ${(err as Error).message}`, { cause: err });
   }
 }

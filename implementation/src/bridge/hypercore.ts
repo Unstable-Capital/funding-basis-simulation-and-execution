@@ -12,10 +12,46 @@ import type { BridgeAddresses } from "./addresses.ts";
  */
 
 /**
- * Hyperliquid's fee per withdrawal, charged on top of the amount (measured on mainnet, 2026-10-15: withdrawing
- * 5 USDC took 6 from the account), so the perps balance must hold both.
+ * Hyperliquid's fee per withdrawal, charged on top of the amount: what a withdrawal is planned to cost (measured on
+ * mainnet, 2026-10-15: withdrawing 5 USDC took 6 from the account). Not the most it debits: see HL_WITHDRAW_RESERVE_USD.
  */
 export const HL_WITHDRAW_FEE_USD = 1;
+
+/**
+ * HyperEVM gas Hyperliquid may add to a withdrawal's fee (mainnet ledger, 2026-10-15: a fee of $1.002189 on the
+ * account's first withdrawal, $0.001631 on the next; $1 is not charged on every one).
+ */
+export const HL_WITHDRAW_GAS_MAX_USD = 0.01;
+
+/** The most a withdrawal debits from perps on top of its amount, what a withdrawal leaves free for it: fee and gas. */
+export const HL_WITHDRAW_RESERVE_USD = HL_WITHDRAW_FEE_USD + HL_WITHDRAW_GAS_MAX_USD;
+
+/** The most withdrawing `usd` takes from the perps balance: the amount plus HL_WITHDRAW_RESERVE_USD. */
+export const withdrawalDebitUsd = (usd: number) => usd + HL_WITHDRAW_RESERVE_USD;
+
+/** `usd` rounded down to whole cents (a float a hair under a cent counts as it). */
+export const floorCents = (usd: number) => Math.floor(usd * 100 + 1e-6) / 100;
+
+/** The largest withdrawal `withdrawable` USDC of perps pays for with its reserve on top, in whole cents (0 if none). */
+export const maxWithdrawalUsd = (withdrawable: number) => Math.max(0, floorCents(withdrawable - HL_WITHDRAW_RESERVE_USD));
+
+/**
+ * Spot USDC a standard Hyperliquid account moves to perps before withdrawing `usd` (withdrawals leave from perps,
+ * which must hold withdrawalDebitUsd): what perps lack, in whole cents rounded up, as far as spot goes. None for a
+ * unified account, which withdraws from its one balance.
+ */
+export function spotToPerpsUsd(usd: number, hl: { abstraction: string; withdrawable: number; spotUsdc: number }): number {
+  if (hl.abstraction === "unifiedAccount") return 0;
+  const lacking = Math.ceil((withdrawalDebitUsd(usd) - hl.withdrawable) * 100 - 1e-6) / 100;
+  return Math.max(0, Math.min(lacking, floorCents(hl.spotUsdc)));
+}
+
+/**
+ * What a withdrawal costs end to end (HyperCore → the EVM chain): Hyperliquid's fee, debited on top of the amount,
+ * plus `mintFeeUsd`, taken out of it (Circle's forwarding fee, 0.20 USDC to Base; or the bridge's fee cap standing in
+ * for it).
+ */
+export const withdrawalCostUsd = (mintFeeUsd: number) => mintFeeUsd + HL_WITHDRAW_FEE_USD;
 
 /** Gas for the destination call, as in Circle's example. */
 const WITHDRAW_GAS_LIMIT = 200_000;

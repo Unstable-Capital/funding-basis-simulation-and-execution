@@ -46,7 +46,7 @@ export interface Snapshot {
   at: string;
   input: HealthInput;
   /** Both legs as the rebalancing policy reads them; whether a transfer is in flight comes from the journal. */
-  legs: Omit<PolicyState, "inFlight">;
+  legs: Omit<PolicyState, "inFlight"> & { lot: number };
   position: PositionSnapshot;
   /** The account's position in the hedge coin, whichever side (a long there is a mistake the net delta shows). */
   short: PerpPosition | null;
@@ -89,6 +89,7 @@ export async function readSnapshot(p: {
     debt: loanUsd(position.debt),
     oracle: lendingMarket.collateralPrice,
     mark: perpMarket.mark,
+    lot: 10 ** -perpMarket.szDecimals,
     ratio,
     // A perp long comes out as a negative short (the policy refuses it).
     short: short ? -short.size : 0,

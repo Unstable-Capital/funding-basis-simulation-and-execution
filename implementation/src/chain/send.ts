@@ -1,4 +1,4 @@
-import type { Account, Chain, PublicClient, TransactionReceipt, Transport, WalletClient } from "viem";
+import { BaseError, ContractFunctionRevertedError, ExecutionRevertedError, type Account, type Chain, type Hex, type PublicClient, type TransactionReceipt, type Transport, type WalletClient } from "viem";
 import type { Call } from "../markets/types.ts";
 
 export interface SendOptions {
@@ -8,26 +8,54 @@ export interface SendOptions {
    */
   gasMultiplier?: number;
   onSent?: (call: Call, receipt: TransactionReceipt) => void;
+  /** Called before each re-quote after a simulated revert (attempt 2, 3), with why the last one was refused. */
+  onRequote?: (call: Call, attempt: number, err: Error) => void;
+  /** Pause before each re-quote (default 1 s): a route through moving pools may simulate again a moment later. */
+  requoteDelayMs?: number;
 }
 
 /** A transaction was sent but no receipt came (viem stops waiting after 3 minutes): it may still land. */
 export class UnconfirmedTransactionError extends Error {}
 
+/** A call's simulation (its gas estimate) reverted on every attempt: nothing was signed or sent. */
+export class SimulationRevertedError extends Error {}
+
 /**
- * Send calls one at a time, in order: rebuild a call's data if it says so (a fresh swap quote), estimate gas
- * (which also simulates and so surfaces reverts before anything is sent), pad it, send, and require a successful
- * receipt before the next call.
+ * L0 for a quoted call (one with Call.refresh): after a simulated revert, re-quote and simulate again up to this many
+ * more times. Each re-quote passes the same checks as the first (slippage, minOut, the oracle-deviation bound): no
+ * attempt loosens them.
+ */
+export const REQUOTES_ON_REVERT = 2;
+
+/**
+ * Whether an estimate failed because the call reverted (rather than, say, the RPC failing): for viem's errors, a
+ * revert error in its chain of causes (a transport error that mentions "revert" is not one); a plain error by its
+ * message.
+ */
+export function isRevert(err: unknown): boolean {
+  if (err instanceof BaseError) return err.walk((e) => e instanceof ExecutionRevertedError || e instanceof ContractFunctionRevertedError) !== null;
+  return /revert/i.test(err instanceof Error ? err.message : String(err));
+}
+
+const firstLine = (err: unknown) => (err instanceof BaseError ? err.shortMessage : err instanceof Error ? err.message : String(err)).split("\n")[0]!;
+
+/**
+ * Send calls one at a time, in order: rebuild a call's data if it says so (a fresh swap quote), estimate gas (which
+ * also simulates and so surfaces reverts before anything is signed), pad it, send, and require a successful receipt
+ * before the next call. A quoted call whose simulation reverts (e.g. an aggregator route that no longer fills its
+ * minimum) is quoted again and re-simulated, at most REQUOTES_ON_REVERT more times, under the same checks; then it is
+ * refused (SimulationRevertedError), nothing sent. A call without refresh() is never retried.
  */
 export async function sendCalls(
   client: PublicClient,
   wallet: WalletClient<Transport, Chain, Account>,
   calls: Call[],
-  { gasMultiplier = 1.3, onSent }: SendOptions = {},
+  { gasMultiplier = 1.3, onSent, onRequote, requoteDelayMs = 1_000 }: SendOptions = {},
 ): Promise<TransactionReceipt[]> {
   const receipts: TransactionReceipt[] = [];
   for (const prepared of calls) {
-    const call = prepared.refresh ? { ...prepared, data: await prepared.refresh() } : prepared;
-    const estimate = await client.estimateGas({ account: wallet.account, to: call.to, data: call.data });
+    const { data, estimate } = await simulate(client, wallet, prepared, { onRequote, requoteDelayMs });
+    const call = { ...prepared, data };
     const gas = (estimate * BigInt(Math.round(gasMultiplier * 100))) / 100n;
     const hash = await wallet.sendTransaction({ to: call.to, data: call.data, gas });
     const receipt = await client.waitForTransactionReceipt({ hash }).catch((err: Error) => {
@@ -38,4 +66,30 @@ export async function sendCalls(
     receipts.push(receipt);
   }
   return receipts;
+}
+
+/**
+ * The call's data (re-quoted when it has refresh()) and its gas estimate, from the first attempt whose simulation
+ * passes. A refused re-quote (its checks fail) throws at once: only a revert is retried.
+ */
+async function simulate(
+  client: PublicClient,
+  wallet: WalletClient<Transport, Chain, Account>,
+  call: Call,
+  o: Pick<SendOptions, "onRequote" | "requoteDelayMs">,
+): Promise<{ data: Hex; estimate: bigint }> {
+  const attempts = call.refresh ? 1 + REQUOTES_ON_REVERT : 1;
+  for (let attempt = 1; ; attempt++) {
+    const data = call.refresh ? await call.refresh() : call.data;
+    try {
+      return { data, estimate: await client.estimateGas({ account: wallet.account, to: call.to, data }) };
+    } catch (err) {
+      if (!call.refresh || !isRevert(err)) throw err;
+      if (attempt >= attempts) {
+        throw new SimulationRevertedError(`${call.description}: its simulation reverted on ${attempts} quotes (last: ${firstLine(err)}); nothing was sent`, { cause: err });
+      }
+      o.onRequote?.(call, attempt + 1, err as Error);
+      if (o.requoteDelayMs) await new Promise((r) => setTimeout(r, o.requoteDelayMs));
+    }
+  }
 }
