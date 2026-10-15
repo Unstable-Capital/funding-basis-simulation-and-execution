@@ -1,13 +1,20 @@
-import { ExchangeClient, HttpTransport, InfoClient } from "@nktkas/hyperliquid";
+import { AsyncLocalStorage } from "node:async_hooks";
+import { ApiRequestError, ExchangeClient, HttpTransport, InfoClient, ValidationError, type IRequestTransport } from "@nktkas/hyperliquid";
 import { getWalletAddress } from "@nktkas/hyperliquid/signing";
 import { privateKeyToAccount } from "viem/accounts";
-import { isAddressEqual, type Address } from "viem";
+import { isAddressEqual, type Address, type Hex } from "viem";
+import { errorLine } from "../chain/rpc.ts";
+import { signedHlActionSchema, type SignedHlAction } from "../engine/types.ts";
+import { classifyRefusal, fenceResult, HlTransportError, type HlOrderStatus, type HlReply, type HlState, type KeyedHyperliquid, type KeyedOrder, type OrderReply, type SignedSend } from "./keyed.ts";
 import { hlNonceManager } from "./nonce.ts";
 import type { Fill, HyperliquidAccount, PerpMarket, PerpOrder, PerpTrader, PerpVenue } from "./venue.ts";
 
 export type HyperliquidNetwork = "mainnet" | "testnet";
 
 const transport = (network: HyperliquidNetwork) => new HttpTransport({ isTestnet: network === "testnet" });
+
+type ClearinghouseState = Awaited<ReturnType<InfoClient["clearinghouseState"]>>;
+type SpotState = Awaited<ReturnType<InfoClient["spotClearinghouseState"]>>;
 
 /** Hyperliquid (via `@nktkas/hyperliquid`): market and account reads. */
 export class HyperliquidVenue implements PerpVenue {
@@ -33,40 +40,100 @@ export class HyperliquidVenue implements PerpVenue {
       this.info.clearinghouseState({ user }),
       this.info.spotClearinghouseState({ user }),
     ]);
-    const usdc = spot.balances.find((b) => b.coin === "USDC");
-    return {
-      abstraction,
-      perpEquity: Number(perp.marginSummary.accountValue),
-      withdrawable: Number(perp.withdrawable),
-      // Negative under portfolio margin when USDC is borrowed.
-      spotUsdc: usdc ? Math.max(0, Number(usdc.total) - Number(usdc.hold)) : 0,
-      positions: perp.assetPositions.map(({ position: p }) => ({
-        coin: p.coin,
-        size: Number(p.szi),
-        entryPrice: Number(p.entryPx),
-        liquidationPrice: p.liquidationPx === null ? null : Number(p.liquidationPx),
-        // Isolated: rawUsd + szi × mark, the position's margin with unrealized PnL.
-        marginUsed: Number(p.marginUsed),
-        leverage: { type: p.leverage.type, value: p.leverage.value },
-      })),
-    };
+    return toAccount(abstraction, perp, spot);
   }
 }
 
+function toAccount(abstraction: string, perp: ClearinghouseState, spot: SpotState): HyperliquidAccount {
+  const usdc = spot.balances.find((b) => b.coin === "USDC");
+  return {
+    abstraction,
+    perpEquity: Number(perp.marginSummary.accountValue),
+    withdrawable: Number(perp.withdrawable),
+    // Negative under portfolio margin when USDC is borrowed.
+    spotUsdc: usdc ? Math.max(0, Number(usdc.total) - Number(usdc.hold)) : 0,
+    positions: perp.assetPositions.map(({ position: p }) => ({
+      coin: p.coin,
+      size: Number(p.szi),
+      entryPrice: Number(p.entryPx),
+      liquidationPrice: p.liquidationPx === null ? null : Number(p.liquidationPx),
+      // Isolated: rawUsd + szi × mark, the position's margin with unrealized PnL.
+      marginUsed: Number(p.marginUsed),
+      leverage: { type: p.leverage.type, value: p.leverage.value },
+    })),
+  };
+}
+
+type Hook = (payload: Record<string, unknown>) => void | Promise<void>;
+
+/**
+ * The exchange transport of a keyed trader: it hands each signed /exchange payload to the hook of the call that sent
+ * it (journaling it) before passing it on, so the payload is on disk before it can reach the venue, and it re-sends a
+ * kept payload byte for byte (`resend`, the raw reply: `{status: "err"}` included). Calling an SDK method again would
+ * sign a new nonce, i.e. a second action.
+ */
+export class KeepingTransport implements IRequestTransport {
+  readonly isTestnet: boolean;
+  private readonly hooks = new AsyncLocalStorage<Hook>();
+
+  constructor(readonly inner: IRequestTransport) {
+    this.isTestnet = inner.isTestnet;
+  }
+
+  async request<T>(endpoint: "info" | "exchange", payload: unknown, signal?: AbortSignal): Promise<T> {
+    const hook = endpoint === "exchange" ? this.hooks.getStore() : undefined;
+    if (hook) await hook(structuredClone(payload) as Record<string, unknown>);
+    return this.inner.request<T>(endpoint, payload, signal);
+  }
+
+  /** Run `f`, its exchange payloads handed to `hook` before they go out. */
+  keeping<T>(hook: Hook, f: () => Promise<T>): Promise<T> {
+    return this.hooks.run(hook, f);
+  }
+
+  resend(signed: SignedHlAction): Promise<unknown> {
+    const { action, signature, nonce, expiresAfter } = signed;
+    return this.inner.request("exchange", { action, signature, nonce, expiresAfter });
+  }
+}
+
+/** The signed payload as the engine journals it (`vaultAddress`, unset, is left out: JSON drops it on the wire too). */
+const toSigned = (payload: Record<string, unknown>): SignedHlAction =>
+  signedHlActionSchema.parse({ action: payload.action, nonce: payload.nonce, expiresAfter: payload.expiresAfter, signature: payload.signature });
+
+/** A raw /exchange reply as an HlReply: `{status: "err", response}`, or an error inside the response data. */
+function replyOf(r: unknown): HlReply {
+  const v = r as { status?: string; response?: unknown };
+  if (v?.status === "err") return classifyRefusal(String(v.response));
+  const data = (v?.response as { data?: { status?: { error?: unknown }; statuses?: { error?: unknown }[] } } | undefined)?.data;
+  const error = data?.status?.error ?? data?.statuses?.find((s) => typeof s?.error === "string")?.error;
+  if (typeof error === "string") return classifyRefusal(error);
+  if (v?.status === "ok") return { status: "ok" };
+  throw new HlTransportError(`unexpected Hyperliquid reply ${JSON.stringify(r)}`);
+}
+
 /** Trades Hyperliquid for `account`, signed by `exchange`'s key: the account's own, or an API wallet approved for it. */
-export class HyperliquidTrader extends HyperliquidVenue implements PerpTrader {
+export class HyperliquidTrader extends HyperliquidVenue implements PerpTrader, KeyedHyperliquid {
   constructor(
     network: HyperliquidNetwork,
     readonly account: Address,
     private readonly exchange: ExchangeClient,
     info?: InfoClient,
+    /** The exchange client's transport, for the keyed calls (fromKey makes one). */
+    private readonly keeper?: KeepingTransport,
   ) {
     super(network, info);
   }
 
-  /** Signed with `key`, its nonces from the process's one allocator (perp/nonce.ts). */
-  static fromKey(network: HyperliquidNetwork, account: Address, key: `0x${string}`): HyperliquidTrader {
-    return new HyperliquidTrader(network, account, new ExchangeClient({ transport: transport(network), wallet: privateKeyToAccount(key), nonceManager: hlNonceManager }));
+  /**
+   * Signed with `key`, its nonces from the process's one allocator (perp/nonce.ts). `transport` (default: Hyperliquid's
+   * HTTP API of `network`) carries both the reads and, kept by a KeepingTransport, the signed actions.
+   */
+  static fromKey(network: HyperliquidNetwork, account: Address, key: `0x${string}`, o: { transport?: IRequestTransport } = {}): HyperliquidTrader {
+    const inner = o.transport ?? transport(network);
+    if (inner.isTestnet !== (network === "testnet")) throw new Error(`a ${network} trader needs a ${network} transport`);
+    const keeper = new KeepingTransport(inner);
+    return new HyperliquidTrader(network, account, new ExchangeClient({ transport: keeper, wallet: privateKeyToAccount(key), nonceManager: hlNonceManager }), new InfoClient({ transport: inner }), keeper);
   }
 
   /** Orders are placed for the address that signs them, or for its master when the signer is an API wallet. */
@@ -100,4 +167,151 @@ export class HyperliquidTrader extends HyperliquidVenue implements PerpTrader {
   async transferToPerp(usd: number): Promise<void> {
     await this.exchange.usdClassTransfer({ amount: usd.toFixed(2), toPerp: true });
   }
+
+  // ── Keyed (perp/keyed.ts) ─────────────────────────────────────────────────────────────────────────────────────
+
+  now(): number {
+    return Date.now();
+  }
+
+  async readState(coin: string): Promise<HlState> {
+    const user = this.account;
+    const [abstraction, perp, spot] = await Promise.all([this.info.userAbstraction({ user }), this.info.clearinghouseState({ user }), this.info.spotClearinghouseState({ user })]);
+    const p = perp.assetPositions.find((x) => x.position.coin === coin)?.position;
+    // Without a position the setting is read on its own.
+    const leverage = p ? p.leverage : (await this.info.activeAssetData({ user, coin })).leverage;
+    return {
+      account: toAccount(abstraction, perp, spot),
+      position: p
+        ? {
+            size: Number(p.szi),
+            entryPrice: Number(p.entryPx),
+            rawMargin: p.leverage.type === "isolated" ? Number(p.leverage.rawUsd) : Number(p.marginUsed),
+            margin: Number(p.marginUsed),
+            liquidationPrice: p.liquidationPx === null ? null : Number(p.liquidationPx),
+          }
+        : null,
+      leverage: { type: leverage.type, value: leverage.value },
+    };
+  }
+
+  async rawMargin(coin: string): Promise<number> {
+    return (await this.readState(coin)).position?.rawMargin ?? 0;
+  }
+
+  async fundingSince(coin: string, since: number): Promise<number> {
+    const entries = await this.info.userFunding({ user: this.account, startTime: Math.floor(since) });
+    return entries.filter((e) => e.delta.coin === coin).reduce((a, e) => a + Number(e.delta.usdc), 0);
+  }
+
+  /**
+   * From the Date header of an info reply: whole seconds, so Hyperliquid's time was in [date, date + 1 s) when it
+   * answered, before the reply reached us. local − Hyperliquid ≤ (received − date): overstated by up to 1 s and the
+   * round trip, never understated.
+   */
+  async clockSkew(): Promise<number> {
+    const base = (this.keeper?.inner as { apiUrl?: string | URL } | undefined)?.apiUrl ?? transport(this.network).apiUrl;
+    const res = await fetch(new URL("/info", base), {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ type: "userRole", user: this.account }),
+      signal: AbortSignal.timeout(10_000),
+    });
+    const received = Date.now();
+    await res.body?.cancel();
+    const date = Date.parse(res.headers.get("date") ?? "");
+    if (!Number.isFinite(date)) throw new Error(`Hyperliquid's reply (HTTP ${res.status}) carries no Date header`);
+    return received - date;
+  }
+
+  async orderStatus(cloid: Hex): Promise<HlOrderStatus> {
+    const s = await this.info.orderStatus({ user: this.account, oid: cloid });
+    if (s.status !== "order") return { status: "unknownOid" };
+    const { order: o, status, statusTimestamp } = s.order;
+    const origSize = Number(o.origSz);
+    return {
+      status: "order",
+      oid: o.oid,
+      cloid: o.cloid,
+      side: o.side === "B" ? "buy" : "sell",
+      origSize,
+      // origSz − sz, the size left: status "filled" does not mean all of it (testnet, orders.testnet.test.ts 7: an
+      // IOC cut short by free USDC reads "filled" with sz the unfilled rest). Rounded to 8 decimals, the most sizes have.
+      filled: Math.max(0, Number((origSize - Number(o.sz)).toFixed(8))),
+      venueStatus: status,
+      timestamp: statusTimestamp,
+    };
+  }
+
+  async placeOrder(o: KeyedOrder): Promise<OrderReply> {
+    let res;
+    try {
+      res = await this.exchange.order(
+        { orders: [{ a: o.asset, b: o.side === "buy", p: o.limitPrice, s: o.size, r: o.reduceOnly, t: { limit: { tif: "Ioc" } }, c: o.cloid }], grouping: "na" },
+        { expiresAfter: o.expiresAfter },
+      );
+    } catch (err) {
+      if (err instanceof ApiRequestError) return { status: "refused", error: err.message };
+      if (err instanceof ValidationError) throw err;
+      throw new HlTransportError(`order ${o.cloid}: ${errorLine(err)}; its outcome is unknown`, { cause: err });
+    }
+    const st = res.response.data.statuses[0];
+    if (typeof st === "object" && "filled" in st) return { status: "filled", size: Number(st.filled.totalSz), avgPrice: Number(st.filled.avgPx), oid: st.filled.oid };
+    // An IOC never rests; anything else means the order may be live: settle it by its cloid.
+    throw new HlTransportError(`order ${o.cloid}: unexpected status ${JSON.stringify(st)}`);
+  }
+
+  sendMargin(p: { asset: number; isBuy: boolean; usd: number }, o: SignedSend): Promise<HlReply> {
+    return this.keyed(o, (opts) => this.exchange.updateIsolatedMargin({ asset: p.asset, isBuy: p.isBuy, ntli: Math.round(p.usd * 1e6) }, opts));
+  }
+
+  sendLeverage(p: { asset: number; leverage: number }, o: SignedSend): Promise<HlReply> {
+    return this.keyed(o, (opts) => this.exchange.updateLeverage({ asset: p.asset, isCross: false, leverage: p.leverage }, opts));
+  }
+
+  async resubmit(signed: SignedHlAction): Promise<HlReply> {
+    let r: unknown;
+    try {
+      r = await this.keeping().resend(signed);
+    } catch (err) {
+      throw new HlTransportError(`re-submitting nonce ${signed.nonce}: ${errorLine(err)}`, { cause: err });
+    }
+    return replyOf(r);
+  }
+
+  async fence(nonce: number): Promise<"accepted" | "duplicate" | "tooLow"> {
+    try {
+      await this.exchange.noop({ nonce });
+      return "accepted";
+    } catch (err) {
+      if (err instanceof ApiRequestError) return fenceResult(classifyRefusal(err.message));
+      throw new HlTransportError(`noop fence at nonce ${nonce}: ${errorLine(err)}`, { cause: err });
+    }
+  }
+
+  private keeping(): KeepingTransport {
+    if (!this.keeper) throw new Error("this Hyperliquid trader has no keeping transport: build it with HyperliquidTrader.fromKey");
+    return this.keeper;
+  }
+
+  /** One signed action: its payload goes to beforeSend, then out; a refusal is a reply, a lost request HlTransportError. */
+  private async keyed(o: SignedSend, call: (opts: { expiresAfter: number }) => Promise<unknown>): Promise<HlReply> {
+    let sent = false;
+    try {
+      await this.keeping().keeping(
+        async (payload) => {
+          await o.beforeSend(toSigned(payload));
+          sent = true;
+        },
+        () => call({ expiresAfter: o.expiresAfter }),
+      );
+      return { status: "ok" };
+    } catch (err) {
+      // beforeSend refused it, or the SDK did before signing: nothing went out.
+      if (!sent) throw err;
+      if (err instanceof ApiRequestError) return classifyRefusal(err.message);
+      throw new HlTransportError(`${errorLine(err)}; the signed action's outcome is unknown`, { cause: err });
+    }
+  }
 }
+
