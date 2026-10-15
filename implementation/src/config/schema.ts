@@ -71,8 +71,9 @@ export const configSchema = z
     ),
     markets: z.record(z.string(), market),
     strategy: z.strictObject({ market: z.string().min(1) }),
-    // Smallest leg worth opening; ETH kept for gas.
-    capital: z.strictObject({ minNotionalUsd: z.number().positive(), minGasEth: z.number().min(0) }),
+    // Smallest leg worth opening; ETH kept for gas. maxEquityUsd (optional): the most total equity (both venues) a
+    // start-up deploys; stablecoins beyond it stay where they are, idle (e.g. a first live run on a small slice).
+    capital: z.strictObject({ minNotionalUsd: z.number().positive(), minGasEth: z.number().min(0), maxEquityUsd: z.number().positive().optional() }),
     // Max swap slippage in basis points. maxOracleDeviationBps: the least output a swap may deliver, valued at the
     // Morpho oracle price (stablecoins at 1:1), may fall at most this far below its input's value — the aggregator's
     // calldata is opaque, so this bounds what a bad or tampered route can cost. Gas estimates are padded by

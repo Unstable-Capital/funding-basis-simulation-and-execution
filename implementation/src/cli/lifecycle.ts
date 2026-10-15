@@ -6,7 +6,7 @@ import { longAmounts, pct, swapLine, usd } from "../format.ts";
 import type { StrategyState } from "../state/store.ts";
 import { hedgeExposure, hedgeRatio } from "../strategy/hedge.ts";
 import { planClose, planLong } from "../strategy/long.ts";
-import { openHedged } from "../strategy/open.ts";
+import { closeChainFirst, openHedged } from "../strategy/open.ts";
 import { checkShortAccount, closeShort, openShort } from "../strategy/short.ts";
 import { deriveTargets, notionalForLendingEquity, shortMargin, type Prices } from "../strategy/targets.ts";
 import type { Context } from "./context.ts";
@@ -121,41 +121,46 @@ export async function openPosition(ctx: Context, v: Venue, requestedUsd: number)
 }
 
 /**
- * Close the hedged position on `v`: quote the long's close, buy back the short, then unwind the long;
- * either leg may already be gone.
+ * Close the hedged position on `v`, chain first (closeChainFirst): quote and send the long's close, and buy back the
+ * short only once its receipt is in. A close refused (by its quote, its re-quote or its simulation) or not confirmed
+ * leaves the short in place: the position stays hedged. Either leg may already be gone (a close run again after a
+ * failure closes what is left).
  */
 export async function closePosition(ctx: Context, v: Venue) {
   const { config, market, store, log } = ctx;
   const { coin } = market.hedge;
   const perp = await v.perp();
-  // Plan (quote and check) the long's close before touching the short, so a close that would be refused
-  // does not leave the long unhedged. Either leg may already be gone (e.g. after a failed close).
-  const existing = await v.lending.readPosition(v.user);
-  const plan = existing.collateral > 0n || existing.debt > 0n ? await planClose({ ...v, config, market, fraction: 1 }) : undefined;
-
-  const fill = await closeShort(perp, { coin, slippageBps: config.execution.slippageBps });
-  const shortClosed = fill !== null;
-  console.log(fill ? `Short on ${perp.network}: bought back ${fill.size} ${coin} at ${fill.avgPrice}` : `No ${coin} short on ${perp.network}.`);
+  // A signer that cannot trade the account is refused before the long is touched: the buy-back must be possible.
+  await perp.checkSigner();
+  const closed = await closeChainFirst({
+    closeLong: async () => {
+      const existing = await v.lending.readPosition(v.user);
+      if (existing.collateral === 0n && existing.debt === 0n) {
+        console.log("No long position.");
+        return false;
+      }
+      const plan = await planClose({ ...v, config, market, fraction: 1 });
+      await v.send(plan.calls);
+      console.log(`Long remaining: ${longAmounts(market, await v.lending.readPosition(v.user))}`);
+      // For real, record it as soon as it is closed: a failed buy-back then leaves an accurate state.
+      if (v.live) store.save({ ...store.load(), long: undefined });
+      return true;
+    },
+    closeShort: async () => {
+      const fill = await closeShort(perp, { coin, slippageBps: config.execution.slippageBps });
+      console.log(fill ? `Short on ${perp.network}: bought back ${fill.size} ${coin} at ${fill.avgPrice}` : `No ${coin} short on ${perp.network}.`);
+      return fill;
+    },
+  });
   // A paper venue does not hold the real account's short: say what a live close would buy back.
   if (perp.network === "paper" && ctx.env.HL_ACCOUNT_ADDRESS) {
     const real = (await ctx.perp.readAccount(ctx.env.HL_ACCOUNT_ADDRESS)).positions.find((p) => p.coin === coin && p.size < 0);
     if (real) console.log(`  (live, the real account's ${-real.size} ${coin} short on Hyperliquid ${ctx.perp.network} is bought back)`);
   }
-  if (v.live && plan) store.save({ ...store.load(), stage: "long-open", short: undefined });
-
-  if (!plan) console.log("No long position.");
-  else {
-    try {
-      await v.send(plan.calls);
-    } catch (err) {
-      if (!shortClosed) throw err;
-      throw new Error(`UNHEDGED — the short is closed but closing the long failed; retry with \`npm run close-long\`: ${(err as Error).message}`);
-    }
-  }
-  console.log(`Long remaining: ${longAmounts(market, await v.lending.readPosition(v.user))}`);
-  log.info("close", { live: v.live, network: perp.network });
+  log.info("close", { live: v.live, network: perp.network, long: closed.long, short: closed.short });
   if (v.live) {
     store.save({ ...store.load(), stage: "idle", long: undefined, short: undefined, capital: undefined });
     console.log('State is now "idle". Run `npm run deposits` before opening again.');
   }
+  return closed;
 }

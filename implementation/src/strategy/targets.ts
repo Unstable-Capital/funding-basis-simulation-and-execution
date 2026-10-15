@@ -9,7 +9,7 @@
  * follow from the two targets; nothing else is configured.
  */
 import type { Config } from "../config/schema.ts";
-import { maintenanceMargin, REMOVAL_FLOOR } from "../perp/venue.ts";
+import { maintenanceMargin, MIN_LEVERAGE_SETTING, REMOVAL_FLOOR } from "../perp/venue.ts";
 
 /**
  * Free USDC a short needs over the margin it ends up holding, for the taker fee and the mark moving before the fill:
@@ -43,7 +43,10 @@ export interface Targets {
   leverage: number;
   /** Share of total equity on the lending side, (1 − LTV_t) / (1 − LTV_t + m_t); the rest is perp margin. */
   lendingShare: number;
-  /** Hyperliquid isolated leverage setting, ceil(1 / m_t) (at most the coin's max); the margin is then topped up to m_t. */
+  /**
+   * Hyperliquid isolated leverage setting, max(ceil(1 / m_t), MIN_LEVERAGE_SETTING = 10) at most the coin's max (R0b:
+   * from 10x the removal floor is 10% of notional); the margin is then topped up to m_t.
+   */
   perpLeverage: number;
   /** Leverage is restored when it falls below `leverage` × (1 − relever). */
   relever: number;
@@ -65,8 +68,9 @@ export function deriveTargets(rebalance: Config["rebalance"], lltv: number, perp
   const targetLtv = ltvFor(lending.target, lltv);
   const perpMarginRatio = perpMarginFor(perp.target, mm);
   const room = 1 - targetLtv + perpMarginRatio;
-  // 1e-9 keeps a float like 4.000000000000001 from rounding up to 5.
-  const perpLeverage = Math.min(Math.ceil(1 / perpMarginRatio - 1e-9), perpMaxLeverage);
+  // 1e-9 keeps a float like 4.000000000000001 from rounding up to 5. Never under 10x (MIN_LEVERAGE_SETTING, R0b): the
+  // removal floor is then 10% of notional rather than notional / setting.
+  const perpLeverage = Math.min(Math.max(Math.ceil(1 / perpMarginRatio - 1e-9), MIN_LEVERAGE_SETTING), perpMaxLeverage);
   const warnings: string[] = [];
   if (perpMarginRatio < REMOVAL_FLOOR) {
     warnings.push(

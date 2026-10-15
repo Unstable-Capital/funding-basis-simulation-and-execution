@@ -17,6 +17,19 @@ import type { BridgeAddresses } from "./addresses.ts";
  */
 export const HL_WITHDRAW_FEE_USD = 1;
 
+/** What withdrawing `usd` takes from the perps balance: the amount plus Hyperliquid's fee. */
+export const withdrawalDebitUsd = (usd: number) => usd + HL_WITHDRAW_FEE_USD;
+
+/** The largest withdrawal `withdrawable` USDC of perps pays for with Hyperliquid's fee on top, in whole cents (0 if none). */
+export const maxWithdrawalUsd = (withdrawable: number) => Math.max(0, Math.floor((withdrawable - HL_WITHDRAW_FEE_USD) * 100 + 1e-6) / 100);
+
+/**
+ * What a withdrawal of `usd` costs end to end (HyperCore → the EVM chain): Hyperliquid's fee, debited on top of the
+ * amount, plus `mintFeeUsd`, taken out of it (Circle's forwarding fee, 0.20 USDC to Base; or the bridge's fee cap
+ * standing in for it).
+ */
+export const withdrawalCostUsd = (mintFeeUsd: number) => mintFeeUsd + HL_WITHDRAW_FEE_USD;
+
 /** Gas for the destination call, as in Circle's example. */
 const WITHDRAW_GAS_LIMIT = 200_000;
 /** Non-empty hook data: opts out of Circle's forwarding, so we call receiveMessage on the EVM chain ourselves. */
