@@ -1,4 +1,4 @@
-"""Fetch 1-minute ETH mark-price candles (proxy for Hyperliquid's liquidation price).
+"""Fetch 1-minute mark-price candles (proxy for Hyperliquid's liquidation price), ETH by default.
 
 Hyperliquid liquidates on its mark price, but its API only serves the most recent
 5000 candles (trade prices, ~3.5 days at 1m) and mark-price history is only in a
@@ -8,6 +8,7 @@ requester-pays S3 archive. As a 2-year proxy we use Binance ETHUSDT perpetual
 
 Usage:
     python 0_collect_data/fetch_eth_mark_1m.py --start 2024-10 --end 2026-10-12
+    python 0_collect_data/fetch_eth_mark_1m.py --coin BTC --start 2024-01 --end 2026-10-12
 """
 
 import argparse
@@ -38,16 +39,16 @@ def read_zip(url):
     return df[["open_time", "open", "high", "low", "close"]]
 
 
-def fetch_binance_mark(start_month, end_day):
+def fetch_binance_mark(start_month, end_day, symbol="ETHUSDT"):
     frames = []
     months = pd.period_range(start_month, end_day.to_period("M"), freq="M")
     for m in months:
-        url = f"{BASE}/monthly/markPriceKlines/ETHUSDT/1m/ETHUSDT-1m-{m}.zip"
+        url = f"{BASE}/monthly/markPriceKlines/{symbol}/1m/{symbol}-1m-{m}.zip"
         df = read_zip(url)
         if df is None:  # current month: monthly file not published yet, use daily files
             days = pd.date_range(m.start_time, min(m.end_time, end_day), freq="D")
             for d in days:
-                daily = read_zip(f"{BASE}/daily/markPriceKlines/ETHUSDT/1m/ETHUSDT-1m-{d:%Y-%m-%d}.zip")
+                daily = read_zip(f"{BASE}/daily/markPriceKlines/{symbol}/1m/{symbol}-1m-{d:%Y-%m-%d}.zip")
                 if daily is not None:
                     frames.append(daily)
             print(f"  {m}: daily files")
@@ -88,17 +89,19 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--start", default="2024-10", help="first month, YYYY-MM")
     parser.add_argument("--end", default=pd.Timestamp.utcnow().strftime("%Y-%m-%d"), help="last day, YYYY-MM-DD")
+    parser.add_argument("--coin", default="ETH", help="Hyperliquid coin; the Binance symbol is <coin>USDT")
     args = parser.parse_args()
+    symbol = f"{args.coin}USDT"
 
     out_dir = os.path.join(DATA_DIR, "binance")
     os.makedirs(out_dir, exist_ok=True)
-    mark = fetch_binance_mark(args.start, pd.Timestamp(args.end))
-    path = os.path.join(out_dir, "ethusdt_mark_1m.csv")
+    mark = fetch_binance_mark(args.start, pd.Timestamp(args.end), symbol)
+    path = os.path.join(out_dir, f"{symbol.lower()}_mark_1m.csv")
     mark.to_csv(path, index=False)
     print(f"Binance mark: {len(mark)} rows {mark.time.min()} -> {mark.time.max()} -> {path}")
 
-    hl = fetch_hl_candles()
-    hl_path = os.path.join(DATA_DIR, "hyperliquid", "eth_candles_1m.csv")
+    hl = fetch_hl_candles(args.coin)
+    hl_path = os.path.join(DATA_DIR, "hyperliquid", f"{args.coin.lower()}_candles_1m.csv")
     os.makedirs(os.path.dirname(hl_path), exist_ok=True)
     hl.to_csv(hl_path, index=False)
     print(f"Hyperliquid 1m: {len(hl)} rows {hl.time.min()} -> {hl.time.max()} -> {hl_path}")

@@ -10,8 +10,14 @@ RPC_URL_MAINNET, default the local reth node; ~5 min for two years locally) and 
 the full per-block series as data/morpho/oracle_wsteth_usdt_blocks.npz
 (start_block, start_timestamp, end_timestamp, price[]).
 
+Other markets: pass --oracle, --scale (1e36 * 10^(loan decimals - collateral decimals)) and
+--out; --start-block/--end-block pin the range (e.g. to the wstETH series' range so the
+per-block gas data lines up).
+
 Usage:
     python 0_collect_data/fetch_morpho_oracle_history.py --start 2024-10-12
+    python 0_collect_data/fetch_morpho_oracle_history.py --oracle 0x008bF4B1cDA0cc9f0e882E0697f036667652E1ef \
+        --scale 1e34 --out data/morpho/oracle_wbtc_usdt_blocks.npz --start-block 19122760 --end-block 26195364
 """
 
 import argparse
@@ -62,44 +68,52 @@ def block_at(ts, lo, hi):
     return lo
 
 
-def prices(blocks):
+def prices(blocks, oracle=ORACLE, scale=PRICE_SCALE):
     body = [{"jsonrpc": "2.0", "id": i, "method": "eth_call",
-             "params": [{"to": ORACLE, "data": SEL_PRICE}, hex(b)]} for i, b in enumerate(blocks)]
+             "params": [{"to": oracle, "data": SEL_PRICE}, hex(b)]} for i, b in enumerate(blocks)]
     res = {r["id"]: r.get("result") for r in rpc(body)}
     out = np.full(len(blocks), np.nan)
     for i in range(len(blocks)):
         r = res.get(i)
         if r and r != "0x":
-            out[i] = int(r, 16) / PRICE_SCALE
+            out[i] = int(r, 16) / scale
     return out
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--start", default="2024-10-12")
+    parser.add_argument("--start-block", type=int, help="overrides --start")
+    parser.add_argument("--end-block", type=int, help="default: chain head")
+    parser.add_argument("--oracle", default=ORACLE)
+    parser.add_argument("--scale", type=float, default=PRICE_SCALE)
+    parser.add_argument("--out", default=OUT)
     args = parser.parse_args()
 
-    head = int(rpc({"jsonrpc": "2.0", "id": 1, "method": "eth_blockNumber", "params": []})["result"], 16)
-    start_ts = int(pd.Timestamp(args.start, tz="UTC").timestamp())
-    # ~7,200 blocks a day; search far enough back for the requested start
-    days_back = (time.time() - start_ts) / 86400
-    start = block_at(start_ts, max(1, head - int(days_back * 7_300) - 100_000), head)
+    head = args.end_block or int(rpc({"jsonrpc": "2.0", "id": 1, "method": "eth_blockNumber", "params": []})["result"], 16)
+    if args.start_block:
+        start = args.start_block
+    else:
+        start_ts = int(pd.Timestamp(args.start, tz="UTC").timestamp())
+        # ~7,200 blocks a day; search far enough back for the requested start
+        days_back = (time.time() - start_ts) / 86400
+        start = block_at(start_ts, max(1, head - int(days_back * 7_300) - 100_000), head)
     print(f"blocks {start} -> {head} ({head - start + 1:,} blocks)")
 
     chunks = [list(range(b, min(b + BATCH, head + 1))) for b in range(start, head + 1, BATCH)]
     t0 = time.time()
     with ThreadPoolExecutor(THREADS) as ex:
         parts = []
-        for i, part in enumerate(ex.map(prices, chunks)):
+        for i, part in enumerate(ex.map(lambda c: prices(c, args.oracle, args.scale), chunks)):
             parts.append(part)
             if i % 500 == 0:
                 print(f"  {i * BATCH:>9,} / {head - start + 1:,} blocks, {time.time() - t0:.0f}s")
     price = np.concatenate(parts)
 
-    os.makedirs(os.path.dirname(OUT), exist_ok=True)
-    np.savez_compressed(OUT, start_block=start, start_timestamp=block_ts(start), end_timestamp=block_ts(head), price=price)
+    os.makedirs(os.path.dirname(os.path.abspath(args.out)), exist_ok=True)
+    np.savez_compressed(args.out, start_block=start, start_timestamp=block_ts(start), end_timestamp=block_ts(head), price=price)
     changes = int((np.diff(price) != 0).sum())
-    print(f"Wrote {len(price):,} block prices ({np.isnan(price).sum()} missing, {changes:,} changes) to {OUT}")
+    print(f"Wrote {len(price):,} block prices ({np.isnan(price).sum()} missing, {changes:,} changes) to {args.out}")
 
 
 if __name__ == "__main__":
