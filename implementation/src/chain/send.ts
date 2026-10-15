@@ -27,9 +27,13 @@ export class SimulationRevertedError extends Error {}
  */
 export const REQUOTES_ON_REVERT = 2;
 
-/** Whether an estimate failed because the call reverted (rather than, say, the RPC failing). */
+/**
+ * Whether an estimate failed because the call reverted (rather than, say, the RPC failing): for viem's errors, a
+ * revert error in its chain of causes (a transport error that mentions "revert" is not one); a plain error by its
+ * message.
+ */
 export function isRevert(err: unknown): boolean {
-  if (err instanceof BaseError && err.walk((e) => e instanceof ExecutionRevertedError || e instanceof ContractFunctionRevertedError)) return true;
+  if (err instanceof BaseError) return err.walk((e) => e instanceof ExecutionRevertedError || e instanceof ContractFunctionRevertedError) !== null;
   return /revert/i.test(err instanceof Error ? err.message : String(err));
 }
 

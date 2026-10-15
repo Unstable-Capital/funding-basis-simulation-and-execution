@@ -32,20 +32,25 @@
  * - Stablecoins in the chain's wallet (a transfer that landed, a deposit) are repaid and both legs resized, as on
  *   arrival, from bridge.minTransferUsd up. Less than that (but over MIN_IDLE_USD) is counted in equity and repaid by
  *   the next re-centre (or lending emergency) as its first step. Collateral left in the wallet (`walletCollateral`) is
- *   counted with the long and supplied by its next resize. Transfers below bridge.minTransferUsd are not sent.
+ *   counted with the long and supplied by its next resize. Transfers below bridge.minTransferUsd are not sent. With
+ *   capital.maxEquityUsd, wallet stablecoins beyond the cap are idle: not counted, so neither repaid nor re-levered.
  * - A withdrawal from Hyperliquid pays Hyperliquid's fee (HL_WITHDRAW_FEE_USD) on top of the amount: it leaves the
- *   amount plus the fee free, and goes only if the amount beats both fees (bridge.ts's cap and Hyperliquid's).
- * - Hyperliquid takes no order under MIN_ORDER_USD or one lot, reduce-only included, but one closing the whole short
- *   (R0b): the legs resize together or not at all (none when the short's change is such an order); an emergency's
- *   cut is rounded up to one instead (never skipped). The hedge is off when |collateral × ratio − short| × mark
- *   exceeds max(maxNetDeltaRatio × N, MIN_ORDER_USD + one lot), what isSafe allows.
+ *   amount plus HL_WITHDRAW_RESERVE_USD (the fee and HyperEVM's gas) free, and goes only if the amount beats both fees
+ *   (bridge.ts's cap and Hyperliquid's).
+ * - Short sizes are whole lots (PolicyState.lot): every resizeShort target is on the lot grid, so the order (held −
+ *   target) is a whole number of lots. Hyperliquid takes no order under MIN_ORDER_USD, reduce-only included, but one
+ *   closing the whole short (R0b); an order is valued at orderPrice, the least price it may be judged at. The legs
+ *   resize together or not at all (none when the short's change is not such an order); an emergency's cut is rounded
+ *   up to one instead (never skipped). The hedge is off when |collateral × ratio − short| × mark exceeds
+ *   max(maxNetDeltaRatio × N, MIN_ORDER_USD + one lot), what isSafe allows.
  * - The short's leverage setting is never lowered; a growth raises it to the target's (R0b: raising keeps the margin
- *   and, from 10x, lowers the removal floor to 10% of notional), so growing is planned at the higher of the two.
+ *   and, from 10x, lowers the removal floor to 10% of notional), so new fills are planned at the higher of the two,
+ *   while the surplus margin moved out before the growth is sized at the current setting (the removal runs first).
  *
  * Steps on the lending chain come first, then the Hyperliquid steps that depend on them.
  */
 import { feeCapUsd } from "../bridge/config.ts";
-import { HL_WITHDRAW_FEE_USD, withdrawalCostUsd } from "../bridge/hypercore.ts";
+import { HL_WITHDRAW_RESERVE_USD, withdrawalCostUsd } from "../bridge/hypercore.ts";
 import type { Direction } from "../bridge/types.ts";
 import type { Config } from "../config/schema.ts";
 import { pct, usd } from "../format.ts";
@@ -86,7 +91,7 @@ export interface PolicyState {
    * target includes it, and the action supplies it before trading the rest. The lending distance stays Morpho's.
    */
   walletCollateral?: number;
-  /** Live: the hedge coin's lot (10^−szDecimals coins); a short change under one lot is none. Default 0. */
+  /** Live (required): the hedge coin's lot, 10^−szDecimals coins; Hyperliquid's sizes are whole lots. */
   lot?: number;
   /** A bridge transfer is in flight: only emergencies act. */
   inFlight: boolean;
@@ -140,6 +145,10 @@ export interface Policy {
   maxNetDeltaRatio: number;
   /** Live: no smaller transfer (the bridge refuses it), and no smaller wallet balance is repaid. */
   minTransferUsd: number;
+  /** Live: how far a sell's IOC limit sits under the mid (config.execution.slippageBps): see orderPrice. */
+  slippageBps: number;
+  /** Live: capital.maxEquityUsd. Wallet stablecoins that would take equity past it are idle (see counted()). */
+  maxEquityUsd?: number;
   costs: Costs;
 }
 
@@ -165,6 +174,8 @@ export function rebalancePolicy(config: Config, targets: Targets): Policy {
     rules: "live",
     maxNetDeltaRatio: config.monitor.maxNetDeltaRatio,
     minTransferUsd: config.bridge.minTransferUsd,
+    slippageBps: config.execution.slippageBps,
+    ...(config.capital.maxEquityUsd !== undefined && { maxEquityUsd: config.capital.maxEquityUsd }),
     costs: {
       resize: () => 0,
       repay: 0,
@@ -176,8 +187,8 @@ export function rebalancePolicy(config: Config, targets: Targets): Policy {
 /** The collateral's market price: mark × ratio. */
 const price = (s: Pick<PolicyState, "mark" | "ratio">) => s.mark * s.ratio;
 /** The chain's equity: the long (live, collateral in the wallet counted with it: see counted()) less the debt. */
-const lendingEquity = (s: PolicyState) => s.collateral * price(s) - s.debt;
-const perpEquity = (s: PolicyState) => s.margin + s.freeMargin;
+const lendingEquity = (s: Pick<PolicyState, "collateral" | "debt" | "mark" | "ratio">) => s.collateral * price(s) - s.debt;
+const perpEquity = (s: Pick<PolicyState, "margin" | "freeMargin">) => s.margin + s.freeMargin;
 /** Total equity: both legs and the wallet's stablecoins (money in transit is not counted). */
 export const equity = (s: PolicyState) => lendingEquity(s) + s.wallet + perpEquity(s);
 
@@ -204,16 +215,17 @@ export function capCollateral(q: number, s: Pick<PolicyState, "collateral" | "de
 }
 
 /** Refuse a reading no plan should be made on. */
-function check(s: PolicyState) {
+function check(s: PolicyState, p: Policy) {
   const bad = Object.entries(s).filter(([, v]) => typeof v === "number" && !Number.isFinite(v));
   if (bad.length > 0) throw new Error(`cannot plan a rebalance on a non-finite ${bad.map(([k]) => k).join(", ")}`);
   if (!(s.oracle > 0 && s.mark > 0 && s.ratio > 0)) throw new Error("cannot plan a rebalance on a price or hedge ratio of zero");
+  if (p.rules === "live" && !(s.lot! > 0)) throw new Error("the live rules need the hedge coin's lot (PolicyState.lot: 10^−szDecimals)");
   if (s.short < 0) throw new Error("the hedge coin's perp position is a long, not a short: close it by hand");
   if (s.cross) throw new Error("the short is cross-margined and the plans move isolated margin: make it isolated by hand");
 }
 
 export function planRebalance(reading: PolicyState, p: Policy): Plan {
-  check(reading);
+  check(reading, p);
   const t = p.targets;
   const live = p.rules === "live";
   if (!(reading.collateral > 0)) {
@@ -241,13 +253,25 @@ export function planRebalance(reading: PolicyState, p: Policy): Plan {
 }
 
 /**
- * Live: the reading with the wallet's collateral counted with the long (`collateral` includes it, `walletCollateral`
- * says how much of it is still in the wallet), for its equity, its hedge and a resize's target; distances() is taken
- * on the reading itself. The simulation's reading as it is.
+ * Live: the reading as the plans count it: the wallet's collateral with the long (`collateral` includes it,
+ * `walletCollateral` says how much of it is still in the wallet), for its equity, its hedge and a resize's target; and
+ * the wallet's stablecoins only up to Policy.maxEquityUsd ({@link countedWallet}). distances() is taken on the reading
+ * itself. The simulation's reading as it is.
  */
 function counted(s: PolicyState, p: Policy): PolicyState {
+  if (p.rules === "simulation") return s;
   const w = s.walletCollateral ?? 0;
-  return p.rules === "live" && w > 0 && s.collateral > 0 ? { ...s, collateral: s.collateral + w } : s;
+  const r = w > 0 && s.collateral > 0 ? { ...s, collateral: s.collateral + w } : s;
+  return { ...r, wallet: countedWallet(r, p.maxEquityUsd) };
+}
+
+/**
+ * The wallet's stablecoins counted in equity under capital.maxEquityUsd: at most what keeps the total at the cap (none
+ * when the legs alone are past it). The rest is idle by design, as start left it: neither repaid nor re-levered.
+ */
+export function countedWallet(s: Pick<PolicyState, "collateral" | "debt" | "mark" | "ratio" | "wallet" | "margin" | "freeMargin">, maxEquityUsd?: number): number {
+  if (maxEquityUsd === undefined) return s.wallet;
+  return Math.max(0, s.wallet - Math.max(0, lendingEquity(s) + s.wallet + perpEquity(s) - maxEquityUsd));
 }
 
 /** Live: idle wallet stablecoins over MIN_IDLE_USD repay debt first (counted in equity all along), never more than the debt. */
@@ -297,24 +321,26 @@ function emergency(s0: PolicyState, p: Policy, d: { lending: number; perp: numbe
   }
   // Live: the cut is rounded up to an order Hyperliquid takes on the short (never skipped), and the long is cut even if
   // the short cannot follow (it is then within an order of the hedge). Free USDC may still go on the position.
-  const c = roundCut(r, q);
-  const steps = c < r.collateral && (r.collateral - c) * px >= MIN_RESIZE_USD ? [{ kind: "resizeLong", collateral: c } as Step, ...perpSteps(r, p, c * r.ratio, {}).steps] : perpSteps(r, p, keep(r, p), {}).steps;
-  return plan("emergency", cause, [...first, ...idle.steps, ...steps], `${why}: back to the trigger${c < q ? " (rounded up to an order Hyperliquid takes)" : ""}`);
+  const c = roundCut(r, p, q);
+  const steps = c.q < r.collateral && (r.collateral - c.q) * px >= MIN_RESIZE_USD ? [{ kind: "resizeLong", collateral: c.q } as Step, ...perpSteps(r, p, c.q * r.ratio, {}).steps] : perpSteps(r, p, keep(r, p), {}).steps;
+  return plan("emergency", cause, [...first, ...idle.steps, ...steps], `${why}: back to the trigger${c.deeper ? " (rounded up to an order Hyperliquid takes)" : ""}`);
 }
 
 /**
- * Live: an emergency cut to `q` the short can follow: a reduction Hyperliquid refuses (under MIN_ORDER_USD or a lot,
- * reduce-only too, but closing the whole short; R0b) is rounded up to the least it takes, or to closing both legs.
- * A larger cut only moves both legs further from liquidation.
+ * Live: an emergency cut of the long to `q`, the short's cut to q × ratio rounded up to whole lots and, if Hyperliquid
+ * would refuse that reduction (under MIN_ORDER_USD, reduce-only too, but closing the whole short: R0b), deepened to
+ * the least order it takes, or to closing both legs: never skipped. A deeper cut only moves both legs further from
+ * liquidation. Returns the long's target (its × ratio is on the lot grid) and whether it was deepened.
  */
-function roundCut(s: PolicyState, q: number): number {
-  const size = q * s.ratio;
-  if (!(q > 0 && q < s.collateral && s.short > size) || orderable(s.short, size, s.mark, s.lot)) return q;
-  const lot = s.lot ?? 0;
-  // A hair over the minimum, so that float rounding never leaves the order a fraction of a cent under it.
-  const least = (MIN_ORDER_USD / s.mark) * (1 + 1e-9);
-  const step = lot > 0 ? Math.ceil(least / lot) * lot : least;
-  return Math.max(0, s.short - step) / s.ratio;
+function roundCut(s: PolicyState, p: Policy, q: number): { q: number; deeper: boolean } {
+  const n = lotsPerCoin(s);
+  const held = Math.round(s.short * n);
+  const target = Math.floor(q * s.ratio * n + 1e-9);
+  if (!(q > 0 && q < s.collateral && held > target)) return { q, deeper: false };
+  // Lots in the least reduction Hyperliquid takes, valued at the least price it may be judged at.
+  const least = Math.ceil((MIN_ORDER_USD * n) / orderPrice(s, p, "buy") - 1e-9);
+  const lots = held - target >= least ? target : Math.max(0, held - least);
+  return { q: lots / n / s.ratio, deeper: lots < target };
 }
 
 /**
@@ -366,8 +392,8 @@ function recentre(s0: PolicyState, p: Policy, d: { lending: number; perp: number
     return plan("recentre", cause, [...idle.steps, ...chain, ...perp.steps], `${why}, the chain holds the excess${send ? "" : " (too little to bridge)"}${rest}`);
   }
   const perp = perpSteps(s, p, keep(s, p), { withdraw: perpEquity(s) - t.perpMarginRatio * notional });
-  // Live: Hyperliquid debits its fee on top of the amount, so what is left free for the withdrawal is both.
-  const x = live ? perp.withdrawn - HL_WITHDRAW_FEE_USD : perp.withdrawn;
+  // Live: Hyperliquid debits its fee (and HyperEVM's gas) on top of the amount: what is left free covers both.
+  const x = live ? perp.withdrawn - HL_WITHDRAW_RESERVE_USD : perp.withdrawn;
   if (!transferable(p, x, "fromHyperCore")) {
     // Live: nothing worth bridging, so both legs go as far towards target as each side can on its own (a relever
     // whose long grew only as far as its short could follow finishes here once the margin has landed).
@@ -384,7 +410,7 @@ function recentre(s0: PolicyState, p: Policy, d: { lending: number; perp: number
  * to collateral × ratio (one that waited for it grows now), and the rest goes on the position.
  */
 export function planArrival(reading: PolicyState, p: Policy, direction: Direction, amount: number): Plan {
-  check(reading);
+  check(reading, p);
   if (!(Number.isFinite(amount) && amount > 0)) throw new Error(`cannot plan the arrival of ${amount} USDC`);
   const live = p.rules === "live";
   const s = counted(reading, p);
@@ -411,19 +437,39 @@ function resize(s: PolicyState, p: Policy, q: number): Step[] {
 
 /**
  * Whether both legs resize to `q`: not for a long trade below $1 (resize(), which then leaves the short alone too);
- * live, the legs resize together or not at all, so not when the short's change to q × ratio is an order Hyperliquid
- * refuses either (under MIN_ORDER_USD or a lot, but closing it: R0b).
+ * live, the legs resize together or not at all, so not when the short's change to q × ratio (on the lot grid) is an
+ * order Hyperliquid refuses (see shortOrder).
  */
 const resizes = (s: PolicyState, p: Policy, q: number) =>
-  Math.abs(q - s.collateral) * price(s) >= MIN_RESIZE_USD && (p.rules === "simulation" || orderable(s.short, q * s.ratio, s.mark, s.lot));
+  Math.abs(q - s.collateral) * price(s) >= MIN_RESIZE_USD && (p.rules === "simulation" || shortOrder(s, p, s.short, onGrid(s, q * s.ratio)));
 
-/** cap_q, and live: no further than the short can follow now (the rest of the growth waits for a later re-centre). */
+/** Live: lots per coin of the hedge coin (10^szDecimals). */
+const lotsPerCoin = (s: PolicyState) => Math.round(1 / s.lot!);
+/** Live: `size` coins on the lot grid, the nearest whole number of lots (`down`: rounded down), as k / 10^szDecimals. */
+const onGrid = (s: PolicyState, size: number, down = false) => {
+  const n = lotsPerCoin(s);
+  return Math.max(0, down ? Math.floor(size * n + 1e-9) : Math.round(size * n)) / n;
+};
+
+/**
+ * Live: the least price Hyperliquid may value an order on the short at against MIN_ORDER_USD: the mark less
+ * ADVERSE_MOVE (it may move before the order is placed), and for a sell (a growth) less the slippage its IOC limit
+ * sits under the mid. R0b did not measure whether Hyperliquid takes the mark, the mid or the limit.
+ */
+const orderPrice = (s: PolicyState, p: Policy, side: "sell" | "buy") => s.mark * (1 - ADVERSE_MOVE) * (side === "sell" ? 1 - p.slippageBps / 10_000 : 1);
+
+/** Live: whether Hyperliquid takes the order moving the short from `from` to `to` (both on the lot grid). */
+const shortOrder = (s: PolicyState, p: Policy, from: number, to: number) => orderable(from, to, orderPrice(s, p, to > from ? "sell" : "buy"), s.lot!);
+
+/**
+ * cap_q, and live: no further than the short can follow now, in whole lots (the rest of the growth waits for a later
+ * re-centre). Surplus margin moves out at the current setting; new fills take margin at the raised one.
+ */
 function capLong(q: number, s: PolicyState, p: Policy): number {
   const capped = capCollateral(q, s, p.targets);
   if (p.rules === "simulation" || capped <= s.collateral) return capped;
-  const hl = isolated(s, p, true);
-  const growable = (s.freeMargin + hl.surplus(s.margin, s.short)) / hl.unit;
-  return Math.min(capped, Math.max(s.collateral, (s.short + growable) / s.ratio));
+  const growable = (s.freeMargin + isolated(s, p).surplus(s.margin, s.short)) / isolated(s, p, true).unit;
+  return Math.min(capped, Math.max(s.collateral, onGrid(s, s.short + growable, true) / s.ratio));
 }
 
 /**
@@ -431,8 +477,9 @@ function capLong(q: number, s: PolicyState, p: Policy): number {
  * the larger leg at the mark. It is isSafe's (EXECUTION.netDeltaFloorUsd is MIN_ORDER_USD): beyond it the policy acts.
  */
 export function hedgeToleranceUsd(s: Pick<PolicyState, "collateral" | "ratio" | "short" | "mark" | "lot">, maxNetDeltaRatio: number): number {
+  if (!(s.lot! > 0)) throw new Error("the hedge tolerance needs the hedge coin's lot");
   const n = Math.max(s.collateral * s.ratio, s.short) * s.mark;
-  return Math.max(maxNetDeltaRatio * n, MIN_ORDER_USD + (s.lot ?? 0) * s.mark);
+  return Math.max(maxNetDeltaRatio * n, MIN_ORDER_USD + s.lot! * s.mark);
 }
 
 /** The short is off collateral × ratio by more than the hedge tolerance (then always by an order Hyperliquid takes). */
@@ -452,7 +499,8 @@ function hedge(s: PolicyState, p: Policy): Plan {
  * Live: Hyperliquid's isolated margin at the short's leverage setting, the mark taken ADVERSE_MOVE higher: the margin
  * a removal must leave on a short of `size` (the removal floor there, plus the loss getting there), what of `margin`
  * can move out (none below $1), and the free USDC one more coin of short takes. `grow`: at the setting a growth
- * raises it to first, the target's if higher (the setting is never lowered).
+ * raises it to (ensureShort, before the order), the target's if higher (the setting is never lowered); a removal
+ * planned before the growth runs at the current setting.
  */
 function isolated(s: PolicyState, p: Policy, grow = false) {
   const setting = s.perpLeverage ?? p.targets.perpLeverage;
@@ -484,31 +532,33 @@ function perpSteps(s: PolicyState, p: Policy, size: number, o: { withdraw?: numb
   const steps: Step[] = [];
   let { margin, freeMargin: free, short } = s;
   let missing = 0;
-  if (size < short && orderable(short, size, s.mark, s.lot)) {
+  const target = onGrid(s, size);
+  if (target < short && shortOrder(s, p, short, target)) {
     // Reducing releases the same share of the margin, after the taker fee, to free USDC (counted net of the loss
     // the reduced part takes if the mark rises first).
-    const fee = (short - size) * s.mark * TAKER_FEE;
-    const released = (margin - fee) * (1 - size / short);
-    steps.push({ kind: "resizeShort", size });
+    const fee = (short - target) * s.mark * TAKER_FEE;
+    const released = (margin - fee) * (1 - target / short);
+    steps.push({ kind: "resizeShort", size: target });
     margin -= fee + released;
-    free += Math.max(0, released - (short - size) * s.mark * ADVERSE_MOVE);
-    short = size;
-  } else if (size > short && orderable(short, size, s.mark, s.lot)) {
-    // Surplus margin is moved out first (at the setting the growth raises it to); Hyperliquid fills only what free
-    // USDC covers, so grow only that far.
-    hl = isolated(s, p, true);
+    free += Math.max(0, released - (short - target) * s.mark * ADVERSE_MOVE);
+    short = target;
+  } else if (target > short && shortOrder(s, p, short, target)) {
+    // Surplus margin is moved out first, at the current setting (the removal runs before ensureShort raises it); new
+    // fills take margin at the raised setting. Hyperliquid fills only what free USDC covers, so grow only that far.
+    const raised = isolated(s, p, true);
     const surplus = hl.surplus(margin, short);
-    let grown = Math.min(size, short + (free + surplus) / hl.unit);
-    if (!orderable(short, grown, s.mark, s.lot)) grown = short;
-    missing = (size - grown) * hl.unit;
+    let grown = Math.min(target, onGrid(s, short + (free + surplus) / raised.unit, true));
+    if (!shortOrder(s, p, short, grown)) grown = short;
+    missing = (target - grown) * raised.unit;
     if (grown > short) {
-      const take = (grown - short) * hl.unit;
+      const take = (grown - short) * raised.unit;
       const move = take > free ? Math.max(take - free, MIN_MARGIN_MOVE_USD) : 0;
       if (move > 0) steps.push({ kind: "removeMargin", usd: move });
       steps.push({ kind: "resizeShort", size: grown });
-      margin += -move + ((grown - short) * s.mark) / hl.lev - (grown - short) * s.mark * TAKER_FEE;
+      margin += -move + ((grown - short) * s.mark) / raised.lev - (grown - short) * s.mark * TAKER_FEE;
       free += move - take;
       short = grown;
+      hl = raised;
     }
   }
   // Everything free goes on the position, except what is withdrawn; margin comes off only down to the floor.

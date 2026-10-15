@@ -122,9 +122,9 @@ export async function openPosition(ctx: Context, v: Venue, requestedUsd: number)
 
 /**
  * Close the hedged position on `v`, chain first (closeChainFirst): quote and send the long's close, and buy back the
- * short only once its receipt is in. A close refused (by its quote, its re-quote or its simulation) or not confirmed
- * leaves the short in place: the position stays hedged. Either leg may already be gone (a close run again after a
- * failure closes what is left).
+ * short only once its receipt is in. A close refused (a wallet transaction still pending, its quote, its re-quote or
+ * its simulation) or not confirmed leaves the short in place: the position stays hedged. Either leg may already be
+ * gone (a close run again after a failure closes what is left).
  */
 export async function closePosition(ctx: Context, v: Venue) {
   const { config, market, store, log } = ctx;
@@ -134,17 +134,24 @@ export async function closePosition(ctx: Context, v: Venue) {
   await perp.checkSigner();
   const closed = await closeChainFirst({
     closeLong: async () => {
-      const existing = await v.lending.readPosition(v.user);
+      const [existing, sent, mined] = await Promise.all([
+        v.lending.readPosition(v.user),
+        v.client.getTransactionCount({ address: v.user, blockTag: "pending" }),
+        v.client.getTransactionCount({ address: v.user }),
+      ]);
+      // A close whose outcome is unknown is never followed by another (decision 5, principle 2).
+      if (sent > mined) throw new Error("a transaction from the strategy wallet is still pending (it may be the long's close): run close again once it is mined or dropped");
       if (existing.collateral === 0n && existing.debt === 0n) {
         console.log("No long position.");
         return false;
       }
-      const plan = await planClose({ ...v, config, market, fraction: 1 });
-      await v.send(plan.calls);
-      console.log(`Long remaining: ${longAmounts(market, await v.lending.readPosition(v.user))}`);
-      // For real, record it as soon as it is closed: a failed buy-back then leaves an accurate state.
-      if (v.live) store.save({ ...store.load(), long: undefined });
+      await v.send((await planClose({ ...v, config, market, fraction: 1 })).calls);
       return true;
+    },
+    afterLong: async () => {
+      // For real, recorded as soon as it is closed: a failed buy-back then leaves an accurate state.
+      if (v.live) store.save({ ...store.load(), long: undefined });
+      console.log(`Long remaining: ${longAmounts(market, await v.lending.readPosition(v.user))}`);
     },
     closeShort: async () => {
       const fill = await closeShort(perp, { coin, slippageBps: config.execution.slippageBps });

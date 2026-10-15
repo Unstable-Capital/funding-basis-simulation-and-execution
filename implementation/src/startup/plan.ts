@@ -1,4 +1,4 @@
-import { HL_WITHDRAW_FEE_USD, maxWithdrawalUsd } from "../bridge/hypercore.ts";
+import { maxWithdrawalUsd, spotToPerpsUsd } from "../bridge/hypercore.ts";
 import type { Direction } from "../bridge/types.ts";
 import { checkDeposits, freePerpUsdc, type DepositBalances, type DepositCheck } from "../capital/deposits.ts";
 import type { HyperliquidAccount } from "../perp/venue.ts";
@@ -29,7 +29,7 @@ export interface StartPlan {
   /**
    * The transfer that gets there, when the imbalance is at least bridge.minTransferUsd; `spotToPerps` is the spot
    * USDC a withdrawal moves to perps first (it leaves from perps, which also pay Hyperliquid's fee: a withdrawal of
-   * `amountUsd` leaves perps holding at least amountUsd + HL_WITHDRAW_FEE_USD, or it is cut to fit).
+   * `amountUsd` leaves perps holding at least withdrawalDebitUsd(amountUsd), or it is cut to fit).
    */
   transfer?: { direction: Direction; amountUsd: number; spotToPerps: number };
   /** The deposit check of the balances once the transfer is in (fees aside): the plan that opens and what blocks it. */
@@ -65,11 +65,9 @@ export function planStartup(config: Config, t: Targets, b: StartBalances, coin: 
   if (rebalance && amountUsd >= config.bridge.minTransferUsd) {
     if (gap > 0) transfer = { direction: "toHyperCore", amountUsd, spotToPerps: 0 };
     else {
-      // On a standard account, spot USDC tops perps up to the withdrawal plus Hyperliquid's fee on it (in whole cents,
-      // as far as spot goes); a unified account withdraws from its one balance. Perps must hold the amount and the
-      // fee, so what they hold then caps the amount.
-      const short = Math.ceil((amountUsd + HL_WITHDRAW_FEE_USD - hl.withdrawable) * 100) / 100;
-      const spotToPerps = hl.abstraction !== "unifiedAccount" ? Math.max(0, Math.min(short, Math.floor(hl.spotUsdc * 100) / 100)) : 0;
+      // Perps pay for the withdrawal and its reserve (a standard account's spot moved there first, as far as it goes;
+      // a unified account withdraws from its one balance): what they then hold caps the amount.
+      const spotToPerps = spotToPerpsUsd(amountUsd, hl);
       amountUsd = Math.min(amountUsd, maxWithdrawalUsd(hl.abstraction === "unifiedAccount" ? free : hl.withdrawable + spotToPerps));
       if (amountUsd >= config.bridge.minTransferUsd) transfer = { direction: "fromHyperCore", amountUsd, spotToPerps };
     }

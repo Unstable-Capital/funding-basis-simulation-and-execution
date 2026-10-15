@@ -6,19 +6,21 @@
  *
  * - A1 lending distance d_L (oracle) = target ± 0.6 pp; A2 perp distance d_P (mark) = target −0.5 / +1.5 pp.
  * - A3 hedge: |Q·r − S| × mark ≤ max(maxNetDeltaRatio × N, $10 + 1 lot) (the policy's and isSafe's tolerance).
- * - A4 lending share of total equity = the derived share ± 3 pp, leverage = target ± 4%.
+ * - A4 lending share of total equity = the derived share ± 3 pp, leverage = target ± 4%; under capital.maxEquityUsd
+ *   the wallet's stablecoins count only up to the cap, as the policy counts them (countedWallet).
  * - A5 transfers (the bridge journal): each arrived, none in flight or held for a manual check, the fee within its
  *   quote (when the arrival is readable), and a withdrawal's Hyperliquid debit = the amount plus a fee of at most
- *   HL_WITHDRAW_FEE_USD and HyperEVM's gas (mainnet ledger, 2026-10-15: $1.002189 on the account's first withdrawal,
- *   $0.001631 on the next: $1 is a bound, not a constant).
- * - A6 swaps: every router the executor allows is an aggregator's, every approval it gave went to one (or to
- *   Morpho), each swap it ran went through an allowed router, and each one's minimum out stayed within
- *   maxOracleDeviationBps of its input's oracle value.
+ *   HL_WITHDRAW_RESERVE_USD: Hyperliquid's $1 and HyperEVM's gas (mainnet ledger, 2026-10-15: $1.002189 on the
+ *   account's first withdrawal, $0.001631 on the next; the debit can exceed $1 by the gas, and the $1 is not charged
+ *   on every withdrawal).
+ * - A6 swaps: every router the executor allows (its RouterSet events since its deployment) is an aggregator's, every
+ *   approval it gave in the window went to one (or to Morpho), each swap it ran in the window went through an allowed
+ *   router, and each one's minimum out stayed within maxOracleDeviationBps of its input's oracle value.
  */
-import { HL_WITHDRAW_FEE_USD } from "../bridge/hypercore.ts";
+import { HL_WITHDRAW_GAS_MAX_USD, HL_WITHDRAW_RESERVE_USD } from "../bridge/hypercore.ts";
 import type { Transfer } from "../bridge/types.ts";
 import { pct, usd } from "../format.ts";
-import { distances, hedgeToleranceUsd, type PolicyState } from "../rebalance/policy.ts";
+import { countedWallet, distances, hedgeToleranceUsd, type PolicyState } from "../rebalance/policy.ts";
 import type { Targets } from "../strategy/targets.ts";
 
 export type CheckId = "A1" | "A2" | "A3" | "A4" | "A5" | "A6";
@@ -33,7 +35,7 @@ export interface CheckResult {
 /** Tolerances of the acceptance assertions (SERVICE-PLAN.md P8c). */
 export const CHECK_TOLERANCE = {
   /** A5: a withdrawal's ledger fee may exceed HL_WITHDRAW_FEE_USD by HyperEVM's gas, this much at most. */
-  withdrawGasUsd: 0.01,
+  withdrawGasUsd: HL_WITHDRAW_GAS_MAX_USD,
   /** A1: d_L within ± this of its target. */
   lending: 0.006,
   /** A2: d_P within −below / +above of its target. */
@@ -68,24 +70,25 @@ export interface ExecutorCheck {
   executor: string;
   /** The aggregator routers of the chain (routersFor), plus any test router a fork allows (MockRouter). */
   allowList: string[];
-  /** Routers the executor's RouterSet events left allowed. */
+  /** Routers the executor's RouterSet events since its deployment left allowed. */
   allowed: string[];
   /** Spenders of every approval the executor gave (Approval events, owner = executor, value > 0). */
   approved: string[];
   calls: ExecutorCall[];
-  /** Blocks scanned, for the report. */
+  /** Blocks scanned, for the report: the allow list from `since` (at or before its deployment), the calls from `fromBlock`. */
+  since: bigint;
   fromBlock: bigint;
   toBlock: bigint;
 }
 
 export interface CheckInput {
   /** Both legs as the policy reads them (with the hedge coin's lot). */
-  legs: Omit<PolicyState, "inFlight">;
+  legs: Omit<PolicyState, "inFlight"> & { lot: number };
   targets: Targets;
   maxNetDeltaRatio: number;
   maxOracleDeviationBps: number;
-  /** The wallet's stablecoins are idle by design (capital.maxEquityUsd caps what start deploys): left out of A4. */
-  walletIdle?: boolean;
+  /** capital.maxEquityUsd: the wallet's stablecoins beyond it are idle by design (start left them), out of A4. */
+  maxEquityUsd?: number;
   transfers: TransferCheck[];
   /** Absent: no executor recorded, A6 is n/a. */
   executor?: ExecutorCheck;
@@ -128,16 +131,17 @@ export function checkHedge(c: Pick<CheckInput, "legs" | "maxNetDeltaRatio">): Ch
   };
 }
 
-export function checkShares(c: Pick<CheckInput, "legs" | "targets" | "walletIdle">): CheckResult {
+export function checkShares(c: Pick<CheckInput, "legs" | "targets" | "maxEquityUsd">): CheckResult {
   const { legs: s, targets: t } = c;
   if (!(s.collateral > 0)) return { id: "A4", status: "n/a", detail: "no long" };
   const px = s.mark * s.ratio;
   const lending = s.collateral * px - s.debt;
-  const total = lending + s.margin + s.freeMargin + (c.walletIdle ? 0 : s.wallet);
+  const wallet = countedWallet(s, c.maxEquityUsd);
+  const total = lending + s.margin + s.freeMargin + wallet;
   const share = lending / total;
   const leverage = (s.collateral * px) / total;
   const ok = Math.abs(share - t.lendingShare) <= CHECK_TOLERANCE.share + 1e-12 && Math.abs(leverage / t.leverage - 1) <= CHECK_TOLERANCE.leverage + 1e-12;
-  const idle = c.walletIdle && s.wallet > 0 ? ` (${usd(s.wallet)} in the wallet left out: idle under capital.maxEquityUsd)` : "";
+  const idle = s.wallet - wallet > 0.005 ? ` (${usd(s.wallet - wallet)} in the wallet left out: idle under capital.maxEquityUsd)` : "";
   return {
     id: "A4",
     status: ok ? "pass" : "fail",
@@ -161,15 +165,15 @@ export function checkTransfers(c: Pick<CheckInput, "transfers">): CheckResult {
     }
     if (t.direction === "fromHyperCore" && t.status !== "failed") {
       if (!hlDebit) unread.push(`${t.id} Hyperliquid debit`);
-      else if (Math.abs(hlDebit.amountUsd - amount) > 1e-6 || hlDebit.feeUsd > HL_WITHDRAW_FEE_USD + CHECK_TOLERANCE.withdrawGasUsd) {
-        problems.push(`${t.id}: Hyperliquid debited ${usd(hlDebit.amountUsd)} + ${usd(hlDebit.feeUsd)} for a withdrawal of ${usd(amount)} (expected the amount + at most ${usd(HL_WITHDRAW_FEE_USD + CHECK_TOLERANCE.withdrawGasUsd)})`);
+      else if (Math.abs(hlDebit.amountUsd - amount) > 1e-6 || hlDebit.feeUsd > HL_WITHDRAW_RESERVE_USD + 1e-9) {
+        problems.push(`${t.id}: Hyperliquid debited ${usd(hlDebit.amountUsd)} + ${usd(hlDebit.feeUsd)} for a withdrawal of ${usd(amount)} (expected the amount + at most ${usd(HL_WITHDRAW_RESERVE_USD)})`);
       }
     }
   }
   const counted = `${c.transfers.length} transfer${c.transfers.length === 1 ? "" : "s"}`;
   const notRead = unread.length ? `; not readable: ${unread.join(", ")}` : "";
   if (problems.length) return { id: "A5", status: "fail", detail: `${counted}: ${problems.join("; ")}${notRead}` };
-  return { id: "A5", status: "pass", detail: `${counted}, every one arrived within its quote's fee, withdrawals debited the amount + at most ${usd(HL_WITHDRAW_FEE_USD + CHECK_TOLERANCE.withdrawGasUsd)}${notRead}` };
+  return { id: "A5", status: "pass", detail: `${counted}, every one arrived within its quote's fee, withdrawals debited the amount + at most ${usd(HL_WITHDRAW_RESERVE_USD)}${notRead}` };
 }
 
 export function checkSwaps(c: Pick<CheckInput, "executor" | "maxOracleDeviationBps">): CheckResult {
@@ -187,7 +191,7 @@ export function checkSwaps(c: Pick<CheckInput, "executor" | "maxOracleDeviationB
       problems.push(`${call.fn} ${call.tx} accepted ${pct(1 - call.minOut / call.inputValue)} under its input's oracle value (at most ${pct(max)})`);
     }
   }
-  const scope = `${e.calls.length} executor call${e.calls.length === 1 ? "" : "s"} in blocks ${e.fromBlock}–${e.toBlock}`;
+  const scope = `routers allowed since block ${e.since}, ${e.calls.length} executor call${e.calls.length === 1 ? "" : "s"} in blocks ${e.fromBlock}–${e.toBlock}`;
   const note = unpriced ? `; ${unpriced} not priced (no oracle state at their block)` : "";
   if (problems.length) return { id: "A6", status: "fail", detail: `${scope}: ${problems.join("; ")}` };
   return { id: "A6", status: "pass", detail: `${scope}: only aggregator routers allowed and approved, every minimum within ${pct(max)} of the oracle${note}` };

@@ -4,17 +4,23 @@
  *
  * Journal (kind "bridge-command", one open at a time): planned {direction, amountUsd} → sent {transfer} → its end
  * (arrived or failed). The transfer itself is journaled by the bridge (kind "bridge"). A run that finds a command
- * open resumes it instead of acting on its own request: the transfer the bridge started after the command was
- * planned is followed to its end, never sent again; with none started (a stop before the send) the command is
- * closed as not sent, and the new request goes ahead.
+ * open resumes it instead of acting on its own request: its transfer (the one its `sent` step names, or, stopped
+ * before that step, the bridge's first transfer of its direction and amount journaled after its plan) is followed to
+ * its end, never sent again; with none started (a stop before the send) the command is closed as not sent, and the
+ * new request goes ahead.
  */
+import { mkdtempSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { formatUnits, parseUnits } from "viem";
-import { freePerpUsdc } from "../capital/deposits.ts";
+import type { Context } from "../cli/context.ts";
+import type { Venue } from "../cli/venue.ts";
+import { freePerpUsdc, tokenBalance } from "../capital/deposits.ts";
 import { usd } from "../format.ts";
 import type { HyperliquidAccount } from "../perp/venue.ts";
-import { Journal } from "../state/journal.ts";
-import { HL_WITHDRAW_FEE_USD, maxWithdrawalUsd, withdrawalDebitUsd } from "./hypercore.ts";
-import { BRIDGE_KIND, errorLine, TransferInFlightError, waitForArrival, type Bridge, type Direction, type Transfer, type WaitOptions } from "./types.ts";
+import { Journal, type JournalEntry } from "../state/journal.ts";
+import { floorCents, HL_WITHDRAW_FEE_USD, maxWithdrawalUsd, spotToPerpsUsd, withdrawalDebitUsd } from "./hypercore.ts";
+import { BRIDGE_KIND, errorLine, transferFromJournal, TransferInFlightError, waitForArrival, type Bridge, type Direction, type Transfer, type WaitOptions } from "./types.ts";
 
 export const BRIDGE_COMMAND_KIND = "bridge-command";
 
@@ -28,7 +34,7 @@ export interface TransferRequest {
 
 export interface TransferPlan {
   direction: Direction;
-  /** USDC sent (whole cents); a withdrawal takes HL_WITHDRAW_FEE_USD more from perps. */
+  /** USDC sent (whole cents); a withdrawal takes up to HL_WITHDRAW_RESERVE_USD more from perps. */
   amountUsd: number;
   /** Spot USDC a standard Hyperliquid account moves to perps first: a withdrawal leaves from perps. */
   spotToPerps: number;
@@ -40,40 +46,39 @@ export interface TransferBalances {
   hyperliquid: HyperliquidAccount;
 }
 
-const cents = (x: number) => Math.floor(x * 100 + 1e-6) / 100;
-
 /** Parse `--to`, `--usd` and `--all`; throws on anything else. */
 export function parseTransferRequest(v: { to?: string; usd?: string; all?: boolean }): TransferRequest {
   if (v.to !== "base" && v.to !== "hl") throw new Error("--to must be base (Hyperliquid → the chain) or hl (the chain → Hyperliquid)");
   if ((v.usd === undefined) === !v.all) throw new Error("give exactly one of --usd N and --all");
   if (v.all) return { to: v.to, all: true };
   const usdc = Number(v.usd);
-  if (!(usdc > 0) || cents(usdc) !== usdc) throw new Error(`--usd takes a positive amount of USDC in whole cents, not ${v.usd}`);
+  if (!(usdc > 0) || floorCents(usdc) !== usdc) throw new Error(`--usd takes a positive amount of USDC in whole cents, not ${v.usd}`);
   return { to: v.to, usd: usdc };
 }
 
 /**
  * What `r` moves from `b`: to Hyperliquid, at most the wallet's USDC (`--all`: all of it); to the chain, at most what
- * perps hold less Hyperliquid's fee on top of the amount (`--all`: all of it but the fee), a standard account's spot
- * USDC moved to perps first as far as needed. Refuses an amount under bridge.minTransferUsd or above what is there.
+ * perps and spot hold less the withdrawal's reserve on top of the amount (`--all`: all of it but the reserve), a
+ * standard account's spot USDC moved to perps first as far as needed. Refuses an amount under bridge.minTransferUsd or
+ * above what is there.
  */
 export function planTransfer(r: TransferRequest, b: TransferBalances, minTransferUsd: number): TransferPlan {
   const hl = b.hyperliquid;
   let plan: TransferPlan;
   if (r.to === "hl") {
-    const amountUsd = r.all ? cents(b.walletUsdc) : r.usd!;
+    const amountUsd = r.all ? floorCents(b.walletUsdc) : r.usd!;
     if (amountUsd > b.walletUsdc + 1e-9) throw new Error(`the strategy wallet holds ${usd(b.walletUsdc)}, less than the ${usd(amountUsd)} asked`);
     plan = { direction: "toHyperCore", amountUsd, spotToPerps: 0 };
   } else {
-    const unified = hl.abstraction === "unifiedAccount";
-    // What perps can hold for the withdrawal: a unified account's one balance, else perps plus all of spot.
-    const available = unified ? freePerpUsdc(hl) : hl.withdrawable + hl.spotUsdc;
+    // Perps plus spot pay for the withdrawal (spot moved to perps first on a standard account).
+    const available = freePerpUsdc(hl);
     const amountUsd = r.all ? maxWithdrawalUsd(available) : r.usd!;
     if (withdrawalDebitUsd(amountUsd) > available + 1e-9) {
-      throw new Error(`Hyperliquid has ${usd(available)} free; withdrawing ${usd(amountUsd)} takes ${usd(withdrawalDebitUsd(amountUsd))} (its ${usd(HL_WITHDRAW_FEE_USD)} fee on top)`);
+      throw new Error(
+        `Hyperliquid has ${usd(available)} free; withdrawing ${usd(amountUsd)} takes up to ${usd(withdrawalDebitUsd(amountUsd))} (its ${usd(HL_WITHDRAW_FEE_USD)} fee and HyperEVM's gas on top)`,
+      );
     }
-    const short = Math.ceil((withdrawalDebitUsd(amountUsd) - hl.withdrawable) * 100 - 1e-6) / 100;
-    plan = { direction: "fromHyperCore", amountUsd, spotToPerps: unified ? 0 : Math.max(0, Math.min(short, cents(hl.spotUsdc))) };
+    plan = { direction: "fromHyperCore", amountUsd, spotToPerps: spotToPerpsUsd(amountUsd, hl) };
   }
   if (plan.amountUsd < minTransferUsd) throw new Error(`${usd(plan.amountUsd)} is below bridge.minTransferUsd (${usd(minTransferUsd)})`);
   return plan;
@@ -100,25 +105,38 @@ export interface TransferResult {
 }
 
 /**
- * Resume the transfer command a stopped run left open, if any: the transfer the bridge started after it was planned is
- * followed to its end (never sent again) and the command closed with it; with none started, nothing was sent, and the
- * command is closed as such (undefined: the caller may go ahead with a new request).
+ * Resume the transfer command a stopped run left open, if any: its transfer (see the module comment) is followed to
+ * its end (never sent again) and the command closed with it; with none started, nothing was sent, and the command is
+ * closed as such (undefined: the caller may go ahead with a new request).
  */
 export async function resumeTransfer(s: Pick<TransferSteps, "journal" | "bridge" | "wait" | "log">): Promise<TransferResult | undefined> {
   const log = s.log ?? ((line: string) => console.log(line));
   const prior = s.journal.open(BRIDGE_COMMAND_KIND).at(-1);
   if (!prior) return undefined;
   const planned = prior.steps.find((e) => e.step === "planned");
-  const sent = planned && s.journal.actions(BRIDGE_KIND).findLast((a) => a.steps[0]!.seq > planned.seq);
+  const sent = (prior.data.transfer as string | undefined) ?? (planned && startedFor(s.journal, planned));
   if (sent) {
-    log(`Resuming transfer command ${prior.id} (${prior.step}): following transfer ${sent.id}; nothing new is sent (run again for another transfer).`);
-    if (prior.step !== "sent") s.journal.append(prior.id, BRIDGE_COMMAND_KIND, "sent", { transfer: sent.id });
-    return { id: prior.id, resumed: true, transfer: await finish(s, prior.id, sent.id, log) };
+    log(`Resuming transfer command ${prior.id} (${prior.step}): following transfer ${sent}; nothing new is sent (run again for another transfer).`);
+    if (prior.step !== "sent") s.journal.append(prior.id, BRIDGE_COMMAND_KIND, "sent", { transfer: sent });
+    return { id: prior.id, resumed: true, transfer: await finish(s, prior.id, sent, log) };
   }
   // The bridge journals a transfer before anything leaves: none means nothing was sent.
   s.journal.end(prior.id, BRIDGE_COMMAND_KIND, "failed", { note: "stopped before its transfer was sent; nothing was bridged" });
   log(`Transfer command ${prior.id} had stopped before sending anything: closed.`);
   return undefined;
+}
+
+/**
+ * The transfer a command stopped between its plan and its `sent` step had started, if any: the bridge's first transfer
+ * journaled after the plan with the plan's direction and amount. Another (a start-up's, an episode's) is not this
+ * command's to follow.
+ */
+function startedFor(journal: Journal, planned: JournalEntry): string | undefined {
+  const amount = parseUnits(Number(planned.data.amountUsd).toFixed(2), 6);
+  return journal
+    .actions(BRIDGE_KIND)
+    .map((a) => ({ seq: a.steps[0]!.seq, t: transferFromJournal(a) }))
+    .find(({ seq, t }) => seq > planned.seq && t.direction === planned.data.direction && t.amount === amount)?.t.id;
 }
 
 /**
@@ -182,4 +200,30 @@ async function follow(s: Pick<TransferSteps, "bridge" | "wait">, id: string, log
   } catch (err) {
     throw new Error(`${errorLine(err)}; it stays journaled: run the bridge command again to follow it (it is never sent twice)`);
   }
+}
+
+/**
+ * The transfer command's steps on a Venue (cli/venue.ts rehearseThenExecute): the wallet's USDC on the fork or live,
+ * the Venue's Hyperliquid (a paper one on a rehearsal), spot moved to perps there, and `run`'s journal and bridge.
+ */
+export function venueTransferSteps(ctx: Pick<Context, "config" | "market">, v: Pick<Venue, "live" | "client" | "user" | "perp">, run: { journal: Journal; bridge: Bridge }): TransferSteps {
+  return {
+    ...run,
+    minTransferUsd: ctx.config.bridge.minTransferUsd,
+    balances: async () => {
+      const perp = await v.perp();
+      const [walletUsdc, hyperliquid] = await Promise.all([tokenBalance(v.client, ctx.market.depositAsset, v.user), perp.readAccount(perp.account)]);
+      console.log(`Strategy wallet on ${ctx.market.chain}: ${walletUsdc} USDC · Hyperliquid ${perp.account} (${perp.network}): perps ${hyperliquid.withdrawable} · spot ${hyperliquid.spotUsdc} USDC`);
+      return { walletUsdc, hyperliquid };
+    },
+    spotToPerps: async (usdc) => (await v.perp()).transferToPerp(usdc),
+    // The rehearsal's fake bridge delivers within seconds.
+    wait: v.live ? {} : { pollMs: 250 },
+  };
+}
+
+/** A rehearsal's journal and bridge: a throwaway journal file, and the Venue's fake bridge (its transfer exists only on the fork). */
+export async function rehearsalTransfer(v: Pick<Venue, "bridge">): Promise<{ journal: Journal; bridge: Bridge }> {
+  const journal = new Journal(join(mkdtempSync(join(tmpdir(), "lfa-bridge-")), "journal.ndjson"));
+  return { journal, bridge: await v.bridge(journal) };
 }

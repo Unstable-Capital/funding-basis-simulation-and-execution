@@ -102,7 +102,7 @@ export function replay(g: Golden): Replay {
   const swapCost = (usd: number) => usd * interp(usd, c.swap_sizes, c.swap_bps) * 1e-4 * c.swap_mult;
   const bridgeFee = (x: number, d: Direction) => (d === "fromHyperCore" ? c.bridge_flat + c.hl_withdraw_fee : c.bridge_flat) + x * c.bridge_bps * 1e-4;
   const policy = (gas: number): Policy => ({
-    targets, rules: "simulation", maxNetDeltaRatio: 0, minTransferUsd: 0,
+    targets, rules: "simulation", maxNetDeltaRatio: 0, minTransferUsd: 0, slippageBps: 0,
     costs: { resize: (usd) => swapCost(usd) + G.resize * gas, repay: (G.mint + G.repay) * gas, bridgeFee },
   });
 

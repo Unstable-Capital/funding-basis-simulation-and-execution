@@ -15,14 +15,22 @@ export const maintenanceMargin = (maxLeverage: number) => 1 / (2 * maxLeverage);
 export const MIN_ORDER_USD = 10;
 
 /**
- * Whether Hyperliquid takes an order moving a position of `from` coins to `to` (a lot of `lot` coins, mark `mark`):
- * any order closing all of it, else at least MIN_ORDER_USD and one lot.
+ * Whether Hyperliquid takes an order moving a position of `from` coins to `to`, judged as it is sent: whole lots of
+ * `lot` coins (the change rounded down), at least one, and either closing the position (an order for the remaining
+ * size) or worth at least MIN_ORDER_USD at `price`. R0b did not measure which price Hyperliquid values an order at
+ * (the mark, the mid or its limit, which sits the slippage under the mid for a sell): callers pass the least they
+ * expect (the policy's orderPrice).
  */
-export const orderable = (from: number, to: number, mark: number, lot = 0) => {
-  const change = Math.abs(to - from);
-  if (!(change > 0)) return false;
-  return to === 0 || (change * mark >= MIN_ORDER_USD && change >= lot);
-};
+export function orderable(from: number, to: number, price: number, lot: number): boolean {
+  const lots = Math.floor(Math.abs(to - from) / lot + 1e-9);
+  return lots >= 1 && (to === 0 || lots * lot * price >= MIN_ORDER_USD);
+}
+
+/**
+ * `coins` rounded to the nearest whole number of lots (10^−szDecimals), as the exact decimal a float holds
+ * (k / 10^szDecimals): sizes on the lot grid, and the order for a change between two of them.
+ */
+export const wholeLots = (coins: number, szDecimals: number) => Math.round(coins * 10 ** szDecimals) / 10 ** szDecimals;
 
 /** Hyperliquid releases margin (withdrawals, isolated-margin removal) only down to max(notional / leverage, 10% of notional). */
 export const REMOVAL_FLOOR = 0.1;
@@ -117,7 +125,11 @@ export interface PerpTrader extends PerpVenue {
   transferToPerp(usd: number): Promise<void>;
 }
 
-/** Size a market-like IOC order of `size` coins: a sell at mid − slippage, or a buy at mid + slippage. */
+/**
+ * Size a market-like IOC order of `size` coins: a sell at mid − slippage, or a buy at mid + slippage. The size is
+ * truncated to whole lots: a size computed as a difference of two sizes (a float a hair under a whole number of lots)
+ * would lose a lot here, so such a caller passes {@link wholeLots} of it.
+ */
 export async function planPerpOrder(venue: PerpVenue, p: { coin: string; size: number; slippageBps: number; side: "sell" | "buy" }): Promise<PerpOrder> {
   const market = await venue.readMarket(p.coin);
   const size = formatSize(p.size, market.szDecimals);

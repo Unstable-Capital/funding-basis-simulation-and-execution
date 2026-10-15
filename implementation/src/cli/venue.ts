@@ -1,6 +1,6 @@
 import { generatePrivateKey as generateDisposableKey, privateKeyToAccount as disposableAccountFromKey } from "viem/accounts";
 import { ExchangeClient, HttpTransport, InfoClient } from "@nktkas/hyperliquid";
-import { createWalletClient, fallback, formatUnits, http, isAddressEqual, parseEther, parseUnits, type Account, type Address, type Chain, type PublicClient, type TransactionReceipt, type Transport, type WalletClient } from "viem";
+import { createWalletClient, fallback, formatUnits, http, isAddressEqual, parseEther, parseUnits, zeroAddress, type Account, type Address, type Chain, type PublicClient, type TransactionReceipt, type Transport, type WalletClient } from "viem";
 import { privateKeyToAccount, type PrivateKeyAccount } from "viem/accounts";
 import { CCTP_CHAINS, type EvmChain } from "../bridge/addresses.ts";
 import { HyperCoreBridge } from "../bridge/bridge.ts";
@@ -57,7 +57,10 @@ export interface Venue {
   client: PublicClient;
   lending: LendingMarket;
   user: Address;
+  /** The strategy wallet's LeverageExecutor; zeroAddress for a command run without one (rehearseThenExecute's `executor: false`). */
   executor: Address;
+  /** A block at or before the executor's deployment, when known: where its history starts (check/read.ts A6). */
+  executorBlock?: bigint;
   /** How it quotes swaps (see {@link venueSwap}): the aggregators, or with `scripted` on a fork the price kit's router. */
   swap: SwapSettings;
   /**
@@ -109,13 +112,15 @@ export async function claimLive(ctx: Context, opts: { fundUsd?: number; rebind?:
  * Run `body` first on a local fork of the market's chain with the strategy wallet impersonated (always), then, with
  * `execute`, for real, after {@link claimLive}'s checks (`rebind` goes with `execute`). `fundUsd` gives the wallet
  * that much of the deposit asset on the fork, and a paper short the margin it pairs with, or `fundPerpUsd` when given
- * (rehearsals only). The executor contract recorded in state is reused when present; otherwise one is deployed (and,
- * for real, recorded). `scripted` (mode "fork" only) installs the fork price kit on the rehearsal: the venue's swaps
- * then fill at the kit's price (Venue.prices), pinned at first to the fork's oracle price.
+ * (rehearsals only). The executor contract recorded in state is reused when present (verified, any missing router
+ * allowed); otherwise one is deployed (and, for real, recorded with the block before its deployment). `executor:
+ * false` (a command that moves no position, `bridge`) does neither, on the fork or live: Venue.executor is then
+ * zeroAddress. `scripted` (mode "fork" only) installs the fork price kit on the rehearsal: the venue's swaps then fill
+ * at the kit's price (Venue.prices), pinned at first to the fork's oracle price.
  */
 export async function rehearseThenExecute(
   ctx: Context,
-  opts: { execute: boolean; rebind?: boolean; fundUsd?: number; fundPerpUsd?: number; scripted?: boolean },
+  opts: { execute: boolean; rebind?: boolean; fundUsd?: number; fundPerpUsd?: number; scripted?: boolean; executor?: boolean },
   body: (v: Venue) => Promise<void>,
 ): Promise<void> {
   const wallet = loadStrategyWallet(ctx.env);
@@ -124,26 +129,31 @@ export async function rehearseThenExecute(
   if (opts.scripted && ctx.config.mode !== "fork") throw new Error(`the scripted price kit is for mode "fork" only, not mode "${ctx.config.mode}"`);
   if (!user) throw new Error("set STRATEGY_ADDRESS (or pass --fund to rehearse with a test account)");
   if (opts.rebind && !opts.execute) throw new Error("--rebind goes with --execute");
+  if (opts.scripted && opts.executor === false) throw new Error("the fork price kit allows its router on the executor: it needs one");
   const signer = opts.execute ? (await claimLive(ctx, opts)).signer : undefined;
   // The recorded executor belongs to the strategy wallet; a rehearsal as the test account deploys its own.
-  const recorded = wallet ? (ctx.store.load().executor as Address | undefined) : undefined;
+  const state = wallet ? ctx.store.load() : undefined;
+  const recorded = state?.executor as Address | undefined;
 
   const send = (client: PublicClient, signer: Wallet) => (calls: Call[]) =>
     sendCalls(client, signer, calls, {
       gasMultiplier: ctx.config.execution.gasMultiplier,
       onSent: (c, r) => console.log(`  ✓ ${c.description} (gas ${r.gasUsed})`),
     });
-  const getExecutor = async (client: PublicClient, signer: Wallet) => {
+  const getExecutor = async (client: PublicClient, signer: Wallet): Promise<{ executor: Address; executorBlock?: bigint }> => {
+    if (opts.executor === false) return { executor: zeroAddress };
     if (recorded && (await client.getCode({ address: recorded }))) {
       await verifyExecutor(client, recorded, user);
       // An executor deployed before an aggregator router was added allows it first.
       await send(client, signer)(await prepareRouters(client, recorded));
-      return recorded;
+      return { executor: recorded, ...(state?.executorBlock !== undefined && { executorBlock: BigInt(state.executorBlock) }) };
     }
-    return deployExecutor(client, signer);
+    // Its history starts after this block (A6 reads its RouterSet events from there).
+    const executorBlock = await client.getBlockNumber();
+    return { executor: await deployExecutor(client, signer), executorBlock };
   };
   const venue = (
-    v: { live: boolean; client: PublicClient; signer: Wallet; lending: LendingMarket; executor: Address; swap: SwapSettings; prices?: PriceKit },
+    v: { live: boolean; client: PublicClient; signer: Wallet; lending: LendingMarket; executor: Address; executorBlock?: bigint; swap: SwapSettings; prices?: PriceKit },
     trader: () => Promise<PerpTrader>,
     bridge: (perp: PerpTrader, journal: Journal, fake?: FakeSettings) => Bridge,
   ): Venue => ({
@@ -152,6 +162,7 @@ export async function rehearseThenExecute(
     lending: v.lending,
     user,
     executor: v.executor,
+    ...(v.executorBlock !== undefined && { executorBlock: v.executorBlock }),
     swap: v.swap,
     ...(v.prices && { prices: v.prices }),
     send: send(v.client, v.signer),
@@ -171,7 +182,7 @@ export async function rehearseThenExecute(
       await r.test.setBalance({ address: user, value: parseEther("1") });
       console.log("(fork: gave the wallet 1 ETH for rehearsal gas)");
     }
-    const executor = await getExecutor(r.client, r.wallet);
+    const { executor, executorBlock } = await getExecutor(r.client, r.wallet);
     // The fake bridge burns or mints the deposit asset (USDC) in the fork wallet and debits (with Hyperliquid's
     // withdrawal fee) or credits a paper Hyperliquid. In mode testnet the testnet float does the same against
     // Hyperliquid testnet: its spot USDC stands in for USDC outside Hyperliquid.
@@ -204,7 +215,7 @@ export async function rehearseThenExecute(
       : undefined;
     if (prices) console.log(`(fork price kit: ${ctx.market.hedge.coin} at ${prices.price()} on the Morpho oracle, the swap router and the paper mark)`);
     const swap = venueSwap(ctx.config, prices?.quoter);
-    await body(venue({ live: false, client: r.client, signer: r.wallet, lending, executor, swap, prices }, trader, fakeBridge));
+    await body(venue({ live: false, client: r.client, signer: r.wallet, lending, executor, executorBlock, swap, prices }, trader, fakeBridge));
   } finally {
     r.stop();
   }
@@ -212,13 +223,15 @@ export async function rehearseThenExecute(
 
   console.log("\n— Live —");
   const live = liveWallet(ctx, signer);
-  const executor = await getExecutor(ctx.chain.client, live);
-  if (executor !== recorded) {
-    ctx.store.save({ ...ctx.store.load(), executor });
-    console.log(`Deployed executor ${executor}`);
+  const { executor, executorBlock } = await getExecutor(ctx.chain.client, live);
+  if (opts.executor !== false && executor !== recorded) {
+    ctx.store.save({ ...ctx.store.load(), executor, executorBlock: String(executorBlock) });
+    console.log(`Deployed executor ${executor} (after block ${executorBlock})`);
   }
   const swap = venueSwap(ctx.config);
-  await body(venue({ live: true, client: ctx.chain.client, signer: live, lending: ctx.lending, executor, swap }, once(async () => liveTrader(ctx)), (_, journal) => liveBridge(ctx, journal)));
+  await body(
+    venue({ live: true, client: ctx.chain.client, signer: live, lending: ctx.lending, executor, executorBlock, swap }, once(async () => liveTrader(ctx)), (_, journal) => liveBridge(ctx, journal)),
+  );
 }
 
 /**

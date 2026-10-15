@@ -14,6 +14,8 @@ export interface StrategyState {
   capital?: { lendingEquity: number; perpMargin: number; notional: number };
   /** LeverageExecutor contract owned by the strategy wallet (deployed once, reused). */
   executor?: string;
+  /** A block at or before the executor's deployment (decimal): where `check` reads its history from. */
+  executorBlock?: string;
   /** Long leg as opened (base units as decimal strings). */
   long?: { openedAt: string; collateral: string; debt: string; txHash: string };
   /** Short leg as opened (size in coins, average fill price in USDC). */

@@ -1,8 +1,9 @@
 /**
  * The reads behind the position checks (check/position.ts), read-only: both legs (monitor/snapshot.ts readSnapshot,
  * with the hedge coin's lot), the bridge journal's transfers and what the venues show of each (a withdrawal's
- * Hyperliquid ledger entry, the USDC its mint delivered, a deposit's Hyperliquid credit), and the executor's
- * history over a window of blocks (its RouterSet and Approval events, the calls behind them, decoded).
+ * Hyperliquid ledger entry, the USDC its mint delivered, a deposit's Hyperliquid credit), and the executor's history:
+ * its RouterSet events since its deployment (its allow list), and over a window of blocks its Approval events and the
+ * calls behind them, decoded.
  */
 import type { InfoClient } from "@nktkas/hyperliquid";
 import { decodeFunctionData, erc20Abi, formatUnits, isAddressEqual, parseAbiItem, parseEventLogs, type Address, type Hex, type PublicClient } from "viem";
@@ -22,8 +23,9 @@ import type { CheckInput, ExecutorCall, ExecutorCheck, TransferCheck } from "./p
 
 /** About a day of Base blocks (2 s): the default window of the executor's history A6 reads. */
 export const DEFAULT_CHECK_BLOCKS = 43_200n;
-/** getLogs ranges: this many blocks per call, halved on a refusal down to MIN_LOG_CHUNK. */
+/** getLogs ranges: this many blocks per call at first, doubled after each answer up to MAX_LOG_CHUNK, halved on a refusal down to MIN_LOG_CHUNK. */
 const LOG_CHUNK = 5_000n;
+const MAX_LOG_CHUNK = 500_000n;
 const MIN_LOG_CHUNK = 250n;
 
 export interface CheckReads {
@@ -36,11 +38,13 @@ export interface CheckReads {
   hlAccount: Address;
   /** The executor recorded in state, if any. */
   executor?: Address;
+  /** A block at or before its deployment (state's executorBlock); absent: found by bisecting getCode. */
+  executorBlock?: bigint;
   /** The process's journal (read-only is enough): the bridge's transfers. */
   journal: Journal;
   /** Only transfers started at or after this time. */
   since?: Date;
-  /** The executor's history from this block (default: the last DEFAULT_CHECK_BLOCKS). */
+  /** The executor's calls from this block (default: the last DEFAULT_CHECK_BLOCKS); its allow list is read from its deployment. */
   fromBlock?: bigint;
   /** Hyperliquid's info API on the bridge's network (live: mainnet), for ledger reads; absent: not read. */
   hlInfo?: InfoClient;
@@ -57,11 +61,11 @@ export async function readCheckInput(r: CheckReads): Promise<CheckInput> {
   const targets = deriveTargets(config.rebalance, market.lltv, perpMarket.maxLeverage);
   const transfers = await readTransfers(r);
   return {
-    legs: { ...snap.legs, lot: 10 ** -perpMarket.szDecimals },
+    legs: snap.legs,
     targets,
     maxNetDeltaRatio: config.monitor.maxNetDeltaRatio,
     maxOracleDeviationBps: config.execution.maxOracleDeviationBps,
-    walletIdle: config.capital.maxEquityUsd !== undefined,
+    ...(config.capital.maxEquityUsd !== undefined && { maxEquityUsd: config.capital.maxEquityUsd }),
     transfers,
     ...(r.executor && { executor: await readExecutor(r, r.executor) }),
   };
@@ -126,13 +130,17 @@ function creditOf(ledger: Awaited<ReturnType<InfoClient["userNonFundingLedgerUpd
 const routerSet = parseAbiItem("event RouterSet(address indexed router, bool allowed)");
 const approval = parseAbiItem("event Approval(address indexed owner, address indexed spender, uint256 value)");
 
-/** The executor's routers, approvals and calls over the block window (see the module comment). */
-async function readExecutor(r: CheckReads, executor: Address): Promise<ExecutorCheck> {
+/**
+ * The executor's routers since its deployment (a router allowed at deployment or long ago still counts), and its
+ * approvals and calls over the block window (see the module comment).
+ */
+export async function readExecutor(r: Pick<CheckReads, "client" | "market" | "executorBlock" | "fromBlock" | "extraRouters">, executor: Address): Promise<ExecutorCheck> {
   const { client, market } = r;
   const toBlock = await client.getBlockNumber();
   const fromBlock = r.fromBlock ?? (toBlock > DEFAULT_CHECK_BLOCKS ? toBlock - DEFAULT_CHECK_BLOCKS : 0n);
+  const since = r.executorBlock ?? (await deploymentBlock(client, executor, toBlock));
   const allowList = [...routersFor(await client.getChainId()), ...(r.extraRouters ?? [])];
-  const sets = await logsIn(fromBlock, toBlock, (from, to) => client.getLogs({ address: executor, event: routerSet, fromBlock: from, toBlock: to }));
+  const sets = await logsIn(since, toBlock, (from, to) => client.getLogs({ address: executor, event: routerSet, fromBlock: from, toBlock: to }));
   const allowed = new Map<string, boolean>();
   for (const l of sets) allowed.set(l.args.router!.toLowerCase(), l.args.allowed!);
   const tokens = [...new Set([market.loan.address, market.collateral.address, market.depositAsset.address].map((a) => a.toLowerCase() as Address))];
@@ -151,13 +159,32 @@ async function readExecutor(r: CheckReads, executor: Address): Promise<ExecutorC
     // Morpho is approved to pull back its flash loans; every other spender must be an allowed router.
     approved: [...new Set(given.map((l) => l.args.spender!.toLowerCase() as Address))].filter((s) => !isAddressEqual(s, MORPHO_BLUE)),
     calls,
+    since,
     fromBlock,
     toBlock,
   };
 }
 
+/**
+ * The block `executor` was deployed in (its code first there), by bisecting getCode up to `head`. Needs an RPC that
+ * serves historical state; a deploy records the block in state (executorBlock) so that `check` need not.
+ */
+async function deploymentBlock(client: PublicClient, executor: Address, head: bigint): Promise<bigint> {
+  let [lo, hi] = [0n, head];
+  try {
+    while (lo < hi) {
+      const mid = (lo + hi) / 2n;
+      if (await client.getCode({ address: executor, blockNumber: mid })) hi = mid;
+      else lo = mid + 1n;
+    }
+  } catch (err) {
+    throw new Error(`cannot find executor ${executor}'s deployment block (state has no executorBlock, and the RPC serves no state at block ${(lo + hi) / 2n}): ${(err as Error).message.split("\n")[0]}`, { cause: err });
+  }
+  return lo;
+}
+
 /** One executor transaction decoded for A6: its routers, its minimum out and its input's oracle value. */
-async function decodeCall(r: CheckReads, executor: Address, hash: Hex): Promise<ExecutorCall | undefined> {
+async function decodeCall(r: Pick<CheckReads, "client" | "market">, executor: Address, hash: Hex): Promise<ExecutorCall | undefined> {
   const tx = await r.client.getTransaction({ hash });
   if (!tx.to || !isAddressEqual(tx.to, executor)) return undefined;
   let decoded;
@@ -193,7 +220,7 @@ async function decodeCall(r: CheckReads, executor: Address, hash: Hex): Promise<
   return undefined;
 }
 
-/** `get` over [from, to] in chunks, each halved while the RPC refuses its range (down to MIN_LOG_CHUNK). */
+/** `get` over [from, to] in chunks: doubled after each answer (up to MAX_LOG_CHUNK), halved while the RPC refuses a range (down to MIN_LOG_CHUNK). */
 async function logsIn<T>(from: bigint, to: bigint, get: (from: bigint, to: bigint) => Promise<T[]>): Promise<T[]> {
   const out: T[] = [];
   let chunk = LOG_CHUNK;
@@ -202,6 +229,7 @@ async function logsIn<T>(from: bigint, to: bigint, get: (from: bigint, to: bigin
     try {
       out.push(...(await get(start, end)));
       start = end + 1n;
+      if (chunk < MAX_LOG_CHUNK) chunk *= 2n;
     } catch (err) {
       if (chunk <= MIN_LOG_CHUNK) throw err;
       chunk /= 2n;

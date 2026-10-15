@@ -1,12 +1,12 @@
 /**
  * Read-only position checks A1–A6 (src/check/position.ts) at the prices read now: both legs at their targets (A1, A2),
- * hedged (A3), the capital split and leverage (A4), the bridge journal's transfers (A5) and the executor's swaps over
- * the last day of blocks (A6). Sends nothing and takes no lock, so it runs beside any other command. Exits 1 when a
- * check fails.
+ * hedged (A3), the capital split and leverage (A4), the bridge journal's transfers (A5), and the executor's routers
+ * since its deployment and its swaps over the last day of blocks (A6). Sends nothing and takes no lock, so it runs
+ * beside any other command. Exits 1 when a check fails.
  *
  *   npm run check
  *   npm run check -- --since 2026-10-15T12:00:00Z    # only transfers started since then
- *   npm run check -- --from-block 36500000           # the executor's history from that block
+ *   npm run check -- --from-block 36500000           # the executor's calls from that block
  *   npm run check -- --json
  */
 import { HttpTransport, InfoClient } from "@nktkas/hyperliquid";
@@ -30,12 +30,14 @@ runCli(async () => {
   if (!wallet) throw new Error("set STRATEGY_ADDRESS: the checks read the strategy wallet's position");
   if (!hlAccount) throw new Error("set HL_ACCOUNT_ADDRESS: the checks read the Hyperliquid account's short");
   const journal = new Journal(ctx.path(ctx.config.paths.journal), { readOnly: true });
-  const executor = ctx.store.load().executor as Address | undefined;
+  const state = ctx.store.load();
+  const executor = state.executor as Address | undefined;
+  const executorBlock = state.executorBlock !== undefined ? BigInt(state.executorBlock) : undefined;
   // Hyperliquid's ledger (a withdrawal's debit, a deposit's credit) for the real bridge's transfers.
   const hlInfo = ctx.config.mode === "live" ? new InfoClient({ transport: new HttpTransport() }) : undefined;
   const input = await readCheckInput({
     config: ctx.config, market: ctx.market, client: ctx.chain.client, lending: ctx.lending, perp: ctx.perp, user: wallet.address, hlAccount, journal,
-    ...(executor && { executor }), ...(since && { since }), ...(fromBlock !== undefined && { fromBlock }), ...(hlInfo && { hlInfo }),
+    ...(executor && { executor }), ...(executorBlock !== undefined && { executorBlock }), ...(since && { since }), ...(fromBlock !== undefined && { fromBlock }), ...(hlInfo && { hlInfo }),
   });
   const results = evaluateChecks(input);
   ctx.log.info("check", { results });

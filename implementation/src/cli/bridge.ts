@@ -5,22 +5,22 @@
  * wallet's USDC, or all of Hyperliquid's but the fee). Always rehearses first, on a local fork of the market's chain
  * with a fake bridge and a paper Hyperliquid holding the real account's free USDC (Hyperliquid testnet's own float in
  * mode "testnet"); with --execute it then bridges for real (config.bridge, mode "live"), journaled in paths.journal:
- * run it again after a stop and it follows the transfer it started instead of sending another.
+ * run it again after a stop and it follows the transfer it started instead of sending another. It never touches the
+ * executor contract, and refuses --execute while a start-up or an engine episode is open (their bridge steps rely on
+ * the balances and adopt the transfers they find).
  *
  *   npm run bridge -- --to hl --usd 10                # rehearse
  *   npm run bridge -- --to base --usd 8 --execute     # rehearse, then bridge for real
  *   npm run bridge -- --to base --all --execute
  */
-import { mkdtempSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
 import { parseArgs } from "node:util";
-import { parseTransferRequest, resumeTransfer, runTransfer, type TransferSteps } from "../bridge/command.ts";
+import { parseTransferRequest, rehearsalTransfer, resumeTransfer, runTransfer, venueTransferSteps } from "../bridge/command.ts";
 import type { Bridge } from "../bridge/types.ts";
-import { tokenBalance } from "../capital/deposits.ts";
+import { EPISODE_KIND } from "../engine/types.ts";
+import { STARTUP_KIND } from "../startup/start.ts";
 import { Journal } from "../state/journal.ts";
-import { openContext, runCli, type Context } from "./context.ts";
-import { claimLive, liveBridge, liveTrader, rehearseThenExecute, type Venue } from "./venue.ts";
+import { openContext, runCli } from "./context.ts";
+import { claimLive, liveBridge, liveTrader, rehearseThenExecute } from "./venue.ts";
 
 runCli(async () => {
   const { values } = parseArgs({
@@ -36,6 +36,14 @@ runCli(async () => {
     // Before the journal is opened for writing: this must be the strategy wallet's data directory.
     await claimLive(ctx, { rebind: values.rebind });
     const journal = new Journal(ctx.path(ctx.config.paths.journal));
+    const open = [...journal.open(STARTUP_KIND), ...journal.open(EPISODE_KIND)];
+    if (open.length > 0) {
+      journal.close();
+      throw new Error(
+        `${open.map((a) => `${a.kind} ${a.id}`).join(", ")} is open: its bridge step relies on these balances and would take a transfer sent now as its own. ` +
+          "Finish it first (`npm run start` resumes a start-up; `lfa resolve` an episode), then bridge.",
+      );
+    }
     live = { journal, bridge: liveBridge(ctx, journal) };
     // A command a stopped run left open is resumed on the live venues (its transfer followed, never sent again), and
     // this run's request is not acted on: run again for another transfer.
@@ -46,31 +54,10 @@ runCli(async () => {
     }
   }
 
-  await rehearseThenExecute(ctx, { execute: values.execute, rebind: values.rebind }, async (v) => {
+  // The executor contract is not this command's: neither deployed nor set up, on the fork or live.
+  await rehearseThenExecute(ctx, { execute: values.execute, rebind: values.rebind, executor: false }, async (v) => {
     // A rehearsal journals in a throwaway file, through the fake bridge: its transfer exists only on this fork.
-    const run = v.live ? live! : await rehearsal(v);
-    const r = await runTransfer(steps(ctx, v, run), request);
+    const r = await runTransfer(venueTransferSteps(ctx, v, v.live ? live! : await rehearsalTransfer(v)), request);
     ctx.log.info("bridge_command", { live: v.live, request, id: r.id, resumed: r.resumed, transfer: r.transfer?.id, status: r.transfer?.status });
   });
 });
-
-async function rehearsal(v: Venue): Promise<{ journal: Journal; bridge: Bridge }> {
-  const journal = new Journal(join(mkdtempSync(join(tmpdir(), "lfa-bridge-")), "journal.ndjson"));
-  return { journal, bridge: await v.bridge(journal) };
-}
-
-function steps(ctx: Context, v: Venue, run: { journal: Journal; bridge: Bridge }): TransferSteps {
-  return {
-    ...run,
-    minTransferUsd: ctx.config.bridge.minTransferUsd,
-    balances: async () => {
-      const perp = await v.perp();
-      const [walletUsdc, hyperliquid] = await Promise.all([tokenBalance(v.client, ctx.market.depositAsset, v.user), perp.readAccount(perp.account)]);
-      console.log(`Strategy wallet on ${ctx.market.chain}: ${walletUsdc} USDC · Hyperliquid ${perp.account} (${perp.network}): perps ${hyperliquid.withdrawable} · spot ${hyperliquid.spotUsdc} USDC`);
-      return { walletUsdc, hyperliquid };
-    },
-    spotToPerps: async (usdc) => (await v.perp()).transferToPerp(usdc),
-    // The rehearsal's fake bridge delivers within seconds.
-    wait: v.live ? {} : { pollMs: 250 },
-  };
-}

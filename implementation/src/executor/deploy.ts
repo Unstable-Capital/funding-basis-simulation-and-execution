@@ -5,11 +5,15 @@
  * aggregator router of the chain is allow-listed (routersFor), Morpho's authorization for it is given, and a canary
  * long of CANARY_NOTIONAL_USD ($20 of collateral, at the target LTV, so about $5 of the wallet's USDC) is opened and
  * closed through a real aggregator route (KyberSwap by default), leaving no position and an empty executor. The
- * canary records nothing in state: a deploy leaves the strategy idle.
+ * canary records nothing in state: a deploy leaves the strategy idle. A canary whose close does not go through leaves
+ * an unhedged long: the error says UNHEDGED and how to close it, and a later deploy refuses to run while a position
+ * that state does not record is open.
  */
 import type { AggregatorName } from "aggregator-service";
 import { erc20Abi, formatEther, type Address } from "viem";
 import { tokenBalance } from "../capital/deposits.ts";
+import { errorLine } from "../chain/rpc.ts";
+import { UnconfirmedTransactionError } from "../chain/send.ts";
 import type { Context } from "../cli/context.ts";
 import type { Venue } from "../cli/venue.ts";
 import { pct, usd } from "../format.ts";
@@ -39,13 +43,16 @@ export interface DeployReport {
     aggregators: string[];
     txs: string[];
   };
-  /** Why no canary ran (a position is open). */
+  /** Why no canary ran (the position state records is open). */
   skipped?: string;
 }
 
+/** How to close a canary long left open. */
+const CLOSE_CANARY = "close it with `npm run close-long -- --execute`";
+
 /** `v.executor` is ready to trade for `v.user`, then a canary round trip through it (see the module comment). */
 export async function deployAndCanary(
-  ctx: Pick<Context, "config" | "market" | "perp" | "log">,
+  ctx: Pick<Context, "config" | "market" | "perp" | "log" | "store">,
   v: Pick<Venue, "live" | "client" | "lending" | "user" | "executor" | "swap" | "send">,
   o: { notionalUsd?: number; aggregators?: AggregatorName[] } = {},
 ): Promise<DeployReport> {
@@ -67,6 +74,8 @@ export async function deployAndCanary(
 
   const existing = await v.lending.readPosition(v.user);
   if (existing.collateral > 0n || existing.debt > 0n) {
+    // A long that state does not record is no strategy position: most likely a canary whose close failed.
+    if (!ctx.store.load().long) throw new Error(`UNHEDGED: the wallet has a long on the market that state does not record (a canary left open?); ${CLOSE_CANARY}, then deploy again`);
     report.skipped = "the wallet has a position on the market: no canary (it opens from no position)";
     console.log(`  Canary skipped: ${report.skipped}`);
     return report;
@@ -79,7 +88,7 @@ export async function deployAndCanary(
 /** Open a long of `notionalUsd` at the target LTV through `aggregators`, close it, and check nothing is left behind. */
 async function canary(
   ctx: Pick<Context, "config" | "market" | "perp">,
-  v: Pick<Venue, "client" | "lending" | "user" | "executor" | "swap" | "send">,
+  v: Pick<Venue, "live" | "client" | "lending" | "user" | "executor" | "swap" | "send">,
   o: { notionalUsd: number; aggregators: AggregatorName[] },
 ): Promise<NonNullable<DeployReport["canary"]>> {
   const { config, market } = ctx;
@@ -97,12 +106,26 @@ async function canary(
   for (const i of plan.issues) console.log(`  Blocked: ${i}`);
   if (plan.issues.length) throw new Error("the canary's open failed its safety checks; nothing sent");
   console.log(`Canary: open ${usd(o.notionalUsd)} of ${market.collateral.symbol} with ${usd(equityUsd)} equity at LTV ${pct(targets.targetLtv)} through ${swap.scripted ? "the scripted router" : o.aggregators.join(", ")}`);
-  const opened = await v.send(plan.open.calls);
-  const pos = await v.lending.readPosition(v.user);
+  // From the open's send until the close's receipt the canary long may be open, unhedged: any failure says so (on a
+  // rehearsal fork, only there).
+  const unhedged = (err: unknown, what: string) =>
+    new Error(v.live ? `UNHEDGED: the $${o.notionalUsd} canary long ${what}; ${CLOSE_CANARY}: ${errorLine(err)}` : `the rehearsal's canary long ${what} on the fork (nothing real): ${errorLine(err)}`, { cause: err });
+  const opened = await v.send(plan.open.calls).catch((err) => {
+    throw err instanceof UnconfirmedTransactionError ? unhedged(err, "may be OPEN (its open was sent but not confirmed and may still land)") : err;
+  });
+  const pos = await v.lending.readPosition(v.user).catch((err) => {
+    throw unhedged(err, "is OPEN");
+  });
   if (!(pos.collateral > 0n)) throw new Error("the canary's open left no collateral");
   console.log(`  opened: LTV ${pct(pos.ltv)} · via ${plan.open.quotes.map((q) => `${q.aggregator} (${q.via})`).join(", ")}`);
-  const close = await planClose({ ...v, swap, config, market, fraction: 1 });
-  const closed = await v.send(close.calls);
+  let close: Awaited<ReturnType<typeof planClose>>;
+  let closed: Awaited<ReturnType<typeof v.send>>;
+  try {
+    close = await planClose({ ...v, swap, config, market, fraction: 1 });
+    closed = await v.send(close.calls);
+  } catch (err) {
+    throw unhedged(err, err instanceof UnconfirmedTransactionError ? "is OPEN unless its close, sent but not confirmed, still lands" : "is OPEN");
+  }
   const after = await v.lending.readPosition(v.user);
   if (after.collateral > 0n || after.debt > 0n) throw new Error(`the canary's close left ${after.collateral} collateral and ${after.debt} debt`);
   // The executor ends every call empty (sweeps): nothing of either token stays behind.
