@@ -67,6 +67,10 @@ STAT_NAMES = ["rebalances", "rebal_lending", "rebal_perp", "emergencies", "liq_l
               "liq_loss", "interest", "funding", "final_equity", "min_dist_lending", "min_dist_perp",
               "avg_leverage", "min_leverage", "max_leverage", "rebal_relever", "n_events", "staking"]
 N_STATS = len(STAT_NAMES)
+# Components tracked per day: (name, index in STAT_NAMES)
+DAILY_COMPONENTS = [("funding", 14), ("staking", 23), ("interest", 13), ("cost_gas", 8), ("cost_swap", 9),
+                    ("cost_perp_fees", 10), ("cost_bridge", 11), ("liq_loss", 12)]
+DAILY_IDX = np.array([k for _, k in DAILY_COMPONENTS], dtype=np.int64)
 
 
 @njit(cache=True)
@@ -116,7 +120,7 @@ def log_event(ev, n_ev, i, typ, amt, Q, D, M, S, px_w, px_eth, d_l, d_p):
 
 
 @njit(cache=True)
-def simulate(po, po_mkt, mkc, mkh, r, basefee, fund, hour_idx, borrow_pb, day_idx, n_days, sizes, bps, p):
+def simulate(po, po_mkt, mkc, mkh, r, basefee, fund, hour_idx, borrow_pb, day_idx, n_days, sizes, bps, p, daily_idx):
     """po: Morpho oracle (LTV, liquidation). po_mkt: market wstETH price (trades, valuation). mkc/mkh: ETH mark close/high."""
     n = len(po)
     trig_l, tgt_l, em_l = p[P_TRIG_L], p[P_TGT_L], p[P_EM_L]
@@ -134,6 +138,8 @@ def simulate(po, po_mkt, mkc, mkh, r, basefee, fund, hour_idx, borrow_pb, day_id
     n_ev = 0
     equity = np.zeros(n_days)
     traj = np.zeros((n_days, 4))
+    comp = np.zeros((n_days, len(daily_idx)))
+    comp_prev = np.zeros(len(daily_idx))
     st[16], st[17], st[19] = 1.0, 1e9, 1e9
 
     # Open at targets (sized on market prices; debt set to the target LTV on the oracle).
@@ -290,6 +296,10 @@ def simulate(po, po_mkt, mkc, mkh, r, basefee, fund, hour_idx, borrow_pb, day_id
 
         eq = Q * px_w - D + M + t_amt
         d = day_idx[i]
+        for j in range(len(daily_idx)):
+            v = st[daily_idx[j]]
+            comp[d, j] += v - comp_prev[j]
+            comp_prev[j] = v
         equity[d] = eq
         traj[d, 0], traj[d, 1], traj[d, 2], traj[d, 3] = Q * px_w, D, M, S * px_eth
         if i % 300 == 0 and eq > 0:
@@ -304,7 +314,7 @@ def simulate(po, po_mkt, mkc, mkh, r, basefee, fund, hour_idx, borrow_pb, day_id
     st[15] = Q * po_mkt[n - 1] - D + M + t_amt
     st[18] = lev_sum / max(lev_cnt, 1)
     st[22] = n_ev
-    return st, equity, traj, ev[:min(n_ev, MAX_EVENTS)]
+    return st, equity, traj, ev[:min(n_ev, MAX_EVENTS)], comp
 
 
 def load_inputs():
@@ -350,8 +360,8 @@ def run(inp, **kw):
     p[P_MODE], p[P_SRC] = kw.get("mode", MODE_NORMAL), kw.get("src", 0)
     p[P_SWAP_MULT], p[P_GAS_MULT], p[P_E0] = kw.get("swap_mult", 1.0), kw.get("gas_mult", 1.0), kw.get("e0", 1e6)
     p[P_RELEVER] = kw.get("relever", 0.10)
-    st, equity, traj, ev = simulate(inp["po"], inp["po_mkt"], inp["mkc"], inp["mkh"], inp["r"], inp["basefee"], inp["fund"],
-                          inp["hour_idx"], inp["borrow_pb"], inp["day_idx"], inp["n_days"], SWAP_SIZES, SWAP_BPS, p)
+    st, equity, traj, ev, comp = simulate(inp["po"], inp["po_mkt"], inp["mkc"], inp["mkh"], inp["r"], inp["basefee"], inp["fund"],
+                          inp["hour_idx"], inp["borrow_pb"], inp["day_idx"], inp["n_days"], SWAP_SIZES, SWAP_BPS, p, DAILY_IDX)
     res = dict(zip(STAT_NAMES, st))
     years = (inp["ts"][-1] - inp["ts"][0]) / YEAR_SECONDS
     e0 = p[P_E0]
@@ -367,6 +377,8 @@ def run(inp, **kw):
                                                   - res["total_cost"] - res["liq_loss"])
     res["cost_pct_per_year"] = res["total_cost"] / e0 / years
     res["_traj"] = traj
+    res["_equity"] = equity
+    res["_daily_comp"] = pd.DataFrame(comp, columns=[n for n, _ in DAILY_COMPONENTS])
     res["_events"] = pd.DataFrame(ev, columns=EVENT_COLS)
     return {**kw, **res}
 
