@@ -26,7 +26,7 @@ export async function planShort(venue: PerpVenue, p: { coin: string; size: numbe
 }
 
 /** USDC that can go into an isolated position now: under a standard account only perps' own, not spot's. */
-const perpUsable = (a: HyperliquidAccount) => (a.abstraction === "unifiedAccount" ? freePerpUsdc(a) : a.withdrawable);
+export const perpUsable = (a: HyperliquidAccount) => (a.abstraction === "unifiedAccount" ? freePerpUsdc(a) : a.withdrawable);
 
 /**
  * What opening a short of `marginUsd` needs from the account, checked without sending anything: the signer

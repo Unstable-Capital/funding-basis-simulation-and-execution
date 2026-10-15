@@ -11,6 +11,7 @@ const base: HealthInput = {
   lending: { collateralValueUsd: 3000, debtUsd: 2000, priceDropToLiquidation: 1 - 2 / 3 / 0.86, lltv: 0.86 },
   longExposure: 1.2,
   short: { size: 1.2, equityUsd: 1000 },
+  freeUsd: 0,
   markPrice: 2500,
   maintenanceMargin: MM,
   fundingRateHourly: 0.0000125, // 10.95% APR
@@ -32,6 +33,10 @@ test("balanced position: both distances as simulated, delta neutral, 1.5x on tot
   close(h.leverage, 1.5); // 3000 notional on 2000 total equity
   // funding 3000×10.95% + staking 3000×2.5% − interest 2000×4% = 328.5 + 75 − 80 = 323.5 on 2000.
   close(h.carryApr, 323.5 / 2000, 1e-6);
+  // Free USDC beside the positions is equity too (as the rebalancing policy counts it).
+  const cash = computeHealth({ ...base, freeUsd: 1000 });
+  close(cash.equityUsd, 3000);
+  close(cash.leverage, 1);
 });
 
 test("the perp distance is the price rise left to Hyperliquid's isolated liquidation price; bands per leg", () => {

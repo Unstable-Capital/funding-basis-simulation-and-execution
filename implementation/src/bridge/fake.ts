@@ -1,7 +1,7 @@
 import { encodeAbiParameters, erc20Abi, keccak256, toHex, type Address, type PublicClient, type TestClient } from "viem";
 import { Journal } from "../state/journal.ts";
 import type { EvmChain } from "./addresses.ts";
-import { BRIDGE_KIND, once, resumeAll, transferFromJournal, type Bridge, type BridgeQuote, type Direction, type Transfer } from "./types.ts";
+import { BRIDGE_KIND, once, resumeAll, transferFromJournal, transferOf, type Bridge, type BridgeQuote, type Direction, type Transfer } from "./types.ts";
 
 export interface FakeBridgeOptions {
   journal: Journal;
@@ -68,7 +68,7 @@ export class FakeBridge implements Bridge {
   async status(id: string): Promise<Transfer> {
     const a = this.o.journal.action(id);
     if (!a || a.kind !== BRIDGE_KIND) throw new Error(`no bridge transfer ${id} in the journal`);
-    if (a.data.route !== "fake" || a.data.chain !== this.o.chain) throw new Error(`transfer ${id} belongs to another bridge (${a.data.route} ${a.data.chain})`);
+    if (!transferOf(a, this.o.chain, "fake")) throw new Error(`transfer ${id} belongs to another bridge (${a.data.route} ${a.data.chain})`);
     if (a.done || this.active.has(id)) return transferFromJournal(a);
     return once(this.running, id, () => this.deliver(id));
   }
@@ -89,8 +89,8 @@ export class FakeBridge implements Bridge {
   inFlight(): Transfer[] {
     return this.o.journal
       .open(BRIDGE_KIND)
-      .map(transferFromJournal)
-      .filter((t) => t.route === "fake" && t.chain === this.o.chain);
+      .filter((a) => transferOf(a, this.o.chain, "fake"))
+      .map(transferFromJournal);
   }
 
   resume(): Promise<Transfer[]> {

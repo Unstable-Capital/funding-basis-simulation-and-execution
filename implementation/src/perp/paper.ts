@@ -1,7 +1,5 @@
 import { isAddressEqual, type Address } from "viem";
-import { maintenanceMargin, removalFloor, TAKER_FEE, type Fill, type HyperliquidAccount, type PerpMarket, type PerpOrder, type PerpTrader } from "./venue.ts";
-/** Smallest order that opens or grows a position, in USDC. */
-const MIN_ORDER_USD = 10;
+import { maintenanceMargin, MIN_ORDER_USD, removalFloor, TAKER_FEE, type Fill, type HyperliquidAccount, type PerpMarket, type PerpOrder, type PerpTrader } from "./venue.ts";
 
 interface Position {
   /** Signed size in coins; negative for a short. */

@@ -2,7 +2,7 @@ import type { Address, Hex } from "viem";
 import { redactUrls } from "../chain/rpc.ts";
 import type { JournalAction } from "../state/journal.ts";
 import type { AcrossDeposit } from "./across.ts";
-import type { EvmChain } from "./addresses.ts";
+import type { BridgeNetwork, EvmChain } from "./addresses.ts";
 
 /**
  * toHyperCore: from the EVM chain's wallet to HyperCore perps (every route credits the perps balance directly, so no
@@ -20,6 +20,10 @@ export type TransferStatus = "pending" | "sent" | "burned" | "attested" | "arriv
 
 /** Journal kind for bridge transfers. */
 export const BRIDGE_KIND = "bridge";
+
+/** A journaled transfer of the bridge for EVM `chain`: the fake one (modes fork and testnet), or a real route on `network`. */
+export const transferOf = (a: JournalAction, chain: string, network: BridgeNetwork | "fake") =>
+  a.data.chain === chain && (network === "fake" ? a.data.route === "fake" : a.data.route !== "fake" && a.data.network === network);
 
 export interface BridgeQuote {
   route: Route;

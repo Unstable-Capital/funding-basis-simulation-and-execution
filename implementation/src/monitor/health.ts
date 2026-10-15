@@ -22,6 +22,8 @@ export interface HealthInput {
    * long). Equity is what backs it (isolated margin, unrealized PnL included). Null when there is none.
    */
   short: { size: number; equityUsd: number } | null;
+  /** USDC beside the positions, counted in equity: free on Hyperliquid and in the strategy's wallet. */
+  freeUsd: number;
   /** Perp mark price: the price the perp venue liquidates on, and the market price the long is valued at. */
   markPrice: number;
   /** Perp maintenance margin over notional, 1 / (2 × max leverage). */
@@ -82,7 +84,7 @@ export function computeHealth(h: HealthInput): Health {
   const netDelta = h.longExposure - shortSize;
   const gross = Math.max(h.longExposure, Math.abs(shortSize));
   const notional = gross * h.markPrice;
-  const equityUsd = collateralUsd - debtUsd + (h.short?.equityUsd ?? 0);
+  const equityUsd = collateralUsd - debtUsd + (h.short?.equityUsd ?? 0) + h.freeUsd;
   const yearly = shortSize * h.markPrice * h.fundingRateHourly * 24 * 365 + collateralUsd * h.stakingApy - debtUsd * h.borrowApy;
 
   return {

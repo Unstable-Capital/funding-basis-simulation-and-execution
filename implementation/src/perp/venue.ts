@@ -8,6 +8,9 @@ export const TAKER_FEE = 0.00045;
 /** Hyperliquid's maintenance margin over notional: half the initial margin at the coin's max leverage. */
 export const maintenanceMargin = (maxLeverage: number) => 1 / (2 * maxLeverage);
 
+/** Smallest order that opens or grows a position, in USDC. */
+export const MIN_ORDER_USD = 10;
+
 /** Hyperliquid releases margin (withdrawals, isolated-margin removal) only down to max(notional / leverage, 10% of notional). */
 export const REMOVAL_FLOOR = 0.1;
 export const removalFloor = (notionalUsd: number, leverage: number) => Math.max(notionalUsd / leverage, REMOVAL_FLOOR * notionalUsd);
