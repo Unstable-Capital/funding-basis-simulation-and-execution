@@ -18,6 +18,14 @@ Each Ethereum block (12 s), Oct 2024 -> Oct 2026:
     lending  d_L = 1 - LTV / LLTV                (price fall, Morpho oracle)
     perp     d_P = (margin / notional - mm) / (1 + mm)   (price rise, mark)
 
+Optional alert regime: while an alert is active (ETH moved >= a threshold within a trailing
+window, held for some hours after the last such move; completed minutes only), the policy
+uses a second, wider set of distances. When an alert starts the position is usually inside
+the wider trigger, so the normal re-centre moves money across venues (emergencies still
+cover the bridge time). With derisk=1 both legs are also shrunk at once to the alert
+target size for total equity (no bridging needed for that part). When the alert ends, the
+re-lever rule grows the position back to the calm targets.
+
 Costs: gas (per-block base fee + tip) x gas units, size-dependent swap cost from live
 KyberSwap quotes, Hyperliquid taker fee, bridge fee. Morpho liquidation pays the
 liquidation incentive on the whole debt; Hyperliquid liquidation closes the short at
@@ -65,16 +73,18 @@ SWAP_BPS = np.array([1.4, 1.4, 2.1, 6.1, 11.1, 15.7, 26.1, 26.1 + (26.1 - 15.7) 
 
 # Parameter vector layout (keeps the jitted signature simple).
 (P_TRIG_L, P_TGT_L, P_EM_L, P_TRIG_P, P_TGT_P, P_EM_P, P_BRIDGE, P_MODE, P_SRC, P_SWAP_MULT, P_GAS_MULT, P_E0, P_RELEVER,
- P_BRIDGE_FLAT, P_BRIDGE_BPS, P_LAT, P_LAT_CONGEST, P_CONGEST_GWEI) = range(18)
-N_PARAMS = 18
+ P_BRIDGE_FLAT, P_BRIDGE_BPS, P_LAT, P_LAT_CONGEST, P_CONGEST_GWEI,
+ P_REGIME, P_A_TRIG_L, P_A_TGT_L, P_A_EM_L, P_A_TRIG_P, P_A_TGT_P, P_A_EM_P, P_DERISK) = range(26)
+N_PARAMS = 26
 MAX_EVENTS = 200_000
 EVENT_COLS = ["block_idx", "type", "amount", "collateral_usd", "debt", "margin", "short_usd", "dist_lending", "dist_perp"]
-EV_REBAL_ETH_SENDS, EV_REBAL_HL_SENDS, EV_ARRIVE_HL, EV_ARRIVE_ETH, EV_EMERG_L, EV_EMERG_P, EV_LIQ_L, EV_LIQ_P = 1, 2, 3, 4, 5, 6, 7, 8
+EV_REBAL_ETH_SENDS, EV_REBAL_HL_SENDS, EV_ARRIVE_HL, EV_ARRIVE_ETH, EV_EMERG_L, EV_EMERG_P, EV_LIQ_L, EV_LIQ_P, EV_DERISK = range(1, 10)
 MODE_NORMAL, MODE_NONE, MODE_SHRINK_ONLY = 0, 1, 2
 STAT_NAMES = ["rebalances", "rebal_lending", "rebal_perp", "emergencies", "liq_lending", "liq_perp",
               "usd_bridged", "usd_resized", "cost_gas", "cost_swap", "cost_perp_fees", "cost_bridge",
               "liq_loss", "interest", "funding", "final_equity", "min_dist_lending", "min_dist_perp",
-              "avg_leverage", "min_leverage", "max_leverage", "rebal_relever", "n_events", "staking", "gas_bridge_mint"]
+              "avg_leverage", "min_leverage", "max_leverage", "rebal_relever", "n_events", "staking", "gas_bridge_mint",
+              "derisks", "alert_frac", "min_dist_lending_blk", "min_dist_perp_blk"]
 N_STATS = len(STAT_NAMES)
 # Components tracked per day: (name, index in STAT_NAMES)
 DAILY_COMPONENTS = [("funding", 14), ("staking", 23), ("interest", 13), ("cost_gas", 8), ("cost_swap", 9),
@@ -130,8 +140,10 @@ def log_event(ev, n_ev, i, typ, amt, Q, D, M, S, px_w, px_eth, d_l, d_p):
 
 
 @njit(cache=True)
-def simulate(po, po_mkt, mkc, mkh, r, basefee, tip75, tip90, fund, hour_idx, borrow_pb, day_idx, n_days, sizes, bps, p, daily_idx):
-    """po: Morpho oracle (LTV, liquidation). po_mkt: market wstETH price (trades, valuation). mkc/mkh: ETH mark close/high."""
+def simulate(po, po_mkt, mkc, mkh, r, basefee, tip75, tip90, fund, hour_idx, borrow_pb, day_idx, n_days, sizes, bps, p, daily_idx,
+             alert):
+    """po: Morpho oracle (LTV, liquidation). po_mkt: market wstETH price (trades, valuation). mkc/mkh: ETH mark close/high.
+    alert: 1 where the alert regime is active (used only when p[P_REGIME] is set)."""
     n = len(po)
     trig_l, tgt_l, em_l = p[P_TRIG_L], p[P_TGT_L], p[P_EM_L]
     trig_p, tgt_p, em_p = p[P_TRIG_P], p[P_TGT_P], p[P_EM_P]
@@ -142,6 +154,7 @@ def simulate(po, po_mkt, mkc, mkh, r, basefee, tip75, tip90, fund, hour_idx, bor
     # is above congest_gwei). Liquidation checks keep running every block in between.
     lat, lat_congest, congest_gwei = int(p[P_LAT]), int(p[P_LAT_CONGEST]), p[P_CONGEST_GWEI]
     pend_at = -1
+    regime, cur_alert, derisk = int(p[P_REGIME]), 0, False
     ltv_t = LLTV * (1 - tgt_l)
     ltv_trig = LLTV * (1 - trig_l)
     m_t = MAINT_MARGIN + tgt_p * (1 + MAINT_MARGIN)
@@ -171,6 +184,25 @@ def simulate(po, po_mkt, mkc, mkh, r, basefee, tip75, tip90, fund, hour_idx, bor
         px_eth, px_w = mkc[i], po_mkt[i]
         gas_px = (basefee[i] + tip75[i]) * 1e-9 * px_eth * gas_mult      # USD per gas unit, normal action
         gas_em = (basefee[i] + tip90[i]) * 1e-9 * px_eth * gas_mult      # USD per gas unit, urgent action
+        # 0. regime switch: alert distances while an alert is active, calm ones otherwise
+        if regime == 1:
+            if alert[i] != cur_alert:
+                cur_alert = alert[i]
+                if cur_alert == 1:
+                    trig_l, tgt_l, em_l = p[P_A_TRIG_L], p[P_A_TGT_L], p[P_A_EM_L]
+                    trig_p, tgt_p, em_p = p[P_A_TRIG_P], p[P_A_TGT_P], p[P_A_EM_P]
+                    derisk = p[P_DERISK] > 0
+                else:
+                    trig_l, tgt_l, em_l = p[P_TRIG_L], p[P_TGT_L], p[P_EM_L]
+                    trig_p, tgt_p, em_p = p[P_TRIG_P], p[P_TGT_P], p[P_EM_P]
+                    derisk = False
+                ltv_t = LLTV * (1 - tgt_l)
+                ltv_trig = LLTV * (1 - trig_l)
+                m_t = MAINT_MARGIN + tgt_p * (1 + MAINT_MARGIN)
+                m_trig = MAINT_MARGIN + trig_p * (1 + MAINT_MARGIN)
+                lev_t = 1.0 / (1 - ltv_t + m_t)
+            if cur_alert == 1:
+                st[26] += 1
 
         # 1. interest and funding
         interest = D * borrow_pb[i] if D > 0 else 0.0
@@ -234,21 +266,25 @@ def simulate(po, po_mkt, mkc, mkh, r, basefee, tip75, tip90, fund, hour_idx, bor
 
         # 5. distances
         if Q <= 0:
+            # nothing left to manage; keep recording what remains (Hyperliquid margin, cash in transit)
+            equity[day_idx[i]] = Q * px_w - D + M + t_amt
             continue
         d_l = 1 - (D / (Q * po[i])) / LLTV
         d_l_trig = d_l if src == 0 else 1 - (D / (Q * px_w)) / LLTV
         d_p = (M / (S * px_eth) - MAINT_MARGIN) / (1 + MAINT_MARGIN) if S > 0 else 1.0
         if d_l < st[16]:
             st[16] = d_l
+            st[27] = i
         if d_p < st[17]:
             st[17] = d_p
+            st[28] = i
 
         act = False
         if mode != MODE_NONE:
             trig_hit = d_l_trig < trig_l or d_p < trig_p
             em_hit = d_l_trig < em_l or d_l < em_l or d_p < em_p
             low_lev_hit = mode == MODE_NORMAL and relever > 0 and (Q * px_w / (Q * px_w - D + M)) < lev_t * (1 - relever)
-            need = em_hit or (mode == MODE_NORMAL and t_dest == 0 and (trig_hit or low_lev_hit)) or (mode == MODE_SHRINK_ONLY and trig_hit)
+            need = em_hit or derisk or (mode == MODE_NORMAL and t_dest == 0 and (trig_hit or low_lev_hit)) or (mode == MODE_SHRINK_ONLY and trig_hit)
             if lat == 0 and lat_congest == 0:
                 act = need
             elif pend_at < 0:
@@ -281,6 +317,17 @@ def simulate(po, po_mkt, mkc, mkh, r, basefee, tip75, tip90, fund, hour_idx, bor
                         amt = (q_t - Q) * px_w
                         Q, D, M, S = resize(Q, D, M, S, q_t, px_w, r[i], px_eth, gas_em, sizes, bps, swap_mult, st)
                         n_ev = log_event(ev, n_ev, i, typ, amt, Q, D, M, S, px_w, px_eth, d_l, d_p)
+                elif derisk:
+                    # alert started: shrink both legs now to the alert target size for total equity. Sizing on
+                    # each venue's own equity instead would overshoot: the re-lever rule would regrow it once
+                    # the excess margin is bridged over. The normal re-centre then moves that margin across.
+                    derisk = False
+                    q_t = (Q * px_w - D + M) * lev_t / px_w
+                    if q_t < Q:
+                        st[25] += 1
+                        amt = (q_t - Q) * px_w
+                        Q, D, M, S = resize(Q, D, M, S, q_t, px_w, r[i], px_eth, gas_em, sizes, bps, swap_mult, st)
+                        n_ev = log_event(ev, n_ev, i, EV_DERISK, amt, Q, D, M, S, px_w, px_eth, d_l, d_p)
                 elif mode == MODE_NORMAL and t_dest == 0:
                     e_l = Q * px_w - D
                     e_tot = e_l + M
@@ -351,6 +398,7 @@ def simulate(po, po_mkt, mkc, mkh, r, basefee, tip75, tip90, fund, hour_idx, bor
     st[15] = Q * po_mkt[n - 1] - D + M + t_amt
     st[18] = lev_sum / max(lev_cnt, 1)
     st[22] = n_ev
+    st[26] /= n
     return st, equity, traj, ev[:min(n_ev, MAX_EVENTS)], comp
 
 
@@ -397,9 +445,24 @@ def load_inputs():
 
     day = (ts - ts[0]) // 86400
     congest_gwei = float(np.percentile(basefee, 99))  # top 1% of base fees = congested
-    return dict(po=po, po_mkt=po_mkt, mkc=mkc, mkh=mkh, r=r, basefee=basefee, tip75=tip75, tip90=tip90, fund=fund, hour_idx=hour_idx,
+    mk_bars = (mk_t, mk["high"].to_numpy(float), mk["low"].to_numpy(float))
+    return dict(po=po, po_mkt=po_mkt, mkc=mkc, mkh=mkh, r=r, mk_bars=mk_bars, basefee=basefee, tip75=tip75, tip90=tip90, fund=fund, hour_idx=hour_idx,
                 congest_gwei=congest_gwei,
                 borrow_pb=borrow_pb, day_idx=day.astype(np.int64), n_days=int(day[-1]) + 1, ts=ts)
+
+
+def alert_signal(inp, lookback_min=60, threshold=0.05, hold_h=24.0):
+    """Per-block alert flag: ETH's move within the trailing lookback (highest 1m high / lowest 1m low - 1,
+    Binance mark) reached the threshold at a minute that closed no more than hold_h hours before the block."""
+    mk_t, hi, lo = inp["mk_bars"]
+    idx = pd.to_datetime(mk_t, unit="s")
+    w = f"{lookback_min}min"
+    move = pd.Series(hi, index=idx).rolling(w).max().to_numpy() / pd.Series(lo, index=idx).rolling(w).min().to_numpy() - 1
+    trig_close = mk_t[move >= threshold] + 60
+    ts = inp["ts"]
+    k = np.searchsorted(trig_close, ts, side="right") - 1
+    last = np.where(k >= 0, trig_close[np.clip(k, 0, None)], -10**12)
+    return ((ts - last) <= hold_h * 3600).astype(np.int8)
 
 
 def run(inp, **kw):
@@ -414,13 +477,25 @@ def run(inp, **kw):
     p[P_CONGEST_GWEI] = kw.get("congest_gwei", inp["congest_gwei"])
     p[P_BRIDGE_FLAT] = kw.get("bridge_flat", BRIDGE_FEE_USD)
     p[P_BRIDGE_BPS] = kw.get("bridge_bps", 0.0)
+    # alert regime: pass _alert (per-block flags from alert_signal) and the alert distances a_trig_l ... a_em_p
+    alert = kw.get("_alert")
+    if alert is None:
+        alert = np.zeros(len(inp["po"]), dtype=np.int8)
+    else:
+        p[P_REGIME] = 1
+        p[P_A_TRIG_L], p[P_A_TGT_L], p[P_A_EM_L] = kw["a_trig_l"], kw["a_tgt_l"], kw["a_em_l"]
+        p[P_A_TRIG_P], p[P_A_TGT_P], p[P_A_EM_P] = kw["a_trig_p"], kw["a_tgt_p"], kw["a_em_p"]
+        p[P_DERISK] = kw.get("derisk", 0)
     st, equity, traj, ev, comp = simulate(inp["po"], inp["po_mkt"], inp["mkc"], inp["mkh"], inp["r"], inp["basefee"],
                                           inp["tip75"], inp["tip90"], inp["fund"],
-                          inp["hour_idx"], inp["borrow_pb"], inp["day_idx"], inp["n_days"], SWAP_SIZES, SWAP_BPS, p, DAILY_IDX)
+                          inp["hour_idx"], inp["borrow_pb"], inp["day_idx"], inp["n_days"], SWAP_SIZES,
+                          kw.get("swap_bps", SWAP_BPS), p, DAILY_IDX,
+                          alert)
     res = dict(zip(STAT_NAMES, st))
     years = (inp["ts"][-1] - inp["ts"][0]) / YEAR_SECONDS
     e0 = p[P_E0]
     res["years"] = years
+    res["e0"] = e0
     res["return_ann"] = (res["final_equity"] / e0) ** (1 / years) - 1 if res["final_equity"] > 0 else -1.0
     peak = np.maximum.accumulate(equity)
     res["max_drawdown"] = float(np.min(equity / peak - 1))
