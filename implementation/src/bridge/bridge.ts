@@ -20,6 +20,7 @@ import {
   type Transport,
   type WalletClient,
 } from "viem";
+import { NonceAllocator } from "../chain/nonce.ts";
 import { sendCalls } from "../chain/send.ts";
 import type { Logger } from "../log/logger.ts";
 import { prepareApproval } from "../markets/approval.ts";
@@ -56,7 +57,7 @@ export interface HyperCoreBridgeDeps {
    * That chain (mainnet or testnet, or an anvil fork of it): `account` is the strategy wallet, `wallet` its signer.
    * Transactions are signed before they are broadcast, so the signer must sign locally (a private-key account).
    */
-  evm: { client: PublicClient; account: Address; wallet?: WalletClient<Transport, Chain, Account>; gasMultiplier?: number };
+  evm: { client: PublicClient; account: Address; wallet?: WalletClient<Transport, Chain, Account>; gasMultiplier?: number; nonces?: NonceAllocator };
   /** On the bridge's network. `exchange` must sign with the account's own key: withdrawals cannot be signed by an API wallet. */
   hyperliquid: { info: InfoClient; account: Address; exchange?: ExchangeClient };
   /** Read-only HyperEVM client; defaults to config.hyperEvmRpcUrl or the network's public RPC. */
@@ -120,6 +121,8 @@ export class HyperCoreBridge implements Bridge {
   private readonly checked = { evm: false, hyperEvm: false };
   /** Next HyperEVM block to scan for each withdrawal's burn (in memory: a restart rescans from the journaled start). */
   private readonly burnScan = new Map<string, bigint>();
+  /** The account's one nonce allocator, shared with TxLane (chain/nonce.ts): every transaction the bridge signs takes its nonce here. */
+  private readonly nonces: NonceAllocator;
 
   constructor(private readonly d: HyperCoreBridgeDeps) {
     this.addresses = bridgeAddresses(d.network, d.chain);
@@ -132,6 +135,8 @@ export class HyperCoreBridge implements Bridge {
     if (signer && !isAddressEqual(signer.address, d.evm.account)) throw new Error(`bridge: the ${d.chain} signer ${signer.address} is not the account ${d.evm.account}`);
     // Each transaction is signed and journaled before it is broadcast, which a node-held (or impersonated) account cannot do.
     if (signer && signer.type !== "local") throw new Error(`bridge: the ${d.chain} signer must be a local (private-key) account, not ${signer.type}`);
+    this.nonces = d.evm.nonces ?? new NonceAllocator({ client: d.evm.client, account: d.evm.account, journal: d.journal, bridge: { chain: d.chain, network: d.network } });
+    if (!isAddressEqual(this.nonces.account, d.evm.account) || this.nonces.journal !== d.journal) throw new Error("bridge: the nonce allocator belongs to another account or journal");
     this.hyperEvm = d.hyperEvm ?? (createPublicClient({ transport: http(d.config.hyperEvmRpcUrl ?? this.addresses.hyperEvm.rpcUrl, { timeout: 15_000 }) }) as PublicClient);
     this.iris = d.apis?.iris ?? createIris(this.addresses.iris);
   }
@@ -234,8 +239,7 @@ export class HyperCoreBridge implements Bridge {
     const minNonce = approvals.length ? await this.approve(approvals, call.to, q.amount) : 0;
     // Write-ahead: the signed transaction itself, so a restart looks it up by hash (or broadcasts it again)
     // instead of sending another.
-    const tx = await this.signCall(call, minNonce);
-    this.step(id, "sending", { tx });
+    const tx = await this.signCall(call, (signed) => this.step(id, "sending", { tx: signed }), minNonce);
     await wallet.sendRawTransaction({ serializedTransaction: tx.raw });
     this.settleSource(this.transfer(id), await client.waitForTransactionReceipt({ hash: tx.hash }));
   }
@@ -485,12 +489,14 @@ export class HyperCoreBridge implements Bridge {
     // Self-mint, again if an earlier one reverted or was replaced: signed and journaled before it is broadcast.
     const { wallet } = this.d.evm;
     if (!wallet) return this.note(t.id, "attested; minting needs STRATEGY_PRIVATE_KEY");
-    const tx = await this.signCall({
-      to: a.evm.messageTransmitter,
-      data: encodeFunctionData({ abi: messageTransmitterV2Abi, functionName: "receiveMessage", args: [d.message as Hex, d.attestation as Hex] }),
-      description: `CCTP mint of ${usdc(t.amount)} to ${t.recipient}`,
-    });
-    this.step(t.id, "minting", { mintTx: tx });
+    const tx = await this.signCall(
+      {
+        to: a.evm.messageTransmitter,
+        data: encodeFunctionData({ abi: messageTransmitterV2Abi, functionName: "receiveMessage", args: [d.message as Hex, d.attestation as Hex] }),
+        description: `CCTP mint of ${usdc(t.amount)} to ${t.recipient}`,
+      },
+      (signed) => this.step(t.id, "minting", { mintTx: signed }),
+    );
     await wallet.sendRawTransaction({ serializedTransaction: tx.raw });
     const receipt = await client.waitForTransactionReceipt({ hash: tx.hash });
     if (receipt.status === "success") this.end(t.id, "arrived", { destinationTx: tx.hash });
@@ -524,20 +530,24 @@ export class HyperCoreBridge implements Bridge {
   // ---------------------------------------------------------------------------------------------------------
 
   /**
-   * Simulate `call` (estimateGas surfaces a revert) and sign it at the account's next nonce, at least `minNonce`
-   * (past a transaction of ours the RPC node answering may not have seen yet); nothing is broadcast.
+   * Simulate `call` (estimateGas surfaces a revert) and sign it at the allocator's next nonce, at least `minNonce`
+   * (past a transaction of ours the RPC node answering may not have seen yet), then `record` it (the write-ahead
+   * step) while the allocator still holds the nonce; nothing is broadcast.
    */
-  private async signCall(call: Call, minNonce = 0): Promise<SignedTx> {
-    const { client, account, gasMultiplier = 1.3 } = this.d.evm;
+  private async signCall(call: Call, record: (tx: SignedTx) => void, minNonce = 0): Promise<SignedTx> {
+    const { client, gasMultiplier = 1.3 } = this.d.evm;
     const wallet = this.d.evm.wallet!;
-    const [pending, estimate] = await Promise.all([
-      client.getTransactionCount({ address: account, blockTag: "pending" }),
-      client.estimateGas({ account: wallet.account, to: call.to, data: call.data }),
-    ]);
-    const nonce = Math.max(pending, minNonce);
-    const gas = (estimate * BigInt(Math.round(gasMultiplier * 100))) / 100n;
-    const raw = await wallet.signTransaction(await wallet.prepareTransactionRequest({ to: call.to, data: call.data, gas, nonce }));
-    return { nonce, hash: keccak256(raw), raw };
+    return this.nonces.withNonce(
+      async (nonce) => {
+        const estimate = await client.estimateGas({ account: wallet.account, to: call.to, data: call.data });
+        const gas = (estimate * BigInt(Math.round(gasMultiplier * 100))) / 100n;
+        const raw = await wallet.signTransaction(await wallet.prepareTransactionRequest({ to: call.to, data: call.data, gas, nonce }));
+        const tx = { nonce, hash: keccak256(raw), raw };
+        record(tx);
+        return tx;
+      },
+      { min: minNonce },
+    );
   }
 
   /** Pinned addresses must be used on the chains they belong to (an anvil fork keeps its chain id). */
