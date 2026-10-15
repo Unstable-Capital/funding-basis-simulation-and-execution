@@ -1,12 +1,14 @@
 /**
- * The engine contract (SERVICE-PLAN.md decision 5), frozen in R0c so that P5b (execution primitives), P5c (resize
- * API), P5d (engine), P6b, P7b and P8a can be built in parallel against it without editing this file.
+ * The engine contract (SERVICE-PLAN.md decision 5), frozen in R0c: what crosses phases, so that P5b (execution
+ * primitives), P5c (resize API), P5d (engine), P6b, P7b and P8a build against it without editing this file. A phase's
+ * internals (P5b's keyed trader and paper Hyperliquid faults, P5d's ladder, isSafe and breakers) live in its own
+ * modules.
  *
  * - Types, schemas and constants here are final; journal entries of kind "episode" must pass episodeEntrySchema.
  * - A throwing stub marks each function a later phase implements. The phase writes it in its own module with the
  *   type given here (`satisfies typeof <stub>`), and the merge that lands it deletes the stub.
- * - Existing types are reused, not copied: the policy's Step and Plan, the bridge's Transfer, the executor's plans,
- *   PerpTrader, Journal. Compile-time checks fail if the policy's Step or Plan drift from the schemas journaled here.
+ * - Existing types are reused, not copied: the policy's Step and Plan, the bridge's Transfer and Direction, the
+ *   executor's plans, Journal. Compile-time checks fail if the policy's Step or Plan drift from the schemas here.
  */
 import { createHash } from "node:crypto";
 import { keccak256, stringToHex, type Address, type Hex, type PublicClient } from "viem";
@@ -17,7 +19,6 @@ import type { ClosePlan, OpenPlan } from "../executor/executor.ts";
 import { toJson, type Logger } from "../log/logger.ts";
 import type { PositionSnapshot } from "../markets/types.ts";
 import type { Alerter } from "../monitor/alerts.ts";
-import type { Fill, PerpOrder, PerpTrader } from "../perp/venue.ts";
 import type { Plan, Policy, PolicyState, Step } from "../rebalance/policy.ts";
 import type { StartBalances } from "../startup/plan.ts";
 import type { Journal, JournalEntry } from "../state/journal.ts";
@@ -55,10 +56,11 @@ export type ImageSpec = z.infer<typeof imageSchema>;
 
 /**
  * What a tick works towards. A rewind is a goal, not a replay of inverse steps.
- * run: planRebalance / planArrival · start: planStartup's sizing · local: run with transfers off (each venue moves
- * toward its target on its own cash, staged USDC repaid, released margin re-added) · flat: close both legs (Base close
- * confirmed, then the HL buy-back; `consolidate` then bridges HL's USDC to the chain) · emergency-only: invariants
- * only, no re-centre or relever · image: acceptance only, `lfa run` refuses it.
+ * run: planRebalance / planArrival · start: planStartup's sizing; its resizeLong opens from the wallet's USDC (see
+ * Actions.ensureLong) · local: run with transfers off (each venue moves toward its target on its own cash, staged USDC
+ * repaid, released margin re-added) · flat: close both legs (Base close confirmed, then the HL buy-back; `consolidate`
+ * then bridges HL's USDC to the chain) · emergency-only: invariants only, no re-centre or relever · image: acceptance
+ * only, `lfa run` refuses it.
  */
 export const goalSchema = z.discriminatedUnion("kind", [
   z.strictObject({ kind: z.literal("run") }),
@@ -94,7 +96,6 @@ export const STEP_VENUE = {
   removeMargin: "hl",
   bridge: "bridge",
 } as const satisfies Record<Step["kind"], "base" | "hl" | "bridge">;
-export type StepVenue = (typeof STEP_VENUE)[Step["kind"]];
 export const STEP_KINDS = Object.keys(STEP_VENUE) as Step["kind"][];
 
 /** An episode's plan: the policy's (run, local, emergency-only), or a goal's own (start, flat, image) of the same steps. */
@@ -125,7 +126,8 @@ type _LegFields = Assert<Same<Omit<LegState, "rawMargin">, Partial<Pick<PolicySt
 
 /**
  * USDC set aside for an episode's transfers: borrowed for a bridge (on the chain) or released for a withdrawal (on HL).
- * The policy's input excludes it, so it is never read as an arrival (policy.ts would repay it).
+ * The engine passes the policy `wallet` and `freeMargin` net of it (EngineSnapshot.policy), so the policy takes no
+ * staged input and never reads it as an arrival (policy.ts's wallet rule would repay it).
  */
 export const stagedSchema = z.strictObject({ chainUsd: amount, hlUsd: amount });
 export type Staged = z.infer<typeof stagedSchema>;
@@ -133,8 +135,10 @@ export type Staged = z.infer<typeof stagedSchema>;
 /** The prices a step's result was read at; acceptance evaluates A1, A2 and A4 at the episode's final step's. */
 export const priceStampSchema = z.strictObject({ oracle: z.number().positive(), block: count, mark: z.number().positive(), ts: epochMs });
 export type PriceStamp = z.infer<typeof priceStampSchema>;
+/** What one venue's action read (Base: oracle and block; HL: mark); the engine completes it from its snapshot. */
+export type ObservedPrices = Partial<Omit<PriceStamp, "ts">> & { ts: number };
 
-// ── Action keys: journaled and fsynced before the action, settled by on resume ───────────────────────────────────
+// ── Action keys: journaled and fsynced before the action, settled on resume ──────────────────────────────────────
 
 /** A signed Hyperliquid /exchange request. Re-submitted only before `expiresAfter`; HL refuses a used nonce, so it applies once. */
 export const signedHlActionSchema = z.strictObject({
@@ -145,20 +149,29 @@ export const signedHlActionSchema = z.strictObject({
 });
 export type SignedHlAction = z.infer<typeof signedHlActionSchema>;
 
+/** How each key settles: see Settlement for the statuses, and hlSettleAt for when an HL key's absence becomes final. */
 export const actionKeySchema = z.discriminatedUnion("kind", [
   /**
-   * A Base tx (TxLane; the bridge shares its nonce allocator). Settled by the receipt for `hash`: before `deadline` the
-   * same `raw` bytes are rebroadcast; past it a 0-value self-send at `nonce` cancels it (its own key, `cancelOf` set),
-   * and whichever mines settles both. No fee bump, no re-quote.
+   * A Base tx (TxLane; the bridge shares its nonce allocator), settled by the receipt for `hash` (success: applied;
+   * reverted: none). Before `deadline` the same `raw` bytes are rebroadcast; past it a 0-value self-send at `nonce`
+   * cancels it (its own key, `cancelOf` set), and whichever mines settles both. No fee bump, no re-quote.
    */
   z.strictObject({ kind: z.literal("baseTx"), nonce: count, raw: hex(), hash: hex(32), deadline: epochMs, cancelOf: hex(32).optional() }),
-  /** An HL IOC order, cloid = cloidFor(…). orderStatus(cloid): unknownOid before `expiresAfter` means wait, after it never placed. */
+  /** An HL IOC order, cloid = cloidFor(…). orderStatus(cloid): a fill is applied; `unknownOid` is pending until hlSettleAt(expiresAfter), none after it. */
   z.strictObject({ kind: z.literal("hlOrder"), cloid: hex(16), expiresAfter: epochMs, side: z.enum(["buy", "sell"]), size: z.string().min(1), reduceOnly: z.boolean() }),
-  /** An isolated-margin move of `usd` (< 0 removes). Past expiry, rawMargin is compared with pre.rawMargin (+ usd); ambiguous → L5. */
+  /**
+   * An isolated-margin move of `usd` (< 0 removes). Before `expiresAfter` the identical payload is re-submitted (a
+   * used-nonce refusal means it applied); past hlSettleAt, rawMargin is compared with pre.rawMargin (+ usd), which
+   * nothing else moved (it is the step's only open key); ambiguous → unknown → L5.
+   */
   z.strictObject({ kind: z.literal("hlMargin"), signed: signedHlActionSchema, usd: z.number(), pre: z.strictObject({ rawMargin: z.number() }) }),
   /** A leverage setting, settled like a margin move against the setting it found. */
   z.strictObject({ kind: z.literal("hlLeverage"), signed: signedHlActionSchema, leverage: z.number().int().positive(), pre: z.strictObject({ leverage: z.number().int().positive() }) }),
-  /** A transfer: the bridge journals it; bridgeOnce(stepKey) adopts one started after this intent, and TransferInFlightError means wait. */
+  /**
+   * A transfer, journaled by the bridge itself; bridgeOnce adopts the one started at or after this intent and never
+   * sends a second. Applied once it is `sent` or later (a failure after the burn too: CHECK MANUALLY → L5); pending
+   * while `pending` or send() threw TransferInFlightError; none when none started, or it failed before the burn.
+   */
   z.strictObject({ kind: z.literal("bridge"), stepKey: z.string().min(1), direction, usd: z.number().positive() }),
 ]);
 export type ActionKey = z.infer<typeof actionKeySchema>;
@@ -169,13 +182,28 @@ export const stepKey = (episode: string, step: number) => `${episode}:${step}`;
 /** HL client order id of one attempt, keccak(episode, step, attempt)[0:16]: a resume finds the order by it. */
 export const cloidFor = (episode: string, step: number, attempt: number): Hex => keccak256(stringToHex(`${episode}:${step}:${attempt}`)).slice(0, 34) as Hex;
 
+/** A known outcome, journaled as `step:<i>:settled`. */
+export const knownSettlementSchema = z.discriminatedUnion("status", [
+  /** Mined successfully (`block`: the receipt's, for pinned reads), filled, applied, or the transfer sent (`transferId`). */
+  z.strictObject({ status: z.literal("applied"), note: z.string(), block: count.optional(), transferId: z.string().optional() }),
+  /** Never happened (cancelled, reverted, refused, expired unplaced, no transfer): the step may run again with a new key. */
+  z.strictObject({ status: z.literal("none"), note: z.string() }),
+]);
+export type KnownSettlement = z.infer<typeof knownSettlementSchema>;
+/**
+ * Where a journaled key stands. pending: inside its deadline or HL settle horizon (same bytes rebroadcast, same
+ * payload re-submitted, a cancel broadcast), or a transfer still `pending`: wait · unknown: cannot tell (HL
+ * unreachable, an ambiguous margin): emergency-only, then L5.
+ */
+export type Settlement = KnownSettlement | { status: "pending"; note: string } | { status: "unknown"; note: string };
+
 // ── Failures and the recovery ladder ─────────────────────────────────────────────────────────────────────────────
 
 /**
  * Why an attempt failed, which picks the rung. transient (nothing happened), refused (quote, venue or bridge refusal,
  * simulated revert), reverted (mined, atomic) → L0 · partial (filled short of the target) → remainder, then L2 · stale
  * (compare-and-set mismatch, did not act), diverged (the previous step's expectedPost not met), infeasible → L1 ·
- * unknown (outcome unknown) → emergency-only, then L5.
+ * unknown (outcome unknown: its key stays open) → emergency-only, then L5.
  */
 export const FAILURE_CLASSES = ["transient", "refused", "reverted", "partial", "stale", "diverged", "infeasible", "unknown"] as const;
 export type FailureClass = (typeof FAILURE_CLASSES)[number];
@@ -195,7 +223,8 @@ export const faultPointSchema = z.custom<FaultPoint>((v) => typeof v === "string
 
 /**
  * throw: an unexpected error · kill: SIGKILL (sim-world: a simulated crash) · reject: the venue's refusal, nothing
- * sent · minOutBump: a minOut above the quote, so the swap reverts on-chain.
+ * sent · minOutBump: a minOut above the quote, set at `after:<kind>.quote` (before the estimate, signing and the
+ * intent), so the estimate's simulation refuses it: class refused, L0, nothing reaches the chain.
  */
 export const FAULT_KINDS = ["throw", "kill", "reject", "minOutBump"] as const;
 export type FaultKind = (typeof FAULT_KINDS)[number];
@@ -207,7 +236,7 @@ export const faultSpecSchema = z
   .refine((f) => f.until === undefined || (f.kind === "reject" && f.times === undefined), { path: ["until"], message: "only a reject, without times, waits until a recovery point" });
 export type FaultSpec = z.infer<typeof faultSpecSchema>;
 
-/** The hooks the actions call at every point (P5b, exec/faults.ts). */
+/** The armed faults (P5b, exec/faults.ts); actions reach them through ActionContext.fault, which journals each firing. */
 export interface Faults {
   readonly armed: boolean;
   /** The fault armed at `point`, consumed as it fires; the caller applies it. */
@@ -225,57 +254,101 @@ export const NO_FAULTS: Faults = Object.freeze({ armed: false, at: () => undefin
 export const faultsArmed = (env: NodeJS.ProcessEnv, argv: readonly string[]) => Boolean(env.LFA_FAULTS) && argv.includes("--drill");
 
 /**
- * LFA_FAULTS: comma-separated `<kind>@<point>[×<n>][ until:<recovery|L1…L5>]`; a bare step kind as the point means
- * `before:<kind>.send`. E.g. `reject@resizeShort until:recovery`, `minOutBump@resizeLong×1`, `kill@after:bridge.sent`.
+ * LFA_FAULTS: comma-separated `<kind>@<point>[×<n>][ until:<recovery|L1…L5>]`. A bare step kind as the point means
+ * `before:<kind>.send`, or `after:<kind>.quote` for a minOutBump. E.g. `reject@resizeShort until:recovery`,
+ * `minOutBump@resizeLong×1`, `kill@after:bridge.sent`, `reject@bridge until:recovery`.
  */
 export const parseFaults = stub<(spec: string) => FaultSpec[]>("P5b", "parseFaults");
+
+/**
+ * The only production constructor of Faults: NO_FAULTS unless faultsArmed(env, argv), else LFA_FAULTS's specs.
+ * `journaled`: the drill's episode entries so far (P8a scopes them to the stage run). Each `fault` entry consumes a
+ * firing and a `recovery` at or past a `reject until`'s rung disarms it, so a restarted child re-arms nothing that
+ * already fired. Sim-world builds its faults through a test-only helper, never through this.
+ */
+export const loadFaults = stub<(env: NodeJS.ProcessEnv, argv: readonly string[], journaled: readonly EpisodeEntry[]) => Faults>("P5b", "loadFaults");
 
 // ── Episode journal (kind "episode") ─────────────────────────────────────────────────────────────────────────────
 
 export const EPISODE_KIND = "episode";
-export const EPISODE_ENDS = ["completed", "aborted", "aborted:drill", "halted"] as const;
+/**
+ * An episode's final step, journaled `final`. An end is valid only once every intent of the episode has settled:
+ * foldEpisode throws (an inconsistent journal, L5) on an end that follows an open key. `halted` is not an end.
+ */
+export const EPISODE_ENDS = ["completed", "aborted", "aborted:drill"] as const;
 export type EpisodeEnd = (typeof EPISODE_ENDS)[number];
-const STEP_PHASES = ["intent", "done", "failed"] as const;
+const STEP_PHASES = ["intent", "settled", "done", "failed", "fault"] as const;
 type StepPhase = (typeof STEP_PHASES)[number];
 
+const settledBy = { intent: count, by: z.enum(["engine", "operator"]) };
+
 /**
- * Each journal step's data. `step:<i>:<phase>` steps carry an episode-wide index i, never reused across re-plans: it
- * keys cloids and bridge steps. An episode ends with exactly one final step (EPISODE_ENDS), journaled `final`.
+ * Each journal step's data. `step:<i>:<phase>` steps carry an episode-wide index i: the planned plan's steps are
+ * 0…n−1, and each later plan (replanned, an L2 recovery's steps) continues after every step planned before it, so an
+ * index is never reused; it keys cloids and bridge steps.
  */
 export const EPISODE_DATA = {
   /** Fixes the intent: goal, plan and the effective config (overlay included) it runs under; `fingerprint` (of the plan) feeds the no-progress guard. */
-  planned: z.strictObject({
-    goal: goalSchema,
-    fingerprint: z.string().min(1),
-    plan: episodePlanSchema,
-    config: z.record(z.string(), z.unknown()),
-    configHash: z.string().regex(/^[0-9a-f]{64}$/, "expected a sha256 hex digest"),
-    staged: stagedSchema,
-  }),
-  /** Before each external action of step i, once per key (each attempt, each tx). The amount was derived from `pre`, read fresh. */
-  intent: z.strictObject({ target: stepSchema, attempt: count, pre: legStateSchema, expectedPost: legStateSchema, key: actionKeySchema }),
-  done: z.strictObject({ observed: legStateSchema, prices: priceStampSchema, costUsd: z.number(), staged: stagedSchema.optional(), transferId: z.string().optional() }),
-  failed: z.strictObject({ class: z.enum(FAILURE_CLASSES), attempt: count, error: z.string() }),
+  planned: z
+    .strictObject({
+      goal: goalSchema,
+      fingerprint: z.string().min(1),
+      plan: episodePlanSchema,
+      config: z.record(z.string(), z.unknown()),
+      configHash: z.string().regex(/^[0-9a-f]{64}$/, "expected a sha256 hex digest"),
+      staged: stagedSchema,
+    })
+    .refine((p) => configHash(p.config) === p.configHash, { path: ["configHash"], message: "not the hash of config" }),
+  /**
+   * Before each external action of step i, once per key, fsynced; the amount was derived from `pre`, read fresh.
+   * `staged`: the staged balances once this key applies (a staging borrow or removeMargin adds its amount, the bridge
+   * send or a local repay or re-add takes it off, a cancel and most keys leave it). A step records its next key only
+   * once the previous one settled, except a cancel (cancelOf) of the open tx.
+   */
+  intent: z.strictObject({ target: stepSchema, attempt: count, pre: legStateSchema, expectedPost: legStateSchema, key: actionKeySchema, staged: stagedSchema }),
+  /**
+   * The known outcome of the step's `intent`-th intent: journaled by the action as it learns it, by settle() on resume
+   * (both `engine`), or by `lfa resolve --applied|--none` (`operator`). An intent without one is open.
+   */
+  settled: z.discriminatedUnion("status", [
+    z.strictObject({ ...settledBy, ...knownSettlementSchema.options[0].shape }),
+    z.strictObject({ ...settledBy, ...knownSettlementSchema.options[1].shape }),
+  ]),
+  /** The step reached its target, its keys settled: it is closed. */
+  done: z.strictObject({ observed: legStateSchema, prices: priceStampSchema, costUsd: z.number(), transferId: z.string().optional() }),
+  /** One attempt failed (a partial fill too: `done` would close the step). `costUsd`: paid anyway (a revert's gas, a partial fill's fees). */
+  failed: z.strictObject({ class: z.enum(FAILURE_CLASSES), attempt: count, error: z.string(), costUsd: z.number(), observed: legStateSchema.optional() }),
+  /** A drill fault fired in `attempt`, journaled before it is applied (before a kill): A11 counts these; loadFaults does not re-arm them. */
+  fault: z.strictObject({ attempt: count, point: faultPointSchema, kind: z.enum(FAULT_KINDS) }),
   /** Only on divergence, a new emergency or an infeasible step; `count` ≤ engine.maxReplans. */
   replanned: z.strictObject({ plan: episodePlanSchema, fingerprint: z.string().min(1), count: z.number().int().positive(), reason: z.string(), staged: stagedSchema }),
-  /** A rung taken: `step` the failed step, `goal` the goal L3 (local) or L4 (flat) switches to. */
-  recovery: z.strictObject({ level: z.enum(RECOVERY_LEVELS), reason: z.string(), step: count.optional(), goal: goalSchema.optional() }),
+  /**
+   * A rung taken: `step` the failed step, `goal` the goal L3 (local) or L4 (flat) switches to. L2, and only L2,
+   * journals its hedge-restoring `steps`: they are the episode's plan (kind "hedge") until it ends.
+   */
+  recovery: z
+    .strictObject({ level: z.enum(RECOVERY_LEVELS), reason: z.string(), step: count.optional(), goal: goalSchema.optional(), steps: z.array(stepSchema).optional() })
+    .refine((r) => (r.level === "L2") === (r.steps !== undefined), { path: ["steps"], message: "L2, and only L2, journals its hedge-restoring steps" }),
+  /**
+   * L5. Not an end: the episode stays open, resume() keeps settling its keys and only emergencies act. `resolve`: the
+   * exact `lfa resolve` commands for its open keys. Once none is open, the engine ends it `aborted`.
+   */
+  halted: z.strictObject({ reason: z.string(), resolve: z.array(z.string()) }),
   completed: z.strictObject({ costUsd: z.number() }),
   /** `next`: the goal it hands over to, e.g. local after a config-hash mismatch. */
   aborted: z.strictObject({ reason: z.string(), costUsd: z.number(), next: goalSchema.optional() }),
   /** Aborted at an armed fault point: not counted by the breakers. */
   "aborted:drill": z.strictObject({ reason: z.string(), costUsd: z.number(), point: faultPointSchema }),
-  /** L5: the exact `lfa resolve` commands the critical alert carries. */
-  halted: z.strictObject({ reason: z.string(), costUsd: z.number(), resolve: z.array(z.string()) }),
 } as const;
 export type EpisodePhase = keyof typeof EPISODE_DATA;
 export type EpisodeData<P extends EpisodePhase> = z.infer<(typeof EPISODE_DATA)[P]>;
-export type Planned = EpisodeData<"planned">;
 export type StepIntent = EpisodeData<"intent">;
+export type StepSettled = EpisodeData<"settled">;
 export type StepDone = EpisodeData<"done">;
 export type StepFailed = EpisodeData<"failed">;
-export type Replanned = EpisodeData<"replanned">;
+export type StepFault = EpisodeData<"fault">;
 export type Recovery = EpisodeData<"recovery">;
+export type Halted = EpisodeData<"halted">;
 
 /** The journal step name of a phase: `step:<i>:<phase>` for a step's phases, the phase itself otherwise. */
 export function episodeStep(phase: StepPhase, index: number): string;
@@ -286,8 +359,9 @@ export function episodeStep(phase: EpisodePhase, index?: number): string {
   return isStep ? `step:${index}:${phase}` : phase;
 }
 
+const STEP_NAME = new RegExp(`^step:(0|[1-9]\\d*):(${STEP_PHASES.join("|")})$`);
 export function parseEpisodeStep(step: string): { phase: EpisodePhase; index?: number } | undefined {
-  const m = /^step:(0|[1-9]\d*):(intent|done|failed)$/.exec(step);
+  const m = STEP_NAME.exec(step);
   if (m) return { phase: m[2] as StepPhase, index: Number(m[1]) };
   return Object.hasOwn(EPISODE_DATA, step) && !(STEP_PHASES as readonly string[]).includes(step) ? { phase: step as EpisodePhase } : undefined;
 }
@@ -322,22 +396,47 @@ export const episodeEntrySchema = z
     return { ...e, ...name, data: data.data } as EpisodeEntry;
   });
 
+/** A recorded key with no `settled` yet: an outcome not known. isSafe counts these; every acceptance stage starts with none. */
+export interface OpenAction {
+  episode: string;
+  step: number;
+  /** Its index among the step's intents. */
+  intent: number;
+  attempt: number;
+  key: ActionKey;
+  /** When its intent was journaled (ISO time): a bridge key adopts only a transfer started at or after it. */
+  since: string;
+}
+/** How `lfa resolve` names an open key: `<episode>:<step>:<intent>`. */
+export const keyRef = (o: Pick<OpenAction, "episode" | "step" | "intent">) => `${o.episode}:${o.step}:${o.intent}`;
+
 /** An episode folded from its entries. */
 export interface Episode {
   id: string;
   goal: Goal;
   config: Record<string, unknown>;
   configHash: string;
-  /** The last re-plan's, else the planned one. */
+  /** The active plan: the last of planned, replanned, and an L2 recovery's steps (as kind "hedge"). */
   plan: EpisodePlan;
   fingerprint: string;
   replans: number;
+  /** From the last of planned, replanned, and an intent settled `applied`, in journal order. */
   staged: Staged;
-  steps: { index: number; intents: StepIntent[]; failed: StepFailed[]; done?: StepDone }[];
+  steps: { index: number; intents: StepIntent[]; settled: StepSettled[]; failed: StepFailed[]; faults: StepFault[]; done?: StepDone }[];
+  open: OpenAction[];
   recoveries: Recovery[];
+  /** Set while L5 holds the episode open. */
+  halted?: Halted;
+  /** Every done's and failed's costUsd. */
   costUsd: number;
   end?: EpisodeEnd;
 }
+/**
+ * Folds one episode's entries (journal order). Throws, as an inconsistent journal (L5), on: no planned first, or a
+ * second; a step index no plan has; a settled for an intent that does not exist or already settled; an intent while
+ * the step has another open key (other than the tx a cancel names); a done before its keys settled; an end that
+ * follows an open key; any entry after the end.
+ */
 export const foldEpisode = stub<(entries: EpisodeEntry[]) => Episode>("P5d", "foldEpisode");
 
 /** sha256 of the effective config as canonical JSON (keys sorted): an open episode continues only under its own hash. */
@@ -347,40 +446,7 @@ export function configHash(config: unknown): string {
   return createHash("sha256").update(toJson(sorted(config))).digest("hex");
 }
 
-// ── Execution primitives (P5b) ───────────────────────────────────────────────────────────────────────────────────
-
-/** A trader whose actions carry keys (P5b: perp/hyperliquid.ts and perp/paper.ts). */
-export interface KeyedPerpTrader extends PerpTrader {
-  /** An IOC order with its cloid; HL refuses it after `expiresAfter`. Returns the fill (possibly partial); throws on a refusal. */
-  placeOrder(o: PerpOrder, key: { cloid: Hex; expiresAfter: number; reduceOnly: boolean }): Promise<Fill>;
-  /** What the order with `cloid` filled, or "unknownOid" when HL has no such order. */
-  orderStatus(cloid: Hex): Promise<Fill | "unknownOid">;
-  /** Signed, not sent: the payload is journaled first, then submitted (again only before it expires). */
-  signIsolatedMargin(asset: number, usd: number, expiresAfter: number): Promise<SignedHlAction>;
-  signLeverage(asset: number, leverage: number, expiresAfter: number): Promise<SignedHlAction>;
-  submit(signed: SignedHlAction): Promise<void>;
-  /** The coin's isolated margin without unrealized PnL (rawUsd). */
-  rawMargin(coin: string): Promise<number>;
-}
-
-/** Paper Hyperliquid calls a fault applies to (default: all). */
-export type PaperAction = "order" | "margin" | "leverage" | "withdraw";
-
-/** Faults of the paper Hyperliquid (P5b, perp/paper.ts), driven by sim-world and unit tests. */
-export interface PaperHyperliquidFaults {
-  /** The next `n` calls are refused with HL's error text; nothing applies. */
-  rejectNext(n: number, on?: PaperAction): void;
-  /** Refuse until `until()` holds (a FaultPlan's recovery point). */
-  rejectUntil(until: () => boolean, on?: PaperAction): void;
-  /** The next order fills only `ratio` of its size, in whole lots. */
-  partialFill(ratio: number): void;
-  /** The next call applies, then fails as a lost response would. */
-  timeoutAfterApply(on?: PaperAction): void;
-  /** The next call fails as a lost response would, without applying. */
-  timeoutBeforeApply(on?: PaperAction): void;
-  /** While on, every call (reads included) fails as an unreachable API. */
-  down(on: boolean): void;
-}
+// ── Execution primitives (P5b), the resize API (P5c) ─────────────────────────────────────────────────────────────
 
 /** Faults of the fake bridge (P5b, bridge/fake.ts). */
 export interface FakeBridgeFaults {
@@ -398,8 +464,12 @@ export interface FakeBridgeFaults {
  * reads the collateral Q fresh and moves it by |target − Q| for the policy's resizeLong target.
  */
 export interface LongResizer {
-  /** `open` with zero equity: flash-borrow `debt` loan base units (Δq × the market price), swap into ≥ minCollateral, supply, borrow `debt` back. */
-  prepareGrow(p: LongResizeContext & { debt: bigint; check?: (minCollateral: bigint) => string[] }): Promise<OpenPlan>;
+  /**
+   * `open`: flash-borrow `debt` loan base units, swap them and `equity` (default 0; loan base units pulled from the
+   * wallet, equityToken = market.loan) into ≥ minCollateral, supply, and borrow `debt` back. Zero equity needs room
+   * under the LLTV, so opening from no collateral (`start`) takes equity.
+   */
+  prepareGrow(p: LongResizeContext & { debt: bigint; equity?: bigint; check?: (minCollateral: bigint) => string[] }): Promise<OpenPlan>;
   /**
    * Sell `collateral` base units with flash = repayAssets = the quote's minOut, so all proceeds repay (prepareClose's
    * fraction returns about 25% to the wallet). A full close stays prepareClose(fraction 1).
@@ -421,68 +491,99 @@ export interface ActionContext {
   step: number;
   /** 0, then one more per L0 retry or partial-fill remainder; each gets a fresh quote and a new key. */
   attempt: number;
-  /** Compare-and-set: the action reads the venue first and acts only while it still shows this. */
+  /**
+   * Compare-and-set: the action reads the venue first and acts only while it still shows this, else returns `stale`
+   * having done nothing. Sizes (collateral, short, perpLeverage) compare exactly; debt within the interest accrued
+   * since + $0.01; HL margin by `rawMargin` within $0.01 (`margin` moves with the mark and is not compared); wallet
+   * and freeMargin within $0.01.
+   */
   pre: LegState;
   /** An emergency: no gas cap, the urgent Base deadline and fee multiple. */
   urgent: boolean;
-  /** Journal `step:<step>:intent` with this key, fsynced. Called before every external action, once per key. */
+  /**
+   * Set only for L4's and flat's reduce-only buy-back: EXECUTION.buyBackSlippageBps[attempt]. Otherwise absent, and
+   * ensureShort uses config.execution.slippageBps; no other path may widen a slippage.
+   */
+  slippageBps?: number;
+  /**
+   * Journal `step:<step>:intent` for this key (the engine adds target, attempt, pre, expectedPost and staged), fsynced,
+   * before its external action. Throws while the step has another open key, unless this one cancels it (cancelOf).
+   */
   record(key: ActionKey): void;
-  faults: Faults;
+  /**
+   * Journal `step:<step>:settled` (by engine) for a recorded key once its outcome is known. An action settles every
+   * key it recorded before it returns a result or throws a known class; a key it cannot settle stays open (class
+   * unknown) for resume() and Actions.settle.
+   */
+  settled(key: ActionKey, s: KnownSettlement): void;
+  /** The armed fault at `point` (Faults.at), journaled `step:<step>:fault` before it is returned for the caller to apply. */
+  fault(point: FaultPoint): FaultKind | undefined;
 }
 
-/** A known outcome. An unknown one throws ActionError("unknown") with its key. */
+/** A known outcome. A failure throws ActionError. */
 export type ActionResult =
-  | { kind: "done"; observed: LegState; prices: PriceStamp; costUsd: number; transferId?: string }
-  /** Filled short of the target: the remainder is the next attempt. */
-  | { kind: "partial"; observed: LegState; prices: PriceStamp; costUsd: number }
+  | { kind: "done"; observed: LegState; prices: ObservedPrices; costUsd: number; transferId?: string }
+  /** Filled short of the target: journaled failed (class partial); the remainder is the next attempt. */
+  | { kind: "partial"; observed: LegState; prices: ObservedPrices; costUsd: number }
   /** The venue no longer showed ctx.pre: nothing was done. */
   | { kind: "stale"; observed: LegState };
 
 export class ActionError extends Error {
+  /** Paid anyway: a reverted tx's gas. */
+  readonly costUsd: number;
+  readonly observed?: LegState;
   constructor(
     readonly failure: FailureClass,
     message: string,
-    readonly key?: ActionKey,
-    options?: ErrorOptions,
+    o: ErrorOptions & { costUsd?: number; observed?: LegState } = {},
   ) {
-    super(message, options);
+    super(message, o);
+    this.costUsd = o.costUsd ?? 0;
+    this.observed = o.observed;
   }
 }
 
-/** Where a journaled key stands (resume). */
-export type Settlement =
-  /** Mined successfully (`block`: the receipt's, for pinned reads), filled (`fill`), applied, or the transfer sent. */
-  | { status: "applied"; block?: number; fill?: Fill; transferId?: string }
-  /** Never happened (cancelled, reverted, expired unplaced, refused): the step may run again with a new key. */
-  | { status: "none"; reason: string }
-  /** Inside its deadline or expiry (same bytes rebroadcast, same payload resubmitted), or a transfer in flight: wait. */
-  | { status: "pending" }
-  /** Cannot tell (HL unreachable, an ambiguous margin): emergency-only, then L5. */
-  | { status: "unknown"; reason: string };
-
 /** The journaled actions, one per step kind (P5b, exec/actions.ts). */
 export interface Actions {
-  /** resizeLong: the long to `collateral` tokens through the LongResizer. */
-  ensureLong(target: { collateral: number }, ctx: ActionContext): Promise<ActionResult>;
+  /**
+   * Principle 6: the bridge's fee and timing for `usd`, or ActionError("refused") when the route refuses or the fee is
+   * over its cap. For every plan with a bridge step the engine calls it before the step that stages for it (the borrow
+   * or removeMargin; without one, before the bridge step), as the bridge step's attempt: a refusal stages nothing
+   * (L0, then L3).
+   */
+  quoteBridge(target: { direction: Direction; usd: number }, ctx: Pick<ActionContext, "fault">): Promise<{ feeUsd: number; etaSeconds: number }>;
+  /**
+   * resizeLong: the long to `collateral` tokens through the LongResizer. A grow borrows Δq × price − equityUsd and
+   * takes `equityUsd` (default 0) of wallet USDC: goal `start` passes the unstaged wallet USDC, read fresh (at most
+   * Δq × price), every other grow 0; expectedPost.debt follows from it.
+   */
+  ensureLong(target: { collateral: number; equityUsd?: number }, ctx: ActionContext): Promise<ActionResult>;
   /** borrow / repay: the debt to `debt` loan tokens. */
   ensureDebt(target: { debt: number }, ctx: ActionContext): Promise<ActionResult>;
-  /** resizeShort: IOC orders with cloids; surplus margin moved out, or the leverage setting raised, before growing. */
+  /** resizeShort: IOC orders with cloids; surplus margin moved out, or the leverage setting raised, before growing (each its own key, settled before the next). */
   ensureShort(target: { size: number }, ctx: ActionContext): Promise<ActionResult>;
   /** addMargin / removeMargin: the short's rawMargin to `rawMargin`; removals stop at the removal floor. */
   ensureMargin(target: { rawMargin: number }, ctx: ActionContext): Promise<ActionResult>;
   /** bridge: one transfer for stepKey(episode, step), adopting one started since its intent; never resent. Done once sent. */
   bridgeOnce(target: { direction: Direction; usd: number }, ctx: ActionContext): Promise<ActionResult>;
-  settle(key: ActionKey): Promise<Settlement>;
+  /**
+   * resume(): where an open key stands, journaling what it learns through ctx.settled (whichever of a tx and its cancel
+   * mines settles both). A Base key past its deadline is cancelled at its nonce, the cancel recorded through ctx.record
+   * before it is broadcast (then pending); a bridge key adopts only a transfer started at or after `open.since`; HL
+   * keys follow hlSettleAt.
+   */
+  settle(open: OpenAction, ctx: Pick<ActionContext, "record" | "settled" | "fault" | "urgent">): Promise<Settlement>;
 }
 
 /** One fresh reading (P5b, exec/snapshot.ts). */
 export interface EngineSnapshot {
-  /** The policy's input, staged USDC taken out of `wallet` and `freeMargin`. */
+  /** The policy's input, with staged USDC taken out of `wallet` and `freeMargin`. */
   policy: PolicyState;
   /** The raw venue reads: what `start` plans from (planStartup) and the low-ETH alert reads. */
   balances: StartBalances;
   rawMargin: number;
   staged: Staged;
+  /** For a venue that is down, its last good reading; the engine completes each ActionResult's prices from these. */
   prices: PriceStamp;
   /** The hedge coin's lot (10^−szDecimals coins). */
   lot: number;
@@ -518,6 +619,8 @@ export const EXECUTION = {
   hlExpiresAfterMs: 30_000,
   /** How long HL may take to show our last action before its outcome counts as unknown. */
   hlReadAfterWriteMs: 15_000,
+  /** How far HL's clock, which judges expiresAfter, may run behind ours. */
+  hlClockSkewMs: 2_000,
   /** L4's reduce-only buy-back, one attempt per slippage. */
   buyBackSlippageBps: [50, 150, 300],
   /** isSafe's net-delta floor: max(maxNetDeltaRatio × N, this + 1 lot). */
@@ -526,6 +629,12 @@ export const EXECUTION = {
   breakerWindowMs: 24 * 3_600_000,
   maxAbortedEpisodes: 3,
 } as const;
+
+/**
+ * When an HL key's absence becomes final: HL may accept an order just before `expiresAfter` by its clock and show it
+ * hlReadAfterWriteMs later. Until then `unknownOid`, or an unmoved margin or leverage, is pending; after it, none.
+ */
+export const hlSettleAt = (expiresAfter: number) => expiresAfter + EXECUTION.hlReadAfterWriteMs + EXECUTION.hlClockSkewMs;
 
 /** The `engine` config block; P5d wires it into config/schema.ts. */
 export const engineConfigSchema = z
@@ -561,64 +670,15 @@ export const acceptanceConfigSchema = z
 export type AcceptanceConfig = z.infer<typeof acceptanceConfigSchema>;
 
 /**
- * isSafe holds when |Q·r − S| × mark ≤ max(maxNetDeltaRatio × N, netDeltaFloorUsd + 1 lot × mark) with N =
- * max(Q·r, S) × mark, d_L ≥ emergency_L and d_P ≥ emergency_P, and no action of unknown outcome is open.
+ * isSafe (engine/safe.ts) holds when |Q·r − S| × mark ≤ max(maxNetDeltaRatio × N, netDeltaFloorUsd + 1 lot × mark)
+ * with N = max(Q·r, S) × mark, d_L ≥ emergency_L and d_P ≥ emergency_P, and no key is open.
  */
-export interface SafeInputs {
-  collateral: number;
-  ratio: number;
-  short: number;
-  mark: number;
-  lot: number;
-  maxNetDeltaRatio: number;
-  distances: { lending: number; perp: number };
-  emergency: { lending: number; perp: number };
-  unknownActions: number;
-}
 export interface SafeVerdict {
   safe: boolean;
   netDeltaUsd: number;
   toleranceUsd: number;
   reasons: string[];
 }
-export const isSafe = stub<(i: SafeInputs) => SafeVerdict>("P5d", "isSafe");
-
-/** An ended episode, for the breakers. */
-export interface EpisodeCost {
-  end: EpisodeEnd;
-  endedAt: number;
-  costUsd: number;
-}
-export interface BreakerVerdict {
-  tripped: boolean;
-  reasons: string[];
-}
-/** Trips on an episode over maxEpisodeCostUsd, 24 h cost over maxDailyCostUsd, or 3 aborted episodes in 24 h (drills not counted). Never flattens: L5. */
-export const breakers = stub<(ended: EpisodeCost[], open: { costUsd: number } | undefined, cfg: EngineConfig, now: number) => BreakerVerdict>("P5d", "breakers");
-
-export interface RecoveryInput {
-  goal: Goal;
-  /** The failed step, after `attempts` tries; absent when an invariant fired (net delta, a leg below emergency, a breaker). */
-  failed?: { index: number; target: Step; class: FailureClass; attempts: number };
-  snapshot: EngineSnapshot;
-  safe: SafeVerdict;
-  breaker: BreakerVerdict;
-  replans: number;
-  config: EngineConfig;
-  targets: Targets;
-}
-export interface RecoveryDecision {
-  level: RecoveryLevel;
-  reason: string;
-  /** L0: when to retry. */
-  retryInMs?: number;
-  /** L2: the hedge-restoring steps, never on the venue whose action just failed. */
-  steps?: Step[];
-  /** L3: local; L4: flat. */
-  goal?: Goal;
-}
-/** The ladder (engine/recover.ts), with the L2 rule of decision 5; a `start` whose short fails after L0 goes to L4, never L2. */
-export const recover = stub<(i: RecoveryInput) => RecoveryDecision>("P5d", "recover");
 
 export interface EngineDeps {
   /** The effective config (overlay included) and its configHash(). */
@@ -634,69 +694,73 @@ export interface EngineDeps {
   actions: Actions;
   alerter: Alerter;
   log: Logger;
+  /** loadFaults(), or NO_FAULTS. */
   faults: Faults;
   now(): number;
   sleep(ms: number): Promise<void>;
 }
 
 export interface TickResult {
-  /** idle: nothing to do, nothing open (quiescent) · ran: one group ran · waiting: on a transfer, an expiry, the gas cap or a retry delay · ended: see `end` · halted: L5, emergencies only until resolved. */
+  /**
+   * idle: nothing to do, no open key (quiescent) · ran: one group ran · waiting: on a transfer, a pending key, the gas
+   * cap or a retry delay · ended: see `end` · halted: L5 (a halted episode still open, or a breaker): emergencies only.
+   */
   status: "idle" | "ran" | "waiting" | "ended" | "halted";
   episode?: string;
   end?: EpisodeEnd;
   recovery?: RecoveryLevel;
   safe: SafeVerdict;
+  /** Keys still open after this tick. */
+  open: OpenAction[];
   reason: string;
-}
-
-/** An open action of unknown outcome: what `lfa resolve` lists and every acceptance stage requires none of. */
-export interface OpenAction {
-  episode: string;
-  step: number;
-  key: ActionKey;
-  since: string;
 }
 
 export interface Engine {
   /**
-   * One tick: resume() settles every open key (an open episode continues only under its journaled configHash, else
-   * it is aborted to `local`) → readFresh() → invariants pre-empt the goal (an emergency, then the hedge) → continue
-   * the open episode or plan `goal` → run one group (Base steps each confirmed, then HL steps, then bridge sends;
-   * a group ends before any step that needs an arrival).
+   * One tick: resume() settles every open key through Actions.settle (an open episode continues only under its
+   * journaled configHash, else it is aborted to `local`) → readFresh() → invariants pre-empt the goal (an emergency,
+   * then the hedge) → continue the open episode or plan `goal` → run one group (Base steps each confirmed, then HL
+   * steps, then bridge sends; a group ends before any step that needs an arrival).
    */
   tick(goal: Goal): Promise<TickResult>;
-  unknown(): OpenAction[];
 }
 export const createEngine = stub<(deps: EngineDeps) => Engine>("P5d", "createEngine");
 
 // ── The lfa CLI (P7b) and the acceptance stages (P8a) ────────────────────────────────────────────────────────────
 
 export interface LfaCommandSpec {
-  /** Changes venue state: refuses while another process holds the journal lock; a one-shot --execute rehearses on a fork first. */
-  mutating: boolean;
+  /**
+   * writer: takes the journal lock, so it is refused while another process holds it, and its one-shot `--execute`
+   * rehearses on a fork first · none: reads only · supervisor: never takes the lock or acts on a venue itself (its
+   * children are writers), so it is exempt from both.
+   */
+  lock: "writer" | "none" | "supervisor";
   /** The goal it runs on the engine. */
   goal?: Goal["kind"];
   flags: readonly string[];
 }
 
 export const LFA_COMMANDS = {
-  status: { mutating: false, flags: [] },
-  start: { mutating: true, goal: "start", flags: ["--execute"] },
+  status: { lock: "none", flags: [] },
+  start: { lock: "writer", goal: "start", flags: ["--execute"] },
   /** The daemon: single writer, SIGHUP reloads the config between episodes; refuses image goals, overlays, LFA_FAULTS and --drill. */
-  run: { mutating: true, goal: "run", flags: ["--emergency-only"] },
-  rebalance: { mutating: true, goal: "run", flags: ["--once", "--execute"] },
-  close: { mutating: true, goal: "flat", flags: ["--consolidate", "--execute"] },
+  run: { lock: "writer", goal: "run", flags: ["--emergency-only"] },
+  rebalance: { lock: "writer", goal: "run", flags: ["--once", "--execute"] },
+  close: { lock: "writer", goal: "flat", flags: ["--consolidate", "--execute"] },
   /** Reaches flat from any state. */
-  flatten: { mutating: true, goal: "flat", flags: ["--execute"] },
-  /** Lists actions of unknown outcome with the exact commands that settle them. */
-  resolve: { mutating: false, flags: [] },
-  bridge: { mutating: true, flags: ["--to", "--usd", "--all", "--execute"] },
-  deploy: { mutating: true, flags: ["--execute"] },
-  check: { mutating: false, flags: [] },
+  flatten: { lock: "writer", goal: "flat", flags: ["--execute"] },
+  /**
+   * With no flag, lists the open keys (keyRef) and the exact commands that settle them; it only reads, so it runs
+   * beside `lfa run`. `--applied|--none <episode>:<step>:<intent> --note <why>` journals the operator's `settled`.
+   */
+  resolve: { lock: "writer", flags: ["--applied", "--none", "--note"] },
+  bridge: { lock: "writer", flags: ["--to", "--usd", "--all", "--execute"] },
+  deploy: { lock: "writer", flags: ["--execute"] },
+  check: { lock: "none", flags: [] },
   /** Fork only: start → −5% → +5% → close. */
-  demo: { mutating: true, flags: [] },
-  /** A parent supervisor that never holds the lock; `--child --stage --overlay` is the child it spawns per stage. */
-  acceptance: { mutating: true, flags: ["--plan", "--rehearse", "--execute", "--from", "--only", "--drill", "--child", "--stage", "--overlay"] },
+  demo: { lock: "writer", flags: [] },
+  /** The parent supervisor; `--child --stage --overlay` is the writer it spawns per stage. */
+  acceptance: { lock: "supervisor", flags: ["--plan", "--rehearse", "--execute", "--from", "--only", "--drill", "--child", "--stage", "--overlay"] },
 } as const satisfies Record<string, LfaCommandSpec>;
 export type LfaCommand = keyof typeof LFA_COMMANDS;
 
