@@ -65,8 +65,8 @@ SWAP_BPS = np.array([1.4, 1.4, 2.1, 6.1, 11.1, 15.7, 26.1, 26.1 + (26.1 - 15.7) 
 
 # Parameter vector layout (keeps the jitted signature simple).
 (P_TRIG_L, P_TGT_L, P_EM_L, P_TRIG_P, P_TGT_P, P_EM_P, P_BRIDGE, P_MODE, P_SRC, P_SWAP_MULT, P_GAS_MULT, P_E0, P_RELEVER,
- P_BRIDGE_FLAT, P_BRIDGE_BPS) = range(15)
-N_PARAMS = 15
+ P_BRIDGE_FLAT, P_BRIDGE_BPS, P_LAT, P_LAT_CONGEST, P_CONGEST_GWEI) = range(18)
+N_PARAMS = 18
 MAX_EVENTS = 200_000
 EVENT_COLS = ["block_idx", "type", "amount", "collateral_usd", "debt", "margin", "short_usd", "dist_lending", "dist_perp"]
 EV_REBAL_ETH_SENDS, EV_REBAL_HL_SENDS, EV_ARRIVE_HL, EV_ARRIVE_ETH, EV_EMERG_L, EV_EMERG_P, EV_LIQ_L, EV_LIQ_P = 1, 2, 3, 4, 5, 6, 7, 8
@@ -138,6 +138,10 @@ def simulate(po, po_mkt, mkc, mkh, r, basefee, tip75, tip90, fund, hour_idx, bor
     bridge_blocks, mode, src = int(p[P_BRIDGE]), int(p[P_MODE]), int(p[P_SRC])
     swap_mult, gas_mult, e0, relever = p[P_SWAP_MULT], p[P_GAS_MULT], p[P_E0], p[P_RELEVER]
     bridge_flat, bridge_bps = p[P_BRIDGE_FLAT], p[P_BRIDGE_BPS]
+    # Reaction delay: an action decided at block i lands at block i + lat (+ lat_congest when the base fee
+    # is above congest_gwei). Liquidation checks keep running every block in between.
+    lat, lat_congest, congest_gwei = int(p[P_LAT]), int(p[P_LAT_CONGEST]), p[P_CONGEST_GWEI]
+    pend_at = -1
     ltv_t = LLTV * (1 - tgt_l)
     ltv_trig = LLTV * (1 - trig_l)
     m_t = MAINT_MARGIN + tgt_p * (1 + MAINT_MARGIN)
@@ -239,75 +243,93 @@ def simulate(po, po_mkt, mkc, mkh, r, basefee, tip75, tip90, fund, hour_idx, bor
         if d_p < st[17]:
             st[17] = d_p
 
+        act = False
         if mode != MODE_NONE:
-            if d_l_trig < em_l or d_l < em_l or d_p < em_p:
-                # emergency: shrink both legs just enough to put the endangered leg back at its trigger.
-                # Cash still in transit is not counted: a liquidation would come before it arrives.
-                if d_l_trig < em_l or d_l < em_l:
+            trig_hit = d_l_trig < trig_l or d_p < trig_p
+            em_hit = d_l_trig < em_l or d_l < em_l or d_p < em_p
+            low_lev_hit = mode == MODE_NORMAL and relever > 0 and (Q * px_w / (Q * px_w - D + M)) < lev_t * (1 - relever)
+            need = em_hit or (mode == MODE_NORMAL and t_dest == 0 and (trig_hit or low_lev_hit)) or (mode == MODE_SHRINK_ONLY and trig_hit)
+            if lat == 0 and lat_congest == 0:
+                act = need
+            elif pend_at < 0:
+                if need:
+                    # decision made now; the transaction lands later at the prices of that block
+                    pend_at = i + lat + (lat_congest if basefee[i] >= congest_gwei else 0)
+                    if pend_at == i:
+                        pend_at = -1
+                        act = True
+            elif i >= pend_at:
+                pend_at = -1
+                act = True  # re-evaluated with the state and prices of the landing block
+        if act:
+                if d_l_trig < em_l or d_l < em_l or d_p < em_p:
+                    # emergency: shrink both legs just enough to put the endangered leg back at its trigger.
+                    # Cash still in transit is not counted: a liquidation would come before it arrives.
+                    if d_l_trig < em_l or d_l < em_l:
+                        e_l = Q * px_w - D
+                        q_t = e_l / (1 - ltv_trig) / px_w
+                        # the oracle LTV must also come back to the trigger (it can sit below the market)
+                        denom = px_w - ltv_trig * po[i]
+                        if denom > 0 and e_l / denom < q_t:
+                            q_t = e_l / denom
+                        typ = EV_EMERG_L
+                    else:
+                        q_t = M / (m_trig * px_eth) / r[i]
+                        typ = EV_EMERG_P
+                    if q_t < Q:
+                        st[3] += 1
+                        amt = (q_t - Q) * px_w
+                        Q, D, M, S = resize(Q, D, M, S, q_t, px_w, r[i], px_eth, gas_em, sizes, bps, swap_mult, st)
+                        n_ev = log_event(ev, n_ev, i, typ, amt, Q, D, M, S, px_w, px_eth, d_l, d_p)
+                elif mode == MODE_NORMAL and t_dest == 0:
                     e_l = Q * px_w - D
-                    q_t = e_l / (1 - ltv_trig) / px_w
-                    # the oracle LTV must also come back to the trigger (it can sit below the market)
-                    denom = px_w - ltv_trig * po[i]
-                    if denom > 0 and e_l / denom < q_t:
-                        q_t = e_l / denom
-                    typ = EV_EMERG_L
-                else:
-                    q_t = M / (m_trig * px_eth) / r[i]
-                    typ = EV_EMERG_P
-                if q_t < Q:
-                    st[3] += 1
-                    amt = (q_t - Q) * px_w
-                    Q, D, M, S = resize(Q, D, M, S, q_t, px_w, r[i], px_eth, gas_em, sizes, bps, swap_mult, st)
-                    n_ev = log_event(ev, n_ev, i, typ, amt, Q, D, M, S, px_w, px_eth, d_l, d_p)
-            elif mode == MODE_NORMAL and t_dest == 0:
-                e_l = Q * px_w - D
-                e_tot = e_l + M
-                lev = Q * px_w / e_tot
-                low_lev = relever > 0 and lev < lev_t * (1 - relever)
-                if d_l_trig < trig_l or d_p < trig_p or low_lev:
+                    e_tot = e_l + M
+                    lev = Q * px_w / e_tot
+                    low_lev = relever > 0 and lev < lev_t * (1 - relever)
+                    if d_l_trig < trig_l or d_p < trig_p or low_lev:
+                        st[0] += 1
+                        if d_l_trig < trig_l:
+                            st[1] += 1
+                        elif d_p < trig_p:
+                            st[2] += 1
+                        else:
+                            st[21] += 1
+                        n_t = e_tot * lev_t
+                        need_l = n_t * (1 - ltv_t)
+                        if e_l >= need_l:
+                            # Ethereum has the excess: resize both legs now, borrow the excess, bridge it to Hyperliquid
+                            q_t = cap_q(n_t / px_w, Q, D, px_w, po[i], ltv_t)
+                            Q, D, M, S = resize(Q, D, M, S, q_t, px_w, r[i], px_eth, gas_px, sizes, bps, swap_mult, st)
+                            # borrow the excess, but never past the target LTV on the oracle
+                            x = min((Q * px_w - D) - need_l, ltv_t * Q * po[i] - D)
+                            fee = bridge_flat + x * bridge_bps * 1e-4
+                            if x > fee:
+                                D += x + (GAS_BORROW + GAS_BRIDGE) * gas_px  # borrow + bridge transactions
+                                st[8] += (GAS_BORROW + GAS_BRIDGE) * gas_px
+                                st[11] += fee
+                                st[6] += x
+                                t_amt, t_dest, t_arrive = x - fee, 2, i + bridge_blocks
+                                n_ev = log_event(ev, n_ev, i, EV_REBAL_ETH_SENDS, x, Q, D, M, S, px_w, px_eth, d_l, d_p)
+                        else:
+                            # Hyperliquid has the excess: withdraw it and bridge it to Ethereum
+                            x = M - m_t * n_t
+                            fee = bridge_flat + HL_WITHDRAW_FEE_USD + x * bridge_bps * 1e-4
+                            if x > fee:
+                                M -= x
+                                st[11] += fee
+                                st[6] += x
+                                t_amt, t_dest, t_arrive = x - fee, 1, i + bridge_blocks + lat
+                                n_ev = log_event(ev, n_ev, i, EV_REBAL_HL_SENDS, x, Q, D, M, S, px_w, px_eth, d_l, d_p)
+                elif mode == MODE_SHRINK_ONLY and (d_l_trig < trig_l or d_p < trig_p):
                     st[0] += 1
                     if d_l_trig < trig_l:
                         st[1] += 1
-                    elif d_p < trig_p:
+                        q_t = (Q * px_w - D) / (1 - ltv_t) / px_w
+                    else:
                         st[2] += 1
-                    else:
-                        st[21] += 1
-                    n_t = e_tot * lev_t
-                    need_l = n_t * (1 - ltv_t)
-                    if e_l >= need_l:
-                        # Ethereum has the excess: resize both legs now, borrow the excess, bridge it to Hyperliquid
-                        q_t = cap_q(n_t / px_w, Q, D, px_w, po[i], ltv_t)
+                        q_t = M / (m_t * px_eth) / r[i]
+                    if q_t < Q:
                         Q, D, M, S = resize(Q, D, M, S, q_t, px_w, r[i], px_eth, gas_px, sizes, bps, swap_mult, st)
-                        # borrow the excess, but never past the target LTV on the oracle
-                        x = min((Q * px_w - D) - need_l, ltv_t * Q * po[i] - D)
-                        fee = bridge_flat + x * bridge_bps * 1e-4
-                        if x > fee:
-                            D += x + (GAS_BORROW + GAS_BRIDGE) * gas_px  # borrow + bridge transactions
-                            st[8] += (GAS_BORROW + GAS_BRIDGE) * gas_px
-                            st[11] += fee
-                            st[6] += x
-                            t_amt, t_dest, t_arrive = x - fee, 2, i + bridge_blocks
-                            n_ev = log_event(ev, n_ev, i, EV_REBAL_ETH_SENDS, x, Q, D, M, S, px_w, px_eth, d_l, d_p)
-                    else:
-                        # Hyperliquid has the excess: withdraw it and bridge it to Ethereum
-                        x = M - m_t * n_t
-                        fee = bridge_flat + HL_WITHDRAW_FEE_USD + x * bridge_bps * 1e-4
-                        if x > fee:
-                            M -= x
-                            st[11] += fee
-                            st[6] += x
-                            t_amt, t_dest, t_arrive = x - fee, 1, i + bridge_blocks
-                            n_ev = log_event(ev, n_ev, i, EV_REBAL_HL_SENDS, x, Q, D, M, S, px_w, px_eth, d_l, d_p)
-            elif mode == MODE_SHRINK_ONLY and (d_l_trig < trig_l or d_p < trig_p):
-                st[0] += 1
-                if d_l_trig < trig_l:
-                    st[1] += 1
-                    q_t = (Q * px_w - D) / (1 - ltv_t) / px_w
-                else:
-                    st[2] += 1
-                    q_t = M / (m_t * px_eth) / r[i]
-                if q_t < Q:
-                    Q, D, M, S = resize(Q, D, M, S, q_t, px_w, r[i], px_eth, gas_px, sizes, bps, swap_mult, st)
 
         eq = Q * px_w - D + M + t_amt
         d = day_idx[i]
@@ -352,8 +374,10 @@ def load_inputs():
     tip75, tip90 = recent(75), recent(90)
     po, ts, basefee = po[keep], ts[keep], basefee[keep]
     mi = np.clip(np.searchsorted(mk_t, ts, side="right") - 1, 0, len(mk_t) - 1)
-    mkc = mk["close"].to_numpy(float)[mi]
-    mkh = mk["high"].to_numpy(float)[mi]
+    # No look-ahead: a block only knows the close of the last completed minute. The liquidation check
+    # uses the high of the minute the block is in (conservative).
+    mkc = mk["close"].to_numpy(float)[np.clip(mi - 1, 0, None)]
+    mkh = np.maximum(mk["high"].to_numpy(float)[mi], mkc)
 
     r = np.interp(ts, meta["lido_day_ts"], meta["lido_steth_per_wsteth"])
     po_mkt = mkc * r  # wstETH price implied by the market (ahead of the oracle)
@@ -371,7 +395,9 @@ def load_inputs():
     borrow_pb = (1 + apy_b) ** (BLOCK_SECONDS / YEAR_SECONDS) - 1
 
     day = (ts - ts[0]) // 86400
+    congest_gwei = float(np.percentile(basefee, 99))  # top 1% of base fees = congested
     return dict(po=po, po_mkt=po_mkt, mkc=mkc, mkh=mkh, r=r, basefee=basefee, tip75=tip75, tip90=tip90, fund=fund, hour_idx=hour_idx,
+                congest_gwei=congest_gwei,
                 borrow_pb=borrow_pb, day_idx=day.astype(np.int64), n_days=int(day[-1]) + 1, ts=ts)
 
 
@@ -383,6 +409,8 @@ def run(inp, **kw):
     p[P_MODE], p[P_SRC] = kw.get("mode", MODE_NORMAL), kw.get("src", 0)
     p[P_SWAP_MULT], p[P_GAS_MULT], p[P_E0] = kw.get("swap_mult", 1.0), kw.get("gas_mult", 1.0), kw.get("e0", 1e6)
     p[P_RELEVER] = kw.get("relever", 0.10)
+    p[P_LAT], p[P_LAT_CONGEST] = kw.get("lat", 1), kw.get("lat_congest", 0)
+    p[P_CONGEST_GWEI] = kw.get("congest_gwei", inp["congest_gwei"])
     p[P_BRIDGE_FLAT] = kw.get("bridge_flat", BRIDGE_FEE_USD)
     p[P_BRIDGE_BPS] = kw.get("bridge_bps", 0.0)
     st, equity, traj, ev, comp = simulate(inp["po"], inp["po_mkt"], inp["mkc"], inp["mkh"], inp["r"], inp["basefee"],
