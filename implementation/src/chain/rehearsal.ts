@@ -63,6 +63,8 @@ export async function startRehearsal(forkUrl: string, user: Address, chain: Chai
   await test.impersonateAccount({ address: user });
   const wallet = createWalletClient({ account: user, chain, transport });
   return {
+    /** The fork's RPC (a local anvil), for a client of its own (the engine's local signer, cli/venue.ts). */
+    url: anvil.url,
     client,
     wallet,
     /** anvil's own actions (balances, storage, impersonation, time). */

@@ -243,16 +243,20 @@ export async function prepareClose(p: {
 
 /**
  * LongResizer.prepareGrow: grow the long with the executor's `open`, flash-borrowing `debt` loan base units and
- * swapping them, plus `equity` (default 0) of the loan token pulled from the wallet, into at least the quotes'
- * minimum collateral, supplied for the user, then borrowing `debt` back. Zero equity needs room under the LLTV, so
- * opening from no collateral (goal start) takes equity. `check` (buyOracleCheck) is required: it judges the first
- * quote and the re-quote right before the open is sent.
+ * swapping them, plus `equity` (default 0) pulled from the wallet, into at least the quotes' minimum collateral,
+ * supplied for the user, then borrowing `debt` back. Zero equity needs room under the LLTV, so opening from no
+ * collateral (goal start) takes equity: the wallet's USDC, the market's deposit asset (P6b: the start opens from the
+ * stablecoin it was funded and split with; on Base it is the loan token itself, on the wstETH/USDT market it is USDC,
+ * swapped on its own route and valued 1:1 with the loan token, as P6's open did). `check` (buyOracleCheck) is
+ * required: it judges the first quote and the re-quote right before the open is sent.
  */
 export async function prepareGrow(p: Parameters<LongResizer["prepareGrow"]>[0]): Promise<OpenPlan> {
   const equity = p.equity ?? 0n;
   if (p.debt <= 0n) throw new Error(`grow long: debt must be positive (Morpho refuses an empty flash loan), got ${p.debt}`);
   if (equity < 0n) throw new Error(`grow long: equity must not be negative, got ${equity}`);
-  return prepareOpen({ ...p, equityToken: { address: p.market.loan.address, decimals: p.market.loan.decimals }, equity });
+  const { depositAsset, loan } = p.market;
+  if (equity > 0n && depositAsset.decimals !== loan.decimals) throw new Error(`grow long: equity in ${depositAsset.symbol} (${depositAsset.decimals} decimals) cannot stand 1:1 for ${loan.symbol} (${loan.decimals})`);
+  return prepareOpen({ ...p, equityToken: { address: depositAsset.address, decimals: depositAsset.decimals }, equity });
 }
 
 /**

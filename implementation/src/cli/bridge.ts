@@ -17,7 +17,7 @@ import { parseArgs } from "node:util";
 import { parseTransferRequest, rehearsalTransfer, resumeTransfer, runTransfer, venueTransferSteps } from "../bridge/command.ts";
 import type { Bridge } from "../bridge/types.ts";
 import { EPISODE_KIND } from "../engine/types.ts";
-import { STARTUP_KIND } from "../startup/start.ts";
+import { STARTUP_KIND } from "../startup/plan.ts";
 import { Journal } from "../state/journal.ts";
 import { openContext, runCli } from "./context.ts";
 import { claimLive, liveBridge, liveTrader, rehearseThenExecute } from "./venue.ts";
@@ -41,7 +41,7 @@ runCli(async () => {
       journal.close();
       throw new Error(
         `${open.map((a) => `${a.kind} ${a.id}`).join(", ")} is open: its bridge step relies on these balances and would take a transfer sent now as its own. ` +
-          "Finish it first (`npm run start` resumes a start-up; `lfa resolve` an episode), then bridge.",
+          "Finish it first (`npm run start -- --execute` or `npm run close -- --execute` resumes an engine episode; `lfa resolve` settles its open keys), then bridge.",
       );
     }
     live = { journal, bridge: liveBridge(ctx, journal) };

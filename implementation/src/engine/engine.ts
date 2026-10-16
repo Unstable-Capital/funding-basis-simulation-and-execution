@@ -78,7 +78,7 @@ import { EpisodeLog, fingerprint, keyId, mayRecord, NO_STAGED, openIntents, type
 import { diverges, expectedPost, staging, stagedAfter, stepProgress } from "./expect.ts";
 import { none, planEmergency, planFlat, planHedge, planImage, planLocal, planRun, planStart, type GoalContext } from "./goals.ts";
 import { hedgeSteps, nextRung, resolveCommands, rungIndex, type Rung } from "./recover.ts";
-import { belowEmergency, breaker, handoverOf, imageDone, inWindow, isSafe, orderOpen, sameStreak, startRebalances, unhedged, venueOf, waitsForKeys } from "./safe.ts";
+import { belowEmergency, breaker, exposure, handoverOf, imageDone, inWindow, isSafe, onLots, orderOpen, sameStreak, startRebalances, unhedged, venueOf, waitsForKeys } from "./safe.ts";
 import {
   ActionError,
   configHash,
@@ -805,11 +805,14 @@ class EpisodeEngine implements Engine {
         return (ctx) => a.ensureDebt({ debt }, ctx);
       }
       case "resizeShort": {
+        // Principle 5 (P6's hedged open): a start's short follows the long as it was confirmed, collateral × ratio in
+        // whole lots (rounded down), not the plan's estimate of what the long's swap would return.
+        const size = ep.plan.kind === "start" && step.size > 0 && s.collateral > 0 ? onLots(exposure(s), snap.lot, Math.floor) : step.size;
         // A remainder under Hyperliquid's $10 minimum (which reduce-only orders meet too, but the whole short's close)
         // cannot be placed: hedged within the tolerance, the step is done.
-        const rest = Math.abs(step.size - Math.max(0, s.short));
-        if (step.size > 0 && rest > 0 && rest * s.mark < MIN_ORDER_USD && !unhedged(s, this.d.policy.maxNetDeltaRatio)) return undefined;
-        return (ctx) => a.ensureShort({ size: step.size }, ctx);
+        const rest = Math.abs(size - Math.max(0, s.short));
+        if (size > 0 && rest > 0 && rest * s.mark < MIN_ORDER_USD && !unhedged(s, this.d.policy.maxNetDeltaRatio)) return undefined;
+        return (ctx) => a.ensureShort({ size }, ctx);
       }
       case "addMargin": {
         const usd = Math.min(step.usd - done.usd, this.addable(ep, index, snap));
