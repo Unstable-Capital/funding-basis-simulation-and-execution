@@ -26,7 +26,8 @@
  *   4. A withdrawal from Hyperliquid, after the Hyperliquid steps that free its USDC.
  *   The exceptions: a perp emergency's free-margin addMargin (its first step; it depends on nothing) goes first; a
  *   hedge restore (L2) acts on the venue that responds; an emergency acts on the venue that responds while the other is
- *   down, or holds a key of ours still settling (blocked()). A start that must bridge sends the transfer alone and
+ *   down, and beside a key of ours still open on every step that key cannot be doubled by (blocked(), safe.ts
+ *   waitsForKeys: only an open order holds Hyperliquid's orders). A start that must bridge sends the transfer alone and
  *   opens both legs on its arrival, so no leg waits unhedged for a transfer.
  *
  * How a re-plan happens (the ladder, recover.ts nextRung, taken by climb()):
@@ -68,7 +69,7 @@ import { BRIDGE_KIND, transferFromJournal } from "../bridge/types.ts";
 import { errorLine } from "../chain/rpc.ts";
 import type { MarketConfig } from "../config/schema.ts";
 import { isKill } from "../exec/drill.ts";
-import { journaledBlock, preOf, withStaged } from "../exec/snapshot.ts";
+import { chainScope, journaledBlock, preOf, withStaged } from "../exec/snapshot.ts";
 import { MIN_ORDER_USD } from "../perp/venue.ts";
 import type { Step } from "../rebalance/policy.ts";
 import { distances } from "../rebalance/policy.ts";
@@ -77,7 +78,7 @@ import { EpisodeLog, fingerprint, keyId, mayRecord, NO_STAGED, openIntents, type
 import { diverges, expectedPost, staging, stagedAfter, stepProgress } from "./expect.ts";
 import { none, planEmergency, planFlat, planHedge, planImage, planLocal, planRun, planStart, type GoalContext } from "./goals.ts";
 import { hedgeSteps, nextRung, resolveCommands, rungIndex, type Rung } from "./recover.ts";
-import { belowEmergency, breaker, handoverOf, imageDone, inWindow, isSafe, sameStreak, startRebalances, unhedged } from "./safe.ts";
+import { belowEmergency, breaker, handoverOf, imageDone, inWindow, isSafe, orderOpen, sameStreak, startRebalances, unhedged, venueOf, waitsForKeys } from "./safe.ts";
 import {
   ActionError,
   configHash,
@@ -155,8 +156,6 @@ type Unknown = { open: OpenAction; note: string };
 
 /** Plans whose steps act urgently (TxLane's urgent fee and deadline) and never wait on the no-progress guard's long back-off. */
 const urgentPlan = (k: EpisodePlan["kind"]) => k === "emergency" || k === "hedge";
-const venueOf = (step: Step): "base" | "hl" => (step.kind === "bridge" ? (step.direction === "fromHyperCore" ? "hl" : "base") : (STEP_VENUE[step.kind] as "base" | "hl"));
-const isHlKey = (k: ActionKey) => k.kind === "hlOrder" || k.kind === "hlMargin" || k.kind === "hlLeverage";
 const pct = (x: number) => `${(x * 100).toFixed(2)}%`;
 const sameStaged = (a: Staged, b: Staged) => a.chainUsd === b.chainUsd && a.hlUsd === b.hlUsd;
 
@@ -180,8 +179,8 @@ class EpisodeEngine implements Engine {
     this.log = new EpisodeLog(d.journal);
     this.market = d.config.markets[d.config.strategy.market]!;
     this.config = JSON.parse(JSON.stringify(d.config)) as Record<string, unknown>;
-    // Our last receipt's block, so a restart never plans on a reading older than what it already did.
-    this.minBlock = journaledBlock(d.journal);
+    // Our last receipt's block on this chain, so a restart never plans on a reading older than what it already did.
+    this.minBlock = journaledBlock(d.journal, chainScope(d.config));
   }
 
   async tick(input: Goal): Promise<TickResult> {
@@ -376,7 +375,7 @@ class EpisodeEngine implements Engine {
     // A new emergency pre-empts what the episode was doing: a re-plan, not a failure's rung (no recovery entry, not
     // counted against maxReplans, and it disarms no drill).
     if (emergency && this.preempts(ep, emergency)) ep = this.replan(ep, emergency, `a new emergency: ${emergency.reason}`);
-    // An emergency acts on the venues with no key of ours settling (blocked()); halted or not.
+    // An emergency acts on every step no open key of ours could be doubled by (blocked()); halted or not.
     if (ep.plan.kind === "emergency") return this.runGroup(ep);
     if (ep.halted) return this.finish("halted", ep.id, ep.halted.reason);
     // Principle 2: nothing else acts while an outcome is not known. A transfer in flight holds no position: its step
@@ -404,8 +403,8 @@ class EpisodeEngine implements Engine {
   private preempts(ep: EpisodeState, emergency: EpisodePlan): boolean {
     const snap = this.snap!;
     if (ep.plan.kind === "emergency") {
-      const hlKeyed = this.hlKeyOpen();
-      return fingerprint(emergency) !== ep.fingerprint && emergency.steps.some((s) => !this.blocked(s, snap, true, hlKeyed));
+      const keys = this.openKeys();
+      return fingerprint(emergency) !== ep.fingerprint && emergency.steps.some((s) => !this.blocked(s, snap, true, keys));
     }
     return !(ep.plan.kind === "flat" && this.bothUp(snap) && !ep.halted);
   }
@@ -521,14 +520,14 @@ class EpisodeEngine implements Engine {
       // A step whose key is open (its transfer in flight) waits for it; the rest of the group goes on.
       const waiting = new Set(ep.open.map((o) => o.step));
       const ready = order.filter((x) => !waiting.has(x.index));
-      // A venue that cannot be read (or holds a key of ours still settling): an emergency acts on the other one, as
-      // far as the other leg's safety allows; anything else halts, hedged.
-      const hlKeyed = this.hlKeyOpen();
-      const runnable = ready.filter((x) => !this.blocked(x.step, snap, emergency, hlKeyed));
-      if (runnable.length < ready.length && !emergency) return this.halt(ep.id, `${this.blockedBy(snap)}: only an emergency acts`);
+      // A venue that cannot be read (or a key of ours still settling that a step there could double): an emergency
+      // acts on the rest, as far as the other leg's safety allows; anything else halts, hedged.
+      const keys = this.openKeys();
+      const runnable = ready.filter((x) => !this.blocked(x.step, snap, emergency, keys));
+      if (runnable.length < ready.length && !emergency) return this.halt(ep.id, `${this.blockedBy(snap, false)}: only an emergency acts`);
       const next = runnable[0];
       if (!next) {
-        if (ready.length > 0) return this.finish("ran", ep.id, `the emergency ran what it could; the rest waits for ${this.blockedBy(snap)}`);
+        if (ready.length > 0) return this.finish("ran", ep.id, `the emergency ran what it could; the rest waits for ${this.blockedBy(snap, true)}`);
         // A halted episode ends aborted (next tick, once its keys are settled), never completed.
         if (ep.halted) return this.finish("halted", ep.id, ep.halted.reason);
         // An emergency ran beside a key still settling (principle 2): nothing else acts until it is known, the hedge
@@ -612,33 +611,35 @@ class EpisodeEngine implements Engine {
   }
 
   /**
-   * Whether a step must wait: its venue cannot be read, or (Hyperliquid) holds a key of ours still settling, which a
-   * new action there could double. An emergency acts on the other venue, but never takes a leg below the other while
-   * that one's venue cannot act unless the leg itself is below emergency. A Base key settling blocks nothing: TxLane
-   * orders sends by nonce and clears a lower one of ours that blocks it.
+   * Whether a step must wait: its venue cannot be read, or a key of ours still open could be doubled by it (safe.ts
+   * waitsForKeys: outside an emergency any Hyperliquid key holds every Hyperliquid step; in an emergency only an open
+   * order holds Hyperliquid's orders and margin removals, never an addMargin; a Base key holds nothing). An emergency
+   * acts on the rest, but never takes a leg below the other while that one's venue cannot act on it (Base down, or
+   * Hyperliquid down or with an order of ours open) unless the leg itself is below emergency.
    */
-  private blocked(step: Step, snap: EngineSnapshot, emergency: boolean, hlKeyed: boolean): boolean {
+  private blocked(step: Step, snap: EngineSnapshot, emergency: boolean, keys: readonly ActionKey[]): boolean {
     const venue = venueOf(step);
-    if (snap.down[venue] || (venue === "hl" && hlKeyed)) return true;
+    if (snap.down[venue] || waitsForKeys(step, keys, emergency)) return true;
     if (!emergency) return false;
     const s = snap.policy;
     const d = distances(s, this.d.targets);
-    const hlActs = !snap.down.hl && !hlKeyed;
+    // Hyperliquid can follow a cut of the long with its own order.
+    const hlActs = !snap.down.hl && !orderOpen(keys);
     if (step.kind === "resizeLong" && !hlActs && step.collateral * s.ratio < s.short) return !(d.lending < this.d.targets.lending.emergency);
     if (step.kind === "resizeShort" && snap.down.base && step.size < (s.collateral + (s.walletCollateral ?? 0)) * s.ratio) return !(d.perp < this.d.targets.perp.emergency);
     return false;
   }
 
   /** What a blocked step waits for. */
-  private blockedBy(snap: EngineSnapshot): string {
+  private blockedBy(snap: EngineSnapshot, emergency: boolean): string {
     if (snap.down.base) return `Base cannot be read (${snap.down.base})`;
     if (snap.down.hl) return `Hyperliquid cannot be read (${snap.down.hl})`;
-    return "Hyperliquid, where a key of ours is still settling";
+    return emergency ? "Hyperliquid, where an order of ours is still settling" : "Hyperliquid, where a key of ours is still settling";
   }
 
-  /** A Hyperliquid key of any open episode not settled yet (blocked()'s `hlKeyed`). */
-  private hlKeyOpen(): boolean {
-    return this.log.openIds().some((id) => this.log.load(id).open.some((o) => isHlKey(o.key)));
+  /** The keys of every open episode not settled yet (blocked()'s `keys`). */
+  private openKeys(): ActionKey[] {
+    return this.log.openIds().flatMap((id) => this.log.load(id).open.map((o) => o.key));
   }
 
   private bothUp(snap: EngineSnapshot): boolean {
@@ -729,7 +730,7 @@ class EpisodeEngine implements Engine {
         const prices = { ...snap.prices, ...defined(res.prices) } as PriceStamp;
         this.log.append(ep.id, "done", { observed: res.observed, prices, costUsd: res.costUsd, ...(res.transferId && { transferId: res.transferId }) }, index);
         if (res.prices.block !== undefined) this.minBlock = Math.max(this.minBlock ?? 0, res.prices.block);
-        const expect = this.lastApplied(this.log.load(ep.id), index)?.expectedPost ?? {};
+        const expect = this.stepExpect(this.log.load(ep.id), index);
         if (STEP_VENUE[step.kind] === "hl") this.hlExpect = hlFields(Object.keys(res.observed).length > 0 ? res.observed : expect);
         return { kind: "done", expect, ...(res.transferId && { transferId: res.transferId }) };
       }
@@ -1097,6 +1098,19 @@ class EpisodeEngine implements Engine {
     const s = ep.steps.find((x) => x.index === index);
     const applied = (s?.settled ?? []).map((x) => (x.status === "applied" ? s!.intents[x.intent]! : undefined)).filter((i) => i && !(i.key.kind === "baseTx" && i.key.cancelOf));
     return applied.at(-1);
+  }
+
+  /**
+   * What the venues must show once step `index` is done: its last applied key's expectedPost; when that key's result
+   * was partial (an order filled short, and its remainder needed nothing more: a remainder under Hyperliquid's $10
+   * minimum, hedged), the same fields as that partial result observed them.
+   */
+  private stepExpect(ep: EpisodeState, index: number): LegState {
+    const applied = this.lastApplied(ep, index);
+    if (!applied) return {};
+    const partial = ep.steps.find((x) => x.index === index)!.failed.findLast((f) => f.class === "partial" && f.attempt === applied.attempt && f.observed);
+    if (!partial) return applied.expectedPost;
+    return defined(Object.fromEntries(Object.keys(applied.expectedPost).map((k) => [k, partial.observed![k as keyof LegState]])) as LegState);
   }
 
   private async reread(id: string): Promise<EngineSnapshot | string> {

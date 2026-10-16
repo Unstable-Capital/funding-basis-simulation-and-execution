@@ -153,8 +153,9 @@ class JournaledActions implements Actions {
   private skew?: { at: number; ms: number };
   /**
    * The newest Base block of ours this process knows (a receipt, a read-back, a block an action read at), seeded from
-   * the journal: every Base read of an action is pinned at or after it (principle 4), so a load-balanced RPC answering
-   * from a backend that has not seen our last transaction cannot make a compare-and-set find the venue "moved".
+   * the journal's episodes on this market's chain (journaledBlock): every Base read of an action is pinned at or after
+   * it (principle 4), so a load-balanced RPC answering from a backend that has not seen our last transaction cannot
+   * make a compare-and-set find the venue "moved".
    */
   private baseFloor: number;
 
@@ -163,7 +164,7 @@ class JournaledActions implements Actions {
     this.sleep = d.sleep ?? ((ms) => new Promise((r) => setTimeout(r, ms)));
     this.kill = d.kill ?? killProcess;
     this.coin = d.market.hedge.coin;
-    this.baseFloor = journaledBlock(d.journal) ?? 0;
+    this.baseFloor = journaledBlock(d.journal, { mode: d.config.mode, chainId: d.config.chains[d.market.chain]!.chainId }) ?? 0;
   }
 
   // ── Bridge ─────────────────────────────────────────────────────────────────────────────────────────────────────

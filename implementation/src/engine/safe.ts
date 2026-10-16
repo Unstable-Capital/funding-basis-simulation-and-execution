@@ -3,10 +3,10 @@
  * what every tick reports and every test of the engine ends on; the breakers stop non-emergency work (L5) but never
  * flatten, and never stop an invariant (an emergency, or the hedge restore).
  */
-import { distances, hedgeToleranceUsd, type PolicyState } from "../rebalance/policy.ts";
+import { distances, hedgeToleranceUsd, type PolicyState, type Step } from "../rebalance/policy.ts";
 import type { Targets } from "../strategy/targets.ts";
 import type { EpisodeState } from "./episode.ts";
-import { EXECUTION, type EngineConfig, type Goal, type OpenAction, type SafeVerdict, type Staged } from "./types.ts";
+import { EXECUTION, STEP_VENUE, type ActionKey, type EngineConfig, type Goal, type OpenAction, type SafeVerdict, type Staged } from "./types.ts";
 
 /** The long's hedge-coin exposure, the collateral still in the wallet counted with it (as the policy counts it). */
 export const exposure = (s: Pick<PolicyState, "collateral" | "walletCollateral" | "ratio">) => (s.collateral + (s.walletCollateral ?? 0)) * s.ratio;
@@ -52,6 +52,37 @@ export function isSafe(s: PolicyState, t: Targets, maxNetDeltaRatio: number, ope
     ...unseen,
   ];
   return { safe: reasons.length === 0, netDeltaUsd, toleranceUsd, reasons };
+}
+
+// ── Open keys (principle 2) ─────────────────────────────────────────────────────────────────────────────────────
+
+/** The venue a step acts on: a bridge send to Hyperliquid burns on Base, a withdrawal leaves from Hyperliquid. */
+export const venueOf = (step: Step): "base" | "hl" => (step.kind === "bridge" ? (step.direction === "fromHyperCore" ? "hl" : "base") : (STEP_VENUE[step.kind] as "base" | "hl"));
+
+/** An open order key: an order that may still fill, or filled where no reading shows it yet. */
+export const orderOpen = (open: readonly ActionKey[]) => open.some((k) => k.kind === "hlOrder");
+
+/**
+ * Whether the keys of ours still open (any episode's) keep `step` waiting. A Base key keeps nothing waiting (TxLane
+ * orders sends by nonce and clears a lower one of ours that blocks it), nor does a transfer in flight. Outside an
+ * emergency every Hyperliquid key keeps every Hyperliquid step waiting (only an emergency acts while an outcome is not
+ * known; the plan halts). In an emergency (principle 7: it acts with each venue's own resources whenever a safe
+ * action exists) only an open ORDER key does, and never for an addMargin:
+ * - an order key open (pending until its settle horizon, or unknown) is an order that may still fill, or filled where
+ *   no reading shows it yet: a new order sized on such a reading could double it, so no order goes out, nor what only
+ *   serves one (a removeMargin staging a growth, a withdrawal spending what the steps before it freed);
+ * - a margin or leverage key open cannot be doubled by anything a step sends: an order moves the short, which neither
+ *   does; a new margin or leverage move is signed at its own nonce, and a nonce lands at most once (a fenced or
+ *   processed one never again); each move is a compare-and-set on the fresh reading (ensureMargin, ensureShort find
+ *   the venue moved, nothing done, when the open move lands in between), so a move that lands late is only a change
+ *   the next reading shows;
+ * - an addMargin trades nothing: it puts free USDC, sized on the fresh reading, onto the short, which only moves the
+ *   perp further from liquidation; an open order that lands after it fills at most what is still free.
+ */
+export function waitsForKeys(step: Step, open: readonly ActionKey[], emergency: boolean): boolean {
+  if (venueOf(step) !== "hl") return false;
+  if (!emergency) return open.some((k) => k.kind === "hlOrder" || k.kind === "hlMargin" || k.kind === "hlLeverage");
+  return step.kind !== "addMargin" && orderOpen(open);
 }
 
 // ── Rules over episode history (newest first) ────────────────────────────────────────────────────────────────────
