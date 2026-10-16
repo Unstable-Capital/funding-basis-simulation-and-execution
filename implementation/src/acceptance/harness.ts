@@ -956,6 +956,7 @@ function phaseRecord(p: PhaseRun) {
     configHash: p.configHash,
     ...(p.move !== undefined && { move: p.move }),
     ...(p.setup && { setup: p.setup }),
+    ...(p.setupTransfer && { setupTransfer: p.setupTransfer }),
     ...(p.drill && { drill: p.drill }),
     ...(p.undrilled && { undrilled: p.undrilled }),
     ...(p.unrecorded && { unrecorded: p.unrecorded }),
