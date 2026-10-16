@@ -69,7 +69,9 @@ const usage = () =>
 
 /** The writer's refusal while another process holds the journal (daemon/lock.ts); a config that does not load is left to the command. */
 function refuseHeldJournal(command: string, args: readonly string[]): void {
-  if (!writesJournal(command, args)) return;
+  // `lfa run` refuses a held journal itself, after it has set up its alerts: refused here it would exit silently, and
+  // systemd would retry every 30 s with nobody told (a lock left by an unclean shutdown, its pid reused).
+  if (command === "run" || !writesJournal(command, args)) return;
   let path: string;
   try {
     const dir = existingDataDir(dataDir());
