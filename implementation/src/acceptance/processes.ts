@@ -2,8 +2,9 @@
  * A supervised acceptance run's processes (SERVICE-PLAN P8a2): the supervisor (harness.ts, `lfa acceptance`) never
  * takes the journal's writer lock nor acts on a venue; these do, each its own process:
  *
- * - **Children**, `lfa acceptance --child --stage <label> --overlay <file> --call <file> --result <file> --capital <n>
- *   [--drill]`, with LFA_FAULTS and LFA_FAULTS_SINCE set for a drilled phase (child.ts runChild in that process): it
+ * - **Children**, `lfa acceptance --child --stage <label> [--overlay <file>] --capital <n> [--drill]` (the contract's
+ *   flags), the rest of what to run in the spec file LFA_ACCEPTANCE_CHILD names (child-process.ts ChildSpec: the call,
+ *   its result file), LFA_FAULTS and LFA_FAULTS_SINCE set for a drilled phase (child.ts runChild in that process): it
  *   takes the lock and ticks the engine until quiescent (or its first episode's end), appending its ticks and swaps to
  *   files as they come, and writes its result at its end. A drilled kill is a SIGKILL: the supervisor starts a new one
  *   with the same overlay file, so the config hash matches and the episode resumes by its keys.
@@ -18,7 +19,8 @@
  *   is left alone).
  *
  * On a fork (the scripted twin) `lfa run` refuses the mode, so the daemon and the watcher are a child running the
- * same daemon loop (daemon/daemon.ts) on the same wiring: `lfa acceptance --child --daemon run|emergency-only`.
+ * same daemon loop (daemon/daemon.ts) on the same wiring: `lfa acceptance --child`, its spec's `daemon` run or
+ * emergency-only.
  *
  * How another `lfa` command is run: the binary runs itself (`lfa <command> …`; `lfa acceptance` needs the dispatcher's
  * entry, a cross-phase request to cli/lfa.ts); from source, this Node with tsx on src/cli/<command>.ts.
@@ -33,6 +35,7 @@ import { EpisodeLog } from "../engine/episode.ts";
 import { EPISODE_KIND } from "../engine/types.ts";
 import type { Journal } from "../state/journal.ts";
 import { result } from "./assertions.ts";
+import { CHILD_SPEC, type ChildSpec } from "./child-process.ts";
 import { childFiles, encodeJson, FAULTS_SINCE, latestEpisode, readChildResult, writeAtomic, type ChildCall } from "./child.ts";
 import type { Children, Supervisor } from "./harness.ts";
 
@@ -61,18 +64,19 @@ export interface Spawner {
   signal(pid: number, signal: NodeJS.Signals): void;
 }
 
-/** Variables a supervisor never passes on: a drill is armed per phase (LFA_FAULTS, LFA_FAULTS_SINCE), an overlay is a child's file. */
-const STRIPPED = ["LFA_FAULTS", FAULTS_SINCE, "LFA_OVERLAY"];
+/** Variables a supervisor never passes on: a drill is armed per phase (LFA_FAULTS, LFA_FAULTS_SINCE), an overlay and a spec are a child's own files. */
+const STRIPPED = ["LFA_FAULTS", FAULTS_SINCE, "LFA_OVERLAY", CHILD_SPEC];
 
 /**
  * The environment of a process the supervisor starts: its own without STRIPPED, the data directory and the config
  * override made absolute (a source child runs in the implementation directory), and a drilled phase's LFA_FAULTS and
  * LFA_FAULTS_SINCE (the stage's start: the interface shared with exec/faults.ts).
  */
-export function processEnv(env: NodeJS.ProcessEnv, o: { dataDir: string; drill?: { spec: string; since: number } }): NodeJS.ProcessEnv {
+export function processEnv(env: NodeJS.ProcessEnv, o: { dataDir: string; drill?: { spec: string; since: number }; spec?: string }): NodeJS.ProcessEnv {
   const out: NodeJS.ProcessEnv = Object.fromEntries(Object.entries(env).filter(([k]) => !STRIPPED.includes(k)));
   out.LFA_DATA_DIR = resolve(o.dataDir);
   if (env.LFA_CONFIG) out.LFA_CONFIG = resolve(env.LFA_CONFIG);
+  if (o.spec) out[CHILD_SPEC] = resolve(o.spec);
   if (o.drill) {
     out.LFA_FAULTS = o.drill.spec;
     out[FAULTS_SINCE] = String(o.drill.since);
@@ -157,8 +161,8 @@ export interface SupervisorOptions {
   env: NodeJS.ProcessEnv;
   /** "lfa-run" live; "stand-in" on a fork, where lfa run refuses the mode (a child runs its daemon loop). */
   daemon: "lfa-run" | "stand-in";
-  /** Arguments every acceptance child takes besides its own (the fork twin's `--fork <file>`). */
-  childArgs?: string[];
+  /** The scripted fork twin's venue descriptor (fork.ts), for every child's spec; live: none. */
+  fork?: string;
   /** The daemon's tick interval (monitor.intervalSeconds), ms: quiescence holds two of them. */
   intervalMs: number;
   /** Between looks at the journal while the daemon runs, and at a process that should exit. */
@@ -190,10 +194,17 @@ export function processSupervisor(o: SupervisorOptions): Supervisor {
   const command = o.command ?? lfaCommand;
   const stopWaitMs = o.stopWaitMs ?? 6 * 60_000;
   let n = 0;
-  const daemonCmd = (goal: "run" | "emergency-only") =>
+  /** A child spec file (child-process.ts ChildSpec) under the children's directory. */
+  const specFile = (stem: string, spec: ChildSpec) => {
+    mkdirSync(childDir, { recursive: true });
+    const path = `${stem}.child.json`;
+    writeAtomic(path, encodeJson({ ...spec, ...(o.fork && { fork: o.fork }) }));
+    return path;
+  };
+  const daemonCmd = (goal: "run" | "emergency-only", stem: string) =>
     o.daemon === "lfa-run"
       ? command("run", goal === "emergency-only" ? ["--emergency-only"] : [], processEnv(o.env, { dataDir: o.dataDir }))
-      : command("acceptance", ["--child", "--daemon", goal, "--capital", o.capital, ...(o.childArgs ?? [])], processEnv(o.env, { dataDir: o.dataDir }));
+      : command("acceptance", ["--child", "--stage", `daemon ${goal}`, "--capital", o.capital], processEnv(o.env, { dataDir: o.dataDir, spec: specFile(stem, { daemon: goal }) }));
   const describe = (goal: "run" | "emergency-only") => (o.daemon === "lfa-run" ? `lfa run${goal === "emergency-only" ? " --emergency-only" : ""}` : `the fork's stand-in for lfa run${goal === "emergency-only" ? " --emergency-only" : ""} (lfa run refuses mode fork)`);
   /** Wait (polling, real time) until `pid` is gone, up to `ms`: whether it went. */
   const gone = async (pid: number, ms: number) => {
@@ -209,15 +220,16 @@ export function processSupervisor(o: SupervisorOptions): Supervisor {
   const children: Children = {
     async run(call: ChildCall, x) {
       mkdirSync(childDir, { recursive: true });
-      const f = childFiles(join(childDir, `${stamp(o.now())}-${slug(call.label)}-${++n}`));
-      // The drill goes in the environment only (LFA_FAULTS with --drill: how production arms it), never in the call file.
+      const stem = join(childDir, `${stamp(o.now())}-${slug(call.label)}-${++n}`);
+      const f = childFiles(stem);
+      // The drill goes in the environment only (LFA_FAULTS with --drill: how production arms it), never in the spec.
       const { drill, overlay, ...rest } = call;
-      writeAtomic(f.call, encodeJson(rest));
+      const spec = specFile(stem, { call: rest, result: f.result });
       // One overlay file per phase (its journal window), the same for every child of it: a restart reads the very file.
       const overlayFile = join(childDir, `${slug(call.label)}-after-${call.fromSeq}.overlay.json`);
       if (overlay && !existsSync(overlayFile)) writeAtomic(overlayFile, JSON.stringify(overlay));
-      const args = ["--child", "--stage", call.label, ...(overlay ? ["--overlay", overlayFile] : []), "--call", f.call, "--result", f.result, "--capital", o.capital, ...(drill ? ["--drill"] : []), ...(o.childArgs ?? [])];
-      const p = o.spawner.spawn(command("acceptance", args, processEnv(o.env, { dataDir: o.dataDir, ...(drill && { drill }) })), { log: f.log, print: o.print, prefix: `    [${call.label}${x.restarted ? ", restarted" : ""}] ` });
+      const args = ["--child", "--stage", call.label, ...(overlay ? ["--overlay", overlayFile] : []), "--capital", o.capital, ...(drill ? ["--drill"] : [])];
+      const p = o.spawner.spawn(command("acceptance", args, processEnv(o.env, { dataDir: o.dataDir, spec, ...(drill && { drill }) })), { log: f.log, print: o.print, prefix: `    [${call.label}${x.restarted ? ", restarted" : ""}] ` });
       const { code, signal } = await p.exited;
       const left = readChildResult(f);
       if (signal === "SIGKILL") {
@@ -260,8 +272,9 @@ export function processSupervisor(o: SupervisorOptions): Supervisor {
 
     async watch() {
       mkdirSync(o.logsDir, { recursive: true });
-      const log = join(o.logsDir, `acceptance-watcher-${stamp(o.now())}.log`);
-      const p = o.spawner.detach(daemonCmd("emergency-only"), { log });
+      const stem = join(o.logsDir, `acceptance-watcher-${stamp(o.now())}`);
+      const log = `${stem}.log`;
+      const p = o.spawner.detach(daemonCmd("emergency-only", join(childDir, `${stamp(o.now())}-watcher-${++n}`)), { log });
       const what = describe("emergency-only");
       writeAtomic(watcherFile, `${JSON.stringify({ pid: p.pid, startedAt: new Date(o.now()).toISOString(), command: what, log } satisfies WatcherRecord, null, 2)}\n`);
       let exit: { code: number | null; signal: NodeJS.Signals | null } | undefined;
@@ -280,8 +293,9 @@ export function processSupervisor(o: SupervisorOptions): Supervisor {
 
     async daemon(d) {
       mkdirSync(childDir, { recursive: true });
-      const log = join(childDir, `${stamp(o.now())}-daemon-${++n}.log`);
-      const p = o.spawner.spawn(daemonCmd("run"), { log, print: o.print, prefix: "    [lfa run] " });
+      const stem = join(childDir, `${stamp(o.now())}-daemon-${++n}`);
+      const log = `${stem}.log`;
+      const p = o.spawner.spawn(daemonCmd("run", stem), { log, print: o.print, prefix: "    [lfa run] " });
       let exit: { code: number | null; signal: NodeJS.Signals | null } | undefined;
       void p.exited.then((e) => (exit = e));
       const started = o.now();

@@ -569,8 +569,10 @@ const CHECKS: Record<StageCheck, (c: StageCheckInput, id: string) => AssertionRe
     const shrank = ep.steps.some((s) => s.intents[0]?.target.kind === "resizeLong" && s.done);
     const sent = c.ev.transfers.some((t) => !(t.transfer.status === "failed" && !t.transfer.sourceTx && !t.transfer.sourceMoved));
     const staged = ep.staged.chainUsd + ep.staged.hlUsd;
-    const ok = shrank && borrowed > 0 && Math.abs(repaid - borrowed) <= 0.02 * borrowed + 0.02 && !sent && staged < 0.01;
-    return result(id, ok, `${shrank ? "shrank" : "did not shrink"}; borrowed ${borrowed.toFixed(2)}, local repaid ${repaid.toFixed(2)} (± 2%); ${sent ? "a transfer moved" : "no transfer"}; staged left ${staged.toFixed(2)}`);
+    // The staged borrow repaid in full; local may repay more, the wallet's idle USDC (policy.ts repayIdle), never less.
+    const idle = Math.max(0, repaid - borrowed);
+    const ok = shrank && borrowed > 0 && repaid >= borrowed - (0.02 * borrowed + 0.02) && !sent && staged < 0.01;
+    return result(id, ok, `${shrank ? "shrank" : "did not shrink"}; borrowed ${borrowed.toFixed(2)}, local repaid ${repaid.toFixed(2)} (the staged borrow at least, less 2%${idle > 0.005 ? `; ${idle.toFixed(2)} more: the wallet's idle USDC` : ""}); ${sent ? "a transfer moved" : "no transfer"}; staged left ${staged.toFixed(2)}`);
   },
   bridgeAttempts(c, id) {
     const want = 1 + c.engine.maxRetries;

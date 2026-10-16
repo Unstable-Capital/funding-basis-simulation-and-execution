@@ -238,16 +238,16 @@ export function latestEpisode(journal: Journal, fromSeq: number) {
 
 // ── A child process's files ──────────────────────────────────────────────────────────────────────────────────────
 
-/** A child process's files, beside each other: its call, its result, and its ticks and swaps as they came (its overlay is the phase's file). */
+/** A child process's files, beside each other: its spec (its call), its result, and its ticks and swaps as they came (its overlay is the phase's file). */
 export interface ChildFiles {
-  call: string;
+  spec: string;
   result: string;
   ticks: string;
   swaps: string;
   log: string;
 }
 
-export const childFiles = (stem: string): ChildFiles => ({ call: `${stem}.call.json`, result: `${stem}.result.json`, ticks: `${stem}.ticks.ndjson`, swaps: `${stem}.swaps.ndjson`, log: `${stem}.log` });
+export const childFiles = (stem: string): ChildFiles => ({ spec: `${stem}.child.json`, result: `${stem}.result.json`, ticks: `${stem}.ticks.ndjson`, swaps: `${stem}.swaps.ndjson`, log: `${stem}.log` });
 
 /** JSON with bigints kept (a resize's quote carries them): `{"$bigint": "…"}`. */
 export const encodeJson = (v: unknown) => JSON.stringify(v, (_k, x: unknown) => (typeof x === "bigint" ? { $bigint: String(x) } : x));

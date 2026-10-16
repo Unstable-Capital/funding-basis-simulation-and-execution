@@ -29,10 +29,10 @@
  *   mode fork) scripted price moves through the fork price kit.
  *
  * `--child` (the supervisor starts it; never by hand): one child (src/acceptance/child-process.ts) holding the data
- * directory's journal: `--stage <label> [--overlay <file>] --call <file> --result <file> --capital <n> [--drill]`, with
- * LFA_FAULTS and LFA_FAULTS_SINCE in its environment for a drilled phase; live on the strategy wallet's venue, or with
- * `--fork <file>` (mode fork) on the scripted fork twin's (src/acceptance/fork.ts), where `--daemon run|emergency-only`
- * stands in for `lfa run`, which refuses mode fork.
+ * directory's journal: `--stage <label> [--overlay <file>] --capital <n> [--drill]`, what to run in the spec file
+ * LFA_ACCEPTANCE_CHILD names, LFA_FAULTS and LFA_FAULTS_SINCE in its environment for a drilled phase; live on the
+ * strategy wallet's venue, or (the spec's `fork`, mode fork) on the scripted fork twin's (src/acceptance/fork.ts), where
+ * the spec's `daemon` (run, emergency-only) stands in for `lfa run`, which refuses mode fork.
  */
 import { parseArgs } from "node:util";
 import { zeroAddress, type Address } from "viem";
@@ -46,7 +46,6 @@ import { prepareRouters, verifyExecutor } from "../executor/executor.ts";
 import { createAlerter } from "../monitor/alerts.ts";
 import { hourMove } from "../acceptance/btc.ts";
 import { childArgs, childProcess } from "../acceptance/child-process.ts";
-import { decodeJson, type ChildCall } from "../acceptance/child.ts";
 import { rawConfig, runConfigs } from "../acceptance/config.ts";
 import { forkVenue, readForkVenueFile } from "../acceptance/fork.ts";
 import { latestRun, runAcceptance, runRefusal, type RunOptions, type RunResult } from "../acceptance/harness.ts";
@@ -58,7 +57,6 @@ import { equityOf } from "../acceptance/spend.ts";
 import { profileStages, TRIGGER_METHODS, type TriggerMethod } from "../acceptance/stages.ts";
 import { INFO_TIMEOUT_MS, mirrorShort, venueHarness, venueReadings } from "../acceptance/wiring.ts";
 import { HttpTransport, InfoClient } from "@nktkas/hyperliquid";
-import { readFileSync } from "node:fs";
 import { openContext, runCli, type Context } from "./context.ts";
 import { engineJournal } from "./engine-command.ts";
 import { driveDefaults, engineVenue, realSleep, rehearsalJournal } from "./engine-venue.ts";
@@ -81,14 +79,10 @@ runCli(async () => {
       child: { type: "boolean", default: false },
       stage: { type: "string" },
       overlay: { type: "string" },
-      call: { type: "string" },
-      result: { type: "string" },
-      daemon: { type: "string" },
-      fork: { type: "string" },
     },
   });
   if (values.child) return child(values);
-  const childOnly = (["stage", "overlay", "call", "result", "daemon", "fork"] as const).filter((k) => values[k] !== undefined);
+  const childOnly = (["stage", "overlay"] as const).filter((k) => values[k] !== undefined);
   if (childOnly.length > 0) throw new Error(`${childOnly.map((k) => `--${k}`).join(", ")} ${childOnly.length === 1 ? "is" : "are"} a child's (--child), which the supervisor starts itself`);
   const modes = [values.plan, values.rehearse, values.execute].filter(Boolean).length;
   if (modes > 1) throw new Error("give one of --plan, --rehearse and --execute");
@@ -195,8 +189,8 @@ runCli(async () => {
 });
 
 /** `lfa acceptance --child` (see the module comment): one child on the live venue, or the fork twin's. */
-async function child(values: { stage?: string; overlay?: string; call?: string; result?: string; drill?: boolean; daemon?: string; fork?: string; capital?: string }): Promise<void> {
-  const a = childArgs(values);
+async function child(values: { stage?: string; overlay?: string; drill?: boolean; capital?: string }): Promise<void> {
+  const a = childArgs(values, process.env);
   if (values.capital === undefined || !Object.hasOwn(PROFILES, values.capital)) throw new Error(`--child needs the run's --capital (${Object.keys(PROFILES).join(" or ")}): its configs are the supervisor's`);
   const opened = await openContext();
   const configs = runConfigs(rawConfig(opened.dataDir, chooseProfile(values.capital).config));
@@ -219,12 +213,12 @@ async function child(values: { stage?: string; overlay?: string; call?: string; 
       stop.abort();
     }, 1_000).unref();
   }
-  const goal = a.call ? decodeJson<ChildCall>(readFileSync(a.call, "utf8")).run : undefined;
-  const flat = goal !== undefined && "goal" in goal && goal.goal.kind === "flat";
+  const run = a.call?.run;
+  const flat = run !== undefined && "goal" in run && run.goal.kind === "flat";
   const alerter = createAlerter(ctx.log);
-  if (values.fork) {
+  if (a.fork) {
     // The scripted fork twin: its venue rebuilt from the descriptor, the data directory's journal held.
-    const d = readForkVenueFile(values.fork);
+    const d = readForkVenueFile(a.fork);
     const journal = engineJournal(ctx, { flat });
     try {
       const v = await forkVenue(ctx, d, { supervisor: false, journal, print: (line) => console.log(line) });
@@ -235,8 +229,8 @@ async function child(values: { stage?: string; overlay?: string; call?: string; 
     }
     return;
   }
-  if (ctx.config.mode !== "live") throw new Error(`a child acts live (mode "live"), or on the scripted fork twin's venue (--fork <file>, mode "fork"), not in mode "${ctx.config.mode}"`);
-  if (a.daemon) throw new Error("live, the daemon is `lfa run` itself (the supervisor starts it): --daemon stands in for it on a fork only");
+  if (ctx.config.mode !== "live") throw new Error(`a child acts live (mode "live"), or on the scripted fork twin's venue (its spec's fork, mode "fork"), not in mode "${ctx.config.mode}"`);
+  if (a.daemon) throw new Error("live, the daemon is `lfa run` itself (the supervisor starts it): a child stands in for it on a fork only");
   await liveTrader(ctx).checkSigner();
   const { signer } = await claimLive(ctx);
   const state = ctx.store.load();
