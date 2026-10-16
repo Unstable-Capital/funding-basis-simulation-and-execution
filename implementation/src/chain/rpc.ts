@@ -1,4 +1,5 @@
-import { BaseError, ContractFunctionRevertedError, createPublicClient, ExecutionRevertedError, fallback, http, type Chain, type PublicClient } from "viem";
+import { setTimeout as sleep } from "node:timers/promises";
+import { BaseError, ContractFunctionRevertedError, createPublicClient, ExecutionRevertedError, fallback, http, isHex, MethodNotFoundRpcError, numberToHex, type Chain, type PublicClient, type Transport } from "viem";
 import { base, mainnet } from "viem/chains";
 
 export interface EndpointHealth {
@@ -73,11 +74,118 @@ export async function createChainClient(urls: string[], chainId: number, maxHead
     const summary = endpoints.map((e) => `${redactUrl(e.url)} — ${e.ok ? `head ${e.headAgeSeconds}s old, chain ${e.chainId}` : e.error}`);
     throw new Error(`no healthy RPC endpoint for chain ${chainId}:\n  ${summary.join("\n  ")}`);
   }
+  const floor = newReadFloor();
   const client = createPublicClient({
     chain,
-    transport: fallback(healthy.map((e) => http(e.url, { timeout: 10_000 }))),
+    transport: readYourWrites(fallback(healthy.map((e) => http(e.url, { timeout: 10_000 }))), floor),
   }) as PublicClient;
-  return { client, endpoints, healthy };
+  return { client, endpoints, healthy, floor };
+}
+
+// ---------------------------------------------------------------------------------------------------------------
+// Read-your-writes for the CLI's client (decision 5 principle 4)
+// ---------------------------------------------------------------------------------------------------------------
+
+/**
+ * The newest block one of our transactions landed in (`block`, from its receipt) and when it was seen (`at`). One
+ * per chain, shared by the read client and the signing wallet.
+ */
+export interface ReadFloor {
+  block: bigint;
+  at: number;
+}
+export const newReadFloor = (): ReadFloor => ({ block: 0n, at: 0 });
+
+/** How long after a receipt reads stay pinned at or after its block: lagging backends catch up within seconds. */
+export const READ_PIN_MS = 120_000;
+/** Where the state reads that default to "latest" take their block. */
+const BLOCK_PARAM: Record<string, number> = { eth_call: 1, eth_estimateGas: 1, eth_getBalance: 1, eth_getCode: 1, eth_getStorageAt: 2, eth_getTransactionCount: 1 };
+/**
+ * How nodes answer a read pinned at a block they have not seen yet. Seen on Base (Oct 2026): Alchemy "Unknown block"
+ * (code 3; eth_getBalance "Unknown block number", -32602), PublicNode and Base's public RPC "block not found: 0x…"
+ * (-32001); geth says "header not found".
+ */
+const UNSEEN_BLOCK = /header not found|unknown block|block not found|not (yet )?available|missing trie node|greater than (the )?(latest|current|head)|after (the )?(latest|head)/i;
+
+/**
+ * A load-balanced RPC can answer from a backend that has not seen the block our last transaction landed in: a read
+ * right after a write then shows the state before it (a contract with no code, an authorization not given, a
+ * position not opened), and the wallet's next nonce from before it (the transaction signed at it never lands). For
+ * READ_PIN_MS after one of our receipts, every state read that would run at "latest" runs at a head no older than
+ * that receipt's block (read first, asked again while a backend lags), and so does "the latest block"; a backend that
+ * has not seen the block errors (or answers null for the block itself), and the read is retried at the same block
+ * instead of answering stale, as is a read at an explicit block number. The "pending" nonce is never below the nonce at
+ * that block. Outside that window nothing changes, except that eth_fillTransaction is refused at all times (its nonce
+ * comes from whichever backend answers; viem then fills the transaction from the reads above).
+ */
+export function readYourWrites(inner: Transport, floor: ReadFloor, o: { pinMs?: number; retries?: number; delayMs?: number; now?: () => number } = {}): Transport {
+  const pinMs = o.pinMs ?? READ_PIN_MS;
+  const retries = o.retries ?? 8;
+  const delayMs = o.delayMs ?? 250;
+  const now = o.now ?? Date.now;
+  return (config) => {
+    const t = inner(config);
+    type Args = { method: string; params?: unknown };
+    const call = (args: Args, options?: unknown) => t.request(args as never, options as never) as Promise<unknown>;
+    /** A head no older than the floor: a backend that is behind is asked again. */
+    const head = async (options?: unknown): Promise<bigint> => {
+      for (let i = 0; ; i++) {
+        const n = BigInt((await call({ method: "eth_blockNumber" }, options)) as string);
+        if (n >= floor.block || i >= retries) return n > floor.block ? n : floor.block;
+        await sleep(delayMs * (i + 1));
+      }
+    };
+    /** `method` with its block parameter (`params[at]`) set to `block`, retried while a backend has not seen it. */
+    const callAt = async (method: string, params: unknown[], at: number, block: bigint, options?: unknown): Promise<unknown> => {
+      const atBlock = [...params];
+      atBlock[at] = numberToHex(block);
+      for (let i = 0; ; i++) {
+        try {
+          return await call({ method, params: atBlock }, options);
+        } catch (e) {
+          if (i >= retries || !UNSEEN_BLOCK.test(String((e as Error)?.message ?? e))) throw e;
+          await sleep(delayMs * (i + 1));
+        }
+      }
+    };
+    const request = async (args: Args, options?: unknown): Promise<unknown> => {
+      const { method, params } = args;
+      if (method === "eth_fillTransaction") throw new MethodNotFoundRpcError(new Error("eth_fillTransaction is not used: its nonce may predate our last receipt"), { method });
+      const pinned = floor.block > 0n && now() - floor.at < pinMs;
+      const at = BLOCK_PARAM[method];
+      if (pinned && method === "eth_blockNumber") return numberToHex(await head(options));
+      // "The latest block", which callers then read state at by number (the Morpho adapter does): never one before
+      // our receipt. A backend that has not seen the block answers null, so it is asked again.
+      if (pinned && method === "eth_getBlockByNumber" && Array.isArray(params) && params[0] === "latest") {
+        const atHead = [numberToHex(await head(options)), ...params.slice(1)];
+        for (let i = 0; ; i++) {
+          const b = await call({ method, params: atHead }, options);
+          if (b || i >= retries) return b;
+          await sleep(delayMs * (i + 1));
+        }
+      }
+      if (pinned && at !== undefined && Array.isArray(params)) {
+        const atHead = async () => callAt(method, params, at, await head(options), options);
+        const tag = params[at];
+        if (tag === undefined || tag === "latest") return atHead();
+        // At a block number (the Morpho adapter reads at the latest block's): a backend that has not seen it is asked again.
+        if (typeof tag === "string" && isHex(tag)) return callAt(method, params, at, BigInt(tag), options);
+        // A backend behind our receipt (or without our transaction in its pool) counts it as unsent.
+        if (tag === "pending" && method === "eth_getTransactionCount") {
+          const [sent, mined] = await Promise.all([call(args, options), atHead()]);
+          return BigInt(sent as string) >= BigInt(mined as string) ? sent : mined;
+        }
+      }
+      const result = await call(args, options);
+      const block = method === "eth_getTransactionReceipt" ? (result as { blockNumber?: string } | null)?.blockNumber : undefined;
+      if (block) {
+        if (BigInt(block) > floor.block) floor.block = BigInt(block);
+        floor.at = now();
+      }
+      return result;
+    };
+    return { ...t, request: request as typeof t.request };
+  };
 }
 
 // ---------------------------------------------------------------------------------------------------------------
