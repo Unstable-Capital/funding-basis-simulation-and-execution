@@ -37,6 +37,10 @@ function lagging() {
           return numberToHex(nonce(params![1]));
         case "eth_fillTransaction":
           return { raw: "0x", tx: { ...(params![0] as object), nonce: numberToHex(nonce("pending")), type: "0x2", chainId: numberToHex(base.id), gas: "0x5208", maxFeePerGas: "0x1", maxPriorityFeePerGas: "0x1" } };
+        case "eth_getBlockByNumber": {
+          const n = params![0] === "latest" ? head : BigInt(params![0] as string);
+          return n > head ? null : { number: numberToHex(n), hash: `0x${n.toString(16).padStart(64, "0")}` };
+        }
         case "eth_getTransactionReceipt":
           return head >= 101n ? { blockNumber: numberToHex(101n), status: "0x1", transactionHash: params![0] } : null;
         default:
@@ -111,4 +115,15 @@ test("read-your-writes: only an unseen block is retried; any other error is thro
   const client = createPublicClient({ transport: readYourWrites(inner, { block: 101n, at: 0 }, { delayMs: 1, now: () => 0 }) }) as PublicClient;
   await assert.rejects(x(client), /reverted/);
   assert.equal(calls, 1);
+});
+
+test("read-your-writes: \"the latest block\" is never one before our receipt (the Morpho adapter reads state at it by number)", async () => {
+  const { inner } = lagging();
+  const floor = { block: 101n, at: 0 };
+  const client = createPublicClient({ transport: readYourWrites(inner, floor, { delayMs: 1, now: () => 0 }) }) as PublicClient;
+  for (let i = 0; i < 10; i++) assert.equal((await client.getBlock({ blockTag: "latest" })).number, 101n, `read ${i}`);
+  // Unpinned (past the window), the lagging backend's latest block comes back: what left the canary reading no collateral.
+  const unpinned = createPublicClient({ transport: readYourWrites(lagging().inner, { block: 101n, at: 0 }, { delayMs: 1, now: () => 1e9 }) }) as PublicClient;
+  const blocks = await Promise.all([unpinned.getBlock({ blockTag: "latest" }), unpinned.getBlock({ blockTag: "latest" })]);
+  assert.deepEqual(new Set(blocks.map((b) => b.number)), new Set([100n, 101n]));
 });

@@ -153,6 +153,16 @@ export function readYourWrites(inner: Transport, floor: ReadFloor, o: { pinMs?: 
       const pinned = floor.block > 0n && now() - floor.at < pinMs;
       const at = BLOCK_PARAM[method];
       if (pinned && method === "eth_blockNumber") return numberToHex(await head(options));
+      // "The latest block", which callers then read state at by number (the Morpho adapter does): never one before
+      // our receipt. A backend that has not seen the block answers null, so it is asked again.
+      if (pinned && method === "eth_getBlockByNumber" && Array.isArray(params) && params[0] === "latest") {
+        const atHead = [numberToHex(await head(options)), ...params.slice(1)];
+        for (let i = 0; ; i++) {
+          const b = await call({ method, params: atHead }, options);
+          if (b || i >= retries) return b;
+          await sleep(delayMs * (i + 1));
+        }
+      }
       if (pinned && at !== undefined && Array.isArray(params)) {
         const atHead = async () => callAt(method, params, at, await head(options), options);
         const tag = params[at];
