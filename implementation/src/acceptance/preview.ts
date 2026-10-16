@@ -1,0 +1,105 @@
+/**
+ * `lfa acceptance --plan`: what a run would do, read-only, for the R4 audit (SERVICE-PLAN P8b): the configs and the
+ * derived targets, the balances read now and BTC's move in the hour, each selected stage (its phases, triggers by the
+ * method, drills, the plan each phase must make, whether it can run at this capital, its cost), the predicted plan of
+ * the first stage from the balances now, the abort paths, and the spend estimate against the cap.
+ */
+import type { EngineSnapshot } from "../engine/types.ts";
+import { distances, rebalancePolicy } from "../rebalance/policy.ts";
+import { deriveTargets, type Targets } from "../strategy/targets.ts";
+import type { Journal } from "../state/journal.ts";
+import type { RunConfigs } from "./config.ts";
+import { checkPlan, expectTransfer, predictPlan, type ExpectedPlan } from "./expect.ts";
+import type { CapitalProfile } from "./profiles.ts";
+import { spendLimit } from "./spend.ts";
+import type { PhaseContext, StageSpec, TriggerMethod } from "./stages.ts";
+import { startRebalances } from "../engine/safe.ts";
+import { EpisodeLog } from "../engine/episode.ts";
+
+const pct = (x: number) => `${(x * 100).toFixed(2)}%`;
+const usd = (x: number) => `$${x.toFixed(2)}`;
+
+const describe = (e: ExpectedPlan) =>
+  `${e.kind}${e.cause ? `/${e.cause}` : ""} [${(e.steps.length ? e.steps : (e.byDirection?.toHyperCore ?? [])).join(", ")}]${e.noTransfer ? ` or, with no transfer, [${e.noTransfer.join(", ")}]` : ""} · transfer: ${typeof e.transfer === "object" ? `always ${e.transfer.fixed}` : e.transfer === "excess" ? "by the excess (the direction rule)" : e.transfer === "start" ? "by the split's gap" : e.transfer === "consolidate" ? "Hyperliquid's USDC, if over minTransferUsd" : "none"}`;
+
+/** A phase's goal kind without a reading (the goals depend on it only for an image's size). */
+function goalKind(ph: StageSpec["phases"][number]): string {
+  const probe = { method: "plan", profile: { imageFreeUsd: 1 }, configs: { acceptance: { imageDrop: 0.05 } } } as unknown as PhaseContext;
+  try {
+    return ph.goal(probe).kind;
+  } catch {
+    return "(goal)";
+  }
+}
+
+export interface PreviewInput {
+  configs: RunConfigs;
+  profile: CapitalProfile;
+  method: TriggerMethod;
+  stages: readonly StageSpec[];
+  /** The balances now (absent: not readable, e.g. no Hyperliquid key). */
+  snap?: EngineSnapshot;
+  targets: Targets;
+  btcMove1h?: number;
+  journal?: Journal;
+}
+
+export function previewLines(p: PreviewInput): string[] {
+  const { configs, profile, targets: t } = p;
+  const c = configs.base;
+  const a = configs.acceptance;
+  const out: string[] = [];
+  out.push(`Acceptance plan: ${p.stages.length} stage(s), method ${p.method}, capital profile $${profile.name} (sized for ≈ ${usd(profile.equityUsd)})`);
+  out.push(`  config: bridge ${c.bridge.mode} (minTransferUsd ${c.bridge.minTransferUsd}, fee cap ${c.bridge.maxFeeUsd} USD + ${c.bridge.maxFeeBps} bps) · capital minNotionalUsd ${c.capital.minNotionalUsd}, minGasEth ${c.capital.minGasEth} · slippage ${c.execution.slippageBps} bps, oracle bound ${c.execution.maxOracleDeviationBps} bps`);
+  out.push(`  engine: maxUnhedgedSeconds ${c.engine.maxUnhedgedSeconds}, maxRetries ${c.engine.maxRetries}, maxReplans ${c.engine.maxReplans}, gasCapGwei ${c.engine.gasCapGwei}, breakers ${c.engine.maxEpisodeCostUsd} per episode / ${c.engine.maxDailyCostUsd} a day`);
+  out.push(`  acceptance: spend cap ${a.maxSpendUsd} USD, flatten reserve ${a.flattenReserveUsd} (stop and flatten at ${spendLimit(a).toFixed(2)}), image drop ${pct(a.imageDrop)}, stage deadline ${a.stageDeadlineSeconds} s, no stage after BTC moved ${pct(a.maxBtcMove1h)} in an hour`);
+  out.push(`  targets (the defaults): lending ${pct(t.lending.trigger)} → ${pct(t.lending.target)} (emergency ${pct(t.lending.emergency)}), perp ${pct(t.perp.trigger)} → ${pct(t.perp.target)} (emergency ${pct(t.perp.emergency)}) · LTV ${pct(t.targetLtv)}, m_t ${pct(t.perpMarginRatio)}, leverage ${t.leverage.toFixed(2)}x, Base share ${pct(t.lendingShare)}, Hyperliquid ${t.perpLeverage}x`);
+  for (const n of profile.notes) out.push(`  note: ${n}`);
+  if (p.snap) {
+    const s = p.snap.policy;
+    const b = p.snap.balances;
+    const d = distances(s, t);
+    out.push(`Now: Base ${b.walletUsdc.toFixed(2)} USDC, ${b.walletEth} ETH · Hyperliquid ${(b.hyperliquid.withdrawable + b.hyperliquid.spotUsdc).toFixed(2)} USDC free · ${s.collateral > 0 || s.short > 0 ? `long ${s.collateral} (debt ${s.debt.toFixed(2)}), short ${s.short} (margin ${s.margin.toFixed(2)}): d_L ${pct(d.lending)}, d_P ${pct(d.perp)}` : "no position"} · mark ${s.mark}, oracle ${s.oracle.toFixed(2)}${p.btcMove1h !== undefined ? ` · BTC moved ${Number.isFinite(p.btcMove1h) ? pct(p.btcMove1h) : "(unreadable)"} in the hour` : ""}`);
+  } else out.push("Now: the balances were not read (mode live, STRATEGY_ADDRESS, HL_ACCOUNT_ADDRESS and HL_SIGNER_PRIVATE_KEY are needed): the stages only");
+  let cost = 0;
+  // The first stage that acts gets its first phase predicted from the balances now.
+  const first = p.stages.find((x) => x.phases.length > 0 && !profile.cannot[x.id]);
+  for (const s of p.stages) {
+    const cannot = profile.cannot[s.id];
+    const estimate = profile.costs?.[s.id] ?? s.costUsd;
+    if (!cannot) cost += estimate;
+    out.push(`${s.id} ${s.title} — proves requirement(s) ${s.proves.join(", ")}; from ${s.from}${cannot ? ` — CANNOT RUN at $${profile.name}: ${cannot}` : ` — ≈ ${usd(estimate)}`}`);
+    if (s.readOnly) out.push("    checks only: the signer is the account's own key, the balances within the profile's bounds, idle, no key open, the lock free, the executor verified, swap-service /health, Iris, CCTP fast quotes both ways within the caps, Hyperliquid's mark within 0.5% of the oracle");
+    for (const [j, ph] of s.phases.entries()) {
+      // Triggers and goals computed from the reading only where it is the stage's starting state (idle or hedged).
+      const open = p.snap !== undefined && p.snap.policy.collateral > 0 && p.snap.policy.short > 0;
+      const fits = p.snap !== undefined && (s.from === "hedged") === open;
+      const ctx: PhaseContext | undefined = fits ? { method: p.method, profile, configs, snap: p.snap!, targets: t, policy: rebalancePolicy(c, t) } : undefined;
+      const trigger = ph.trigger ? (ctx ? ph.trigger(ctx).note : "(computed from the reading at the stage)") : "the defaults";
+      const goal = ctx ? ph.goal(ctx).kind : goalKind(ph);
+      out.push(`    ${j + 1}. ${ph.name}: goal ${goal} · ${trigger}${ph.setup ? ` · setup: lfa bridge --to ${ph.setup({ profile } as PhaseContext).bridge.to} --usd ${ph.setup({ profile } as PhaseContext).bridge.usd}` : ""}${ph.drill ? ` · drill ${ph.drill.spec}${ph.drill.required ? " (needs --drill)" : " (with --drill)"}` : ""}`);
+      out.push(`       expect ${describe(ph.expect({ method: p.method }))}; ends ${ph.outcome}`);
+      // The first stage's first phase, predicted from the balances now when they are its starting state.
+      const predict = s === first && j === 0 && p.journal !== undefined;
+      if (predict && !ctx) out.push(`       now: the balances are not this stage's starting state (${s.from})`);
+      if (predict && ctx) {
+        const trig = ph.trigger?.(ctx);
+        if (trig?.skip) out.push(`       now: skipped (${trig.skip})`);
+        else {
+          const config = configs.with(trig?.overlay);
+          const targets = deriveTargets(config.rebalance, t.lltv, Math.round(1 / (2 * t.maintenanceMargin)));
+          const policy = rebalancePolicy(config, targets);
+          const goalNow = ph.goal(ctx);
+          const plan = predictPlan(goalNow, p.snap!, { config, targets, policy, journal: p.journal! });
+          const transfer = expectTransfer(ph.expect({ method: p.method }).transfer, p.snap!, { config, targets, policy, rebalance: startRebalances(new EpisodeLog(p.journal!).newestFirst()) });
+          const check = checkPlan(ph.expect({ method: p.method }), plan, transfer);
+          out.push(`       now: ${plan.kind}${plan.cause ? `/${plan.cause}` : ""} [${plan.steps.map((x) => x.kind).join(", ")}] — ${plan.reason}`);
+          out.push(`       plan check now: ${check.ok ? "matches" : `MISMATCH (${check.problems.join("; ")})`} · ${transfer.reason}`);
+        }
+      }
+    }
+  }
+  out.push(`Abort paths: a precondition that fails refuses the stage (nothing done); a plan that does not match stops the stage before it acts; a failed stage is recovered (the hedge restore and goal local under the defaults, flat when still unsafe) and the run stops (rerun with --from); the stage deadline (${a.stageDeadlineSeconds} s) disarms its reject-until drills and fails it; spend at ${spendLimit(a).toFixed(2)} stops the run and flattens (the ${a.flattenReserveUsd} reserve pays the flatten); a drilled kill restarts the child in-process with the same overlay.`);
+  out.push(`Spend estimate: ≈ ${usd(cost)} for the stages that run (cap ${usd(a.maxSpendUsd)}, stop at ${usd(spendLimit(a))})${cost >= spendLimit(a) ? ": OVER the stop — run fewer stages or raise the cap" : ""}`);
+  return out;
+}

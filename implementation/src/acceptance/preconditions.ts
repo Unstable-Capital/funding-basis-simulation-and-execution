@@ -1,0 +1,120 @@
+/**
+ * What must hold before a stage acts (SERVICE-PLAN P8a1 step 2), and L0's preflight (P8c's table):
+ * - the journal's writer lock is this run's (no other writer: `lfa run` stopped), no key open, no episode, bridge
+ *   command or transfer left open;
+ * - the expected state, from the venue reads (no position, USDC on both venues; or both legs open, hedged, above
+ *   their emergency distances) and from the data directory (the state file's stage, live);
+ * - spend so far under maxSpendUsd − flattenReserveUsd;
+ * - BTC moved less than acceptance.maxBtcMove1h (1.5%) in the last hour, before every stage.
+ * L0 adds: the signer is the account's own key; Base USDC and ETH, and Hyperliquid's USDC, within the profile's
+ * bounds; live CCTP fast quotes both ways within the fee caps; Hyperliquid's mark within 0.5% of the oracle (the
+ * collateral's market price against Morpho's); and the venue's own probes (the executor verified, the swap service's
+ * /health, Iris reachable).
+ */
+import { parseUnits } from "viem";
+import { BRIDGE_COMMAND_KIND } from "../bridge/command.ts";
+import { feeCapUsd } from "../bridge/config.ts";
+import { BRIDGE_KIND, errorLine, type Direction } from "../bridge/types.ts";
+import type { Config } from "../config/schema.ts";
+import { EpisodeLog } from "../engine/episode.ts";
+import { belowEmergency, unhedged } from "../engine/safe.ts";
+import { EPISODE_KIND, type AcceptanceConfig, type EngineSnapshot } from "../engine/types.ts";
+import type { Journal } from "../state/journal.ts";
+import type { StrategyState } from "../state/store.ts";
+import type { Targets } from "../strategy/targets.ts";
+import type { AssertionResult } from "./assertions.ts";
+import type { CapitalProfile } from "./profiles.ts";
+import { spendLimit, type Spend } from "./spend.ts";
+import type { StageSpec } from "./stages.ts";
+
+const result = (id: string, ok: boolean, detail: string): AssertionResult => ({ id, status: ok ? "pass" : "fail", detail });
+const pct = (x: number) => `${(x * 100).toFixed(2)}%`;
+
+export interface PreconditionInput {
+  stage: StageSpec;
+  journal: Journal;
+  snap: EngineSnapshot;
+  targets: Targets;
+  config: Config;
+  acceptance: AcceptanceConfig;
+  spend: Spend;
+  btcMove1h: number;
+  /** Live: the data directory's state file (its stage must match). */
+  state?: StrategyState;
+}
+
+/** The preconditions of `stage` (see the module comment). */
+export function preconditions(p: PreconditionInput): AssertionResult[] {
+  const out: AssertionResult[] = [];
+  const j = p.journal;
+  out.push(result("P.lock", !j.readOnly, j.readOnly ? "the journal is open read-only: another process holds it" : "this run holds the journal's writer lock (no `lfa run` or other writer)"));
+  const log = new EpisodeLog(j);
+  const keys = log.openIds().flatMap((id) => log.load(id).open);
+  const open = [...j.open(EPISODE_KIND).map((a) => `episode ${a.id}`), ...j.open(BRIDGE_COMMAND_KIND).map((a) => `bridge command ${a.id}`), ...j.open(BRIDGE_KIND).map((a) => `transfer ${a.id}`)];
+  out.push(result("P.keys", keys.length === 0 && open.length === 0, keys.length || open.length ? `open: ${[...keys.map((k) => `key ${k.episode}:${k.step}:${k.intent}`), ...open].join(", ")}` : "no key, episode, bridge command or transfer open"));
+  const s = p.snap.policy;
+  const down = p.snap.down.base ?? p.snap.down.hl;
+  out.push(result("P.venues", !down, down ? `a venue cannot be read: ${down}` : "both venues read"));
+  const hl = p.snap.balances.hyperliquid.withdrawable + p.snap.balances.hyperliquid.spotUsdc;
+  if (p.stage.from === "idle") {
+    const idle = !(s.collateral > 0) && !(s.debt > 0.01) && !(s.short > 0);
+    const both = p.snap.balances.walletUsdc > 0 && hl > 0;
+    out.push(result("P.state", idle && both, `${idle ? "no position" : `a position is open (${s.collateral} collateral, ${s.debt.toFixed(2)} debt, ${s.short} short)`}; USDC on Base ${p.snap.balances.walletUsdc.toFixed(2)}, Hyperliquid ${hl.toFixed(2)}${both ? "" : ": both venues must hold USDC"}`));
+  } else {
+    const legs = s.collateral > 0 && s.short > 0;
+    const hedged = legs && !unhedged(s, p.config.monitor.maxNetDeltaRatio);
+    const safe = legs && !belowEmergency(s, p.targets);
+    out.push(result("P.state", legs && hedged && safe, `${legs ? `both legs open (${s.collateral} collateral, ${s.short} short)` : "the position is not open"}${legs && !hedged ? ", not hedged" : ""}${legs && !safe ? ", a leg below its emergency distance" : ""}`));
+  }
+  if (p.state) {
+    const want = p.stage.from === "idle" ? "idle" : "hedged";
+    out.push(result("P.dataDir", p.state.stage === want, `the state file says "${p.state.stage}" (expected "${want}")`));
+  }
+  const limit = spendLimit(p.acceptance);
+  out.push(result("P.spend", p.spend.usd < limit, `spent ${p.spend.usd.toFixed(2)} USD so far (costed ${p.spend.costedUsd.toFixed(2)}, loss ${p.spend.lossUsd.toFixed(2)}) < maxSpendUsd ${p.acceptance.maxSpendUsd} − flattenReserveUsd ${p.acceptance.flattenReserveUsd} = ${limit.toFixed(2)}`));
+  out.push(
+    Number.isFinite(p.btcMove1h)
+      ? result("P.btc", p.btcMove1h < p.acceptance.maxBtcMove1h, `BTC moved ${pct(p.btcMove1h)} in the last hour (under ${pct(p.acceptance.maxBtcMove1h)})`)
+      : result("P.btc", false, "BTC's move over the last hour could not be read (Hyperliquid's candles): no stage starts without it"),
+  );
+  return out;
+}
+
+/** L0's checks from the reading and the bridge (beyond the preconditions and the venue's own probes). */
+export async function preflightChecks(p: {
+  snap: EngineSnapshot;
+  profile: CapitalProfile;
+  config: Config;
+  quote(usd: number, direction: Direction): Promise<{ feeUsd: number }>;
+  signer(): Promise<{ apiWallet: boolean }>;
+}): Promise<AssertionResult[]> {
+  const out: AssertionResult[] = [];
+  const b = p.snap.balances;
+  const f = p.profile.preflight;
+  try {
+    const { apiWallet } = await p.signer();
+    out.push(result("L0.signer", !apiWallet, apiWallet ? "the Hyperliquid signer is an API wallet: it cannot withdraw" : "the Hyperliquid signer is the account's own key"));
+  } catch (err) {
+    out.push(result("L0.signer", false, `the signer could not be checked: ${errorLine(err)}`));
+  }
+  out.push(result("L0.base", b.walletUsdc >= f.baseUsdcMin && b.walletEth >= f.ethMin, `Base: ${b.walletUsdc.toFixed(2)} USDC (at least ${f.baseUsdcMin}), ${b.walletEth} ETH (at least ${f.ethMin})`));
+  const hl = b.hyperliquid.withdrawable + b.hyperliquid.spotUsdc;
+  out.push(result("L0.hyperliquid", hl >= f.hlUsdcMin && hl <= f.hlUsdcMax, `Hyperliquid: ${hl.toFixed(2)} USDC (${f.hlUsdcMin}–${f.hlUsdcMax}: both venues hold USDC)`));
+  for (const direction of ["toHyperCore", "fromHyperCore"] as const) {
+    const usd = 10;
+    try {
+      const q = await p.quote(usd, direction);
+      const cap = feeCapUsd(p.config.bridge, usd);
+      out.push(result(`L0.quote.${direction}`, q.feeUsd <= cap + 1e-9, `a ${usd} USD ${p.config.bridge.mode} quote ${direction}: fee ${q.feeUsd.toFixed(4)} (cap ${cap.toFixed(4)})`));
+    } catch (err) {
+      out.push(result(`L0.quote.${direction}`, false, `no ${direction} quote: ${errorLine(err)}`));
+    }
+  }
+  const s = p.snap.policy;
+  const off = Math.abs((s.mark * s.ratio) / s.oracle - 1);
+  out.push(result("L0.markOracle", off <= 0.005, `Hyperliquid's mark × ratio ${(s.mark * s.ratio).toFixed(2)} vs the Morpho oracle ${s.oracle.toFixed(2)}: ${pct(off)} apart (at most 0.50%)`));
+  return out;
+}
+
+/** A $`usd` quote's route fee from a bridge (the venue's or the engine's), USD. */
+export const quoteFee = async (bridge: { quote(amount: bigint, d: Direction): Promise<{ fee: bigint }> }, usd: number, d: Direction) => ({ feeUsd: Number((await bridge.quote(parseUnits(usd.toFixed(2), 6), d)).fee) / 1e6 });
