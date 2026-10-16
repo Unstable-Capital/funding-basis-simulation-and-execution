@@ -5,8 +5,9 @@
  * ~/.foundry/bin/anvil) and the market chain's RPC (BASE_RPC_URLS), whose state it forks.
  *
  * `--fork-url <url>` runs it on an existing anvil fork of the market's chain and makes it resumable: killed at any
- * point, `lfa demo --fork-url <url>` again (same data directory) resumes where it stopped. A writer then: refused while
- * another process holds the data directory's journal.
+ * point, `lfa demo --fork-url <url>` again (same data directory) resumes where it stopped, from state/demo/ (its own
+ * journal, never the data directory's). It arms no drills (the engine is built with NO_FAULTS), and refuses a data
+ * directory a live strategy uses (a wallet bound to it, an executor recorded, a journal with entries).
  *
  *   lfa demo --data-dir /tmp/lfa-demo                       # mode fork (the default config's)
  *   lfa demo --fund 2000 --fund-hyperliquid 300 --move 0.05
@@ -27,7 +28,6 @@ runCli(async () => {
     if (!(x >= 0 && Number.isFinite(x))) throw new Error(`--${name} takes a number, not "${v}"`);
     return x;
   };
-  if (process.env.LFA_FAULTS || process.argv.includes("--drill")) throw new Error("lfa demo arms no drills (LFA_FAULTS, --drill): the engine's fault matrix and the fork suites drill");
   const ctx = await openContext();
   const fundUsd = num("fund", values.fund);
   const fundPerpUsd = num("fund-hyperliquid", values["fund-hyperliquid"]);

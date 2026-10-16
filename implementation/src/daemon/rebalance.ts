@@ -8,8 +8,17 @@
  *
  * Its rehearsal runs on a fork of the live chain (the wallet's real long) with a paper Hyperliquid; mirrorLiveShort
  * puts the live account's short on the paper one first (size, leverage, margin with unrealized PnL), so the rehearsal
- * plans what the live run will, rather than a hedge restore of a short the paper account never had.
+ * plans what the live run will, rather than a hedge restore of a short the paper account never had. The rehearsal's
+ * journal is a throwaway one: while the live journal has an episode open (a re-centre whose transfer is in flight,
+ * say), the live tick continues that episode and the rehearsal plans afresh from the fork's state; openEpisodeNote says
+ * so before the rehearsal. For a live acceptance stage, `lfa rebalance --execute` (until quiescent) is the one to use.
+ *
+ * A leg past its trigger whose plan has no step (too little to bridge, a resize under Hyperliquid's $10 order minimum)
+ * leaves the engine idle: the summary says so rather than "nothing to rebalance" (pastTrigger). At G0's size (~$18 of
+ * equity) no forced re-centre bridges; at ~$200, a perp-forced one bridges with gap ≥ 0.02 and a lending-forced one
+ * with gap ≥ 0.05 (the transfer must clear minTransferUsd, and from Hyperliquid also its $1 fee and reserve).
  */
+import { existsSync } from "node:fs";
 import type { Address } from "viem";
 import type { Bridge } from "../bridge/types.ts";
 import type { Engine, TickResult } from "../engine/types.ts";
@@ -17,7 +26,7 @@ import { EpisodeLog } from "../engine/episode.ts";
 import { resolveCommands } from "../engine/recover.ts";
 import { PaperHyperliquid } from "../perp/paper.ts";
 import type { HyperliquidAccount, PerpVenue } from "../perp/venue.ts";
-import type { Journal } from "../state/journal.ts";
+import { Journal } from "../state/journal.ts";
 import { driveGoal, type DriveOptions, type DriveResult } from "../cli/engine-venue.ts";
 
 export interface RebalanceVenue {
@@ -55,15 +64,48 @@ export async function runRebalance(ev: RebalanceVenue, o: { once?: boolean; onTi
   return { results: r.results, outcome: r.outcome };
 }
 
+/**
+ * The leg an idle tick's reason says is past its trigger (the policy's re-centre whose plan has no step), if any: the
+ * re-centre's reason starts with what fired (rebalance/policy.ts recentre: "lending at 9.8%, below its 10.0% trigger…").
+ */
+export function pastTrigger(r: Pick<TickResult, "status" | "reason">): string | undefined {
+  if (r.status !== "idle") return undefined;
+  return /^(lending|perp) at [\d.]+%, below its [\d.]+% trigger/.exec(r.reason)?.[1] ?? (/^leverage [\d.]+x, below /.test(r.reason) ? "leverage" : undefined);
+}
+
+const NO_STEP = "but the plan has no step (too little to bridge, or a resize under Hyperliquid's $10 order minimum)";
+
 /** What one tick (or the drive) did, in a line. */
 export function rebalanceSummary(r: RebalanceResult, once: boolean): string {
   const last = r.results.at(-1)!;
   const ran = r.results.filter((x) => x.status === "ran" || x.status === "ended").length;
+  const leg = pastTrigger(last);
   if (once) {
-    const next = last.status === "idle" ? "nothing to rebalance" : last.status === "halted" ? "halted (L5): `lfa resolve` lists what to settle" : "the daemon (or the next `lfa rebalance`) continues it";
+    const next =
+      last.status === "idle"
+        ? leg
+          ? `${leg} past its trigger, ${NO_STEP}`
+          : "nothing to rebalance"
+        : last.status === "halted"
+          ? "halted (L5): `lfa resolve` lists what to settle"
+          : "the daemon (or the next `lfa rebalance`) continues it";
     return `Rebalance, one tick: ${last.status}${last.episode ? ` (episode ${last.episode})` : ""}: ${last.reason}; ${next}.`;
   }
-  return ran === 0 ? `Rebalance: nothing to do (${last.reason}).` : `Rebalance: ${ran} tick(s) acted; now ${last.status}: ${last.reason}.`;
+  if (ran === 0) return leg ? `Rebalance: ${leg} past its trigger, ${NO_STEP}: ${last.reason}.` : `Rebalance: nothing to do (${last.reason}).`;
+  return `Rebalance: ${ran} tick(s) acted; now ${last.status}: ${last.reason}.`;
+}
+
+/**
+ * Before a rehearsal (see the module comment): the episodes open in the live journal at `path`, which the live run
+ * continues (the rehearsal, on its own journal, plans afresh); undefined when none is.
+ */
+export function openEpisodeNote(path: string): string | undefined {
+  if (!existsSync(path)) return undefined;
+  const log = new EpisodeLog(new Journal(path, { readOnly: true }));
+  const open = log.openIds().map((id) => log.load(id));
+  if (open.length === 0) return undefined;
+  const what = open.map((e) => `${e.id} (${e.planGoal.kind}/${e.planKind}${e.plan.cause ? `/${e.plan.cause}` : ""}: ${e.plan.reason})`).join("; ");
+  return `the live run continues episode ${what}; the rehearsal below plans afresh from the fork's state, so it may show another plan than the live tick runs`;
 }
 
 /**

@@ -5,35 +5,47 @@
  * monitor.intervalSeconds, or with `--emergency-only` goal `emergency-only` (invariants only: emergencies and the hedge
  * restore, never a re-centre or relever; any action alerted critical). The loop is src/daemon/daemon.ts.
  *
- * Before anything is read it refuses LFA_FAULTS, --drill, --overlay (and LFA_OVERLAY) and acceptance's child flags
- * (daemon/refuse.ts), and any mode but "live" (on a fork, `lfa demo` runs the same loop). Then, before the first tick:
- * the Hyperliquid signer acts for HL_ACCOUNT_ADDRESS (a read); this is the strategy wallet's data directory
- * (claimLive: a daemon on another one is refused; `--rebind` belongs to a one-shot --execute); the journal's lock;
- * the recorded executor verified; the clock within bounds against Hyperliquid's (daemon/clock.ts). It is wired as the
- * one-shot commands are: engineVenue(ctx, liveVenue(ctx, signer, { executor }), { journal }) (cli/engine-venue.ts),
- * with no faults, its alerts deduplicated (monitor/alerts.ts: Telegram when TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID
- * are set, else the log and stdout).
+ * The signal handlers come first (daemon/signals.ts: a SIGHUP during the start-up is kept for the daemon, never the
+ * default action that ends the process). Then, before any network read: LFA_FAULTS, --drill, --overlay (and
+ * LFA_OVERLAY) and acceptance's child flags refused (daemon/refuse.ts, again once the data directory's .env is loaded),
+ * and daemon/startup.ts preflight: mode live, the keys, the chain's RPC, the wallet's binding, P6's start-up, the
+ * journal held. Then the Hyperliquid signer acts for HL_ACCOUNT_ADDRESS (a read); this is the strategy wallet's data
+ * directory (claimLive); the journal's lock; the recorded executor verified; the clock within bounds against
+ * Hyperliquid's (daemon/clock.ts). It is wired as the one-shot commands are: engineVenue(ctx, liveVenue(ctx, signer,
+ * { executor }), { journal }) (cli/engine-venue.ts), with no faults; the engine's alerts deduplicated, the daemon's
+ * once per change of state (monitor/alerts.ts: Telegram when TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID are set, else the
+ * log and stdout). At start it alerts when Hyperliquid's free USDC puts the counted equity past capital.maxEquityUsd.
+ *
+ * Every exit but a clean stop is alerted critical, throttled across systemd's restarts (startup.ts RestartAlerts).
  *
  * Signals: SIGHUP reloads the config (config/local.json and LFA_CONFIG) between episodes only; SIGTERM or SIGINT stop it
  * once the tick under way is done (a second one exits at once: the journal holds what was under way, and the next start
- * resumes it by its keys). Exit codes: 0 stopped, 78 refused until the operator changes something (systemd's
- * RestartPreventExitStatus), 75 refused for now (the journal held, the clock), 1 any other failure.
+ * resumes it by its keys; before the daemon runs, at once: nothing was sent). Exit codes: 0 stopped, 78 refused until
+ * the operator changes something (systemd's RestartPreventExitStatus), 75 refused for now (the journal held, the
+ * clock), 1 any other failure.
  *
  *   lfa run                  # deploy/systemd/lfa.service runs this
  *   lfa run --emergency-only # watch the position: act only on emergencies and the hedge
  */
+import { existsSync } from "node:fs";
+import { join } from "node:path";
 import { parseArgs } from "node:util";
 import { zeroAddress, type Address } from "viem";
-import { redactUrls } from "../chain/rpc.ts";
+import { errorLine, redactUrls } from "../chain/rpc.ts";
 import { dataDir, existingDataDir, takeDataDirFlag } from "../config/data-dir.ts";
 import { loadConfig } from "../config/load.ts";
 import type { Config } from "../config/schema.ts";
 import { Daemon } from "../daemon/daemon.ts";
-import { EX_TEMPFAIL, Refusal, refuseDaemonInputs } from "../daemon/refuse.ts";
-import { EpisodeLog } from "../engine/episode.ts";
+import { journalHolder } from "../daemon/lock.ts";
+import { EX_CONFIG, EX_TEMPFAIL, Refusal, refuseDaemonInputs } from "../daemon/refuse.ts";
+import { routeSignals } from "../daemon/signals.ts";
+import { capExcessUsd, exitCodeOf, failureKey, preflight, RestartAlerts, restartAlertsFile, restartNote } from "../daemon/startup.ts";
+import { EpisodeLog, NO_STAGED } from "../engine/episode.ts";
 import { NO_FAULTS, type Goal, type TickResult } from "../engine/types.ts";
 import { verifyExecutor } from "../executor/executor.ts";
-import { createAlerter, dedupeAlerts, telegramFromEnv } from "../monitor/alerts.ts";
+import { usd } from "../format.ts";
+import { createLogger } from "../log/logger.ts";
+import { createAlerter, telegramFromEnv, type Alerter } from "../monitor/alerts.ts";
 import type { Journal } from "../state/journal.ts";
 import { openContext } from "./context.ts";
 import { engineJournal } from "./engine-command.ts";
@@ -41,16 +53,47 @@ import { journalReporter } from "./engine-report.ts";
 import { engineVenue, type EngineVenue } from "./engine-venue.ts";
 import { claimLive, liveTrader, liveVenue } from "./venue.ts";
 
+const signals = routeSignals(process, { exit: (code) => process.exit(code) });
+
+/** What is known so far, for the alert on a failed exit. */
+const known: { dir?: string; config?: Config; started?: boolean; alerts?: RestartAlerts } = {};
+
+/** The throttled alerts, once the data directory is known (its .env read for Telegram), to its log and stdout. */
+function restartAlerts(): RestartAlerts | undefined {
+  if (known.alerts || !known.dir) return known.alerts;
+  const env = join(known.dir, ".env");
+  try {
+    // Loaded already unless the start failed before loadConfig; variables already set win, as there.
+    if (!known.config && existsSync(env)) process.loadEnvFile(env);
+  } catch {
+    // unreadable: the alert reaches stdout only
+  }
+  const log = createLogger({ stdout: false, ...(known.config && { dir: join(known.dir, known.config.paths.logs) }) });
+  known.alerts = new RestartAlerts(restartAlertsFile(known.dir, known.config), createAlerter(log, telegramFromEnv(process.env)));
+  return known.alerts;
+}
+
 async function main(): Promise<void> {
+  const dir = (known.dir = existingDataDir(dataDir()));
   refuseDaemonInputs(process.env, process.argv);
-  const { values } = parseArgs({ options: { "emergency-only": { type: "boolean", default: false } }, strict: true, allowPositionals: false });
-  const goal: Goal = values["emergency-only"] ? { kind: "emergency-only" } : { kind: "run" };
-  // The mode first, from the files alone (no RPC, no Hyperliquid read).
-  const dir = existingDataDir(dataDir());
-  const mode = loadConfig(dir).config.mode;
+  let goal: Goal;
+  try {
+    const { values } = parseArgs({ options: { "emergency-only": { type: "boolean", default: false } }, strict: true, allowPositionals: false });
+    goal = values["emergency-only"] ? { kind: "emergency-only" } : { kind: "run" };
+  } catch (err) {
+    throw new Refusal(`lfa run: ${errorLine(err)} (it takes --emergency-only and --data-dir)`);
+  }
+  // From the files alone (no RPC, no Hyperliquid read): the config, the .env, and what only the operator can fix.
+  let loaded: ReturnType<typeof loadConfig>;
+  try {
+    loaded = loadConfig(dir);
+  } catch (err) {
+    throw new Refusal(`lfa run: the config or the .env does not load: ${errorLine(err)}`);
+  }
+  known.config = loaded.config;
   // Again with the data directory's .env loaded (loadConfig): LFA_FAULTS or LFA_OVERLAY set there is refused too.
   refuseDaemonInputs(process.env, process.argv);
-  if (mode !== "live") throw new Refusal(`lfa run trades live: mode "${mode}" in ${dir}/config/local.json (or LFA_CONFIG); on a fork, \`lfa demo\` runs the daemon's loop through a whole scenario`);
+  const { journalPath } = preflight({ dir, config: loaded.config, env: loaded.env });
 
   const ctx = await openContext();
   await liveTrader(ctx).checkSigner();
@@ -59,9 +102,8 @@ async function main(): Promise<void> {
   try {
     journal = engineJournal(ctx);
   } catch (err) {
-    // Another writer holds it (a one-shot command's live run, another daemon): it clears once that one stops.
-    const message = err instanceof Error ? err.message : String(err);
-    throw /in use by process/.test(message) ? new Refusal(`lfa run: ${message}`, EX_TEMPFAIL) : err;
+    // After preflight: another writer took it meanwhile (it clears once that one stops), else what preflight refuses.
+    throw new Refusal(`lfa run: ${errorLine(err)}`, journalHolder(journalPath) !== undefined ? EX_TEMPFAIL : EX_CONFIG);
   }
   try {
     const state = ctx.store.load();
@@ -69,11 +111,12 @@ async function main(): Promise<void> {
     if (executor) await verifyExecutor(ctx.chain.client, executor, signer.address);
     else console.log("No executor is recorded in this data directory: there is no position to rebalance (`lfa deploy --execute` records one, `lfa start --execute` opens the position).");
     const telegram = telegramFromEnv(ctx.env);
-    const alerter = dedupeAlerts(createAlerter(ctx.log, telegram), { log: ctx.log });
-    const build = async (config: Config): Promise<EngineVenue> => {
+    // The daemon's own alerts as they are; Daemon gives the engine (build) this one deduplicated.
+    const alerter: Alerter = createAlerter(ctx.log, telegram);
+    const build = async (config: Config, engineAlerter: Alerter): Promise<EngineVenue> => {
       const c = { ...ctx, config, market: config.markets[config.strategy.market]! };
       const v = liveVenue(c, signer, { executor: executor ?? zeroAddress, ...(state.executorBlock !== undefined && { executorBlock: BigInt(state.executorBlock) }) });
-      return engineVenue(c, v, { journal, config, faults: NO_FAULTS, alerter });
+      return engineVenue(c, v, { journal, config, faults: NO_FAULTS, alerter: engineAlerter });
     };
 
     // Progress from the journal (the lines the one-shot commands print), and each change of the tick's outcome.
@@ -88,29 +131,42 @@ async function main(): Promise<void> {
     };
 
     const open = new EpisodeLog(journal).openIds();
-    const onStart = (ev: EngineVenue) =>
-      alerter.send(
+    const onStart = async (ev: EngineVenue) => {
+      known.started = true;
+      await restartAlerts()?.send(
         "info",
+        "started",
         `lfa run started (pid ${process.pid}): goal ${goal.kind}, wallet ${signer.address}, config ${ev.configHash.slice(0, 12)}, data directory ${ctx.dataDir}, alerts ${telegram ? "to Telegram" : "to the log and stdout only"}` +
           (open.length > 0 ? `; resuming episode ${open.join(", ")}` : ""),
       );
+      await capAlert(ev);
+    };
     const daemon = new Daemon({ goal, build, config: ctx.config, reload: () => loadConfig(ctx.dataDir).config, alerter, log: ctx.log, onTick, onStart });
-    process.on("SIGHUP", () => {
-      console.log("SIGHUP: the config is reloaded at the next tick with no episode open");
-      daemon.requestReload();
-    });
-    for (const signal of ["SIGTERM", "SIGINT"] as const) {
-      process.on(signal, () => {
-        if (daemon.stopped) process.exit(128 + (signal === "SIGTERM" ? 15 : 2));
-        console.log(`${signal}: stopping after the tick under way (again to exit at once: the journal keeps what is under way)`);
-        daemon.stop(signal);
-      });
-    }
+    signals.attach(daemon);
 
     const r = await daemon.run();
     await alerter.send("info", `lfa run stopped (${daemon.stopped ?? r.stopped}) after ${r.ticks} tick(s)${r.reloads > 0 ? `, ${r.reloads} config reload(s)` : ""}`);
+    restartAlerts()?.forget("started");
   } finally {
     journal.close();
+  }
+}
+
+/** At start: Hyperliquid's free USDC counted past capital.maxEquityUsd (startup.ts capExcessUsd) is alerted (once per 30 min across restarts). */
+async function capAlert(ev: EngineVenue): Promise<void> {
+  const cap = ev.config.capital.maxEquityUsd;
+  if (cap === undefined) return;
+  try {
+    const p = (await ev.readRaw({ staged: NO_STAGED })).policy;
+    const over = capExcessUsd(p, cap);
+    if (over > 1)
+      await restartAlerts()?.send(
+        "critical",
+        "cap",
+        `goal run counts ${usd(cap + over)} of equity, past capital.maxEquityUsd (${usd(cap)}): Hyperliquid's ${usd(p.freeMargin)} of free perps USDC is counted whole (the cap holds only the Base wallet's idle), so the next re-centre levers it. Move the excess to the Base wallet (\`lfa bridge --to base\`), or raise the cap.`,
+      );
+  } catch (err) {
+    console.log(`(the cap check at start could not read the position: ${errorLine(err)})`);
   }
 }
 
@@ -121,8 +177,15 @@ const start = async () => {
 };
 start().then(
   () => process.exit(0),
-  (err: unknown) => {
-    console.error(redactUrls(err instanceof Error ? err.message : String(err)));
-    process.exit(err instanceof Refusal ? err.exitCode : 1);
+  async (err: unknown) => {
+    const code = exitCodeOf(err);
+    const message = redactUrls(err instanceof Error ? err.message : String(err));
+    console.error(message);
+    try {
+      await restartAlerts()?.send("critical", failureKey(err, code), `lfa run ${known.started ? "stopped on an error" : "could not start"} (exit ${code}: ${restartNote(code)}): ${message}`);
+    } catch (e) {
+      console.error(`(the alert could not be sent: ${errorLine(e)})`);
+    }
+    process.exit(code);
   },
 );

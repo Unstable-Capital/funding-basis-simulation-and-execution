@@ -5,9 +5,9 @@
  * is the daemon (cli/run.ts); `demo` the whole scenario on a fork (cli/demo.ts); resolve settles open keys.
  *
  * Each command has a lock kind (LFA_COMMANDS in engine/types.ts; daemon/lock.ts LOCK_KINDS): a writer takes the data
- * directory's journal when it acts for real (`run`, a one-shot --execute, `resolve --applied|--none`, `demo
- * --fork-url`), and is refused here, before it rehearses, while another process holds it (`lfa run`); its one-shot
- * --execute rehearses on a fork first. `none` commands only read and run beside the daemon; `acceptance` is a
+ * directory's journal when it acts for real (`run`, a one-shot --execute, `resolve --applied|--none`), and is refused
+ * here, before it rehearses, while another process holds it (`lfa run`); its one-shot --execute rehearses on a fork
+ * first. `none` commands only read (or, `demo`, journal in their own) and run beside the daemon; `acceptance` is a
  * supervisor (it never takes the lock: its children do).
  *
  *   lfa status

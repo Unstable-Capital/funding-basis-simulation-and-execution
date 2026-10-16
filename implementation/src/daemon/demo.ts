@@ -14,14 +14,20 @@
  *      home), then a summary (episodes, transfers, transactions, equity and fees).
  *
  * Without --fork-url it starts its own fork (stopped at the end) and journals in a throwaway journal: one run, start to
- * end. With `--fork-url <anvil>` it is resumable: the fork outlives the process, the journal is the data directory's,
- * the paper venue and the bridge's ledger are kept in state/demo-paper.json (paper-file.ts) and the scenario's phase
- * in state/demo.json. A demo killed at any point (SIGKILL included) and run again resumes its phase, the engine its
- * episode by its keys: test/fork/daemon.fork.test.ts kills it at 20 random points and checks that every restart
- * converges with one transaction per nonce and one transfer per bridge step.
+ * end. With `--fork-url <anvil>` it is resumable: the fork outlives the process, and everything the demo keeps is in
+ * the data directory's state/demo/ (demoPaths): its own journal (journal.ndjson; never the data directory's
+ * paths.journal, which a live run of the same directory would resume as its own), the paper venue and the bridge's
+ * ledger (paper.json, paper-file.ts) and the scenario's phase (demo.json). A demo killed at any point (SIGKILL included)
+ * and run again resumes its phase, the engine its episode by its keys: test/fork/daemon.fork.test.ts kills it at 20
+ * random points and checks that every restart converges with no step's transaction mined twice and one transfer per
+ * bridge step.
+ *
+ * Either way it refuses a data directory a live strategy uses (refuseLiveDataDir): one a strategy wallet is bound to,
+ * whose state file records an executor, or whose journal holds anything.
  */
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, statSync, writeFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { dirname, isAbsolute, join } from "node:path";
 import { createWalletClient, formatUnits, getContractAddress, http, parseEther, parseUnits, type Address } from "viem";
 import { BRIDGE_KIND, transferFromJournal } from "../bridge/types.ts";
 import { viemChain } from "../chain/rpc.ts";
@@ -42,7 +48,6 @@ import { Journal } from "../state/journal.ts";
 import { Daemon, lastSeq } from "./daemon.ts";
 import { attachFork, demoBridge, demoSigner, demoVenue, forkUsdcBalance, ownFork, reconcileBridge, walletBalance, type DemoFork } from "./fork.ts";
 import { openPaperFile } from "./paper-file.ts";
-import { Refusal } from "./refuse.ts";
 
 export const DEMO_PHASES = ["setup", "start", "drop", "after-drop", "rise", "after-rise", "close", "done"] as const;
 export type DemoPhase = (typeof DEMO_PHASES)[number];
@@ -85,14 +90,51 @@ export interface DemoState {
 }
 
 export interface DemoPaths {
+  /** state/demo/: everything the resumable demo keeps. */
+  dir: string;
   state: string;
   paper: string;
+  /** The demo's own journal: never the data directory's paths.journal. */
+  journal: string;
 }
 
 export const demoPaths = (ctx: Pick<Context, "path" | "config">): DemoPaths => {
-  const dir = dirname(ctx.path(ctx.config.paths.state));
-  return { state: join(dir, "demo.json"), paper: join(dir, "demo-paper.json") };
+  const dir = join(dirname(ctx.path(ctx.config.paths.state)), "demo");
+  return { dir, state: join(dir, "demo.json"), paper: join(dir, "paper.json"), journal: join(dir, "journal.ndjson") };
 };
+
+/** The strategy wallets bound to `dir` ($XDG_STATE_HOME/lfa/<address>.json, config/data-dir.ts bindWallet). */
+export function walletsBoundTo(dir: string, env: NodeJS.ProcessEnv = process.env): string[] {
+  const state = env.XDG_STATE_HOME && isAbsolute(env.XDG_STATE_HOME) ? env.XDG_STATE_HOME : join(homedir(), ".local/state");
+  const bindings = join(state, "lfa");
+  if (!existsSync(bindings) || !statSync(bindings).isDirectory()) return [];
+  const real = realpathSync(dir);
+  return readdirSync(bindings)
+    .filter((f) => /^0x[0-9a-fA-F]{40}\.json$/.test(f))
+    .filter((f) => {
+      try {
+        return (JSON.parse(readFileSync(join(bindings, f), "utf8")) as { dataDir?: string }).dataDir === real;
+      } catch {
+        return false;
+      }
+    })
+    .map((f) => f.slice(0, -".json".length));
+}
+
+/**
+ * The demo never runs in a data directory a live strategy uses (see the module comment): its logs and state/demo/
+ * would sit beside the live run's, and an earlier demo journaled in the data directory's own journal.
+ */
+export function refuseLiveDataDir(ctx: Pick<Context, "dataDir" | "path" | "config" | "store">, env: NodeJS.ProcessEnv = process.env): void {
+  const why: string[] = [];
+  const bound = walletsBoundTo(ctx.dataDir, env);
+  if (bound.length > 0) why.push(`strategy wallet ${bound.join(", ")} is bound to it`);
+  const executor = ctx.store.load().executor;
+  if (executor) why.push(`its state file records an executor (${executor})`);
+  const journal = ctx.path(ctx.config.paths.journal);
+  if (existsSync(journal) && readFileSync(journal, "utf8").trim().length > 0) why.push(`its journal ${journal} holds entries`);
+  if (why.length > 0) throw new Error(`lfa demo refuses the data directory ${ctx.dataDir}: ${why.join("; ")}. Run the demo in a data directory of its own (--data-dir /tmp/lfa-demo).`);
+}
 
 export function readDemoState(path: string): DemoState | undefined {
   return existsSync(path) ? (JSON.parse(readFileSync(path, "utf8")) as DemoState) : undefined;
@@ -107,7 +149,8 @@ function writeDemoState(path: string, s: DemoState): void {
 
 /** The scenario (see the module comment). Resolves once it is done; a phase that cannot finish throws. */
 export async function runDemo(ctx: Context, o: DemoOptions = {}): Promise<{ state: DemoState; ev: EngineVenue }> {
-  if (ctx.config.mode !== "fork") throw new Refusal(`lfa demo runs in mode "fork" only (mode "${ctx.config.mode}" in config/local.json or LFA_CONFIG): it moves prices on its own fork`);
+  if (ctx.config.mode !== "fork") throw new Error(`lfa demo runs in mode "fork" only (mode "${ctx.config.mode}" in config/local.json or LFA_CONFIG): it moves prices on its own fork`);
+  refuseLiveDataDir(ctx);
   const resumable = o.forkUrl !== undefined;
   const signer = demoSigner();
   const user = signer.address;
@@ -124,7 +167,7 @@ export async function runDemo(ctx: Context, o: DemoOptions = {}): Promise<{ stat
   const stopFork = () => fork.owned && fork.stop();
   for (const signal of ["SIGINT", "SIGTERM"] as const) process.once(signal, () => (stopFork(), process.exit(128 + (signal === "SIGINT" ? 2 : 15))));
   const rehearsal = resumable ? undefined : rehearsalJournal();
-  const journal = rehearsal?.journal ?? new Journal(ctx.path(ctx.config.paths.journal));
+  const journal = rehearsal?.journal ?? new Journal(paths.journal);
   let st: DemoState = existing ?? { version: 1, forkUrl: fork.url, chainId: chain.id, user, phase: "setup", fund: { chainUsd: o.fundUsd ?? 1_000, perpUsd: o.fundPerpUsd ?? 150 }, move, marks: {} };
   const save = (s: DemoState) => {
     st = s;
@@ -135,7 +178,7 @@ export async function runDemo(ctx: Context, o: DemoOptions = {}): Promise<{ stat
   try {
     if (!existing) {
       save(st);
-      console.log(`demo: a fork of ${ctx.market.chain} at ${fork.url}${resumable ? " (resumable: state/demo.json)" : ""}; wallet ${user}`);
+      console.log(`demo: a fork of ${ctx.market.chain} at ${fork.url}${resumable ? ` (resumable: ${paths.dir})` : ""}; wallet ${user}`);
     } else console.log(`demo: resuming at phase ${st.phase} on the fork at ${fork.url}`);
 
     // Setup: gas, the wallet's USDC and the executor. Balances are written absolutely: nothing has spent them yet.

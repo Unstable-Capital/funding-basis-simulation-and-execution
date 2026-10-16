@@ -1,8 +1,8 @@
 /**
  * A paper Hyperliquid kept in a file, for `lfa demo --fork-url` (fork only): the demo's venues must outlive its
  * process, so that a SIGKILL at any point and a restart resume by the journal's keys as a live run does. The anvil fork
- * outlives it by itself (another process); the journal is the data directory's; this file holds the paper venue and the
- * demo bridge's ledger.
+ * outlives it by itself (another process); the journal is the demo's own (state/demo/journal.ndjson); this file holds
+ * the paper venue and the demo bridge's ledger.
  *
  * - **The venue:** every call on the returned paper is followed by a save of its whole state (an atomic write: a temp
  *   file, fsynced, renamed), before the caller sees the result. A process killed inside a call loses that call whole:

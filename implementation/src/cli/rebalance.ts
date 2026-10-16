@@ -8,12 +8,16 @@
  * then the live run). The rehearsal's paper Hyperliquid holds the live account's short (mirrorLiveShort). Drills:
  * LFA_FAULTS with --drill, armed for the live run with --execute, else for the rehearsal.
  *
+ * A leg past its trigger whose plan has no step leaves the tick idle, and the summary says so. With small forced
+ * triggers, mind the minimums (daemon/rebalance.ts): no re-centre bridges at ~$18 of equity. For a live acceptance
+ * stage, `lfa rebalance --execute` drives the episode, its transfer and the arrival in one go.
+ *
  *   npm run rebalance                          # rehearse goal run on the live position
  *   npm run rebalance -- --once --execute      # one tick of goal run, for real
  *   lfa rebalance --execute                    # goal run until quiescent, for real
  */
 import { parseArgs } from "node:util";
-import { mirrorLiveShort, rebalanceSummary, runRebalance } from "../daemon/rebalance.ts";
+import { mirrorLiveShort, openEpisodeNote, rebalanceSummary, runRebalance } from "../daemon/rebalance.ts";
 import { PaperHyperliquid } from "../perp/paper.ts";
 import { openContext, runCli } from "./context.ts";
 import { engineCommand } from "./engine-command.ts";
@@ -27,6 +31,10 @@ runCli(async () => {
     if (!ev.venue.live && ev.hl instanceof PaperHyperliquid && account && ctx.config.mode === "live") {
       const said = await mirrorLiveShort(ev.hl, { readAccount: (a) => ctx.perp.readAccount(a), account }, ctx.market.hedge.coin);
       if (said) console.log(`(${said})`);
+    }
+    if (!ev.venue.live) {
+      const note = openEpisodeNote(ctx.path(ctx.config.paths.journal));
+      if (note) console.log(`(${note})`);
     }
     console.log(once ? "Rebalance: one tick of goal run" : "Rebalance: goal run until quiescent");
     const r = await runRebalance(ev, { once, onTick: (t) => report.afterTick(t) });

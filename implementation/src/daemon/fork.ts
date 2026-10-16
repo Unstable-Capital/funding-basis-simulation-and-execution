@@ -9,10 +9,10 @@
  * - the bridge: the fake one at the real routes' fees (FAKE_BRIDGE_FEES), on the demo's journal, its debits and credits
  *   exactly once across kills (demoBridge, reconcileBridge, the paper file's ledger).
  */
-import { createPublicClient, createTestClient, createWalletClient, encodeAbiParameters, erc20Abi, formatUnits, http, keccak256, toHex, type Address, type Chain, type PublicClient, type TestClient } from "viem";
+import { createPublicClient, createTestClient, createWalletClient, formatUnits, http, keccak256, toHex, type Address, type Chain, type PublicClient, type TestClient } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
 import type { EvmChain } from "../bridge/addresses.ts";
-import { FAKE_BRIDGE_FEES, FakeBridge } from "../bridge/fake.ts";
+import { FAKE_BRIDGE_FEES, FakeBridge, forkUsdc } from "../bridge/fake.ts";
 import { startRehearsal } from "../chain/rehearsal.ts";
 import { PinnedReader, viemChain } from "../chain/rpc.ts";
 import { sendCalls } from "../chain/send.ts";
@@ -31,9 +31,6 @@ import type { PaperFile } from "./paper-file.ts";
  */
 export const DEMO_KEY = keccak256(toHex("lfa.demo.strategy-wallet"));
 export const demoSigner = () => privateKeyToAccount(DEMO_KEY);
-
-/** USDC (FiatToken) keeps balances in mapping slot 9, on Ethereum and on Base (chain/rehearsal.ts). */
-const USDC_BALANCE_SLOT = 9n;
 
 export interface DemoFork {
   url: string;
@@ -64,13 +61,18 @@ export async function attachFork(url: string, user: Address, chain: Chain): Prom
   return { url, client, test, owned: false, stop: () => {} };
 }
 
-/** USDC balances on the fork, read and written absolutely (the fake bridge's fork side, the demo's funding). */
+/**
+ * USDC balances on the fork, read and written absolutely (the fake bridge's fork side, the demo's funding), on
+ * bridge/fake.ts forkUsdc (its balance slot): a write mints or burns the difference, so a repeat is harmless.
+ */
 export function forkUsdcBalance(fork: Pick<DemoFork, "client" | "test">, token: Address) {
-  const slot = (owner: Address) => keccak256(encodeAbiParameters([{ type: "address" }, { type: "uint256" }], [owner, USDC_BALANCE_SLOT]));
+  const usdc = forkUsdc(fork.test, fork.client, token);
   return {
-    read: (owner: Address) => fork.client.readContract({ address: token, abi: erc20Abi, functionName: "balanceOf", args: [owner] }),
+    read: (owner: Address) => usdc.balance(owner),
     write: async (owner: Address, value: bigint) => {
-      await fork.test.setStorageAt({ address: token, index: slot(owner), value: toHex(value, { size: 32 }) });
+      const b = await usdc.balance(owner);
+      if (value > b) await usdc.mint(owner, value - b);
+      else if (value < b) await usdc.burn(owner, b - value);
     },
   };
 }

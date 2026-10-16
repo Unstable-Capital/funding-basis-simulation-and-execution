@@ -6,10 +6,11 @@
  * refused at the lock, and names the holder.
  *
  * Which invocations write the live journal (`writesJournal`): `run`; a one-shot writer with --execute (start, open,
- * rebalance, close, flatten, bridge, deploy); `resolve --applied|--none`; `demo --fork-url` (its resumable journal in
- * the data directory). Without them a writer only rehearses, on its own throwaway journal, and `resolve` only lists:
- * both run beside `lfa run`. `none` commands only read; `acceptance` is a supervisor, exempt (its children are writers
- * and take the lock themselves).
+ * rebalance, close, flatten, bridge, deploy); `resolve --applied|--none`. Without them a writer only rehearses, on its
+ * own throwaway journal, and `resolve` only lists: both run beside `lfa run`. `none` commands only read the data
+ * directory's journal, or never open it: `demo` journals in its own (state/demo/, or a throwaway one), never the data
+ * directory's, so it is `none` here although LFA_COMMANDS still says writer (a cross-phase request asks engine/types.ts
+ * to say none). `acceptance` is a supervisor, exempt (its children are writers and take the lock themselves).
  */
 import { existsSync, readFileSync } from "node:fs";
 import { LFA_COMMANDS, type LfaCommandSpec } from "../engine/types.ts";
@@ -18,6 +19,8 @@ import { EX_TEMPFAIL, Refusal } from "./refuse.ts";
 /** The lock kind of every command the dispatcher runs: LFA_COMMANDS', and the commands outside it. */
 export const LOCK_KINDS: Record<string, LfaCommandSpec["lock"]> = {
   ...Object.fromEntries(Object.entries(LFA_COMMANDS).map(([name, c]) => [name, c.lock])),
+  // demo journals in its own journal (daemon/demo.ts), never the data directory's (see the module comment).
+  demo: "none",
   // Outside LFA_COMMANDS: open writes like start; deposits and monitor read; rehearse runs on a fork with its own journal.
   open: "writer",
   deposits: "none",
@@ -54,8 +57,6 @@ export function writesJournal(command: string, args: readonly string[]): boolean
       return true;
     case "resolve":
       return has("--applied") || has("--none");
-    case "demo":
-      return has("--fork-url");
     default:
       return has("--execute");
   }

@@ -17,11 +17,15 @@ export const EX_CONFIG = 78;
 /** sysexits.h: a refusal that may clear by itself (the journal held by a one-shot command, the clock): systemd restarts later. */
 export const EX_TEMPFAIL = 75;
 
-/** A refusal of the daemon (or a writer) to start: the process exits with `exitCode`, nothing sent. */
+/**
+ * A refusal of the daemon (or a writer) to start: the process exits with `exitCode`, nothing sent. `key` names the
+ * condition for the alert lfa run sends about it (startup.ts RestartAlerts: once per condition, not per wording).
+ */
 export class Refusal extends Error {
   constructor(
     message: string,
     readonly exitCode: typeof EX_CONFIG | typeof EX_TEMPFAIL = EX_CONFIG,
+    readonly key?: string,
   ) {
     super(message);
     this.name = "Refusal";

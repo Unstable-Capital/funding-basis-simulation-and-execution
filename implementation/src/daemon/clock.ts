@@ -24,6 +24,8 @@ export interface SkewVerdict {
   ok: boolean;
   /** How far the local clock runs ahead of Hyperliquid's (ms; negative: behind), when measured. */
   skewMs?: number;
+  /** Which bound it is off by, when not ok: the condition the daemon alerts on (once while it lasts, whatever the value). */
+  bound?: "behind" | "ahead" | "unmeasured";
   /** Why it is not ok; `critical` when Hyperliquid actions are refused (behind) or nothing could be measured. */
   reason?: string;
   critical?: boolean;
@@ -49,9 +51,9 @@ export async function measureSkew(hl: Pick<KeyedHyperliquid, "clockSkew">, sampl
 export function judgeSkew(skewMs: number): SkewVerdict {
   const s = Math.round(skewMs);
   if (skewMs < -HL_CLOCK_BEHIND_MAX_MS)
-    return { ok: false, skewMs: s, critical: true, reason: `the local clock runs ${(-skewMs / 1000).toFixed(1)} s behind Hyperliquid's (at most ${HL_CLOCK_BEHIND_MAX_MS / 1000} s): every Hyperliquid action is refused until it is fixed (NTP)` };
+    return { ok: false, skewMs: s, bound: "behind", critical: true, reason: `the local clock runs ${(-skewMs / 1000).toFixed(1)} s behind Hyperliquid's (at most ${HL_CLOCK_BEHIND_MAX_MS / 1000} s): every Hyperliquid action is refused until it is fixed (NTP)` };
   if (skewMs > EXECUTION.hlClockSkewMs)
-    return { ok: false, skewMs: s, reason: `the local clock runs ${(skewMs / 1000).toFixed(1)} s ahead of Hyperliquid's (at most ${EXECUTION.hlClockSkewMs / 1000} s): Hyperliquid may see an action expire before its settle horizon; fix the clock (NTP)` };
+    return { ok: false, skewMs: s, bound: "ahead", reason: `the local clock runs ${(skewMs / 1000).toFixed(1)} s ahead of Hyperliquid's (at most ${EXECUTION.hlClockSkewMs / 1000} s): Hyperliquid may see an action expire before its settle horizon; fix the clock (NTP)` };
   return { ok: true, skewMs: s };
 }
 
@@ -60,6 +62,6 @@ export async function checkSkew(hl: Pick<KeyedHyperliquid, "clockSkew">, samples
   try {
     return judgeSkew(await measureSkew(hl, samples));
   } catch (err) {
-    return { ok: false, critical: true, reason: errorLine(err) };
+    return { ok: false, bound: "unmeasured", critical: true, reason: errorLine(err) };
   }
 }
