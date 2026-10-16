@@ -1,5 +1,5 @@
 import { setTimeout as sleep } from "node:timers/promises";
-import { BaseError, ContractFunctionRevertedError, createPublicClient, ExecutionRevertedError, fallback, http, MethodNotFoundRpcError, numberToHex, type Chain, type PublicClient, type Transport } from "viem";
+import { BaseError, ContractFunctionRevertedError, createPublicClient, ExecutionRevertedError, fallback, http, isHex, MethodNotFoundRpcError, numberToHex, type Chain, type PublicClient, type Transport } from "viem";
 import { base, mainnet } from "viem/chains";
 
 export interface EndpointHealth {
@@ -112,10 +112,11 @@ const UNSEEN_BLOCK = /header not found|unknown block|block not found|not (yet )?
  * right after a write then shows the state before it (a contract with no code, an authorization not given, a
  * position not opened), and the wallet's next nonce from before it (the transaction signed at it never lands). For
  * READ_PIN_MS after one of our receipts, every state read that would run at "latest" runs at a head no older than
- * that receipt's block (read first, asked again while a backend lags); a backend that has not seen it errors, and the
- * read is retried at the same block instead of answering stale. The "pending" nonce is never below the nonce at that
- * block. Outside that window nothing changes, except that eth_fillTransaction is refused at all times (its nonce comes
- * from whichever backend answers; viem then fills the transaction from the reads above).
+ * that receipt's block (read first, asked again while a backend lags), and so does "the latest block"; a backend that
+ * has not seen the block errors (or answers null for the block itself), and the read is retried at the same block
+ * instead of answering stale, as is a read at an explicit block number. The "pending" nonce is never below the nonce at
+ * that block. Outside that window nothing changes, except that eth_fillTransaction is refused at all times (its nonce
+ * comes from whichever backend answers; viem then fills the transaction from the reads above).
  */
 export function readYourWrites(inner: Transport, floor: ReadFloor, o: { pinMs?: number; retries?: number; delayMs?: number; now?: () => number } = {}): Transport {
   const pinMs = o.pinMs ?? READ_PIN_MS;
@@ -167,6 +168,8 @@ export function readYourWrites(inner: Transport, floor: ReadFloor, o: { pinMs?: 
         const atHead = async () => callAt(method, params, at, await head(options), options);
         const tag = params[at];
         if (tag === undefined || tag === "latest") return atHead();
+        // At a block number (the Morpho adapter reads at the latest block's): a backend that has not seen it is asked again.
+        if (typeof tag === "string" && isHex(tag)) return callAt(method, params, at, BigInt(tag), options);
         // A backend behind our receipt (or without our transaction in its pool) counts it as unsent.
         if (tag === "pending" && method === "eth_getTransactionCount") {
           const [sent, mined] = await Promise.all([call(args, options), atHead()]);

@@ -22,7 +22,8 @@ function lagging() {
       seen.push([method, ...(params ?? [])]);
       const at = (tag: unknown) => {
         const n = tag === undefined || tag === "latest" || tag === "pending" ? head : BigInt(tag as string);
-        if (n > head) throw new Error("header not found");
+        // As PublicNode and Base's public RPC answer (an RPC error code: viem's transport does not retry it itself).
+        if (n > head) throw Object.assign(new Error(`block not found: ${numberToHex(n)}`), { code: -32001 });
         return n;
       };
       const nonce = (tag: unknown) => (at(tag) >= 101n ? 5 : 4);
@@ -126,4 +127,15 @@ test("read-your-writes: \"the latest block\" is never one before our receipt (th
   const unpinned = createPublicClient({ transport: readYourWrites(lagging().inner, { block: 101n, at: 0 }, { delayMs: 1, now: () => 1e9 }) }) as PublicClient;
   const blocks = await Promise.all([unpinned.getBlock({ blockTag: "latest" }), unpinned.getBlock({ blockTag: "latest" })]);
   assert.deepEqual(new Set(blocks.map((b) => b.number)), new Set([100n, 101n]));
+});
+
+test("read-your-writes: a read at a block number (the Morpho adapter's, from the latest block) waits for a backend that has the block", async () => {
+  const { inner } = lagging();
+  const floor = { block: 101n, at: 0 };
+  const client = createPublicClient({ transport: readYourWrites(inner, floor, { delayMs: 1, now: () => 0 }) }) as PublicClient;
+  for (let i = 0; i < 10; i++) {
+    const { number } = await client.getBlock({ blockTag: "latest" });
+    const at = await client.request({ method: "eth_call", params: [{ to: traderActor, data: "0x" }, numberToHex(number!)] });
+    assert.equal(BigInt(at), 1n, `read ${i}`);
+  }
 });
