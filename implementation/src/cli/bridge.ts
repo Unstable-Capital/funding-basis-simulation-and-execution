@@ -41,7 +41,7 @@ runCli(async () => {
       journal.close();
       throw new Error(
         `${open.map((a) => `${a.kind} ${a.id}`).join(", ")} is open: its bridge step relies on these balances and would take a transfer sent now as its own. ` +
-          "Finish it first (`npm run start -- --execute` or `npm run close -- --execute` resumes an engine episode; `lfa resolve` settles its open keys), then bridge.",
+          "Finish it first (`npm run start -- --execute` or `npm run close -- --execute` resumes an engine episode; `lfa resolve` settles its open keys; `npm run close -- --execute` ends P6's start-up once both legs are flat), then bridge.",
       );
     }
     live = { journal, bridge: liveBridge(ctx, journal) };

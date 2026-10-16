@@ -11,10 +11,8 @@
  *   npm run open -- --execute                 # rehearse, then open for real
  */
 import { parseArgs } from "node:util";
-import type { Journal } from "../state/journal.ts";
 import { contextTargets, openContext, runCli } from "./context.ts";
-import { engineJournal, openConfig, openPreflight, runStart, withEngine } from "./engine-command.ts";
-import { claimLive, liveTrader, rehearseThenExecute } from "./venue.ts";
+import { engineCommand, openCap, openConfig, openPreflight, runStart } from "./engine-command.ts";
 
 runCli(async () => {
   const { values } = parseArgs({
@@ -24,19 +22,20 @@ runCli(async () => {
   const requested = values.equity !== undefined ? Number(values.equity) : ctx.store.load().capital?.lendingEquity;
   if (requested === undefined || !(requested > 0)) throw new Error("no equity to deploy: run `npm run deposits` first or pass --equity");
   if (values.execute && values.fund) throw new Error("--fund is for rehearsals only");
-  let live: Journal | undefined;
-  if (values.execute) {
-    await liveTrader(ctx).checkSigner();
-    await claimLive(ctx, { rebind: values.rebind });
-    live = engineJournal(ctx);
-  }
   const t = await contextTargets(ctx);
-  try {
-    await rehearseThenExecute(ctx, { execute: values.execute, rebind: values.rebind, fundUsd: values.fund ? requested : undefined, lock: false }, async (v) => {
-      const equityUsd = await openPreflight(ctx, v, t, requested);
-      await withEngine(ctx, v, v.live ? live : undefined, (ev, report) => runStart(ctx, ev, report), { config: openConfig(ctx.config, t, equityUsd) });
-    });
-  } finally {
-    live?.close();
-  }
+  // P6's checks on each venue first (nothing is sent when the short could not follow), then its effective config.
+  let equityUsd = requested;
+  await engineCommand(
+    ctx,
+    {
+      execute: values.execute,
+      rebind: values.rebind,
+      ...(values.fund && { fundUsd: requested }),
+      config: async (v) => {
+        equityUsd = await openPreflight(ctx, v, t, requested);
+        return openConfig(ctx.config, t, equityUsd);
+      },
+    },
+    (ev, report) => runStart(ctx, ev, report, { capBy: openCap(equityUsd) }),
+  );
 });

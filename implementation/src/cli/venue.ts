@@ -35,6 +35,12 @@ import type { Context } from "./context.ts";
 
 /** A fresh local rehearsal account is available when --fund is used without a configured wallet. */
 const disposableForkAccount = disposableAccountFromKey(generateDisposableKey());
+/**
+ * How far above the wallet's live nonce a rehearsal signing with the strategy key starts: its transactions (valid
+ * signatures for the live chain id) then sit at nonces the live wallet will never reach, so the bytes its throwaway
+ * journal holds can never be mined on the live chain, even when the rehearsal is killed before it removes them.
+ */
+export const REHEARSAL_NONCE_OFFSET = 1_000_000_000;
 /** A fork-funded paper account gets this much more than the deposit plan asks for, for fees and price differences. */
 const PAPER_HEADROOM = 1.1;
 /**
@@ -73,7 +79,8 @@ export interface VenueChain {
   /**
    * Pinned reads (chain/rpc.ts PinnedReader) over the chain's RPCs, each endpoint its own client: live every healthy
    * one in priority order, on a rehearsal the fork. waitMs is its default 10 s (P6b constraint): the engine and the
-   * actions pin every Base read at our last receipt, and a shorter wait reads one block of lag as Base down.
+   * actions pin every Base read at our last receipt, and a shorter wait reads one block of lag as Base down. Live it
+   * also pins at `floor` while that is fresh: the bridge's own receipts (its approval, its burn) raise only the floor.
    */
   reader: PinnedReader;
   /** Live: the chain's read-your-writes floor, shared with `client` and `wallet`, raised by every receipt of ours. */
@@ -171,7 +178,7 @@ export function lockJournal(ctx: Pick<Context, "path" | "config">): Journal {
   if (open.length > 0) {
     journal.close();
     throw new Error(
-      `${open.map((a) => `${a.kind} ${a.id}`).join(", ")} is open in the journal: finish it first (\`npm run close -- --execute\` or \`npm run start -- --execute\` resumes an engine episode, \`lfa resolve\` settles its open keys, \`npm run bridge\` resumes a transfer command), then run this again.`,
+      `${open.map((a) => `${a.kind} ${a.id}`).join(", ")} is open in the journal: finish it first (\`npm run close -- --execute\` or \`npm run start -- --execute\` resumes an engine episode, \`lfa resolve\` settles its open keys, \`npm run bridge\` resumes a transfer command, \`npm run close -- --execute\` ends P6's start-up once both legs are flat), then run this again.`,
     );
   }
   return journal;
@@ -204,7 +211,8 @@ export async function rehearseThenExecute(
   // Held from before the rehearsal to the end of the live run: nothing else writes from this wallet meanwhile.
   const held = opts.execute && opts.lock !== false ? lockJournal(ctx) : undefined;
   try {
-    await rehearseThenExecuteAs(ctx, { ...opts, user, signer, forkSigner: forkSigner(user, wallet?.signer), strategyWallet: wallet !== undefined }, body);
+    const fork = forkSigner(user, wallet?.signer);
+    await rehearseThenExecuteAs(ctx, { ...opts, user, signer, forkSigner: fork, signsLive: fork === wallet?.signer, strategyWallet: wallet !== undefined }, body);
   } finally {
     held?.close();
   }
@@ -213,7 +221,18 @@ export async function rehearseThenExecute(
 /** rehearseThenExecute once its checks passed: as `user` (the strategy wallet, or the test account), `signer` live. */
 async function rehearseThenExecuteAs(
   ctx: Context,
-  opts: { fundUsd?: number; fundPerpUsd?: number; scripted?: boolean; executor?: boolean; user: Address; signer?: PrivateKeyAccount; forkSigner: LocalAccount; strategyWallet: boolean },
+  opts: {
+    fundUsd?: number;
+    fundPerpUsd?: number;
+    scripted?: boolean;
+    executor?: boolean;
+    user: Address;
+    signer?: PrivateKeyAccount;
+    forkSigner: LocalAccount;
+    /** forkSigner is the strategy key: what it signs on the fork would be valid live (REHEARSAL_NONCE_OFFSET). */
+    signsLive: boolean;
+    strategyWallet: boolean;
+  },
   body: (v: Venue) => Promise<void>,
 ): Promise<void> {
   const { user, signer } = opts;
@@ -262,6 +281,11 @@ async function rehearseThenExecuteAs(
   console.log(`— Rehearsal on a local fork of ${ctx.market.chain} —`);
   const r = await startRehearsal(ctx.chain.healthy[0]!.url, user, viemChain(ctx.chainCfg.chainId));
   try {
+    // The engine signs the rehearsal's transactions with the strategy key itself: at nonces far above the live ones.
+    if (opts.signsLive) {
+      const nonce = (await r.client.getTransactionCount({ address: user, blockTag: "pending" })) + REHEARSAL_NONCE_OFFSET;
+      await r.test.setNonce({ address: user, nonce });
+    }
     const deposit = ctx.market.depositAsset;
     if (opts.fundUsd !== undefined) await r.fund(deposit.address, parseUnits(opts.fundUsd.toFixed(deposit.decimals), deposit.decimals));
     // Gas on the fork only, so a wallet without ETH can still rehearse. Not before --execute: there the
@@ -356,6 +380,7 @@ export function liveVenue(ctx: Context, signer: PrivateKeyAccount, o: { executor
       reader: createPinnedReader(
         ctx.chain.healthy.map((e) => e.url),
         ctx.chainCfg.chainId,
+        { floor: ctx.chain.floor },
       ),
       floor: ctx.chain.floor,
       route: { chain: bridgeChain(ctx), network: "mainnet" },
@@ -367,7 +392,7 @@ export function liveVenue(ctx: Context, signer: PrivateKeyAccount, o: { executor
  * The local signer of a rehearsal's engine (VenueChain.wallet) for `user`: the strategy key when configured, anvil's
  * the disposable fork account's key for the test account, else one that refuses to sign (naming STRATEGY_PRIVATE_KEY).
  */
-function forkSigner(user: Address, strategy?: PrivateKeyAccount): LocalAccount {
+export function forkSigner(user: Address, strategy?: PrivateKeyAccount): LocalAccount {
   if (strategy && isAddressEqual(strategy.address, user)) return strategy;
   if (isAddressEqual(user, disposableForkAccount.address)) return disposableForkAccount;
   const refuse = async (): Promise<never> => {

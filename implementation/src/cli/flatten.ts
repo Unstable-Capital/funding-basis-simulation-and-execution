@@ -10,25 +10,11 @@
  *   npm run flatten -- --execute
  */
 import { parseArgs } from "node:util";
-import type { Journal } from "../state/journal.ts";
 import { openContext, runCli } from "./context.ts";
-import { engineJournal, runFlat, withEngine } from "./engine-command.ts";
-import { claimLive, liveTrader, rehearseThenExecute } from "./venue.ts";
+import { engineCommand, runFlat } from "./engine-command.ts";
 
 runCli(async () => {
   const { values } = parseArgs({ options: { execute: { type: "boolean", default: false }, rebind: { type: "boolean", default: false }, drill: { type: "boolean", default: false } } });
   const ctx = await openContext();
-  let live: Journal | undefined;
-  if (values.execute) {
-    await liveTrader(ctx).checkSigner();
-    await claimLive(ctx, { rebind: values.rebind });
-    live = engineJournal(ctx);
-  }
-  try {
-    await rehearseThenExecute(ctx, { execute: values.execute, rebind: values.rebind, lock: false }, async (v) => {
-      await withEngine(ctx, v, v.live ? live : undefined, (ev, report) => runFlat(ctx, ev, report, { flatten: true }));
-    });
-  } finally {
-    live?.close();
-  }
+  await engineCommand(ctx, { execute: values.execute, rebind: values.rebind, flat: true }, (ev, report) => runFlat(ctx, ev, report, { flatten: true }));
 });

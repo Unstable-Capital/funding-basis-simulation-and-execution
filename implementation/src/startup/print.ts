@@ -4,7 +4,7 @@ import type { Config, MarketConfig } from "../config/schema.ts";
 import { HL_WITHDRAW_FEE_USD } from "../bridge/hypercore.ts";
 import { pct, usd } from "../format.ts";
 import { MARGIN_BUFFER, type Targets } from "../strategy/targets.ts";
-import type { StartBalances, StartPlan } from "./plan.ts";
+import { NO_TRANSFER_USD, type StartBalances, type StartPlan } from "./plan.ts";
 
 export function printStartPlan(c: { config: Config; market: MarketConfig }, t: Targets, b: StartBalances, plan: StartPlan, hlAccount: Address, rebalance: boolean, print: (line: string) => void = (l) => console.log(l)) {
   const { market } = c;
@@ -23,9 +23,9 @@ export function printStartPlan(c: { config: Config; market: MarketConfig }, t: T
     const fee = tr.feeUsd > 0 ? `, grossed up for its ${usd(tr.feeUsd)} fee` : "";
     print(`  Bridge ${usd(tr.amountUsd)} ${tr.direction === "toHyperCore" ? `${chain} → Hyperliquid` : `Hyperliquid → ${chain} (Hyperliquid also takes its ${usd(HL_WITHDRAW_FEE_USD)} fee)`}${fee}`);
   } else if (gap >= 0.01) {
-    // `open` plans none at all (an effective minimum out of reach): no minimum to name then.
+    // `open` plans none at all (its effective minimum is NO_TRANSFER_USD): no minimum to name then.
     const min = c.config.bridge.minTransferUsd;
-    print(`  No transfer: ${usd(gap)} off the split${rebalance && min < 1e9 ? `, under bridge.minTransferUsd (${usd(min)})` : ""}; the side short of its share sets the size`);
+    print(`  No transfer: ${usd(gap)} off the split${rebalance && min < NO_TRANSFER_USD ? `, under bridge.minTransferUsd (${usd(min)})` : ""}; the side short of its share sets the size`);
   }
   print(
     `  Opens ${usd(p.notional)} per leg: ${usd(p.lendingEquity)} equity → ${plan.legs.collateral.toFixed(8)} ${market.collateral.symbol}, ${plan.legs.debt.toFixed(2)} ${market.loan.symbol} debt (LTV ${pct(t.targetLtv)}) · ` +

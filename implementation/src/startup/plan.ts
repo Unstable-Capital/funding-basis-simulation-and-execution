@@ -1,16 +1,19 @@
 import { feeCapUsd } from "../bridge/config.ts";
+import { CHECK_TOLERANCE } from "../check/position.ts";
 import { floorCents, HL_WITHDRAW_FEE_USD, maxWithdrawalUsd, spotToPerpsUsd } from "../bridge/hypercore.ts";
 import type { Direction } from "../bridge/types.ts";
 import { checkDeposits, freePerpUsdc, type DepositBalances, type DepositCheck } from "../capital/deposits.ts";
 import type { HyperliquidAccount } from "../perp/venue.ts";
 import { splitDeposits } from "../capital/plan.ts";
 import type { Config } from "../config/schema.ts";
-import { notionalForLendingEquity, sizeLegs, type LegSizes, type Prices, type Targets } from "../strategy/targets.ts";
+import { TAKER_FEE } from "../perp/venue.ts";
+import { notionalForLendingEquity, shortMargin, sizeLegs, type LegSizes, type Prices, type Targets } from "../strategy/targets.ts";
 
 /**
  * The journal kind of P6's own start-up executor (planned → bridging → bridged → opening → hedged), superseded in P6b
- * by the engine's start goal. Kept so that a journal holding one still open is refused (cli/venue.ts lockJournal):
- * nothing resumes it any more; settle what it left with `npm run status` and `npm run close`.
+ * by the engine's start goal. Kept so that a journal holding one still open is refused by everything but a flat
+ * (cli/venue.ts lockJournal, cli/engine-command.ts engineJournal): nothing resumes it any more. `npm run close --
+ * --execute` (or `flatten`) closes what it left and, once both legs are flat, ends it (step `closed`).
  */
 export const STARTUP_KIND = "startup";
 
@@ -53,6 +56,13 @@ export interface StartPlan {
    * is cut to fit).
    */
   transfer?: { direction: Direction; amountUsd: number; spotToPerps: number; feeUsd: number };
+  /**
+   * The spot USDC a standard Hyperliquid account moves to perps before the open, once the transfer is in: the short
+   * margins from perps only, so what opening it asks for (shortMargin) and perps lack, in whole cents, as far as spot
+   * goes (P6's open moved it the same way). 0 for a unified account, and for an API wallet whose perps hold what
+   * filling the short takes (it cannot move it; the margin top-up then takes what perps hold).
+   */
+  perpsFromSpot: number;
   /** The deposit check of the balances once the transfer is in (fees aside): the plan that opens and what blocks it. */
   check: DepositCheck;
   /** Both legs at the current prices for that plan's lending equity. */
@@ -61,6 +71,17 @@ export interface StartPlan {
 
 /** Another stablecoin than the deposit asset blocks the start above this much (a close can leave dust). */
 const DUST = 0.01;
+
+/** A bridge.minTransferUsd no start reaches: `open` (cli/engine-command.ts openConfig) opens from what each venue holds. */
+export const NO_TRANSFER_USD = 1e12;
+
+export interface StartPlanOptions {
+  /**
+   * What set capital.maxEquityUsd, for the note when it caps the start: default the config; `open` names its own
+   * (`open --equity …`, whose effective config caps the start at the total that puts that equity on the chain).
+   */
+  capBy?: string;
+}
 
 /**
  * Plan a start-up from `b`: split the stablecoins on both sides at the derived targets (the split does not depend on
@@ -74,7 +95,7 @@ const DUST = 0.01;
  * side ends short of its share by the fee and sets the size (G0, 2026-10-16: 2.44 USDC to Hyperliquid arrived 0.26
  * short, and the position opened at 2.55x of total equity instead of 2.66x).
  */
-export function planStartup(config: Config, t: Targets, b: StartBalances, coin: string, prices: Prices, rebalance = true): StartPlan {
+export function planStartup(config: Config, t: Targets, b: StartBalances, coin: string, prices: Prices, rebalance = true, o: StartPlanOptions = {}): StartPlan {
   const hl = b.hyperliquid;
   const free = freePerpUsdc(hl);
   const totalUsd = b.walletUsdc + free;
@@ -90,8 +111,9 @@ export function planStartup(config: Config, t: Targets, b: StartBalances, coin: 
   let deployUsd = deployable(0);
   let target = splitDeposits(deployUsd, t);
   let transfer: StartPlan["transfer"];
+  const gap = gapOf(target);
   if (rebalance) {
-    const direction: Direction | undefined = gapOf(target) > 0 ? "toHyperCore" : gapOf(target) < 0 ? "fromHyperCore" : undefined;
+    const direction: Direction | undefined = gap > 0 ? "toHyperCore" : gap < 0 ? "fromHyperCore" : undefined;
     // The route's fee comes out of what arrives (never more than its cap: a route over it is refused); a withdrawal
     // also pays Hyperliquid's fee, on top of the amount. Both leave the venues, so the split is of what remains.
     const routeFee = (usd: number) => (direction ? Math.min(b.transferFee?.[direction] ?? 0, feeCapUsd(config.bridge, usd)) : 0);
@@ -110,6 +132,8 @@ export function planStartup(config: Config, t: Targets, b: StartBalances, coin: 
       else {
         // Perps pay for the withdrawal and its reserve (a standard account's spot moved there first, as far as it goes;
         // a unified account withdraws from its one balance): what they then hold caps the amount.
+        // The split nets out Hyperliquid's $1 but not HyperEVM's gas on top (HL_WITHDRAW_RESERVE_USD): the cap binds
+        // when Hyperliquid's own share is under a cent or so, or spot's sub-cent part cannot be moved.
         const spotToPerps = spotToPerpsUsd(amountUsd, hl);
         amountUsd = Math.min(amountUsd, maxWithdrawalUsd(hl.abstraction === "unifiedAccount" ? free : hl.withdrawable + spotToPerps));
         if (amountUsd >= config.bridge.minTransferUsd) transfer = { direction, amountUsd, spotToPerps, feeUsd };
@@ -136,16 +160,34 @@ export function planStartup(config: Config, t: Targets, b: StartBalances, coin: 
   const deployed = cap === undefined ? after : { ...after, walletUsdc: Math.min(after.walletUsdc, target.lendingUsdc), hyperliquid: upTo(after.hyperliquid, target.perpUsdc) };
   const check = checkDeposits(config, t, deployed, coin);
   const idle = totalUsd - deployUsd - (transfer ? transfer.feeUsd + (transfer.direction === "fromHyperCore" ? HL_WITHDRAW_FEE_USD : 0) : 0);
-  if (idle >= 0.01) check.notes.push(`capital.maxEquityUsd (${deployUsd.toFixed(2)} USDC) caps the start: ${idle.toFixed(2)} of the ${totalUsd.toFixed(2)} USDC held stays idle`);
+  const capBy = o.capBy ? `${o.capBy} caps the start at ${deployUsd.toFixed(2)} USDC` : `capital.maxEquityUsd (${deployUsd.toFixed(2)} USDC) caps the start`;
+  if (idle >= 0.01) check.notes.push(`${capBy}: ${idle.toFixed(2)} of the ${totalUsd.toFixed(2)} USDC held stays idle`);
+  // A gap under the minimum transfer is not sent: the side short of its share sets the size. On a small start that can
+  // put the position outside A4's leverage band (G0, 2026-10-16: 0.24 USDC short at 18 USDC, 2.54x against 2.66x).
+  const min = config.bridge.minTransferUsd;
+  const leverage = deployUsd > 0 ? check.plan.notional / deployUsd : 0;
+  if (rebalance && !transfer && Math.abs(gap) >= 0.01 && min < NO_TRANSFER_USD && check.plan.notional > 0 && Math.abs(leverage / t.leverage - 1) > CHECK_TOLERANCE.leverage) {
+    check.notes.push(
+      `${Math.abs(gap).toFixed(2)} USDC off the split is under bridge.minTransferUsd (${min.toFixed(2)}): the position opens at ${leverage.toFixed(2)}x of the ${deployUsd.toFixed(2)} USDC deployed, ` +
+        `outside A4's ${t.leverage.toFixed(2)}x ± ${(CHECK_TOLERANCE.leverage * 100).toFixed(0)}%; more USDC (a gap of at least the minimum) or a lower minimum reaches the target`,
+    );
+  }
+  // The short margins from perps: on a standard account, what opening it asks for and perps lack comes from spot.
+  const ah = after.hyperliquid;
+  const lacking = Math.ceil((shortMargin(check.plan.notional, t.perpMarginRatio, t.perpLeverage) - ah.withdrawable) * 100 - 1e-6) / 100;
+  let perpsFromSpot = ah.abstraction === "unifiedAccount" || lacking < 0.01 ? 0 : Math.min(lacking, floorCents(ah.spotUsdc));
+  const apiCannotMove = perpsFromSpot > 0 && b.apiWallet === true;
+  if (apiCannotMove && ah.withdrawable >= check.plan.notional * (1 / t.perpLeverage + TAKER_FEE)) perpsFromSpot = 0;
   const issues = [
     ...b.otherStables
       .filter((s) => s.amount > DUST)
       .map((s) => `${s.amount} ${s.symbol} in the strategy wallet must be swapped to USDC before it can be bridged or deployed: that requires the swap step (P4), not built yet`),
     ...(transfer?.direction === "fromHyperCore" && b.apiWallet ? ["withdrawing from Hyperliquid needs HL_SIGNER_PRIVATE_KEY to be the account's own key, not an API wallet"] : []),
+    ...(apiCannotMove && perpsFromSpot > 0 ? [`move ${perpsFromSpot.toFixed(2)} USDC from spot to perps on Hyperliquid first: the short margins from perps, and an API wallet cannot transfer`] : []),
     ...check.issues,
   ];
   const legs = sizeLegs(t, notionalForLendingEquity(t, check.plan.lendingEquity, prices), prices);
-  return { usdc: { wallet: b.walletUsdc, hyperliquid: free }, totalUsd, deployUsd, target, transfer, check: { ...check, issues, ready: issues.length === 0 }, legs };
+  return { usdc: { wallet: b.walletUsdc, hyperliquid: free }, totalUsd, deployUsd, target, transfer, perpsFromSpot, check: { ...check, issues, ready: issues.length === 0 }, legs };
 }
 
 /** The Hyperliquid account counting at most `usd` of free USDC: spot left out first, then perps. */

@@ -1,28 +1,31 @@
 /**
- * The one-shot engine commands' shared flow (start, open, close, flatten, rehearse): the engine wired on the venue
- * (engine-venue.ts), its progress printed (engine-report.ts), the goal driven to its end, and the outcome turned into
- * the command's result or an error naming what to do next. A rehearsal runs on its own throwaway journal; the live run
- * on the data directory's (engineJournal), whose episodes the engine resumes.
+ * The one-shot engine commands' shared flow (start, open, close, flatten, rehearse; P8a1's children): engineCommand is
+ * the whole sequence (the signer, claimLive, the live journal, the rehearsal, then with --execute the live run), the
+ * engine wired on each venue (engine-venue.ts), its progress printed (engine-report.ts), the goal driven to its end,
+ * and the outcome turned into the command's result or an error naming what to do next. A rehearsal runs on its own
+ * throwaway journal; the live run on the data directory's (engineJournal), whose episodes the engine resumes.
  */
 import { freePerpUsdc } from "../capital/deposits.ts";
 import { equityForPerp, requiredDeposits } from "../capital/plan.ts";
+import { errorLine } from "../chain/rpc.ts";
 import type { Config } from "../config/schema.ts";
 import { usd } from "../format.ts";
-import { planStartup, STARTUP_KIND, type StartPlan } from "../startup/plan.ts";
+import { NO_TRANSFER_USD, planStartup, STARTUP_KIND, type StartPlan } from "../startup/plan.ts";
 import { printStartPlan } from "../startup/print.ts";
 import { EpisodeLog, NO_STAGED } from "../engine/episode.ts";
 import { resolveCommands } from "../engine/recover.ts";
 import { startRebalances } from "../engine/safe.ts";
-import type { Goal } from "../engine/types.ts";
+import { NO_FAULTS, type Engine, type Goal } from "../engine/types.ts";
 import { longResizer } from "../executor/executor.ts";
+import type { LendingMarket } from "../markets/index.ts";
 import { Journal } from "../state/journal.ts";
 import { hedgeExposure, hedgeRatio } from "../strategy/hedge.ts";
-import { checkShortAccount } from "../strategy/short.ts";
+import { checkHedgeAccount, checkShortAccount } from "../strategy/short.ts";
 import { notionalForLendingEquity, shortMargin, type Prices, type Targets } from "../strategy/targets.ts";
 import type { Context } from "./context.ts";
 import { commandAlerter, journalReporter, reportingResizer } from "./engine-report.ts";
-import { driveGoal, engineVenue, rehearsalJournal, type DriveOptions, type DriveResult, type EngineVenue, type EngineVenueOptions } from "./engine-venue.ts";
-import type { Venue } from "./venue.ts";
+import { driveDefaults, driveGoal, engineVenue, realSleep, rehearsalJournal, type DriveOptions, type DriveResult, type EngineVenue, type EngineVenueOptions } from "./engine-venue.ts";
+import { claimLive, liveTrader, rehearseThenExecute, type Venue } from "./venue.ts";
 
 type Reporter = ReturnType<typeof journalReporter>;
 /** How a command drives its goal: the poll, the timeout, and (tests) the clock. */
@@ -30,19 +33,77 @@ export type CommandOptions = Pick<DriveOptions, "pollMs" | "timeoutMs" | "now" |
 
 /**
  * The data directory's journal for an engine command run for real, opened as its one writer (refused while another
- * process, `lfa run` say, holds it). Refused too while P6's own start-up executor left one open: nothing resumes that
- * kind any more.
+ * process, `lfa run` say, holds it). Refused too while P6's own start-up executor left one open, but for a flat
+ * (`flat`: close, flatten): nothing resumes that kind any more, and a flat plans from the venues alone, then ends it.
  */
-export function engineJournal(ctx: Pick<Context, "path" | "config">): Journal {
+export function engineJournal(ctx: Pick<Context, "path" | "config">, o: { flat?: boolean } = {}): Journal {
   const journal = new Journal(ctx.path(ctx.config.paths.journal));
   const old = journal.open(STARTUP_KIND);
-  if (old.length > 0) {
+  if (old.length > 0 && !o.flat) {
     journal.close();
     throw new Error(
-      `start-up ${old.map((a) => a.id).join(", ")} (P6's executor) is still open in the journal, which the engine does not resume: check \`npm run status\`, close what it opened with \`npm run close -- --execute\`, then end it by hand`,
+      `start-up ${old.map((a) => a.id).join(", ")} (P6's executor, from before P6b) is still open in the journal, which the engine does not resume: check \`npm run status\`, then \`npm run close -- --execute\` (or \`npm run flatten -- --execute\`): it closes whatever that start-up opened and, once both legs are flat, ends it`,
     );
   }
   return journal;
+}
+
+/** End P6's start-ups left open (the journal's STARTUP_KIND): called once a flat is reached, nothing of them is open. */
+function endOldStartups(journal: Journal, by: string): void {
+  for (const a of journal.open(STARTUP_KIND)) {
+    journal.end(a.id, STARTUP_KIND, "closed", { note: `ended by ${by}: both legs are flat (P6's start-up, from before P6b, stopped at "${a.step}")` });
+    console.log(`P6's start-up ${a.id} (stopped at "${a.step}") is ended: both legs are flat.`);
+  }
+}
+
+export interface EngineCommandOptions {
+  execute: boolean;
+  rebind?: boolean;
+  /** A rehearsal's funding (--fund, --fund-hyperliquid). */
+  fundUsd?: number;
+  fundPerpUsd?: number;
+  /** The command reaches flat (close, flatten): it runs beside a P6 start-up left open (engineJournal), and ends it. */
+  flat?: boolean;
+  /** With --execute, once the live journal is open and before the rehearsal (start: follow a transfer left in flight). */
+  prepare?: (live: Journal) => Promise<void>;
+  /** The effective config on each venue (open: the cap of its equity); default ctx.config. */
+  config?: (v: Venue) => Promise<Config | undefined>;
+}
+
+/**
+ * The sequence every one-shot engine command runs, in this order (P7b's daemon and P8a1's children build on the same
+ * parts): with --execute, the signer checked (a read), then claimLive (this must be the strategy wallet's data
+ * directory) before the live journal is opened for writing (engineJournal), then `prepare`; the rehearsal on its own
+ * throwaway journal and, with --execute, the live run on the data directory's (rehearseThenExecute with `lock: false`:
+ * this command holds the journal itself). A drill (LFA_FAULTS with --drill) is armed for the run it targets: the live
+ * one with --execute (the rehearsal then runs with none: a drill there would stop the live run from ever starting, and
+ * a kill would leave the rehearsal's journal behind), else the rehearsal.
+ */
+export async function engineCommand(ctx: Context, o: EngineCommandOptions, run: (ev: EngineVenue, report: Reporter) => Promise<unknown>): Promise<void> {
+  let live: Journal | undefined;
+  if (o.execute) {
+    // A read: nothing is sent for an account the signer cannot act for (a close's buy-back must be possible before
+    // the long is touched).
+    await liveTrader(ctx).checkSigner();
+    await claimLive(ctx, { rebind: o.rebind ?? false });
+    live = engineJournal(ctx, { flat: o.flat ?? false });
+  }
+  try {
+    if (live) await o.prepare?.(live);
+    await rehearseThenExecute(ctx, { execute: o.execute, rebind: o.rebind ?? false, fundUsd: o.fundUsd, fundPerpUsd: o.fundPerpUsd, lock: false }, async (v) => {
+      await withEngine(ctx, v, v.live ? live : undefined, run, runOptions(o.execute, v, await o.config?.(v)));
+    });
+  } finally {
+    live?.close();
+  }
+}
+
+/**
+ * What engineCommand builds the engine on `v` with: the effective config, and with --execute no faults on the
+ * rehearsal (a drill targets the live run; engineVenue loads them there, loadFaults).
+ */
+export function runOptions(execute: boolean, v: Pick<Venue, "live">, config?: Config): Omit<EngineVenueOptions, "journal"> {
+  return { ...(config && { config }), ...(execute && !v.live && { faults: NO_FAULTS }) };
 }
 
 /**
@@ -66,15 +127,15 @@ export async function withEngine<T>(
   }
 }
 
-/** What an engine goal left, read fresh: the legs, for the command's summary and the state file. */
-export async function readLegs(ctx: Pick<Context, "market">, ev: EngineVenue) {
-  const s = await ev.readFresh({ staged: NO_STAGED });
+/** What an engine goal left, read fresh (the raw reading: no fee quote, no credit wait): the legs, for the command's summary and the state file. */
+export async function readLegs(ctx: Pick<Context, "market">, ev: Pick<EngineVenue, "readRaw"> & { venue: CommandVenue["venue"] }) {
+  const s = await ev.readRaw({ staged: NO_STAGED });
   const pos = await ev.venue.lending.readPosition(ev.venue.user);
   return { snap: s, pos, exposure: await hedgeExposure(ev.venue.client, ctx.market, pos.collateral), short: Math.max(0, s.policy.short) };
 }
 
 /** Why a goal did not get there, as an error naming what to do next (L5's `lfa resolve` commands included). */
-function stopped(ev: EngineVenue, goal: Goal, r: DriveResult): Error {
+function stopped(ev: Pick<EngineVenue, "journal">, goal: Goal, r: DriveResult): Error {
   const log = new EpisodeLog(ev.journal);
   const open = log.openIds().flatMap((id) => log.load(id).open);
   const resolve = open.length > 0 ? `; the open keys settle on the next run, or by hand: ${resolveCommands(open).join(" | ")}` : "";
@@ -88,15 +149,33 @@ function stopped(ev: EngineVenue, goal: Goal, r: DriveResult): Error {
   }
 }
 
+/** What runStart and runFlat use of the engine's wiring (engineVenue's; a test composes sim-world's the same way). */
+export type CommandVenue = Pick<EngineVenue, "engine" | "bridge" | "journal" | "readRaw" | "hooks" | "hl" | "targets" | "config" | "market" | "mode"> & {
+  venue: Pick<Venue, "live" | "user" | "client"> & { lending: Pick<LendingMarket, "readPosition"> };
+};
+
 /**
  * Goal start (decision 4 on the engine): planStartup's split, the transfer grossed up for its fee and waited for, then
  * both legs opened (the long from the wallet's USDC, the short at collateral × ratio, its margin to m_t). Each distinct
- * plan is printed before the tick that acts on it. A start whose short fails after L0 goes flat (L4): the error then
+ * plan is printed before the tick that acts on it (`capBy` names what caps the start, `open --equity`'s). P6's
+ * short-account check comes first: from nothing (no episode open, no long) the Hyperliquid account must hold no
+ * position in the coin, nor use portfolio margin. A start whose short fails after L0 goes flat (L4): the error then
  * says the position was unwound. Resolves once both legs are open; throws when the start cannot run.
  */
-export async function runStart(ctx: Context, ev: EngineVenue, report: Reporter, o: CommandOptions = {}) {
+export async function runStart(ctx: Pick<Context, "market" | "key" | "log" | "store">, ev: CommandVenue, report: Pick<Reporter, "afterTick">, o: CommandOptions & { capBy?: string } = {}) {
   const goal: Goal = { kind: "start" };
+  const coin = ctx.market.hedge.coin;
   const log = new EpisodeLog(ev.journal);
+  // P6's check, before anything is sent (the rehearsal's paper account copies balances, not positions: the live run
+  // checks the real one). A position in the coin would read as the strategy's own short, unhedged, and the engine's
+  // hedge restore would buy it back before the start opened anything.
+  if (log.openIds().length === 0 && (await ev.venue.lending.readPosition(ev.venue.user)).collateral === 0n) {
+    try {
+      checkHedgeAccount(await ev.hl.readAccount(ev.hl.account), coin);
+    } catch (err) {
+      throw new Error(`cannot start: ${errorLine(err)} (if it is the strategy's own, left by an earlier run, \`npm run close -- --execute\` closes it; otherwise use an account without one); nothing was sent`);
+    }
+  }
   let printed: string | undefined;
   let lastReason: string | undefined;
   let lastPlan: StartPlan | undefined;
@@ -107,7 +186,7 @@ export async function runStart(ctx: Context, ev: EngineVenue, report: Reporter, 
     if (snap.inFlight.length > 0 || log.openIds().length > 0) return;
     const p = snap.policy;
     const rebalance = startRebalances(log.newestFirst());
-    const plan = (lastPlan = planStartup(ev.config, ev.targets, snap.balances, ctx.market.hedge.coin, { mark: p.mark, ratio: p.ratio, oracle: p.oracle }, rebalance));
+    const plan = (lastPlan = planStartup(ev.config, ev.targets, snap.balances, coin, { mark: p.mark, ratio: p.ratio, oracle: p.oracle }, rebalance, o.capBy ? { capBy: o.capBy } : {}));
     const key = JSON.stringify([plan.transfer, plan.check.plan, plan.check.issues]);
     if (key === printed) return;
     printed = key;
@@ -124,12 +203,15 @@ export async function runStart(ctx: Context, ev: EngineVenue, report: Reporter, 
   let r: DriveResult;
   try {
     r = await drive();
-    // P6's spot → perps move, kept: a withdrawal leaves from perps, so a standard account's spot USDC that it needs is
-    // moved there first (the engine plans no such step: it stops, naming the amount). The move is between the
-    // account's own balances; the next plan reads them again, so a lost reply is never moved twice.
-    const move = lastPlan?.transfer?.spotToPerps ?? 0;
-    if (r.outcome === "idle" && move > 0 && lastPlan?.transfer?.direction === "fromHyperCore") {
-      console.log(`Moving ${usd(move)} on Hyperliquid from spot to perps, where withdrawals leave from.`);
+    // P6's spot → perps moves, kept: a withdrawal leaves from perps, and the short margins from perps, so a standard
+    // account's spot USDC that either needs is moved there first (the engine plans no such step: it stops, naming the
+    // amount). The move is between the account's own balances; the next plan reads them again, so a lost reply is
+    // never moved twice. At most one before the withdrawal and one before the open.
+    for (let moves = 0; r.outcome === "idle" && moves < 2; moves++) {
+      const withdrawal = lastPlan?.transfer?.direction === "fromHyperCore";
+      const move = !lastPlan ? 0 : withdrawal ? lastPlan.transfer!.spotToPerps : lastPlan.transfer ? 0 : lastPlan.perpsFromSpot;
+      if (!(move > 0)) break;
+      console.log(`Moving ${usd(move)} on Hyperliquid from spot to perps, where ${withdrawal ? "withdrawals leave from" : "the short is margined from"}.`);
       await ev.hl.transferToPerp(move);
       r = await drive();
     }
@@ -155,7 +237,7 @@ export async function runStart(ctx: Context, ev: EngineVenue, report: Reporter, 
       market: ctx.key,
       stage: "hedged",
       long: { openedAt: new Date().toISOString(), collateral: String(legs.pos.collateral), debt: String(legs.pos.debt), txHash: "engine" },
-      short: { openedAt: new Date().toISOString(), coin: ctx.market.hedge.coin, size: legs.short, avgPrice: c.entryPrice ?? c.mark },
+      short: { openedAt: new Date().toISOString(), coin, size: legs.short, avgPrice: c.entryPrice ?? c.mark },
     });
     console.log('State is now "hedged".');
   }
@@ -167,23 +249,31 @@ export async function runStart(ctx: Context, ev: EngineVenue, report: Reporter, 
  * Goal flat (close, flatten): the Base close confirmed, then the reduce-only buy-back; `consolidate` then bridges
  * Hyperliquid's free USDC to the chain (journaled as the flat's bridge step) and waits for it. `flatten`: an episode of
  * another goal still open is ended first (once its keys are settled), handing over to flat, so flat is reached from any
- * state; `close` lets the engine finish it first.
+ * state; `close` lets the engine finish it first. A flat is never stopped by the breakers (it only reduces exposure).
+ * Once flat, live, P6's start-up left open (from before P6b) is ended too.
  */
-export async function runFlat(ctx: Context, ev: EngineVenue, report: Reporter, o: CommandOptions & { consolidate?: boolean; flatten?: boolean } = {}) {
+export async function runFlat(
+  ctx: Pick<Context, "market" | "log" | "store" | "env" | "perp">,
+  ev: CommandVenue,
+  report: Pick<Reporter, "afterTick" | "ran">,
+  o: CommandOptions & { consolidate?: boolean; flatten?: boolean } = {},
+) {
   const goal: Goal = { kind: "flat", ...(o.consolidate && { consolidate: true }) };
   if (o.flatten) await abandonOpen(ev, report, o);
   const r = await driveGoal(ev, goal, { ...o, onTick: (t) => report.afterTick(t) });
   if (r.outcome !== "idle") throw stopped(ev, goal, r);
   const legs = await readLegs(ctx, ev);
+  const coin = ctx.market.hedge.coin;
   if (!report.ran.long) console.log(legs.pos.collateral > 0n ? "The long is still open." : "No long position.");
-  if (!report.ran.short) console.log(legs.short > 0 ? `The ${ctx.market.hedge.coin} short is still open on ${ev.hl.network}.` : `No ${ctx.market.hedge.coin} short on ${ev.hl.network}.`);
+  if (!report.ran.short) console.log(legs.short > 0 ? `The ${coin} short is still open on ${ev.hl.network}.` : `No ${coin} short on ${ev.hl.network}.`);
   // A paper venue does not hold the real account's short: say what a live close would buy back.
   if (ev.hl.network === "paper" && ctx.env.HL_ACCOUNT_ADDRESS) {
-    const real = (await ctx.perp.readAccount(ctx.env.HL_ACCOUNT_ADDRESS)).positions.find((p) => p.coin === ctx.market.hedge.coin && p.size < 0);
-    if (real) console.log(`  (live, the real account's ${-real.size} ${ctx.market.hedge.coin} short on Hyperliquid ${ctx.perp.network} is bought back)`);
+    const real = (await ctx.perp.readAccount(ctx.env.HL_ACCOUNT_ADDRESS)).positions.find((p) => p.coin === coin && p.size < 0);
+    if (real) console.log(`  (live, the real account's ${-real.size} ${coin} short on Hyperliquid ${ctx.perp.network} is bought back)`);
   }
   if (legs.pos.collateral > 0n || legs.pos.debt > 0n || legs.short > 0) throw new Error(`flat not reached: ${r.last.reason}`);
   if (ev.venue.live) {
+    endOldStartups(ev.journal, o.flatten ? "flatten" : "close");
     ctx.store.save({ ...ctx.store.load(), stage: "idle", long: undefined, short: undefined, capital: undefined });
     console.log('State is now "idle".');
   }
@@ -193,21 +283,24 @@ export async function runFlat(ctx: Context, ev: EngineVenue, report: Reporter, o
 
 /**
  * flatten's first part: the open episode of another goal (not an emergency, a hedge restore or a flat, which run on)
- * is ended `aborted` by the operator, handing over to flat, once none of its keys is open. While one is, a tick of
- * goal flat settles it (the engine resumes before anything else; an emergency still acts, and the episode may finish
- * its group); a key whose outcome stays unknown (L5) stops the flatten with its `lfa resolve` commands.
+ * is ended `aborted` by the operator (`by: operator`: the breakers do not count it), handing over to flat, once none
+ * of its keys is open. While one is, a tick of goal flat settles it (the engine resumes before anything else; an
+ * emergency still acts, and the episode may finish its group); a key whose outcome stays unknown (L5) stops the
+ * flatten with its `lfa resolve` commands.
  */
-export async function abandonOpen(ev: Pick<EngineVenue, "engine" | "journal" | "venue">, report: Pick<Reporter, "afterTick">, o: CommandOptions = {}): Promise<void> {
+export async function abandonOpen(ev: { engine: Engine; journal: Journal; venue: Pick<Venue, "live"> }, report: Pick<Reporter, "afterTick">, o: CommandOptions = {}): Promise<void> {
   const log = new EpisodeLog(ev.journal);
+  const defaults = driveDefaults(ev.venue.live);
   const now = o.now ?? Date.now;
-  const deadline = now() + (o.timeoutMs ?? (ev.venue.live ? 45 : 10) * 60_000);
+  const sleep = o.sleep ?? realSleep;
+  const deadline = now() + (o.timeoutMs ?? defaults.timeoutMs);
   for (;;) {
     const id = log.openIds().at(-1);
     if (!id) return;
     const ep = log.load(id);
     if (ep.plan.kind === "emergency" || ep.plan.kind === "hedge" || ep.goal.kind === "flat") return;
     if (ep.open.length === 0) {
-      log.end(id, "aborted", { reason: `operator flatten: ${ep.goal.kind} (${ep.plan.kind}) abandoned`, costUsd: ep.costUsd, next: { kind: "flat" } });
+      log.end(id, "aborted", { reason: `operator flatten: ${ep.goal.kind} (${ep.plan.kind}) abandoned`, costUsd: ep.costUsd, next: { kind: "flat" }, by: "operator" });
       console.log(`Episode ${id} (${ep.goal.kind}: ${ep.plan.kind}) ended by the flatten; flat takes over.`);
       continue;
     }
@@ -217,23 +310,24 @@ export async function abandonOpen(ev: Pick<EngineVenue, "engine" | "journal" | "
     if (after.end || after.open.length === 0) continue;
     if (r.status === "halted") throw new Error(`flatten: episode ${id} is halted with keys whose outcome is not known (${r.reason}); settle them first: ${resolveCommands(after.open).join(" | ")}`);
     if (now() >= deadline) throw new Error(`flatten: episode ${id} still has ${after.open.length} key(s) settling; run flatten again, or settle them: ${resolveCommands(after.open).join(" | ")}`);
-    await (o.sleep ?? ((ms: number) => new Promise<void>((res) => setTimeout(res, ms))))(o.pollMs ?? (ev.venue.live ? 5_000 : 1_000));
+    await sleep(o.pollMs ?? defaults.pollMs);
   }
 }
 
 /**
  * `open` (and the lifecycle rehearsal) on the engine: goal start for `equityUsd` of lending equity from the balances
  * as they are, no transfer. The effective config caps the start at the total that puts `equityUsd` on the chain
- * (capital.maxEquityUsd) and plans no transfer (bridge.minTransferUsd out of reach): the side short of its share sets
- * the size, as P6's hedged open did. Its episodes journal this config (their configHash differs from the daemon's).
+ * (capital.maxEquityUsd; runStart's `capBy` names it `open --equity` in the plan's note) and plans no transfer
+ * (bridge.minTransferUsd NO_TRANSFER_USD): the side short of its share sets the size, as P6's hedged open did. Its
+ * episodes journal this config (their configHash differs from the daemon's).
  */
 export function openConfig(config: Config, t: Targets, equityUsd: number): Config {
   const per = requiredDeposits(1, t);
   const deploy = (equityUsd * (per.lendingUsdc + per.perpUsdc)) / per.lendingUsdc;
   return { ...config, capital: { ...config.capital, maxEquityUsd: Math.ceil(deploy * 100) / 100 }, bridge: { ...config.bridge, minTransferUsd: NO_TRANSFER_USD } };
 }
-/** A transfer no start-up plans: `open` opens from what each venue holds. */
-const NO_TRANSFER_USD = 1e12;
+/** How runStart names openConfig's cap in the plan's note. */
+export const openCap = (equityUsd: number) => `open --equity ${equityUsd.toFixed(2)}`;
 
 /**
  * P6's checks before an open, kept: the lending equity Hyperliquid's free USDC can margin the short of at these prices

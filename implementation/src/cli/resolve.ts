@@ -2,9 +2,10 @@
  * Settle an action key the engine could not (L5), as the operator (cli/resolve-keys.ts). With no flag it lists the
  * open keys of every episode in the data directory's journal, what each is, and the exact commands: it only reads,
  * so it runs beside `lfa run`. `--applied <ref>` or `--none <ref>` with `--note <why>` journals the operator's
- * settlement of that key (`<episode>:<step>:<intent>`), after checking the venue does not contradict it (a Base tx
- * --none only once its nonce is used on chain; an HL key --none only past its settle horizon; a bridge key by the
- * transfer journaled after its intent). It is a writer: refused while another process (`lfa run`) holds the journal.
+ * settlement of that key (`<episode>:<step>:<intent>`), after checking the venue does not contradict it (a Base tx by
+ * TxLane's own nonce lookup: --none only once its nonce is used and its own transaction did not mine; an HL key --none
+ * only past its settle horizon; a bridge key by the transfer the engine adopts for it). It is a writer: refused while
+ * another process (`lfa run`) holds the journal.
  * The engine then goes on: a halted episode with no key left open ends `aborted` on its next tick.
  *
  *   npm run resolve
@@ -12,7 +13,8 @@
  */
 import { parseArgs } from "node:util";
 import { bridgeRouteFor } from "../bridge/types.ts";
-import { errorLine } from "../chain/rpc.ts";
+import { createPinnedReader, errorLine } from "../chain/rpc.ts";
+import type { EvmChain } from "../bridge/addresses.ts";
 import { EpisodeLog } from "../engine/episode.ts";
 import { Journal } from "../state/journal.ts";
 import { openContext, runCli } from "./context.ts";
@@ -50,7 +52,12 @@ runCli(async () => {
     throw new Error(`lfa resolve writes the journal, and another process holds it (\`lfa run\`?): stop it first, then settle (${errorLine(err)})`);
   }
   try {
-    const s = await resolveKey(journal, ref, status, values.note, { client: ctx.chain.client, route: { chain: ctx.market.chain, network: bridgeRouteFor(ctx.config.mode) } });
+    // TxLane's reader: the chain's healthy RPCs, each its own client (a Base tx's nonce and receipts read on one).
+    const reader = createPinnedReader(ctx.chain.healthy.map((e) => e.url), ctx.chainCfg.chainId);
+    const s = await resolveKey(journal, ref, status, values.note, {
+      base: { reader, client: ctx.chain.client, chain: ctx.market.chain as EvmChain },
+      route: { chain: ctx.market.chain, network: bridgeRouteFor(ctx.config.mode) },
+    });
     console.log(`Settled ${ref} ${s.status} (by the operator): ${s.note}${"block" in s && s.block !== undefined ? ` (block ${s.block})` : ""}${"transferId" in s && s.transferId ? ` (transfer ${s.transferId})` : ""}`);
     const left = listOpenKeys(journal);
     console.log(left.length === 0 ? "No key is open now: the engine ends a halted episode aborted on its next tick." : `Still open: ${left.map((l) => l.ref).join(", ")}`);

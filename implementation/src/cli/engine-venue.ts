@@ -8,6 +8,14 @@
  *   await ev.engine.tick({ kind: "run" });                      // the daemon: one tick per interval
  *   const r = await driveGoal(ev, { kind: "start" });           // a one-shot command: tick until the goal is reached
  *
+ * engineVenue builds the venue's parts (the keyed trader, TxLane on the one nonce allocator, the bridge, the pinned
+ * reads, the actions, the raw reading) and hands them to composeEngine, the pure part: the start's readings
+ * (startReads) around the raw reading, the policy and createEngine. A test composes sim-world's parts with the same
+ * function, so it runs the composition the commands run. `ev.readFresh` is the engine's reading (startReads: it may
+ * quote the bridge and wait for a credit); `ev.readRaw` is the reading alone, for a command's own reads after a goal.
+ * A one-shot command's whole sequence (the signer, claimLive, the live journal, the rehearsal, then the live run) is
+ * engine-command.ts engineCommand.
+ *
  * Modes (the Venue decides; the builder is the same):
  * - fork: an anvil fork of the market's chain (the strategy wallet's real state, or the test account with --fund), a
  *   PaperHyperliquid priced on mainnet and the FakeBridge at the rehearsal's fees; with `scripted` the fork price kit
@@ -28,7 +36,9 @@
  *   chain's priority fee, as forkFees prices the rehearsal's other sends). The live bridge takes its nonces from the
  *   same allocator.
  * - pinnedBaseReads' reader keeps its default waitMs of 10 s: the engine and the actions pin every Base read at our
- *   last receipt, and with 0 one block of lag would read as Base down (an L5 halt).
+ *   last receipt, and with 0 one block of lag would read as Base down (an L5 halt). Live, that reader also pins at
+ *   the read-your-writes floor while it is fresh (READ_PIN_MS): the bridge's own Base transactions (its approval and
+ *   burn) raise the floor, not the engine's minBlock, and a reading right after a burn must not show the USDC it burned.
  * - The bridge's follow (bridgeOnce's waitMs) stays at its 15 s default, at most BRIDGE_WAIT_MAX_MS: an engine tick
  *   waits for it, and an emergency must not wait on a transfer.
  * - Transfers are adopted by id (the actions' stepTransfer and settle, route-scoped by VenueChain.route); the start's
@@ -36,14 +46,16 @@
  * - A rehearsal journals in its own throwaway journal (rehearsalJournal): a fork keeps chain id 8453, so its nonces and
  *   signed transactions must never count against (or sit in) the live wallet's journal.
  * - Faults are loadFaults(process.env, process.argv, the journal's episode entries): armed only with LFA_FAULTS and
- *   --drill, and a restarted run does not re-arm a firing its journal holds.
+ *   --drill, and a restarted run does not re-arm a firing its journal holds. A one-shot command with --execute arms
+ *   them for its live run only (engineCommand passes NO_FAULTS to the rehearsal).
  *
  * The start goal keeps P6's two reads around its transfer (readFresh is wrapped: startReads). On a reading with no
- * position: once the start's transfer arrived, the reading waits until the credit shows on its destination (else the
- * open would be sized without it, or bridge it again); and where a start would bridge, the bridge is quoted for that
- * transfer, so planStartup grosses it up by the route's fee.
+ * position: once the start's transfer arrived, the reading waits (for at most creditWaitMs after the arrival) until
+ * the credit shows on its destination (else the open would be sized without it, or bridge it again); and where a
+ * start would bridge once its fee is paid, the bridge is quoted for that transfer, so planStartup grosses it up by
+ * the route's fee.
  */
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, readdirSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { formatEther, formatUnits, parseUnits } from "viem";
@@ -54,7 +66,7 @@ import { errorLine } from "../chain/rpc.ts";
 import { TxLane } from "../chain/txlane.ts";
 import type { Config, MarketConfig } from "../config/schema.ts";
 import { createEngine } from "../engine/engine.ts";
-import { EpisodeLog, NO_STAGED, type EpisodeState } from "../engine/episode.ts";
+import { EpisodeLog, type EpisodeState } from "../engine/episode.ts";
 import { startRebalances } from "../engine/safe.ts";
 import {
   configHash,
@@ -80,7 +92,7 @@ import { createAlerter, type Alerter } from "../monitor/alerts.ts";
 import type { KeyedHyperliquid } from "../perp/keyed.ts";
 import { rebalancePolicy, type Policy } from "../rebalance/policy.ts";
 import { Journal } from "../state/journal.ts";
-import { planStartup, type StartPlan } from "../startup/plan.ts";
+import { planStartup } from "../startup/plan.ts";
 import { deriveTargets, type Targets } from "../strategy/targets.ts";
 import type { Context } from "./context.ts";
 import type { FakeSettings, Venue } from "./venue.ts";
@@ -94,6 +106,14 @@ export const CREDIT_WAIT_MS = 5 * 60_000;
 const CREDIT_POLL_MS = 2_000;
 /** How long Hyperliquid's ETH mark prices gas before it is read again. */
 const ETH_PRICE_TTL_MS = 10 * 60_000;
+/** A rehearsal directory older than this is one a killed run left behind: the next rehearsal removes it. */
+const STALE_REHEARSAL_MS = 6 * 3_600_000;
+const REHEARSAL_PREFIX = "lfa-rehearsal-";
+
+/** Real time's pause (the default `sleep` everywhere here). */
+export const realSleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
+/** How a one-shot command waits for its goal: polled every 1 s on a fork, 5 s live; given up after 10 min on a fork, 45 live (a CCTP standard transfer takes 15–19). */
+export const driveDefaults = (live: boolean) => ({ pollMs: live ? 5_000 : 1_000, timeoutMs: (live ? 45 : 10) * 60_000 });
 
 export interface EngineVenueOptions {
   /**
@@ -116,9 +136,7 @@ export interface EngineVenueOptions {
   resizer?: LongResizer;
   /** Where TxLane, the actions and the engine log (default ctx.log). */
   log?: Logger;
-  /** Each reading with no position open, as the engine plans from it (EngineVenue.hooks; a command prints the start-up's plan there). */
-  onFlatReading?: (s: EngineSnapshot) => void;
-  /** How long a reading waits for a start's arrived transfer to show (default CREDIT_WAIT_MS). */
+  /** How long after a start's transfer arrived a reading waits for it to show (default CREDIT_WAIT_MS). */
   creditWaitMs?: number;
   /** A drill's kill (default SIGKILL); a test throws instead. */
   kill?: (point: FaultPoint) => never;
@@ -142,15 +160,18 @@ export interface EngineVenue {
   bridge: Bridge;
   reads: BaseReads;
   actions: Actions;
-  /** The engine's reading (with the start-up's fee quotes): commands read through it too, at the same pins. */
+  /** The reading alone (createReadFresh), at the same pins: what a command reads after its goal (no fee quote, no credit wait). */
+  readRaw: ReadFresh;
+  /** The engine's reading: readRaw with the start's two reads around it (startReads). */
   readFresh: ReadFresh;
   faults: Faults;
   engine: Engine;
-  /** Set or replace while it runs: `onFlatReading` gets each reading with no position, as the engine plans from it. */
+  /** Set or replace while it runs (a command prints the start-up's plan from it). */
   hooks: EngineHooks;
 }
 
 export interface EngineHooks {
+  /** Each reading with no position open, as the engine plans from it (with the start's fee quote in its balances). */
   onFlatReading?: (s: EngineSnapshot) => void;
 }
 
@@ -160,7 +181,8 @@ export interface EngineHooks {
  * strategy key: its bytes, valid on the live chain at those nonces, must not outlive the fork).
  */
 export function rehearsalJournal(): { journal: Journal; dispose(): void } {
-  const dir = mkdtempSync(join(tmpdir(), "lfa-rehearsal-"));
+  sweepRehearsals();
+  const dir = mkdtempSync(join(tmpdir(), REHEARSAL_PREFIX));
   const journal = new Journal(join(dir, "journal.ndjson"));
   return {
     journal,
@@ -171,19 +193,70 @@ export function rehearsalJournal(): { journal: Journal; dispose(): void } {
   };
 }
 
+/**
+ * Remove the rehearsal directories a killed run left behind (Ctrl-C, a drill's SIGKILL: withEngine's `finally` never
+ * ran). Their signed transactions cannot be mined on the live chain (venue.ts: the fork's nonce is set far above the
+ * wallet's), so this is tidying, not safety; a directory younger than STALE_REHEARSAL_MS may be another run's own.
+ */
+function sweepRehearsals(now = Date.now()): void {
+  try {
+    for (const name of readdirSync(tmpdir())) {
+      if (!name.startsWith(REHEARSAL_PREFIX)) continue;
+      const dir = join(tmpdir(), name);
+      if (now - statSync(dir).mtimeMs > STALE_REHEARSAL_MS) rmSync(dir, { recursive: true, force: true });
+    }
+  } catch {
+    // Best effort: an unreadable tmpdir or a race with another sweep leaves it for the next one.
+  }
+}
+
 /** The journal's episode entries, parsed (what loadFaults replays). */
 export function episodeEntries(journal: Journal): EpisodeEntry[] {
   return journal.actions(EPISODE_KIND).flatMap((a) => a.steps.map((e) => episodeEntrySchema.parse(e)));
 }
 
-/** Build the engine on `v` (see the module comment). */
+/** What composeEngine puts together: the venue's parts (or sim-world's, in a test) and the engine's own. */
+export interface ComposeEngineDeps {
+  config: Config;
+  targets: Targets;
+  /** The process's one writer (see EngineVenueOptions.journal). */
+  journal: Journal;
+  /** The raw reading (createReadFresh); the engine reads through startReads around it. */
+  readFresh: ReadFresh;
+  actions: Actions;
+  /** What startReads quotes the start's transfer with. */
+  bridge: Pick<Bridge, "quote">;
+  alerter: Alerter;
+  log: Logger;
+  faults: Faults;
+  now: () => number;
+  sleep: (ms: number) => Promise<void>;
+  hooks?: EngineHooks;
+  creditWaitMs?: number;
+}
+
+/**
+ * The pure part of the wiring: the start's readings around the raw one (startReads, sharing `hooks`), the policy and
+ * the engine (createEngine) on the effective config and its hash. engineVenue calls it with the venue's parts.
+ */
+export function composeEngine(d: ComposeEngineDeps): { engine: Engine; readFresh: ReadFresh; hooks: EngineHooks; policy: Policy; configHash: string } {
+  const { config, targets, journal, now, sleep, log } = d;
+  const hooks = d.hooks ?? {};
+  const policy = rebalancePolicy(config, targets);
+  const readFresh = startReads(d.readFresh, { config, targets, bridge: d.bridge, journal, now, sleep, log, hooks, ...(d.creditWaitMs !== undefined && { creditWaitMs: d.creditWaitMs }) });
+  const hash = configHash(config);
+  const engine = createEngine({ config, configHash: hash, engine: config.engine, targets, policy, journal, readFresh, actions: d.actions, alerter: d.alerter, log, faults: d.faults, now, sleep });
+  return { engine, readFresh, hooks, policy, configHash: hash };
+}
+
+/** Build the engine on `v` (see the module comment). Its two guards run before anything is read. */
 export async function engineVenue(ctx: Context, v: Venue, o: EngineVenueOptions): Promise<EngineVenue> {
   const config = o.config ?? ctx.config;
   const market = config.markets[config.strategy.market]!;
   const { journal } = o;
   const log = o.log ?? ctx.log;
   const now = o.now ?? Date.now;
-  const sleep = o.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
+  const sleep = o.sleep ?? realSleep;
   const waitMs = o.bridgeWaitMs ?? BRIDGE_FOLLOW_MS;
   if (!(waitMs > 0 && waitMs <= BRIDGE_WAIT_MAX_MS)) throw new Error(`bridgeWaitMs must be in (0, ${BRIDGE_WAIT_MAX_MS}] ms, not ${waitMs}`);
   if (v.chain.wallet.account.address.toLowerCase() !== v.user.toLowerCase()) throw new Error(`the venue signs as ${v.chain.wallet.account.address}, not its user ${v.user}`);
@@ -225,30 +298,17 @@ export async function engineVenue(ctx: Context, v: Venue, o: EngineVenueOptions)
     log,
   });
   const targets = deriveTargets(market.rebalance, market.lltv, (await hl.readMarket(market.hedge.coin)).maxLeverage);
-  const policy = rebalancePolicy(config, targets);
-  const hooks: EngineHooks = { ...(o.onFlatReading && { onFlatReading: o.onFlatReading }) };
-  const readFresh = startReads(createReadFresh({ market, base: reads, hl, bridge, now, sleep }), {
-    config,
-    targets,
-    bridge,
-    journal,
-    now,
-    sleep,
-    log,
-    hooks,
-    ...(o.creditWaitMs !== undefined && { creditWaitMs: o.creditWaitMs }),
-  });
+  const readRaw = createReadFresh({ market, base: reads, hl, bridge, now, sleep });
   const faults = o.faults ?? loadFaults(process.env, process.argv, episodeEntries(journal));
   const telegram = ctx.env.TELEGRAM_BOT_TOKEN && ctx.env.TELEGRAM_CHAT_ID ? { token: ctx.env.TELEGRAM_BOT_TOKEN, chatId: ctx.env.TELEGRAM_CHAT_ID } : undefined;
   const alerter = o.alerter ?? createAlerter(ctx.log, v.live ? telegram : undefined);
-  const hash = configHash(config);
-  const engine = createEngine({ config, configHash: hash, engine: config.engine, targets, policy, journal, readFresh, actions, alerter, log, faults, now, sleep });
+  const c = composeEngine({ config, targets, journal, readFresh: readRaw, actions, bridge, alerter, log, faults, now, sleep, ...(o.creditWaitMs !== undefined && { creditWaitMs: o.creditWaitMs }) });
   const mode = v.live ? "live" : v.chain.route.network === "testnet-float" ? "testnet" : "fork";
-  return { venue: v, mode, config, configHash: hash, market, targets, policy, journal, nonces, lane, hl, bridge, reads, actions, readFresh, faults, engine, hooks };
+  return { venue: v, mode, config, configHash: c.configHash, market, targets, policy: c.policy, journal, nonces, lane, hl, bridge, reads, actions, readRaw, readFresh: c.readFresh, faults, engine: c.engine, hooks: c.hooks };
 }
 
 /** Gas (wei) in USD at Hyperliquid's ETH mark, read at most every ETH_PRICE_TTL_MS (a failure counts the gas 0: actions.ts). */
-function gasPricer(ctx: Pick<Context, "perp">, now: () => number) {
+export function gasPricer(ctx: Pick<Context, "perp">, now: () => number) {
   let cached: { at: number; usd: number } | undefined;
   return async (wei: bigint): Promise<number> => {
     if (!cached || now() - cached.at > ETH_PRICE_TTL_MS) cached = { at: now(), usd: (await ctx.perp.readMarket("ETH")).mark };
@@ -257,15 +317,19 @@ function gasPricer(ctx: Pick<Context, "perp">, now: () => number) {
 }
 
 /**
- * readFresh with P6's two reads around the start's transfer, on a reading with no position (and both venues read):
+ * readFresh with P6's two reads around the start's transfer, on a reading for goal start (FreshOptions.goal; or one
+ * that names none) with no position (and both venues read): a flat, the daemon's run or an emergency reads plainly.
  * - the credit wait: once the start's own transfer arrived (the transfer its bridge step recorded, by id; the latest
  *   episode a completed start that bridged), the reading is taken again until the transfer shows on its destination,
- *   for up to creditWaitMs, then it throws (the engine halts the tick: nothing is planned on a balance without it). The
+ *   until creditWaitMs after its arrival, then it throws once (the engine halts the tick: nothing is planned on a
+ *   balance without it; a later reading is taken as it is). The
  *   bridge sees the arrival on the destination; HyperCore, or a lagging RPC, can show the balance later. A credit lands
  *   whole, so the destination rising by half of it from the bridge step's pre-state tells it from anything else.
- * - the fee quote: where the start would bridge, the bridge is quoted for that transfer and its route fee is put in
- *   `balances.transferFee` for planStartup to gross the transfer up by (a failed quote leaves it out: the bridge step's
- *   own quote then refuses, L0, L3); reused for FEE_QUOTE_TTL_MS per direction.
+ * - the fee quote: where the start would bridge once its fee is paid (planStartup with a provisional fee at the fee
+ *   cap: the gross-up can lift a gap under bridge.minTransferUsd over it), the bridge is quoted for that transfer and
+ *   its route fee is put in `balances.transferFee` for planStartup to gross the transfer up by; reused for
+ *   FEE_QUOTE_TTL_MS per direction. A failed quote leaves it out, said on the console (the transfer is then planned
+ *   without its fee, and the bridge step's own quote decides: a refusal is L0, then L3).
  * The reading the engine then plans from goes to `hooks.onFlatReading`.
  */
 export function startReads(
@@ -284,24 +348,34 @@ export function startReads(
 ): ReadFresh {
   const coin = d.config.markets[d.config.strategy.market]!.hedge.coin;
   const cache = new Map<Direction, { at: number; feeUsd: number }>();
+  // planStartup takes each route's fee up to the fee cap: a provisional fee at the cap plans every transfer the real
+  // fee could lead to.
+  const atCap = { toHyperCore: Infinity, fromHyperCore: Infinity };
+  let said: string | undefined;
   const flat = (s: EngineSnapshot) => !(s.policy.collateral > 0 || s.policy.short > 0) && !s.down.base && !s.down.hl;
   return async (o) => {
     let s = await read(o);
-    if (!flat(s)) return s;
+    if (!flat(s) || (o.goal && o.goal.kind !== "start")) return s;
     s = await credited(s, () => read(o), d);
     if (!flat(s)) return s;
-    if (s.inFlight.length === 0) {
+    // Once the start's transfer arrived it opens with the balances as they are: no transfer to quote then.
+    if (s.inFlight.length === 0 && startRebalances(new EpisodeLog(d.journal).newestFirst())) {
       const p = s.policy;
-      const t = planStartup(d.config, d.targets, s.balances, coin, { mark: p.mark, ratio: p.ratio, oracle: p.oracle }, true).transfer;
+      const t = planStartup(d.config, d.targets, { ...s.balances, transferFee: atCap }, coin, { mark: p.mark, ratio: p.ratio, oracle: p.oracle }, true).transfer;
       let q = t && cache.get(t.direction);
       if (t && (!q || d.now() - q.at > FEE_QUOTE_TTL_MS)) {
         try {
           const quote = await d.bridge.quote(parseUnits(t.amountUsd.toFixed(2), 6), t.direction);
           q = { at: d.now(), feeUsd: Number(formatUnits(quote.fee, 6)) };
           cache.set(t.direction, q);
+          said = undefined;
         } catch (err) {
           q = undefined;
           d.log.warn("engine-venue.start-quote", { direction: t.direction, usd: t.amountUsd, error: errorLine(err) });
+          // On the console too (once per distinct failure): the start's transfer is then not grossed up for its fee.
+          const line = `the bridge's fee quote for the start's ${t.direction} transfer failed (${errorLine(err)}): its transfer is planned without the fee, not grossed up`;
+          if (line !== said) console.log(`  Note: ${line}`);
+          said = line;
         }
       }
       if (t && q) s = { ...s, balances: { ...s.balances, transferFee: { [t.direction]: q.feeUsd } } };
@@ -311,8 +385,13 @@ export function startReads(
   };
 }
 
-/** The credit wait of startReads: `s`, or a later reading once the start's arrived transfer shows. */
-async function credited(s: EngineSnapshot, again: () => Promise<EngineSnapshot>, d: { journal: Journal; now: () => number; sleep: (ms: number) => Promise<void>; creditWaitMs?: number }): Promise<EngineSnapshot> {
+/**
+ * The credit wait of startReads: `s`, or a later reading once the start's arrived transfer shows. Only the start's own
+ * fresh arrival is waited for, up to creditWaitMs after it arrived (its journal step): a reading taken later is taken
+ * as it is (the credit may have left the venue since, by a `bridge` back say, and would never show: no start could
+ * plan past it). A reading that waits the window out throws once (the tick halts).
+ */
+async function credited(s: EngineSnapshot, again: () => Promise<EngineSnapshot>, d: { journal: Journal; now: () => number; sleep: (ms: number) => Promise<void>; log: Logger; creditWaitMs?: number }): Promise<EngineSnapshot> {
   const last: EpisodeState | undefined = new EpisodeLog(d.journal).newestFirst().next().value ?? undefined;
   if (!last || startRebalances([last])) return s;
   const step = last.steps.find((x) => x.done?.transferId !== undefined && x.intents[0]?.key.kind === "bridge");
@@ -325,12 +404,19 @@ async function credited(s: EngineSnapshot, again: () => Promise<EngineSnapshot>,
   if (t.status !== "arrived" || before === undefined) return s;
   const want = before + Number(formatUnits(t.amount - t.fee, 6)) / 2;
   const where = side === "wallet" ? "the wallet" : "Hyperliquid";
-  const deadline = d.now() + (d.creditWaitMs ?? CREDIT_WAIT_MS);
+  const arrivedAt = Date.parse(a.steps.find((e) => e.step === "arrived")?.at ?? a.steps.at(-1)!.at);
+  const deadline = arrivedAt + (d.creditWaitMs ?? CREDIT_WAIT_MS);
   for (let first = true; ; first = false) {
     // Opened meanwhile, or shown: nothing to wait for.
     if (s.policy.collateral > 0 || s.policy.short > 0 || (preOf(s)[side] ?? 0) >= want) return s;
     if (d.now() >= deadline) {
-      throw new Error(`transfer ${t.id} arrived, but ${where} still shows ${(preOf(s)[side] ?? 0).toFixed(2)} USDC (${before.toFixed(2)} before it): find where it went; run the start again once it shows (it waits for it, and sends no other)`);
+      if (first) {
+        d.log.warn("engine-venue.credit", { transfer: t.id, where, shows: preOf(s)[side] ?? 0, before, note: "past its wait: the reading is taken as it is" });
+        return s;
+      }
+      throw new Error(
+        `transfer ${t.id} arrived, but ${where} still shows ${(preOf(s)[side] ?? 0).toFixed(2)} USDC (${before.toFixed(2)} before it): find where it went before running the start again (past this wait it opens with the balances as they show, and sends no other transfer)`,
+      );
     }
     if (first) console.log(`  waiting for transfer ${t.id} to show on ${where} (${(preOf(s)[side] ?? 0).toFixed(2)} USDC now)…`);
     await d.sleep(CREDIT_POLL_MS);
@@ -341,14 +427,12 @@ async function credited(s: EngineSnapshot, again: () => Promise<EngineSnapshot>,
 // ── Driving a goal (one-shot commands) ───────────────────────────────────────────────────────────────────────────
 
 export interface DriveOptions {
-  /** Pause between ticks while waiting (a transfer in flight, a pending key, a retry back-off); default 1 s on a fork, 5 s live. */
+  /** Pause between ticks while waiting (a transfer in flight, a pending key, a retry back-off); default driveDefaults. */
   pollMs?: number;
-  /** Stop waiting after this long (default 10 min on a fork, 45 min live: a CCTP standard transfer takes 15–19); the journal keeps the episode, and the next run resumes it. */
+  /** Stop waiting after this long (default driveDefaults); the journal keeps the episode, and the next run resumes it. */
   timeoutMs?: number;
   /** Every tick's result, as it comes (a command prints its progress here). */
   onTick?: (r: TickResult) => void | Promise<void>;
-  /** Before each tick (a command prints the start-up's plan here). */
-  beforeTick?: () => void | Promise<void>;
   /** The clock and the pause between ticks (a test's simulated ones); default real time. */
   now?: () => number;
   sleep?: (ms: number) => Promise<void>;
@@ -370,16 +454,15 @@ export interface DriveResult {
  * without consolidate is reached once both legs are closed, a transfer still in flight or not (it holds no position);
  * any other goal waits for the transfers too (the start opens on its transfer's arrival, consolidate is its transfer).
  */
-export async function driveGoal(ev: Pick<EngineVenue, "engine" | "bridge" | "journal" | "readFresh" | "venue">, goal: Goal, o: DriveOptions = {}): Promise<DriveResult> {
-  const live = ev.venue.live;
+export async function driveGoal(ev: { engine: Engine; bridge: Pick<Bridge, "inFlight">; venue: Pick<Venue, "live"> }, goal: Goal, o: DriveOptions = {}): Promise<DriveResult> {
+  const defaults = driveDefaults(ev.venue.live);
   const now = o.now ?? Date.now;
-  const sleep = o.sleep ?? ((ms: number) => new Promise<void>((res) => setTimeout(res, ms)));
-  const pollMs = o.pollMs ?? (live ? 5_000 : 1_000);
-  const deadline = now() + (o.timeoutMs ?? (live ? 45 : 10) * 60_000);
+  const sleep = o.sleep ?? realSleep;
+  const pollMs = o.pollMs ?? defaults.pollMs;
+  const deadline = now() + (o.timeoutMs ?? defaults.timeoutMs);
   const results: TickResult[] = [];
   const done = (outcome: DriveResult["outcome"]): DriveResult => ({ outcome, last: results.at(-1)!, results });
   for (;;) {
-    await o.beforeTick?.();
     const r = await ev.engine.tick(goal);
     results.push(r);
     await o.onTick?.(r);

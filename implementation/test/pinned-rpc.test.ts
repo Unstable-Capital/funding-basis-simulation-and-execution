@@ -2,7 +2,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { ExecutionRevertedError, type PublicClient } from "viem";
-import { createPinnedReader, PinnedReader, StaleReadError } from "../src/chain/rpc.ts";
+import { createPinnedReader, PinnedReader, READ_PIN_MS, StaleReadError } from "../src/chain/rpc.ts";
 
 /** An endpoint whose head the test moves; `fail` makes every call throw. */
 function endpoint(name: string, head: bigint) {
@@ -78,4 +78,24 @@ test("pinned reads: every endpoint behind waits for one to catch up, then gives 
     createPinnedReader(["https://base.example/v2/SECRETKEY", "http://127.0.0.1:8545"], 8453).endpoints.map((e) => e.name),
     ["https://base.example/…", "http://127.0.0.1:8545"],
   );
+});
+
+test("pinned reads: with the chain's read-your-writes floor, every read pins at or after its block while it is fresh (READ_PIN_MS): the bridge's burn, raised there, holds the reads after it", async () => {
+  const a = endpoint("a", 100n);
+  const b = endpoint("b", 105n);
+  let now = 1_000_000;
+  const floor = { block: 0n, at: 0 };
+  const reader = new PinnedReader([a, b], { floor, waitMs: 0, now: () => now });
+  const at = async () => (await reader.read(async (p) => p.endpoint)).value;
+  assert.equal(await at(), "a", "no floor yet");
+  // A receipt of ours at block 103 (the bridge's burn), seen on another endpoint: `a` has not seen it.
+  floor.block = 103n;
+  floor.at = now;
+  assert.equal(await at(), "b");
+  assert.equal((await reader.read(async (p) => p.endpoint, { minBlock: 101 })).value, "b", "the higher of the two");
+  b.head = 102n;
+  await assert.rejects(reader.read(async () => "x"), StaleReadError);
+  // Past READ_PIN_MS, lagging backends have caught up: the floor no longer holds a read.
+  now += READ_PIN_MS;
+  assert.equal(await at(), "a");
 });

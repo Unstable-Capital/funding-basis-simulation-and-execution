@@ -16,7 +16,7 @@
 import { formatUnits, parseUnits } from "viem";
 import { BRIDGE_KIND, transferFromJournal } from "../bridge/types.ts";
 import { EpisodeLog } from "../engine/episode.ts";
-import { EPISODE_KIND, keyRef, parseEpisodeStep, type ActionKey, type EpisodePlan, type LegState, type LongResizer, type StepDone, type StepFailed, type StepIntent, type TickResult } from "../engine/types.ts";
+import { EPISODE_KIND, parseEpisodeStep, type ActionKey, type EpisodePlan, type LegState, type LongResizer, type StepDone, type StepFailed, type StepIntent, type TickResult } from "../engine/types.ts";
 import type { Step } from "../rebalance/policy.ts";
 import { longAmounts, pct, swapLine, usd } from "../format.ts";
 import type { Logger } from "../log/logger.ts";
@@ -240,10 +240,6 @@ export function journalReporter(ctx: Pick<Context, "key" | "market" | "config">,
         }
       }
       if (fresh.length) seen = fresh.at(-1)!.seq;
-    },
-    /** The open keys of every episode, with the exact `lfa resolve` commands. */
-    openKeys(): string[] {
-      return log.openIds().flatMap((id) => log.load(id).open.map((o) => keyRef(o)));
     },
   };
 }

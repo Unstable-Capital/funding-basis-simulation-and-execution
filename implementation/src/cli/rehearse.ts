@@ -16,7 +16,7 @@ import { computeHealth } from "../monitor/health.ts";
 import { readSnapshot, stakingRate } from "../monitor/snapshot.ts";
 import { planRebalance, rebalancePolicy } from "../rebalance/policy.ts";
 import { contextTargets, openContext, runCli } from "./context.ts";
-import { openConfig, openPreflight, runFlat, runStart, withEngine } from "./engine-command.ts";
+import { openCap, openConfig, openPreflight, runFlat, runStart, withEngine } from "./engine-command.ts";
 import { rehearseThenExecute } from "./venue.ts";
 
 runCli(async () => {
@@ -44,7 +44,7 @@ runCli(async () => {
       v,
       undefined,
       async (ev, report) => {
-        await runStart(ctx, ev, report);
+        await runStart(ctx, ev, report, { capBy: openCap(equity) });
         try {
           console.log("\n2. Monitor reading");
           const stakingApy = stakingRate(market, (err) => console.log(`  (staking APR unavailable, counted as 0: ${(err as Error).message})`));

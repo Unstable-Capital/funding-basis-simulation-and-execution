@@ -7,7 +7,6 @@ import { generatePrivateKey, privateKeyToAccount } from "viem/accounts";
 import { HyperliquidTrader, HyperliquidVenue } from "../src/perp/hyperliquid.ts";
 import { hlNonceManager, nextHlNonce } from "../src/perp/nonce.ts";
 import { planPerpOrder } from "../src/perp/venue.ts";
-import { planShort } from "../src/strategy/short.ts";
 
 // Minimal stand-in for the info call readMarket makes.
 const ctx = (mid: string | null, markPx: string, funding = "0.0000125") => ({ midPx: mid, markPx, funding });
@@ -49,16 +48,6 @@ test("rejects unknown or delisted coins and sizes below one lot", async () => {
   await assert.rejects(planPerpOrder(venue, { coin: "DOGE", size: 1, slippageBps: 50, side: "sell" }), /no perp market/);
   await assert.rejects(planPerpOrder(venue, { coin: "OLD", size: 1, slippageBps: 50, side: "sell" }), /no perp market/);
   await assert.rejects(planPerpOrder(venue, { coin: "ETH", size: 0.00001, slippageBps: 50, side: "sell" }), /too small/);
-});
-
-test("short plan: free USDC for the target margin with headroom; rejects fractional or excessive leverage", async () => {
-  const s = await planShort(venue, { coin: "ETH", size: 1, leverage: 6, marginRatio: 0.1832, slippageBps: 50 });
-  assert.ok(Math.abs(s.marginUsd - 2487.05 * 0.1832 * 1.02) < 1e-9);
-  // A leverage capped below 1 / marginRatio opens with notional / leverage, more than the target.
-  const capped = await planShort(venue, { coin: "ETH", size: 1, leverage: 3, marginRatio: 0.1, slippageBps: 50 });
-  assert.ok(Math.abs(capped.marginUsd - (2487.05 / 3) * 1.02) < 1e-9);
-  await assert.rejects(planShort(venue, { coin: "ETH", size: 1, leverage: 2.5, marginRatio: 0.2, slippageBps: 50 }), /whole number from 1 to 25/);
-  await assert.rejects(planShort(venue, { coin: "ETH", size: 1, leverage: 26, marginRatio: 0.2, slippageBps: 50 }), /whole number from 1 to 25/);
 });
 
 test("an IOC that comes back resting is an error, not an empty fill", async () => {

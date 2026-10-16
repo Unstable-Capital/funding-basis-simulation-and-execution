@@ -44,11 +44,13 @@ export function planHedge(c: GoalContext): EpisodePlan | { halt: string } {
 }
 
 /**
- * start (decision 4): planStartup's split and sizing. A transfer goes first, alone: the open waits for its arrival
- * (the next start plan, sized at the prices then, with `rebalance` false: the balances taken as they are). Then the
- * long (opened from the wallet's USDC as equity), the short in whole lots (rounded down: its margin was sized for the
- * full short) and the margin topped up from the setting's N / lev to m_t × N. Once the long is open the start only
- * hedges it; with both legs open it is done.
+ * start (decision 4): planStartup's split and sizing. Nothing goes while the open cannot run on the balances the
+ * transfer would leave (planStartup's check: gas, the minimum notional, another stablecoin, an API wallet for a
+ * withdrawal): as P6's start, the bridge fee is never paid for an open that is refused after it. A transfer goes first,
+ * alone: the open waits for its arrival (the next start plan, sized at the prices then, with `rebalance` false: the
+ * balances taken as they are). Then the long (opened from the wallet's USDC as equity), the short in whole lots
+ * (rounded down: its margin was sized for the full short) and the margin topped up from the setting's N / lev to
+ * m_t × N. Once the long is open the start only hedges it; with both legs open it is done.
  */
 export function planStart(c: GoalContext, rebalance: boolean): EpisodePlan {
   const s = c.snap.policy;
@@ -63,13 +65,16 @@ export function planStart(c: GoalContext, rebalance: boolean): EpisodePlan {
   }
   if (c.snap.inFlight.length > 0) return none("start: waiting for the transfer in flight");
   const sp = planStartup(c.config, c.targets, c.snap.balances, coin(c), { mark: s.mark, ratio: s.ratio, oracle: s.oracle }, rebalance);
+  // The deposit check of the balances once the transfer is in: refused before anything is sent (or bridged).
+  if (!sp.check.ready) return none(`start: ${sp.check.issues.join("; ")}`);
   if (sp.transfer) {
     const t = sp.transfer;
     // A withdrawal leaves from perps: Hyperliquid spot USDC needs moving there first, which is no engine step.
     if (t.spotToPerps > 0) return none(`start: move ${t.spotToPerps} USDC from Hyperliquid spot to perps first`);
     return { kind: "start", steps: [{ kind: "bridge", direction: t.direction, usd: t.amountUsd }], reason: `start: bridge ${t.amountUsd} USDC ${t.direction}, then open on arrival` };
   }
-  if (!sp.check.ready) return none(`start: ${sp.check.issues.join("; ")}`);
+  // The short margins from perps: a standard account's spot USDC that it needs is moved there first (no engine step).
+  if (sp.perpsFromSpot > 0) return none(`start: move ${sp.perpsFromSpot} USDC from Hyperliquid spot to perps first`);
   const short = onLots(sp.legs.short, c.snap.lot, Math.floor);
   const opening = (short * s.mark) / c.targets.perpLeverage;
   const add = sp.legs.perpMargin - opening;

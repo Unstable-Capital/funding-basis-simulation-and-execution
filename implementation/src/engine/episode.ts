@@ -81,6 +81,8 @@ export interface EpisodeState extends Episode {
   planFingerprint: string;
   /** An abort's hand-over goal. */
   next?: Goal;
+  /** Ended by the operator (an abort journaled `by: operator`): the breakers do not count it. */
+  endedBy?: "operator";
   /**
    * When the hedge broke, for L2's time limit (engine.maxUnhedgedSeconds): the journal time of the first entry of the
    * step whose failure took the first L2 (else of that recovery entry). Read from the journal, so a restart keeps it.
@@ -228,6 +230,7 @@ export function fold(entries: readonly EpisodeEntry[]): EpisodeState {
         ep.end = e.phase;
         ep.endedAt = at;
         if (e.phase === "aborted" && e.data.next) ep.next = e.data.next;
+        if (e.phase === "aborted" && e.data.by) ep.endedBy = e.data.by;
         break;
       }
     }
