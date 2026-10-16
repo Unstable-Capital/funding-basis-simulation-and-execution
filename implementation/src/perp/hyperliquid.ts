@@ -237,12 +237,24 @@ export class HyperliquidTrader extends HyperliquidVenue implements PerpTrader, K
 
   async placeOrder(o: KeyedOrder): Promise<OrderReply> {
     let res;
-    try {
-      res = await this.exchange.order(
+    const send = () =>
+      this.exchange.order(
         { orders: [{ a: o.asset, b: o.side === "buy", p: o.limitPrice, s: o.size, r: o.reduceOnly, t: { limit: { tif: "Ioc" } }, c: o.cloid }], grouping: "na" },
         { expiresAfter: o.expiresAfter },
       );
+    // The signed payload goes to `keep` (for a re-send byte for byte) before it can reach the venue. Without a keeping
+    // transport there is nothing to keep: the caller then follows a lost order by its cloid alone.
+    const keep = this.keeper && o.keep;
+    let kept = !keep;
+    try {
+      res = keep
+        ? await this.keeper!.keeping(async (payload) => {
+            keep(toSigned(payload));
+            kept = true;
+          }, send)
+        : await send();
     } catch (err) {
+      if (!kept) throw err;
       if (err instanceof ApiRequestError) return { status: "refused", error: err.message };
       if (err instanceof ValidationError) throw err;
       throw new HlTransportError(`order ${o.cloid}: ${errorLine(err)}; its outcome is unknown`, { cause: err });

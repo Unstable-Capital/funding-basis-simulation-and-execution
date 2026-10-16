@@ -26,13 +26,6 @@ import type { Journal, JournalEntry } from "../state/journal.ts";
 import type { Targets } from "../strategy/targets.ts";
 import type { SwapQuote, SwapSettings } from "../swap/aggregator.ts";
 
-type Phase = "P5d";
-function stub<F extends (...args: never[]) => unknown>(phase: Phase, name: string): F {
-  return (() => {
-    throw new Error(`not implemented: ${phase} (${name})`);
-  }) as unknown as F;
-}
-
 type Same<A, B> = [A] extends [B] ? ([B] extends [A] ? true : false) : false;
 type Assert<T extends true> = T;
 
@@ -442,7 +435,7 @@ export interface Episode {
  * the step has another open key (other than the tx a cancel names); a done before its keys settled; an end that
  * follows an open key; any entry after the end.
  */
-export const foldEpisode = stub<(entries: EpisodeEntry[]) => Episode>("P5d", "foldEpisode");
+export type FoldEpisode = (entries: EpisodeEntry[]) => Episode;
 
 /** sha256 of the effective config as canonical JSON (keys sorted): an open episode continues only under its own hash. */
 export function configHash(config: unknown): string {
@@ -734,7 +727,7 @@ export interface Engine {
    */
   tick(goal: Goal): Promise<TickResult>;
 }
-export const createEngine = stub<(deps: EngineDeps) => Engine>("P5d", "createEngine");
+export type CreateEngine = (deps: EngineDeps) => Engine;
 
 // ── The lfa CLI (P7b) and the acceptance stages (P8a) ────────────────────────────────────────────────────────────
 

@@ -8,6 +8,7 @@
  *   `beforeSend`, which journals it, before the payload goes out; throwing there stops the send;
  * - `resubmit` sends a journaled payload again byte for byte: Hyperliquid refuses a used nonce ("duplicate nonce"),
  *   so it executes at most once, and a duplicate reply means processed (executed, refused or expired), not succeeded;
+ *   an order's signed payload reaches the caller's `keep` the same way, for a re-send when its reply is lost;
  * - `fence(nonce)` sends a noop with a lost action's nonce: accepted means that action never landed and now never
  *   will; duplicate means its nonce was consumed; too low means it was never seen and can no longer land.
  *
@@ -80,6 +81,13 @@ export interface KeyedOrder {
   reduceOnly: boolean;
   cloid: Hex;
   expiresAfter: number;
+  /**
+   * Receives the exact signed order before it is sent (throwing stops the send). When the reply is lost the caller
+   * re-sends these bytes with `resubmit` until it gets an answer or the order expires: Hyperliquid refuses a reused
+   * nonce, so the order is placed at most once, and "duplicate nonce" means the first one was processed. The cloid alone
+   * does not protect against a double order (cloids are not unique on Hyperliquid); only the nonce does.
+   */
+  keep?: (signed: SignedHlAction) => void;
 }
 
 export type OrderReply = { status: "filled"; size: number; avgPrice: number; oid: number } | { status: "refused"; error: string };

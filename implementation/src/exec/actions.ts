@@ -43,6 +43,7 @@ import {
   type LongResizer,
   type OpenAction,
   type Settlement,
+  type SignedHlAction,
 } from "../engine/types.ts";
 import type { Logger } from "../log/logger.ts";
 import { ORACLE_PRICE_SCALE } from "../markets/morpho/math.ts";
@@ -624,14 +625,19 @@ class JournaledActions implements Actions {
     ctx.record(key);
     this.beforeSending(ctx, K, key);
     let reply;
+    // The exact signed order, kept for a re-send if its reply is lost.
+    let signed: SignedHlAction | undefined;
     try {
-      reply = await hl.placeOrder({ asset: r.market.asset, side: o.side, size, limitPrice, reduceOnly: o.reduceOnly, cloid, expiresAfter });
+      reply = await hl.placeOrder({ asset: r.market.asset, side: o.side, size, limitPrice, reduceOnly: o.reduceOnly, cloid, expiresAfter, keep: (s) => void (signed = s) });
     } catch (err) {
       if (!(err instanceof HlTransportError)) throw err;
     }
     this.fire(ctx, `after:${K}.send`);
     let filled: number;
     let avgPrice = r.market.mid;
+    // The reply was lost: the identical signed order goes again (resendOrder). A refusal of it means the first never
+    // landed (Hyperliquid answers a used nonce "duplicate" before anything else) and nothing filled.
+    const resent = !reply && signed ? await this.resendOrder(signed) : undefined;
     if (reply?.status === "filled") {
       filled = reply.size;
       avgPrice = reply.avgPrice;
@@ -639,8 +645,14 @@ class JournaledActions implements Actions {
     } else if (reply?.status === "refused") {
       this.settle1(ctx, K, key, { status: "none", note: `order ${cloid} refused: ${reply.error}` });
       throw new ActionError("refused", `${o.side} ${size} ${this.coin}: ${reply.error}`);
+    } else if (resent?.status === "refused" || resent?.status === "tooLow") {
+      const note = `order ${cloid}: its reply was lost and the identical re-send was refused (${resent.error}): it never landed`;
+      this.settle1(ctx, K, key, { status: "none", note });
+      // Refused by the venue: L0 as any refusal; expired or below the nonce window: the next attempt signs it anew.
+      throw new ActionError(resent.status === "refused" && !resent.expired ? "refused" : "transient", note);
     } else {
-      // The reply was lost: the order is found by its cloid, or never placed once its settle horizon has passed.
+      // The order (or its re-send, answered ok or duplicate) is found by its cloid; with no answer, it is never placed
+      // once its settle horizon has passed (a new attempt then signs a new nonce, expiresAfter and cloid).
       const { settlement: s, found, filled: got } = await awaitHlOrder(key, this.hlDeps());
       if (!isKnown(s)) throw new ActionError("unknown", s.note);
       this.settle1(ctx, K, key, s);
@@ -659,6 +671,26 @@ class JournaledActions implements Actions {
     const costUsd = filled * avgPrice * TAKER_FEE;
     const full = filled >= Number(size) - lot / 2;
     return { kind: full ? "done" : "partial", observed: after.shown ? hlLegs(after.reading) : {}, prices: { mark: (after.reading ?? r).market.mark, ts: this.now() }, costUsd };
+  }
+
+  /**
+   * An order whose reply was lost: its identical signed payload re-sent, byte for byte, until it gets an answer or its
+   * expiresAfter passes (then undefined). Hyperliquid refuses a used nonce, so it is placed at most once: "ok" placed it
+   * now (the first never arrived), "duplicate" means the first was processed; either is then settled by orderStatus
+   * (an IOC cut short reads "filled", what filled being origSz − sz). The cloid alone would not stop a double order.
+   */
+  private async resendOrder(signed: SignedHlAction): Promise<HlReply | undefined> {
+    const hl = this.need(this.d.hl, "Hyperliquid");
+    while (this.now() < signed.expiresAfter) {
+      try {
+        return await hl.resubmit(signed);
+      } catch (err) {
+        if (!(err instanceof HlTransportError)) throw err;
+        this.d.log?.warn("actions.order.resend", { nonce: signed.nonce, error: errorLine(err) });
+      }
+      await this.sleep(this.d.pollMs ?? 1_000);
+    }
+    return undefined;
   }
 
   /** Set the coin's isolated leverage (the payload carries isCross: false); a step's later key acts only once Hyperliquid shows it. */

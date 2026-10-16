@@ -1,6 +1,7 @@
 import { getAddress, type Hex } from "viem";
 import { z } from "zod";
 import { bridgeConfigSchema, bridgeEnvSchema } from "../bridge/config.ts";
+import { acceptanceConfigSchema, engineConfigSchema, type EngineConfig } from "../engine/types.ts";
 
 // Addresses are normalised to their checksummed form.
 const address = z
@@ -26,6 +27,20 @@ const side = z
   .strictObject({ trigger: fraction, gap: z.number().gt(0), emergency: fraction.optional() })
   .transform((s) => ({ ...s, emergency: s.emergency ?? s.trigger / 2, target: s.trigger + s.gap }))
   .refine((s) => s.emergency < s.trigger && s.target < 1, "distances must satisfy 0 < emergency < trigger < trigger + gap < 1");
+
+// The engine's limits (decision 5; engine/types.ts engineConfigSchema), as config/acceptance.live.json sets them for a
+// ~$200 run. A config without the block (every config before P5d) gets these; a partial block overrides field by field
+// and stays strict (an unknown key is an error).
+export const ENGINE_DEFAULTS: EngineConfig = {
+  maxUnhedgedSeconds: 60,
+  maxRetries: 3,
+  maxReplans: 3,
+  gasCapGwei: 0.5,
+  lowEthAlert: 0.0015,
+  maxEpisodeCostUsd: 3,
+  maxDailyCostUsd: 30,
+};
+const engine = z.preprocess((v) => (v === undefined ? ENGINE_DEFAULTS : typeof v === "object" && v !== null && !Array.isArray(v) ? { ...ENGINE_DEFAULTS, ...v } : v), engineConfigSchema);
 
 // Rebalancing setup, as simulated: per side a trigger and a gap (the targets fix leverage and the capital split,
 // see strategy/targets.ts); both legs are re-levered when leverage falls below its target × (1 − relever).
@@ -102,6 +117,9 @@ export const configSchema = z
     bridge: bridgeConfigSchema,
     // `journal`: the append-only step journal shared by every multi-step action (bridging, rebalancing, start-up).
     paths: z.strictObject({ state: z.string().min(1), logs: z.string().min(1), journal: z.string().min(1) }),
+    engine,
+    // Only an acceptance run's config carries it (P8a, config/acceptance.live.json).
+    acceptance: acceptanceConfigSchema.optional(),
   })
   .superRefine((cfg, ctx) => {
     const m = cfg.markets[cfg.strategy.market];

@@ -52,12 +52,15 @@ export class Journal {
   private lock?: string;
   /** File size after this writer's last write: any other size means someone else wrote to it. */
   private size = 0;
+  /** The clock entries are stamped with (`at`): the engine's breakers read episode times from it. */
+  private readonly now: () => number;
 
   constructor(
     readonly path: string,
-    { readOnly = false }: { readOnly?: boolean } = {},
+    { readOnly = false, now = Date.now }: { readOnly?: boolean; now?: () => number } = {},
   ) {
     this.readOnly = readOnly;
+    this.now = now;
     if (!readOnly) this.lock = acquireLock(path);
     try {
       this.load();
@@ -116,7 +119,7 @@ export class Journal {
     const existing = this.action(id);
     if (existing?.done) throw new Error(`journal action ${id} already ended with "${existing.step}"`);
     if (existing && existing.kind !== kind) throw new Error(`journal action ${id} is a "${existing.kind}", not a "${kind}"`);
-    const entry: JournalEntry = { seq: this.entries.length + 1, at: new Date().toISOString(), id, kind, step, ...(final ? { final: true as const } : {}), data };
+    const entry: JournalEntry = { seq: this.entries.length + 1, at: new Date(this.now()).toISOString(), id, kind, step, ...(final ? { final: true as const } : {}), data };
     // Round-trip through JSON so the in-memory copy matches what a reload would see (bigints as strings).
     const line = toJson(entry);
     const buf = Buffer.from(`${line}\n`);
@@ -159,30 +162,41 @@ export class Journal {
 
   action(id: string): JournalAction | undefined {
     const steps = this.entries.filter((e) => e.id === id);
-    if (steps.length === 0) return undefined;
-    const last = steps.at(-1)!;
-    return {
-      id,
-      kind: steps[0]!.kind,
-      steps,
-      step: last.step,
-      data: Object.assign({}, ...steps.map((s) => s.data)) as Record<string, unknown>,
-      done: steps.some((s) => s.final),
-      startedAt: steps[0]!.at,
-      updatedAt: last.at,
-    };
+    return steps.length === 0 ? undefined : folded(id, steps);
   }
 
-  /** Every action, oldest first, optionally of one kind. */
+  /** Every action, oldest first, optionally of one kind: one pass over the journal (an engine tick asks often). */
   actions(kind?: string): JournalAction[] {
-    const ids = [...new Set(this.entries.filter((e) => !kind || e.kind === kind).map((e) => e.id))];
-    return ids.map((id) => this.action(id)!);
+    const byId = new Map<string, JournalEntry[]>();
+    const ofKind = new Set<string>();
+    for (const e of this.entries) {
+      const steps = byId.get(e.id);
+      if (steps) steps.push(e);
+      else byId.set(e.id, [e]);
+      if (!kind || e.kind === kind) ofKind.add(e.id);
+    }
+    return [...ofKind].map((id) => folded(id, byId.get(id)!));
   }
 
   /** Actions that have not ended: what a restart must reconcile. */
   open(kind?: string): JournalAction[] {
     return this.actions(kind).filter((a) => !a.done);
   }
+}
+
+/** An action folded from its steps (journal order). */
+function folded(id: string, steps: JournalEntry[]): JournalAction {
+  const last = steps.at(-1)!;
+  return {
+    id,
+    kind: steps[0]!.kind,
+    steps,
+    step: last.step,
+    data: Object.assign({}, ...steps.map((s) => s.data)) as Record<string, unknown>,
+    done: steps.some((s) => s.final),
+    startedAt: steps[0]!.at,
+    updatedAt: last.at,
+  };
 }
 
 /** Lock files this process holds, removed when it exits. */
