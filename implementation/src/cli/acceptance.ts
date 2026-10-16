@@ -1,54 +1,68 @@
 /**
- * `lfa acceptance` (SERVICE-PLAN "P8a1 Acceptance harness"): the live acceptance run's supervisor, stage by stage
- * (src/acceptance/harness.ts), with the stages driven in-process on the engine (P8a2 moves each into a child process).
- * Its config is an acceptance config (LFA_CONFIG=config/acceptance.live.json, the run of record's), with a capital
- * profile's overrides (src/acceptance/profiles.ts: `--capital 200`, the run of record; `--capital 18`, today's ≈ $18;
- * by default the one the balances fit, which --rehearse and --execute refuse to guess when the balances cannot be read).
+ * `lfa acceptance` (SERVICE-PLAN "P8a1 Acceptance harness" and P8a2): the live acceptance run's supervisor, stage by
+ * stage (src/acceptance/harness.ts). Its config is an acceptance config (LFA_CONFIG=config/acceptance.live.json, the
+ * run of record's), with a capital profile's overrides (src/acceptance/profiles.ts: `--capital 200`, the run of record;
+ * `--capital 18`, today's ≈ $18; by default the one the balances fit, which --rehearse and --execute refuse to guess
+ * when the balances cannot be read).
  *
  *   LFA_CONFIG=config/acceptance.live.json npx tsx src/cli/acceptance.ts --plan                 # read-only: the stages, the plans, the spend
  *   LFA_CONFIG=config/acceptance.live.json npx tsx src/cli/acceptance.ts --rehearse --drill     # every stage on a fork of the live state
  *   LFA_CONFIG=config/acceptance.live.json npx tsx src/cli/acceptance.ts --execute --only L1 --drill
  *
- * - `--plan` (the default): the configs, the balances now, each stage's phases, triggers, drills and expected plans,
- *   the first stage's predicted plan from the balances now, the abort paths and the spend estimate. Sends nothing.
+ * - `--plan` (the default): the configs, the balances now (read through the strategy key's venue, as the engine reads
+ *   them; nothing signed), each stage's phases, triggers, drills and expected plans, the first stage's predicted plan
+ *   from the balances now, the abort paths and the spend estimate. Sends nothing.
  * - `--rehearse`: the stages on a local fork of the market's chain with a paper Hyperliquid (mirroring the live short,
- *   if any) and the fake bridge, on a throwaway journal; records under logs/acceptance-<ts>-rehearsal.
- * - `--execute`: the one-shot commands' sequence (engineCommand's): the signer checked, claimLive, the data
- *   directory's journal as its one writer (`lfa run` must be stopped), then rehearseThenExecute: the same stages
- *   rehearsed on a fork of the live state first, on the wallet's real ETH (no gas given on the fork), and only if the
- *   rehearsal passes, live, on the executor verified with its routers allowed (as every --execute does); records under
- *   logs/acceptance-<ts>/Lk.json. A run spans invocations: `--only Lk` continues the latest live run not complete, so
- *   the spend cap counts every stage of it; a capped run, or one under another profile, is refused, and `--new-run`
- *   needs `--acknowledge-spend <usd>` of at least what that run spent. A run that leaves a position open is watched
- *   (the engine's invariants under the defaults) until Ctrl-C, with the records readable meanwhile.
+ *   if any) and the fake bridge, on a throwaway journal, in this process; records under logs/acceptance-<ts>-rehearsal.
+ * - `--execute`: the signer checked and claimLive, then rehearseThenExecute: the same stages rehearsed on a fork of the
+ *   live state first, in this process, on the wallet's real ETH (no gas given on the fork), and only if the rehearsal
+ *   passes, live and supervised (P8a2): this process never takes the journal's writer lock nor acts; each phase's child
+ *   is `lfa acceptance --child …` (below), L5's re-centre the unmodified `lfa run`, and between stages `lfa run
+ *   --emergency-only` watches the position, outliving this invocation (the next stage stops it first). Records under
+ *   logs/acceptance-<ts>/Lk.json. A run spans invocations: `--only Lk` continues the latest live run not complete, so the
+ *   spend cap counts every stage of it; a capped run, or one under another profile, is refused, and `--new-run` needs
+ *   `--acknowledge-spend <usd>` of at least what that run spent. `lfa run` (lfa.service) must be stopped first.
  * - `--from Lk` / `--only Lk`: the stages from Lk, or Lk alone (in the profile's order).
  * - `--drill`: arm the drills (L1, L7a and L7b are drills and need it; L3's and L4's run without it, recorded).
  * - `--trigger plan|minimal|price`: how a stage makes the engine act (src/acceptance/stages.ts): the plan's overlays
  *   and images (default; at $18 "minimal"), very small trigger/gap shifts computed from the reading, or (forks only,
  *   mode fork) scripted price moves through the fork price kit.
+ *
+ * `--child` (the supervisor starts it; never by hand): one child (src/acceptance/child-process.ts) holding the data
+ * directory's journal: `--stage <label> [--overlay <file>] --call <file> --result <file> --capital <n> [--drill]`, with
+ * LFA_FAULTS and LFA_FAULTS_SINCE in its environment for a drilled phase; live on the strategy wallet's venue, or with
+ * `--fork <file>` (mode fork) on the scripted fork twin's (src/acceptance/fork.ts), where `--daemon run|emergency-only`
+ * stands in for `lfa run`, which refuses mode fork.
  */
 import { parseArgs } from "node:util";
-import { BRIDGE_KIND, transferFromJournal } from "../bridge/types.ts";
+import { zeroAddress, type Address } from "viem";
 import { NO_STAGED } from "../engine/episode.ts";
-import type { EngineSnapshot } from "../engine/types.ts";
-import { createReadFresh, pinnedBaseReads } from "../exec/snapshot.ts";
-import { createPinnedReader, errorLine } from "../chain/rpc.ts";
+import { NO_FAULTS, type EngineSnapshot } from "../engine/types.ts";
+import { errorLine } from "../chain/rpc.ts";
 import { Journal } from "../state/journal.ts";
-import { deriveTargets, type Targets } from "../strategy/targets.ts";
+import { deriveTargets } from "../strategy/targets.ts";
 import { loadStrategyWallet } from "../wallet/accounts.ts";
+import { prepareRouters, verifyExecutor } from "../executor/executor.ts";
+import { createAlerter } from "../monitor/alerts.ts";
 import { hourMove } from "../acceptance/btc.ts";
+import { childArgs, childProcess } from "../acceptance/child-process.ts";
+import { decodeJson, type ChildCall } from "../acceptance/child.ts";
 import { rawConfig, runConfigs } from "../acceptance/config.ts";
+import { forkVenue, readForkVenueFile } from "../acceptance/fork.ts";
 import { latestRun, runAcceptance, runRefusal, type RunOptions, type RunResult } from "../acceptance/harness.ts";
+import { JournalView } from "../acceptance/journal-view.ts";
 import { previewLines } from "../acceptance/preview.ts";
-import { chooseProfile } from "../acceptance/profiles.ts";
+import { nodeSpawner, processSupervisor } from "../acceptance/processes.ts";
+import { chooseProfile, PROFILES } from "../acceptance/profiles.ts";
 import { equityOf } from "../acceptance/spend.ts";
 import { profileStages, TRIGGER_METHODS, type TriggerMethod } from "../acceptance/stages.ts";
-import { INFO_TIMEOUT_MS, mirrorShort, venueHarness } from "../acceptance/wiring.ts";
+import { INFO_TIMEOUT_MS, mirrorShort, venueHarness, venueReadings } from "../acceptance/wiring.ts";
 import { HttpTransport, InfoClient } from "@nktkas/hyperliquid";
+import { readFileSync } from "node:fs";
 import { openContext, runCli, type Context } from "./context.ts";
 import { engineJournal } from "./engine-command.ts";
-import { realSleep, rehearsalJournal, startReads } from "./engine-venue.ts";
-import { claimLive, liveBridge, liveTrader, rehearseThenExecute, type Venue } from "./venue.ts";
+import { driveDefaults, engineVenue, realSleep, rehearsalJournal } from "./engine-venue.ts";
+import { claimLive, liveTrader, liveVenue, rehearseThenExecute, type Venue } from "./venue.ts";
 
 runCli(async () => {
   const { values } = parseArgs({
@@ -67,9 +81,15 @@ runCli(async () => {
       child: { type: "boolean", default: false },
       stage: { type: "string" },
       overlay: { type: "string" },
+      call: { type: "string" },
+      result: { type: "string" },
+      daemon: { type: "string" },
+      fork: { type: "string" },
     },
   });
-  if (values.child || values.stage !== undefined || values.overlay !== undefined) throw new Error("--child, --stage and --overlay are P8a2's child processes; this harness (P8a1) drives each stage in-process");
+  if (values.child) return child(values);
+  const childOnly = (["stage", "overlay", "call", "result", "daemon", "fork"] as const).filter((k) => values[k] !== undefined);
+  if (childOnly.length > 0) throw new Error(`${childOnly.map((k) => `--${k}`).join(", ")} ${childOnly.length === 1 ? "is" : "are"} a child's (--child), which the supervisor starts itself`);
   const modes = [values.plan, values.rehearse, values.execute].filter(Boolean).length;
   if (modes > 1) throw new Error("give one of --plan, --rehearse and --execute");
   if (values.trigger !== undefined && !(TRIGGER_METHODS as readonly string[]).includes(values.trigger)) throw new Error(`--trigger takes ${TRIGGER_METHODS.join(", ")}, not ${values.trigger}`);
@@ -83,7 +103,7 @@ runCli(async () => {
   const maxLeverage = (await opened.perp.readMarket(coin).catch(() => opened.perp.readMarket(coin))).maxLeverage;
   // The balances, read as the engine reads them (retried once): the capital profile is chosen from them.
   const viewer = new Journal(opened.path(opened.config.paths.journal), { readOnly: true });
-  const snap0 = (await readOnly(opened, viewer)) ?? (await readOnly(opened, viewer));
+  const snap0 = (await readOnly(opened, viewer, false)) ?? (await readOnly(opened, viewer, false));
   if (acts && values.capital === undefined && !snap0) throw new Error("the balances could not be read, and the capital profile (its spend cap among them) is not guessed: pass --capital 18|200, or retry");
   const profile = chooseProfile(values.capital, snap0 ? equityOf(snap0) : undefined);
   if (!snap0 && values.capital === undefined) console.log(`(the balances were not read: the $${profile.name} profile by default; --capital 18|200 picks one)`);
@@ -98,7 +118,7 @@ runCli(async () => {
     try {
       const btc = ctx.config.mode === "live" ? await hourMove(new InfoClient({ transport: new HttpTransport({ timeout: INFO_TIMEOUT_MS }) }), coin) : undefined;
       // The first stage's plan from the engine's own reading under the run's config (the start's fee quoted).
-      const snap = snap0 && ((await readOnly(ctx, viewer, targets)) ?? snap0);
+      const snap = snap0 && ((await readOnly(ctx, viewer, true)) ?? snap0);
       for (const line of previewLines({ configs, profile, method, stages, ...(snap && { snap }), targets, maxLeverage, ...(btc !== undefined && { btcMove1h: btc }), journal: viewer })) console.log(line);
       const refusal = ctx.config.mode === "live" ? runRefusal(latestRun(ctx.path(ctx.config.paths.logs)), options) : undefined;
       if (refusal) console.log(`--execute would be refused now: ${refusal}`);
@@ -109,7 +129,7 @@ runCli(async () => {
   }
   viewer.close();
 
-  /** The stages on a fork venue `v` (a throwaway journal, the live short mirrored first). */
+  /** The stages on a fork venue `v`, in this process (a throwaway journal, the live short mirrored first). */
   const rehearseOn = async (v: Venue): Promise<RunResult> => {
     const r = rehearsalJournal();
     try {
@@ -129,42 +149,97 @@ runCli(async () => {
     return report(out!);
   }
 
-  // --execute, as engineCommand runs a one-shot command: the run refused before anything if it may not go on; the signer
-  // (a read), claimLive, the data directory's journal as its one writer; then the rehearsal on the real ETH balance and,
-  // only if it passed, the live run (rehearseThenExecute verifies the executor live and allows any router it lacks).
+  // --execute: the run refused before anything if it may not go on; the signer (a read) and claimLive; then the
+  // rehearsal on the real ETH balance and, only if it passed, the live run, supervised (this process never holds the
+  // journal: its children and `lfa run` do).
   const refusal = runRefusal(latestRun(ctx.path(ctx.config.paths.logs)), options);
   if (refusal) throw new Error(`acceptance refused: ${refusal}`);
   await liveTrader(ctx).checkSigner();
   await claimLive(ctx, { rebind: values.rebind });
-  if (!ctx.store.load().executor) throw new Error("no executor recorded in this data directory: `npm run deploy -- --execute` first");
-  const journal = engineJournal(ctx);
-  try {
-    await rehearseThenExecute(ctx, { execute: true, rebind: values.rebind, lock: false }, async (v) => {
-      if (!v.live) {
-        console.log("— The stages rehearsed on a fork of the live state first —");
-        const r = await rehearseOn(v);
-        if (r.status !== "pass") throw new Error(`the rehearsal did not pass (${r.reason ?? r.status}; records in ${r.dir}): nothing ran live`);
-        console.log(`Rehearsal passed (${r.dir}).`);
-        return;
-      }
-      report(await runAcceptance(await venueHarness(ctx, v, { journal, label: "live" }), configs, { ...options, watch: { start: watchUntilSignal } }));
+  const executor = ctx.store.load().executor as Address | undefined;
+  if (!executor) throw new Error("no executor recorded in this data directory: `npm run deploy -- --execute` first");
+  const view = new JournalView(ctx.path(ctx.config.paths.journal));
+  const supervisor = processSupervisor({
+    spawner: nodeSpawner,
+    journal: view,
+    dataDir: ctx.dataDir,
+    logsDir: ctx.path(ctx.config.paths.logs),
+    capital: profile.name,
+    env: process.env,
+    daemon: "lfa-run",
+    intervalMs: configs.base.monitor.intervalSeconds * 1000,
+    pollMs: driveDefaults(true).pollMs,
+    now: Date.now,
+    sleep: realSleep,
+    print: (line) => console.log(line),
+  });
+  // rehearseThenExecute allows the executor's missing routers live (a transaction of the wallet's): never beside the
+  // between-stage watcher, which may send on the same nonces.
+  if ((await prepareRouters(ctx.chain.client, executor)).length > 0) console.log(`(the executor lacks a router, which the live run allows first: ${await supervisor.unwatch()})`);
+  // Ctrl-C stops the child after its tick in progress (it gets the signal too); this process then says what is left.
+  for (const signal of ["SIGINT", "SIGTERM"] as const)
+    process.once(signal, () => {
+      console.log(`\nINTERRUPTED (${signal}): a child in progress stops after its tick. The position may be open and NOT WATCHED: start \`lfa run --emergency-only\` (or lfa.service), then read the records in ${ctx.path(ctx.config.paths.logs)}.`);
+      process.exit(130);
     });
+  await rehearseThenExecute(ctx, { execute: true, rebind: values.rebind, lock: false }, async (v) => {
+    if (!v.live) {
+      console.log("— The stages rehearsed on a fork of the live state first —");
+      const r = await rehearseOn(v);
+      if (r.status !== "pass") throw new Error(`the rehearsal did not pass (${r.reason ?? r.status}; records in ${r.dir}): nothing ran live`);
+      console.log(`Rehearsal passed (${r.dir}).`);
+      return;
+    }
+    report(await runAcceptance(await venueHarness(ctx, v, { journal: view, label: "live", supervisor }), configs, options));
+  });
+});
+
+/** `lfa acceptance --child` (see the module comment): one child on the live venue, or the fork twin's. */
+async function child(values: { stage?: string; overlay?: string; call?: string; result?: string; drill?: boolean; daemon?: string; fork?: string; capital?: string }): Promise<void> {
+  const a = childArgs(values);
+  if (values.capital === undefined || !Object.hasOwn(PROFILES, values.capital)) throw new Error(`--child needs the run's --capital (${Object.keys(PROFILES).join(" or ")}): its configs are the supervisor's`);
+  const opened = await openContext();
+  const configs = runConfigs(rawConfig(opened.dataDir, chooseProfile(values.capital).config));
+  const ctx: Context = { ...opened, config: configs.base };
+  // SIGTERM or Ctrl-C: the tick in progress finishes, then the child writes its result (a second one quits at once).
+  const stop = new AbortController();
+  for (const signal of ["SIGINT", "SIGTERM"] as const)
+    process.on(signal, () => {
+      if (stop.signal.aborted) process.exit(130);
+      stop.abort();
+    });
+  const goal = a.call ? decodeJson<ChildCall>(readFileSync(a.call, "utf8")).run : undefined;
+  const flat = goal !== undefined && "goal" in goal && goal.goal.kind === "flat";
+  const alerter = createAlerter(ctx.log);
+  if (values.fork) {
+    // The scripted fork twin: its venue rebuilt from the descriptor, the data directory's journal held.
+    const d = readForkVenueFile(values.fork);
+    const journal = engineJournal(ctx, { flat });
+    try {
+      const v = await forkVenue(ctx, d, { supervisor: false, journal, print: (line) => console.log(line) });
+      const host = await venueHarness(ctx, v, { journal, label: "rehearsal", child: true });
+      await childProcess(a, { host, configs, journal, log: ctx.log, alerter, daemon: () => engineVenue(ctx, v, { journal, faults: NO_FAULTS, alerter }) }, { env: process.env, argv: process.argv, stop: stop.signal, print: (line) => console.log(line) });
+    } finally {
+      journal.close();
+    }
+    return;
+  }
+  if (ctx.config.mode !== "live") throw new Error(`a child acts live (mode "live"), or on the scripted fork twin's venue (--fork <file>, mode "fork"), not in mode "${ctx.config.mode}"`);
+  if (a.daemon) throw new Error("live, the daemon is `lfa run` itself (the supervisor starts it): --daemon stands in for it on a fork only");
+  await liveTrader(ctx).checkSigner();
+  const { signer } = await claimLive(ctx);
+  const state = ctx.store.load();
+  const executor = state.executor as Address | undefined;
+  if (!executor) throw new Error("no executor recorded in this data directory");
+  const journal = engineJournal(ctx, { flat });
+  try {
+    await verifyExecutor(ctx.chain.client, executor, signer.address);
+    const v = liveVenue(ctx, signer, { executor, ...(state.executorBlock !== undefined && { executorBlock: BigInt(state.executorBlock) }) });
+    const host = await venueHarness(ctx, v, { journal, label: "live", child: true });
+    await childProcess(a, { host, configs, journal, log: ctx.log, alerter }, { env: process.env, argv: process.argv, stop: stop.signal, print: (line) => console.log(line) });
   } finally {
     journal.close();
   }
-});
-
-/** The watch's stop: the first Ctrl-C (or SIGTERM) ends it after the tick in progress, a second one quits at once. */
-function watchUntilSignal(): AbortSignal {
-  const c = new AbortController();
-  const stop = () => {
-    if (c.signal.aborted) process.exit(130);
-    c.abort();
-    console.log("\n(stopping the watch after the tick in progress; Ctrl-C again to quit at once)");
-  };
-  process.on("SIGINT", stop);
-  process.on("SIGTERM", stop);
-  return c.signal;
 }
 
 function report(r: RunResult): void {
@@ -175,21 +250,22 @@ function report(r: RunResult): void {
 }
 
 /**
- * Both venues read as the engine reads them, sending nothing (live mode with the Hyperliquid key, which only reads
- * here): the transfers in flight as the data directory's journal has them, and, given `targets` and the strategy key,
- * the engine's own start reads around the reading (startReads: the start's transfer fee quoted, as the engine plans
- * it). Undefined where they cannot be read so.
+ * Both venues read as the engine reads them, sending nothing: the wiring's readings (wiring.ts venueReadings, the
+ * pieces engineVenue composes) on the strategy wallet's live venue, the data directory's journal read-only (the
+ * transfers in flight). `start`: the engine's own reading for a start (the start's fee quoted). Undefined where they
+ * cannot be read so (not live, no strategy key or Hyperliquid key, a venue down).
  */
-async function readOnly(ctx: Context, journal: Journal, targets?: Targets): Promise<EngineSnapshot | undefined> {
+async function readOnly(ctx: Context, journal: Journal, start: boolean): Promise<EngineSnapshot | undefined> {
   const wallet = loadStrategyWallet(ctx.env);
-  const user = wallet?.address;
-  if (ctx.config.mode !== "live" || !user || !ctx.env.HL_ACCOUNT_ADDRESS || !ctx.env.HL_SIGNER_PRIVATE_KEY) return undefined;
+  if (ctx.config.mode !== "live") return undefined;
+  if (!wallet?.signer || !ctx.env.HL_ACCOUNT_ADDRESS || !ctx.env.HL_SIGNER_PRIVATE_KEY) {
+    console.log("(the balances are read through the strategy wallet's venue: set STRATEGY_PRIVATE_KEY, HL_ACCOUNT_ADDRESS and HL_SIGNER_PRIVATE_KEY; nothing is signed)");
+    return undefined;
+  }
   try {
-    const reader = createPinnedReader(ctx.chain.healthy.map((e) => e.url), ctx.chainCfg.chainId, { floor: ctx.chain.floor });
-    const bridge = { inFlight: () => journal.open(BRIDGE_KIND).map(transferFromJournal) };
-    const raw = createReadFresh({ market: ctx.market, base: pinnedBaseReads({ reader, market: ctx.market, user }), hl: liveTrader(ctx), bridge });
-    const read = targets && wallet.signer ? startReads(raw, { config: ctx.config, targets, bridge: liveBridge(ctx, journal), journal, now: Date.now, sleep: realSleep, log: ctx.log }) : raw;
-    return await read({ staged: NO_STAGED });
+    const v = liveVenue(ctx, wallet.signer, { executor: (ctx.store.load().executor as Address | undefined) ?? zeroAddress });
+    const r = await venueReadings(ctx, v, { journal });
+    return await (start ? r.readFresh : r.readRaw)({ staged: NO_STAGED });
   } catch (err) {
     console.log(`(the balances could not be read: ${errorLine(err)})`);
     return undefined;

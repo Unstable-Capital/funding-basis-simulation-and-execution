@@ -1,7 +1,7 @@
 /**
  * What must hold before a stage acts (SERVICE-PLAN P8a1 step 2), and L0's preflight (P8c's table):
- * - the journal's writer lock is this run's (no other writer: `lfa run` stopped), no key open, no episode, bridge
- *   command or transfer left open;
+ * - the journal's writer lock: this run's in-process; free in a supervised run (P8a2: no `lfa run`, no child, no other
+ *   writer holds it; the stage's children take it); no key open, no episode, bridge command or transfer left open;
  * - the expected state, from the venue reads (no position, USDC on both venues; or both legs open, hedged, above
  *   their emergency distances) and from the data directory (the state file's stage, live);
  * - spend so far under maxSpendUsd − flattenReserveUsd;
@@ -39,13 +39,18 @@ export interface PreconditionInput {
   btcMove1h: number;
   /** Live: the data directory's state file (its stage must match). */
   state?: StrategyState;
+  /**
+   * A supervised run's P.lock (P8a2: the supervisor never holds the lock; it must be free for the stage's children).
+   * Default: in-process, this run holds the journal's writer lock.
+   */
+  lock?: AssertionResult;
 }
 
 /** The preconditions of `stage` (see the module comment). */
 export function preconditions(p: PreconditionInput): AssertionResult[] {
   const out: AssertionResult[] = [];
   const j = p.journal;
-  out.push(result("P.lock", !j.readOnly, j.readOnly ? "the journal is open read-only: another process holds it" : "this run holds the journal's writer lock (no `lfa run` or other writer)"));
+  out.push(p.lock ?? result("P.lock", !j.readOnly, j.readOnly ? "the journal is open read-only: another process holds it" : "this run holds the journal's writer lock (no `lfa run` or other writer)"));
   const log = new EpisodeLog(j);
   const keys = log.openIds().flatMap((id) => log.load(id).open);
   const open = [...j.open(EPISODE_KIND).map((a) => `episode ${a.id}`), ...j.open(BRIDGE_COMMAND_KIND).map((a) => `bridge command ${a.id}`), ...j.open(BRIDGE_KIND).map((a) => `transfer ${a.id}`)];
