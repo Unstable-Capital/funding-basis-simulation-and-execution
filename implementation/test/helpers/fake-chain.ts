@@ -37,6 +37,8 @@ export interface FakeChainOptions {
   reverts?: (tx: FakeChainTx) => boolean;
   /** Such a broadcast is lost before the node takes it (a network error). */
   loses?: (tx: FakeChainTx) => boolean;
+  /** An address's ETH (eth_getBalance), wei; default 1 ETH. */
+  balance?: (address: Address) => bigint;
 }
 
 const rpcError = (message: string, code = -32000) => Object.assign(new Error(message), { code });
@@ -223,6 +225,8 @@ export class FakeChain {
         if (tag === "pending") return hex(this.pendingNonce(address));
         return hex(this.nonceAt(address, tag === "latest" || tag === "safe" || tag === "finalized" ? this.head : BigInt(tag)));
       }
+      case "eth_getBalance":
+        return hex(this.o.balance?.(params[0] as Address) ?? 10n ** 18n);
       case "eth_getTransactionReceipt": {
         const m = this.mined.get(params[0] as Hex);
         return m ? this.receipt(m) : null;

@@ -12,7 +12,7 @@ import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { InfoClient } from "@nktkas/hyperliquid";
-import { createPublicClient, createWalletClient, keccak256, parseTransaction, type Address, type Hex, type PublicClient } from "viem";
+import { createPublicClient, createWalletClient, custom, keccak256, parseTransaction, type Address, type Hex, type PublicClient } from "viem";
 import { generatePrivateKey, privateKeyToAccount, type PrivateKeyAccount } from "viem/accounts";
 import { base } from "viem/chains";
 import { bridgeAddresses } from "../src/bridge/addresses.ts";
@@ -21,6 +21,7 @@ import type { IrisFees } from "../src/bridge/cctp.ts";
 import { BRIDGE_DEFAULTS } from "../src/bridge/config.ts";
 import { BRIDGE_KIND, TransferInFlightError } from "../src/bridge/types.ts";
 import { NonceAllocator } from "../src/chain/nonce.ts";
+import { newReadFloor } from "../src/chain/rpc.ts";
 import { TxLane, TxPendingError, TxRefusedError, type BaseTxKey, type TxPoint } from "../src/chain/txlane.ts";
 import { EPISODE_KIND, EXECUTION, type FaultPoint } from "../src/engine/types.ts";
 import { ArmedFaults, parseFaults } from "../src/exec/faults.ts";
@@ -745,4 +746,55 @@ test("txlane: refuses a node-held signer, another account's allocator, a client 
   rec.record(foreign);
   await assert.rejects(w.lane.settle(foreign, rec), /is not a journaled transaction of 0x[0-9a-fA-F]{40} on this chain/);
   assert.deepEqual([rec.open(), w.chain.broadcasts], [[foreign], []]);
+});
+
+// ---------------------------------------------------------------------------------------------------------------
+// R2: gas money, a lagging receipt backend, the read-your-writes floor
+// ---------------------------------------------------------------------------------------------------------------
+
+test("an urgent send the wallet's ETH cannot pay at 10 × the base fee goes at the fee it affords (never under 2 × + tip); a normal one short of 3 ×, or an urgent one short of 2 ×, is refused naming the ETH it needs: nothing signed", async () => {
+  let wei = 10n ** 18n;
+  const w = world({ automine: true, balance: () => wei });
+  // Gas: 50,000 estimated × 1.3; the base fee 5e6 wei, the tip 1e6: urgent wants 51e6 per gas.
+  const gas = 65_000n;
+  wei = gas * 21_000_000n;
+  const urgent = keyRecorder(w.journal, { urgent: true });
+  const out = await w.lane.send(call(), urgent);
+  assert.equal(out.status, "success");
+  assert.equal(fees(out.key.raw).maxFeePerGas, 21_000_000n, "4 × the base fee + the tip: all the balance affords");
+  const normal = keyRecorder(w.journal, { episode: urgent.episode, step: 1 });
+  wei = gas * 15_000_000n;
+  await assert.rejects(w.lane.send(call("0x5678"), normal), (err: Error) => err instanceof TxRefusedError && /need 0\.\d+ more ETH; nothing was sent/.test(err.message));
+  const late = keyRecorder(w.journal, { episode: urgent.episode, step: 2, urgent: true });
+  wei = gas * 10_000_000n;
+  await assert.rejects(w.lane.send(call("0x5678"), late), TxRefusedError);
+  assert.deepEqual([...normal.keys(), ...late.keys()], [], "nothing signed or journaled");
+});
+
+test("a nonce used and our receipt not found on the first read (a backend behind the one that counted the nonce): asked again, settled applied, never none (a duplicate action)", async () => {
+  const w = world({ automine: true });
+  const rec = keyRecorder(w.journal);
+  await assert.rejects(w.lane.send(call(), { ...rec, at: crashAt("after:send") }), Crash);
+  w.restart();
+  for (let i = 0; i < 5; i++) w.chain.mine();
+  const r = keyRecorder(w.journal, { episode: rec.episode });
+  const [key] = r.open() as [BaseTxKey];
+  // The first two receipt queries reach a backend that has not seen the block (the nonce count comes from one that has).
+  let hidden = 2;
+  const lagging = custom({ request: async ({ method, params }) => (method === "eth_getTransactionReceipt" && (params as Hex[])[0] === key.hash && hidden-- > 0 ? null : w.chain.request(method, params as unknown[])) });
+  const client = createPublicClient({ chain: base, transport: lagging, pollingInterval: 5 }) as PublicClient;
+  const lane = new TxLane({ client, wallet: w.wallet, nonces: w.allocator(), now: () => w.clock.t, sleep: async (ms) => void (w.clock.t += ms) });
+  assert.equal((await lane.settle(key, r)).status, "applied");
+  assert.match(r.settlements().get(key.hash)!.note, /mined in block/);
+  assert.ok(hidden < 0, "asked again after the receipt was not found");
+});
+
+test("a receipt TxLane finds raises the chain's read-your-writes floor, so the client's and the wallet's next reads pin at its block", async () => {
+  const w = world({ automine: true });
+  const floor = newReadFloor();
+  const lane = new TxLane({ client: w.client, wallet: w.wallet, nonces: w.allocator(), now: () => w.clock.t, sleep: async (ms) => void (w.clock.t += ms), floor });
+  const out = await lane.send(call(), keyRecorder(w.journal));
+  assert.equal(out.status, "success");
+  assert.equal(floor.block, out.receipt.blockNumber);
+  assert.equal(floor.at, w.clock.t);
 });

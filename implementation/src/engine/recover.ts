@@ -6,7 +6,7 @@
  */
 import type { PolicyState, Step } from "../rebalance/policy.ts";
 import { lendingDistance, type Targets } from "../strategy/targets.ts";
-import { exposure } from "./safe.ts";
+import { exposure, onLots } from "./safe.ts";
 import { EXECUTION, keyRef, type EpisodePlan, type FailureClass, type Goal, type OpenAction, type RecoveryLevel } from "./types.ts";
 
 /** What the engine does after a failed attempt. */
@@ -32,6 +32,8 @@ export interface Failure {
   maxRetries: number;
   /** A removeMargin that frees USDC for a withdrawal planned after it. */
   staging: boolean;
+  /** The fresh reading after the attempt is hedged within its tolerance (a short's infeasible remainder then re-plans). */
+  hedged?: boolean;
 }
 
 const retryDelay = (retries: number) => EXECUTION.retryDelaysMs[Math.min(retries, EXECUTION.retryDelaysMs.length - 1)]!;
@@ -41,14 +43,15 @@ const retryDelay = (retries: number) => EXECUTION.retryDelaysMs[Math.min(retries
  * - unknown (a key stays open) → L5: never resent (principle 2); resume keeps settling it.
  * - transient, refused, reverted → L0 while retries remain (a flat's buy-back: one attempt per buy-back slippage);
  *   a partial fill of the short → its remainder while remainders remain. Then, out of them:
- *   - a flat's step → L5 (keep what is hedged; a stale or diverged one re-plans the flat, L1); a start's short → L4
+ *   - a flat's step → L5 (what is open stays; a stale or diverged one re-plans the flat, L1); a start's short → L4
  *     flat, never L2;
  *   - the bridge, or a removeMargin staging a withdrawal → L3 local;
  *   - the short: growth → L2 shrinks the long; reduction → L2 grows the long back (the venue that just failed is not
  *     retried);
  *   - anything else → L1.
  * - stale, diverged → L1; infeasible → L1 too, but for a start's short (L4), the bridge or a withdrawal's staging
- *   (L3), and the short (L2: it cannot follow the long).
+ *   (L3), and the short (L2: it cannot follow the long). A short that is infeasible while the legs are hedged within
+ *   the tolerance (a remainder under Hyperliquid's $10 minimum) re-plans instead (L1): nothing needs rewinding.
  */
 export function nextRung(f: Failure): Rung {
   const why = `${f.step.kind} ${f.cls}: ${f.error}`;
@@ -62,7 +65,11 @@ export function nextRung(f: Failure): Rung {
     if (f.retries < limit) return { level: "L0", delayMs: retryDelay(f.retries) };
   }
   // A reading that moved under the step (stale, diverged) re-plans the flat from a fresh one; anything else halts it.
-  if (flat) return f.cls === "stale" || f.cls === "diverged" ? { level: "L1", reason: why } : { level: "L5", reason: `flat could not complete ${why}; what is open stays hedged` };
+  if (flat) {
+    if (f.cls === "stale" || f.cls === "diverged") return { level: "L1", reason: why };
+    return { level: "L5", reason: `flat could not complete ${why}; what is open stays open (a leg it left unhedged is the hedge invariant's to restore, which no breaker stops)` };
+  }
+  if (short && f.cls === "infeasible" && f.hedged) return { level: "L1", reason: `${why} (hedged within the tolerance: re-planned, nothing rewound)` };
   if (startShort && f.cls !== "stale" && f.cls !== "diverged") return { level: "L4", reason: `start's short failed after L0: ${why}` };
   if (f.step.kind === "bridge" || (f.step.kind === "removeMargin" && f.staging)) return { level: "L3", reason: `the transfer cannot go: ${why}` };
   // The short out of retries, remainders, or free USDC: the other leg follows it back (L2, which checks the hedge).
@@ -85,8 +92,7 @@ export function nextRung(f: Failure): Rung {
  */
 export function hedgeSteps(s: PolicyState, t: Targets, failed: "growth" | "reduction" | "other", hlUp: boolean, baseUp: boolean): { steps: Step[] } | { halt: string } {
   const longAtShort: Step = { kind: "resizeLong", collateral: s.short / s.ratio };
-  const lot = s.lot ?? 0;
-  const shortAtLong: Step = { kind: "resizeShort", size: lot > 0 ? Math.round(exposure(s) / lot) * lot : exposure(s) };
+  const shortAtLong: Step = { kind: "resizeShort", size: onLots(exposure(s), s.lot ?? 0) };
   const growBack = (): { steps: Step[] } | { halt: string } => {
     if (!baseUp) return { halt: "the hedge is off, Hyperliquid cannot fix it and Base is down" };
     const q = s.short / s.ratio;

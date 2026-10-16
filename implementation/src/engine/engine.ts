@@ -7,8 +7,8 @@
  *    its own episode); a halted episode with no key open ends `aborted`. Our transfers in flight are polled (an
  *    arrival is what `run` plans next).
  * 2. readFresh(): Base pinned at our last receipt's block, Hyperliquid polled until it shows our last action.
- * 3. Invariants pre-empt the goal: an emergency first (never blocked by a transfer in flight, a breaker or the gas
- *    cap), then the hedge (L2 for a gap of another cause).
+ * 3. Invariants pre-empt the goal: an emergency first, then the hedge (L2 for a gap of another cause). Neither is
+ *    blocked by a transfer in flight, a breaker, the gas cap or a halt (L5 stops the rest).
  * 4. The open episode continues, or the goal is planned (goals.ts) as a new episode.
  * 5. One group runs (runGroup); the hedge is checked after it.
  *
@@ -18,15 +18,16 @@
  *      and each is confirmed (TxLane's receipt, then a reading pinned at its block, checked against the step's
  *      expected post-state) before the next step starts, so nothing that depends on it acts on a guess.
  *   2. The bridge send to Hyperliquid (the burn on Base). Its quote passed its fee cap before the borrow that stages it
- *      (principle 6).
+ *      (principle 6). A burn still unmined when bridgeOnce stops following it leaves its key pending: the group goes
+ *      on, and the step finishes once the transfer settles (a transfer holds no position).
  *   3. Hyperliquid steps: removeMargin, resizeShort, addMargin. The policy sizes them from the USDC already on
  *      Hyperliquid; what needs the bridged USDC is the arrival plan (planArrival), planned by a later tick once the
  *      transfer has landed. A group never waits inside for an arrival.
  *   4. A withdrawal from Hyperliquid, after the Hyperliquid steps that free its USDC.
  *   The exceptions: a perp emergency's free-margin addMargin (its first step; it depends on nothing) goes first; a
- *   hedge restore (L2, or the policy's hedge plan) may act on Hyperliquid alone; an emergency acts on the venue that
- *   responds while the other is down (blocked()). A start that must bridge sends the transfer alone and opens both
- *   legs on its arrival, so no leg waits unhedged for a transfer.
+ *   hedge restore (L2) acts on the venue that responds; an emergency acts on the venue that responds while the other is
+ *   down, or holds a key of ours still settling (blocked()). A start that must bridge sends the transfer alone and
+ *   opens both legs on its arrival, so no leg waits unhedged for a transfer.
  *
  * How a re-plan happens (the ladder, recover.ts nextRung, taken by climb()):
  *   - A failed attempt is journaled `failed` with its class. transient, refused and reverted retry the same step (L0:
@@ -37,43 +38,54 @@
  *     → L5 (its buy-back gets one attempt per slippage first); anything else → L1. A stale or diverged result (the
  *     venue moved under the step, nothing was done) → L1, but L3 for the bridge or a withdrawal's staging.
  *   - L1 re-plans the episode's goal from a fresh reading: journaled `recovery` (L1) then `replanned`; the new plan's
- *     steps continue the episode's step indexes. At most engine.maxReplans L1 re-plans per episode; past that an
- *     emergency with both venues up escalates to L4, anything else ends `aborted` (or L5 while a key is open). The
- *     same happens when the previous step's expected post-state is not met (divergence) before the next step runs.
- *   - A new emergency re-plans any non-emergency episode at once (journaled `replanned`, not counted as an L1).
+ *     steps continue the episode's step indexes. At most engine.maxReplans L1 re-plans per plan (an emergency that
+ *     pre-empts a plan starts its own count); past that an emergency with both venues up escalates to L4, anything
+ *     else ends `aborted` (or L5 while a key is open). The same happens when the previous step's expected post-state
+ *     is not met (divergence), or the next step no longer fits the fresh reading (unfit), before the next step runs.
+ *   - A new emergency re-plans the episode at once (journaled `replanned`, not counted as an L1): any non-emergency
+ *     plan, between two steps or during a step's retries, but a flat both venues can run (it closes the endangered
+ *     leg itself); and an emergency whose fresh plan differs and can act now (a deeper one, while a venue is down).
  *   - L2 replaces the rest of the episode with its hedge-restoring steps (at most twice, within
- *     engine.maxUnhedgedSeconds of the failure, else L5); L3 and L4 switch the goal to local or flat and re-plan.
- *   - An episode a rewind (L2, L3, L4) finished ends `aborted` (`aborted:drill` when a drill fired in it), so a goal
- *     that keeps failing trips the breakers (3 aborted in 24 h → L5, never a flatten).
+ *     engine.maxUnhedgedSeconds of the failure, else L5); L3 and L4 switch the goal to local or flat and re-plan
+ *     (resume plans that goal if the process died between the two entries).
+ *   - An episode a rewind (L2, L3, L4) finished ends `aborted` (`aborted:drill` when the failure that ended it hit a
+ *     drill's fault), so a goal that keeps failing trips the breakers (3 aborted in 24 h → L5, never a flatten).
  *
  * Principles 1-8, where they live: 1 intent before action: ctx().record (journaled and fsynced before the action
  * runs); 2 an unknown outcome halts (L5) and is never resent: nextRung, climb, continueEpisode; 3 call() derives each
- * amount from the fresh reading (less what the step's applied keys already did: expect.ts stepProgress), runGroup
- * checks the previous step's expected post-state, and each intent journals the staged USDC once it applies (expect.ts
- * stagedAfter); 4 read() passes minBlock and hlExpect; 5 groupRank (chain first, but an emergency's free-margin
- * step); 6 bridgeToQuote and preQuote before the staging step; 7 emergencies skip the transfer, breaker, gas and
- * back-off checks, run urgent, and act beside an episode of another config; 8 noProgress().
+ * amount from the fresh reading (less what the step's applied keys already did: expect.ts stepProgress; a borrow
+ * capped at the target LTV on the fresh oracle), runGroup checks the previous step's expected post-state, whether the
+ * next step still fits (unfit) and whether a new emergency pre-empts, and each intent journals the staged USDC once it
+ * applies (expect.ts stagedAfter); 4 read() passes minBlock and hlExpect; 5 groupRank (chain first, but an
+ * emergency's free-margin step); 6 bridgeToQuote and preQuote before the staging step; 7 the invariants skip the
+ * transfer, breaker, gas and back-off checks, an emergency (or a flat run while a leg is below emergency) runs urgent
+ * and acts beside an episode of another config, planned on the reading with nothing staged; 8 noProgress() (a hedge
+ * restore that keeps failing too, on a shorter back-off).
  */
 import { formatUnits } from "viem";
-import { HL_WITHDRAW_RESERVE_USD } from "../bridge/hypercore.ts";
+import { HL_WITHDRAW_RESERVE_USD, maxWithdrawalUsd } from "../bridge/hypercore.ts";
 import { BRIDGE_KIND, transferFromJournal } from "../bridge/types.ts";
 import { errorLine } from "../chain/rpc.ts";
 import type { MarketConfig } from "../config/schema.ts";
 import { isKill } from "../exec/drill.ts";
-import { preOf } from "../exec/snapshot.ts";
+import { journaledBlock, preOf, withStaged } from "../exec/snapshot.ts";
+import { MIN_ORDER_USD } from "../perp/venue.ts";
 import type { Step } from "../rebalance/policy.ts";
 import { distances } from "../rebalance/policy.ts";
+import { lendingDistance, perpDistance } from "../strategy/targets.ts";
 import { EpisodeLog, fingerprint, keyId, mayRecord, NO_STAGED, openIntents, type EpisodeState } from "./episode.ts";
 import { diverges, expectedPost, staging, stagedAfter, stepProgress } from "./expect.ts";
-import { flatWithdrawal, planEmergency, planFlat, planHedge, planImage, planLocal, planRun, planStart, type GoalContext } from "./goals.ts";
+import { none, planEmergency, planFlat, planHedge, planImage, planLocal, planRun, planStart, type GoalContext } from "./goals.ts";
 import { hedgeSteps, nextRung, resolveCommands, rungIndex, type Rung } from "./recover.ts";
-import { breaker, isSafe, netDelta } from "./safe.ts";
+import { belowEmergency, breaker, handoverOf, imageDone, inWindow, isSafe, sameStreak, startRebalances, unhedged } from "./safe.ts";
 import {
   ActionError,
   configHash,
   EPISODE_KIND,
   EXECUTION,
   goalSchema,
+  keyRef,
+  parseEpisodeStep,
   STEP_VENUE,
   type ActionContext,
   type ActionKey,
@@ -92,6 +104,8 @@ import {
   type RecoveryLevel,
   type SafeVerdict,
   type Settlement,
+  type Staged,
+  type StepIntent,
   type TickResult,
 } from "./types.ts";
 
@@ -99,8 +113,20 @@ export const createEngine = ((deps: EngineDeps): Engine => new EpisodeEngine(dep
 
 /** Principle 8: a plan that comes back unchanged after an episode waits this long, doubled per repeat, up to `max`. */
 export const NO_PROGRESS_BACKOFF_MS = { first: 60_000, max: 3_600_000 };
+/**
+ * A hedge restore (an invariant: no breaker stops it) that comes back unchanged after an episode waits too, shorter:
+ * the hedge is off meanwhile, but an attempt that cannot succeed is not repeated every tick (each one may cost gas).
+ */
+export const HEDGE_BACKOFF_MS = { first: 30_000, max: 300_000 };
 /** A transfer in flight longer than this is alerted on (CCTP standard takes 15–19 min, fast ~20 s). */
 export const BRIDGE_SLOW_MS = 30 * 60_000;
+/**
+ * Gas of the largest Base step (the executor's close or open, ~0.8–1.2M): an urgent send of it costs this × the urgent
+ * multiple × the base fee in ETH. The low-ETH alert fires below that at URGENT_SPIKE × today's base fee too, so an
+ * emergency is never refused for gas money (TxLane refuses a send the wallet cannot pay for).
+ */
+export const URGENT_STEP_GAS = 1_200_000;
+const URGENT_SPIKE = 5;
 /** Steps (attempts aside) one tick may run: every rung is bounded; this bounds a bug. */
 const MAX_STEPS_PER_TICK = 64;
 /** L2 at most twice per episode: the short, then (that venue having failed) the long. */
@@ -117,8 +143,22 @@ const POLL: Pick<ActionContext, "record" | "settled" | "fault" | "urgent"> = {
   urgent: false,
 };
 
-type Outcome = { kind: "done"; expect: LegState; transferId?: string } | { kind: "failed"; rung: Rung };
+type Outcome =
+  | { kind: "done"; expect: LegState; transferId?: string }
+  | { kind: "failed"; rung: Rung }
+  /** A new emergency appeared during the step's retries: it re-plans the episode (a pre-emption, not a rung). */
+  | { kind: "preempted"; emergency: EpisodePlan }
+  /** The bridge send is in flight, its key pending: the step finishes once the transfer settles; the group goes on. */
+  | { kind: "pending" };
 type Status = TickResult["status"];
+type Unknown = { open: OpenAction; note: string };
+
+/** Plans whose steps act urgently (TxLane's urgent fee and deadline) and never wait on the no-progress guard's long back-off. */
+const urgentPlan = (k: EpisodePlan["kind"]) => k === "emergency" || k === "hedge";
+const venueOf = (step: Step): "base" | "hl" => (step.kind === "bridge" ? (step.direction === "fromHyperCore" ? "hl" : "base") : (STEP_VENUE[step.kind] as "base" | "hl"));
+const isHlKey = (k: ActionKey) => k.kind === "hlOrder" || k.kind === "hlMargin" || k.kind === "hlLeverage";
+const pct = (x: number) => `${(x * 100).toFixed(2)}%`;
+const sameStaged = (a: Staged, b: Staged) => a.chainUsd === b.chainUsd && a.hlUsd === b.hlUsd;
 
 class EpisodeEngine implements Engine {
   private readonly log: EpisodeLog;
@@ -130,10 +170,10 @@ class EpisodeEngine implements Engine {
   private hlExpect?: LegState;
   /** Alerts of a lasting condition already sent, by condition. */
   private readonly alerted = new Map<string, string>();
-  // This tick's reading, highest rung, and the settlements resume() found.
+  // This tick's reading, why it may not show the venues as they are (a read that failed after it), and highest rung.
   private snap?: EngineSnapshot;
+  private stale?: string;
   private level?: RecoveryLevel;
-  private readonly settlements = new Map<string, Settlement>();
 
   constructor(private readonly d: EngineDeps) {
     if (configHash(d.config) !== d.configHash) throw new Error("EngineDeps.configHash is not the hash of EngineDeps.config");
@@ -141,34 +181,30 @@ class EpisodeEngine implements Engine {
     this.market = d.config.markets[d.config.strategy.market]!;
     this.config = JSON.parse(JSON.stringify(d.config)) as Record<string, unknown>;
     // Our last receipt's block, so a restart never plans on a reading older than what it already did.
-    for (const a of d.journal.actions(EPISODE_KIND)) {
-      for (const e of a.steps) {
-        const b = (e.data.prices as PriceStamp | undefined)?.block ?? (e.data.block as number | undefined);
-        if (typeof b === "number" && b > (this.minBlock ?? -1)) this.minBlock = b;
-      }
-    }
+    this.minBlock = journaledBlock(d.journal);
   }
 
   async tick(input: Goal): Promise<TickResult> {
     const goal = goalSchema.parse(input);
     this.snap = undefined;
+    this.stale = undefined;
     this.level = undefined;
-    this.settlements.clear();
 
     // 1. resume
-    let ep: EpisodeState | undefined;
+    let resumed: { ep?: EpisodeState; unknown?: Unknown };
     try {
-      ep = await this.resume();
+      resumed = await this.resume();
     } catch (err) {
       if (isKill(err)) throw err;
-      return this.stop("halted", undefined, `cannot resume: ${errorLine(err)}`);
+      return this.haltWithout(`cannot resume: ${errorLine(err)}`);
     }
+    let ep = resumed.ep;
     // An episode runs only under its journaled config: under another one it is aborted to local once none of its keys
     // is open; until then only an emergency acts (as its own episode, under this config).
     let settling: EpisodeState | undefined;
     if (ep && ep.configHash !== this.d.configHash) {
       if (ep.open.length > 0) settling = ep;
-      else this.abort(ep, configChanged(ep.configHash, this.d.configHash), { kind: "local" });
+      else this.retire(ep);
       ep = undefined;
     }
     if (ep?.halted && ep.open.length === 0) {
@@ -176,55 +212,54 @@ class EpisodeEngine implements Engine {
       ep = undefined;
     }
     await this.pollTransfers();
+    const haltTick = (why: string) => (ep ? this.halt(ep.id, why) : this.haltWithout(why, settling));
 
     // 2. a fresh reading
     const read = await this.read(ep ?? settling);
-    if (typeof read === "string") {
-      if (ep) return this.halt(ep, read);
-      return this.stop("halted", settling, read);
-    }
-    const snap = read;
-    if (snap.balances.walletEth < this.d.engine.lowEthAlert) this.once("low-eth", "warn", `low ETH for gas on the chain: ${snap.balances.walletEth} (alert under ${this.d.engine.lowEthAlert})`);
-    else this.alerted.delete("low-eth");
-    // A slow transfer is waited for (only emergencies act meanwhile, and it never escalates to a flatten): an alert.
-    for (const t of snap.inFlight) {
-      if (this.d.now() - Date.parse(t.startedAt) > BRIDGE_SLOW_MS) this.once(`slow:${t.id}`, "warn", `transfer ${t.id} (${t.direction}) still ${t.status} after ${BRIDGE_SLOW_MS / 60_000} min${t.note ? `: ${t.note}` : ""}`);
-    }
+    if (typeof read === "string") return haltTick(read);
+    this.alertOn(read);
 
     // 3. invariants: an emergency first
     let emergency: EpisodePlan | undefined;
     try {
-      emergency = planEmergency(this.goalContext(snap));
+      emergency = this.emergencyPlan(read);
     } catch (err) {
-      return ep ? this.halt(ep, `cannot plan on this reading: ${errorLine(err)}`) : this.stop("halted", undefined, `cannot plan on this reading: ${errorLine(err)}`);
+      return haltTick(`cannot plan on this reading: ${errorLine(err)}`);
     }
     if (settling) {
-      if (!emergency) return this.finish("waiting", settling, `episode ${settling.id} runs under another config: its ${settling.open.length} key(s) settle before it is aborted to local; only an emergency acts meanwhile`);
-      return this.newEpisode({ kind: "emergency-only" }, emergency, true);
+      if (!emergency) return this.finish("waiting", settling.id, `episode ${settling.id} runs under another config: its ${settling.open.length} key(s) settle before it is aborted to local; only an emergency acts meanwhile`);
+      return this.begin({ kind: "emergency-only" }, emergency);
     }
     // 4. continue the open episode, or plan the goal
-    return ep ? this.continueEpisode(ep, emergency) : this.newEpisode(goal, emergency);
+    return ep ? this.continueEpisode(ep, emergency, resumed.unknown) : this.newEpisode(goal, emergency);
   }
 
   // ── 1. resume ───────────────────────────────────────────────────────────────────────────────────────────────────
 
-  /** Settle every open key of every open episode; the latest open episode is the one that continues. */
-  private async resume(): Promise<EpisodeState | undefined> {
-    const ids = this.log.openIds();
+  /** Settle every open key of every open episode; the latest open episode is the one that continues (with its key whose outcome is unknown, if any). */
+  private async resume(): Promise<{ ep?: EpisodeState; unknown?: Unknown }> {
     let current: EpisodeState | undefined;
-    for (const id of ids) {
-      let ep = this.log.load(id);
-      for (const o of ep.open) this.settlements.set(keyId(o.key), await this.settleKey(ep, o));
-      ep = this.log.load(id);
+    let unknown: Unknown | undefined;
+    for (const id of this.log.openIds()) {
+      const before = this.log.load(id);
+      unknown = undefined;
+      for (const o of before.open) {
+        const s = await this.settleKey(before, o);
+        if (s.status === "unknown") unknown ??= { open: o, note: s.note };
+      }
+      const ep = this.log.load(id);
       // One episode continues: the latest. An older one (an emergency started beside an episode whose keys were still
       // settling under another config, or another process's) ends once nothing of it is open.
-      if (current && current.open.length === 0) {
-        if (current.configHash !== this.d.configHash) this.abort(current, configChanged(current.configHash, this.d.configHash), { kind: "local" });
-        else this.abort(current, `superseded by ${id}`);
-      }
+      if (current && current.open.length === 0) this.retire(current, `superseded by ${id}`);
       current = ep;
     }
-    return current;
+    return { ep: current, unknown };
+  }
+
+  /** End an episode that no longer continues: aborted to local under a changed config (its hand-over), else aborted `why`. */
+  private retire(ep: EpisodeState, why = "retired"): void {
+    if (ep.configHash !== this.d.configHash) this.abort(ep, configChanged(ep.configHash, this.d.configHash), { kind: "local" });
+    else this.abort(ep, why);
   }
 
   private async settleKey(ep: EpisodeState, o: OpenAction): Promise<Settlement> {
@@ -243,11 +278,11 @@ class EpisodeEngine implements Engine {
     for (const a of this.d.journal.actions(EPISODE_KIND)) {
       const intents = new Map<number, typeof a.steps>();
       for (const e of a.steps) {
-        const m = /^step:(\d+):(intent|settled)$/.exec(e.step);
-        if (!m) continue;
-        const i = Number(m[1]);
-        if (m[2] === "intent") intents.set(i, [...(intents.get(i) ?? []), e]);
-        else if (typeof e.data.transferId === "string") {
+        const name = parseEpisodeStep(e.step);
+        if (name?.index === undefined) continue;
+        const i = name.index;
+        if (name.phase === "intent") intents.set(i, [...(intents.get(i) ?? []), e]);
+        else if (name.phase === "settled" && typeof e.data.transferId === "string") {
           const intent = intents.get(i)?.[e.data.intent as number];
           if (intent) out.set(e.data.transferId, { episode: a.id, step: i, intent: e.data.intent as number, attempt: intent.data.attempt as number, key: intent.data.key as ActionKey, since: intent.at });
         }
@@ -296,10 +331,13 @@ class EpisodeEngine implements Engine {
     this.hlExpect = undefined;
     try {
       this.snap = await this.d.readFresh({ ...(this.minBlock !== undefined && { minBlock: this.minBlock }), ...(hlExpect && { hlExpect }), staged: ep?.staged ?? NO_STAGED });
+      this.stale = undefined;
       return this.snap;
     } catch (err) {
       if (isKill(err)) throw err;
-      return err instanceof ActionError && err.failure === "unknown" ? `outcome unknown: ${err.message}` : `cannot read the venues: ${errorLine(err)}`;
+      const why = err instanceof ActionError && err.failure === "unknown" ? `outcome unknown: ${err.message}` : `cannot read the venues: ${errorLine(err)}`;
+      if (this.snap) this.stale = `the last reading is older than the last step (${why})`;
+      return why;
     }
   }
 
@@ -307,100 +345,154 @@ class EpisodeEngine implements Engine {
     return { config: this.d.config, targets: this.d.targets, policy: this.d.policy, snap };
   }
 
+  /** The policy's emergency, planned on the reading with nothing staged: an emergency acts with each venue's own USDC, staged or not (principle 7). */
+  private emergencyPlan(snap: EngineSnapshot): EpisodePlan | undefined {
+    return planEmergency(this.goalContext(withStaged(snap, NO_STAGED)));
+  }
+
+  /** A leg is below its emergency distance on this tick's reading. */
+  private endangered(): boolean {
+    return this.snap !== undefined && belowEmergency(this.snap.policy, this.d.targets);
+  }
+
   // ── 4. continue or plan ─────────────────────────────────────────────────────────────────────────────────────────
 
-  private async continueEpisode(ep: EpisodeState, emergency: EpisodePlan | undefined): Promise<TickResult> {
+  private async continueEpisode(start: EpisodeState, emergency: EpisodePlan | undefined, unknown?: Unknown): Promise<TickResult> {
+    let ep = start;
     const snap = this.snap!;
-    // A new emergency pre-empts whatever the episode was doing: a re-plan, not a failure's rung (no recovery entry, not
-    // counted against maxReplans, and it disarms no drill).
-    if (emergency && ep.plan.kind !== "emergency") return this.runGroup(this.replan(ep, emergency, `a new emergency: ${emergency.reason}`));
-    if (ep.open.length > 0) {
-      const unknown = ep.open.find((o) => this.settlements.get(keyId(o.key))?.status === "unknown");
-      if (unknown && !ep.halted) return this.halt(ep, `the outcome of ${unknown.episode}:${unknown.step}:${unknown.intent} is unknown: ${this.settlements.get(keyId(unknown.key))!.note}`);
-      return this.finish(ep.halted ? "halted" : "waiting", ep, `${ep.open.length} key(s) still settling`);
+    // Principle 2: an unknown outcome halts the episode (L5: the operator is told how to settle it); emergencies still act.
+    if (unknown && !ep.halted) ep = this.markHalted(ep.id, `the outcome of ${keyRef(unknown.open)} is unknown: ${unknown.note}`);
+    // A rung that switched the goal (L3, L4) whose plan the process did not journal before it stopped: planned now.
+    if (ep.unplanned) {
+      const c = this.goalContext(snap);
+      let plan: EpisodePlan;
+      try {
+        plan = ep.unplanned === "L4" ? planFlat(c) : planLocal(c, ep.staged);
+      } catch (err) {
+        return this.halt(ep.id, `cannot plan ${ep.goal.kind}: ${errorLine(err)}`);
+      }
+      ep = this.replan(ep, plan, `${ep.unplanned}: the plan of goal ${ep.goal.kind}, made on resume (the process stopped before it was journaled)`);
     }
+    // A new emergency pre-empts what the episode was doing: a re-plan, not a failure's rung (no recovery entry, not
+    // counted against maxReplans, and it disarms no drill).
+    if (emergency && this.preempts(ep, emergency)) ep = this.replan(ep, emergency, `a new emergency: ${emergency.reason}`);
+    // An emergency acts on the venues with no key of ours settling (blocked()); halted or not.
     if (ep.plan.kind === "emergency") return this.runGroup(ep);
-    const down = snap.down.base ?? snap.down.hl;
-    if (down) return this.halt(ep, `${snap.down.base ? "Base" : "Hyperliquid"} cannot be read (${down}): only an emergency acts`);
-    const manual = snap.inFlight.find((t) => t.note?.includes(MANUAL));
-    if (manual) return this.halt(ep, `transfer ${manual.id}: ${manual.note}`);
-    if (ep.plan.kind !== "hedge") {
+    if (ep.halted) return this.finish("halted", ep.id, ep.halted.reason);
+    // Principle 2: nothing else acts while an outcome is not known. A transfer in flight holds no position: its step
+    // waits for it, the rest of the group does not.
+    const settling = ep.open.filter((o) => o.key.kind !== "bridge");
+    if (settling.length > 0) return this.finish("waiting", ep.id, `${settling.length} key(s) still settling`);
+    // The guards stop what is not an invariant: a hedge restore, or anything run while a leg is in emergency (a flat)
+    // or the hedge is off (a group half done), acts on the venue that responds whatever they say.
+    if (!(ep.plan.kind === "hedge" || this.invariant(emergency))) {
+      const why = this.venueHalt(snap);
+      if (why) return this.halt(ep.id, why);
       const br = this.breaker();
-      if (br) return this.halt(ep, `breaker: ${br}`);
+      if (br) return this.halt(ep.id, `breaker: ${br}`);
       const capped = this.gasCapped(this.remaining(ep).map((x) => x.step));
-      if (capped) return this.finish("waiting", ep, capped);
+      if (capped) return this.finish("waiting", ep.id, capped);
     }
     return this.runGroup(ep);
   }
 
-  /** `onlyEmergency`: an emergency beside an open episode of another config (tick), which keeps any hand-over for later. */
-  private async newEpisode(goal: Goal, emergency: EpisodePlan | undefined, onlyEmergency = false): Promise<TickResult> {
+  /**
+   * Whether a fresh emergency re-plans the episode: over any plan but an emergency, unless it is a flat both venues
+   * can run and not halted (it closes the endangered leg itself); over an emergency, when the fresh one differs and
+   * some of it can act now (a deeper one while a venue is down or a key settles: the venue that responds acts again).
+   */
+  private preempts(ep: EpisodeState, emergency: EpisodePlan): boolean {
+    const snap = this.snap!;
+    if (ep.plan.kind === "emergency") {
+      const hlKeyed = this.hlKeyOpen();
+      return fingerprint(emergency) !== ep.fingerprint && emergency.steps.some((s) => !this.blocked(s, snap, true, hlKeyed));
+    }
+    return !(ep.plan.kind === "flat" && this.bothUp(snap) && !ep.halted);
+  }
+
+  private async newEpisode(goal: Goal, emergency: EpisodePlan | undefined): Promise<TickResult> {
     const snap = this.snap!;
     const c = this.goalContext(snap);
     // An abort that named the next goal (local, after a config change) hands over to it, with what it left staged.
-    const handover = onlyEmergency ? undefined : this.handover();
+    // Goal emergency-only acts on the invariants alone: the hand-over waits for a goal that does more.
+    const handover = goal.kind === "emergency-only" ? undefined : handoverOf(this.log.newestFirst());
     const active = handover?.goal ?? goal;
-    let plan: EpisodePlan;
-    if (emergency && (active.kind !== "flat" || onlyEmergency)) plan = emergency;
-    else {
-      const down = snap.down.base ?? snap.down.hl;
-      if (down) return this.stop("halted", undefined, `${snap.down.base ? "Base" : "Hyperliquid"} cannot be read (${down}): only an emergency acts`);
-      const nd = netDelta(snap.policy, this.d.policy.maxNetDeltaRatio);
-      if (active.kind !== "flat" && nd.netDeltaUsd > nd.toleranceUsd) {
-        // The hedge pre-empts the goal (a gap of another cause: a liquidation, ADL, a crash): L2.
+    const staged = handover?.staged ?? NO_STAGED;
+    const flat = active.kind === "flat" && this.bothUp(snap);
+    // Invariants pre-empt the goal. An emergency: under goal flat with both venues up, the flat (it closes the
+    // endangered leg, run urgent); otherwise the emergency (on the venue that responds). Planned with nothing staged.
+    if (emergency) return this.begin(active, flat ? planFlat(c, active.consolidate) : emergency);
+    // The hedge (a gap of another cause: a liquidation, ADL, a crash): under goal flat with both venues up, the flat
+    // restores it by closing what is open; otherwise L2 on the venue that responds. Neither waits for a breaker or the
+    // gas cap; one that keeps coming back unchanged backs off (principle 8).
+    if (unhedged(snap.policy, this.d.policy.maxNetDeltaRatio)) {
+      let plan: EpisodePlan;
+      if (flat) plan = planFlat(c, active.consolidate);
+      else {
         const h = planHedge(c);
-        if ("halt" in h) return this.stop("halted", undefined, h.halt);
+        if ("halt" in h) return this.haltWithout(h.halt);
         plan = h;
-        this.level = "L2";
-      } else {
-        const manual = snap.inFlight.find((t) => t.note?.includes(MANUAL));
-        if (manual) return this.stop("halted", undefined, `transfer ${manual.id}: ${manual.note}`);
-        try {
-          plan = this.planGoal(active, c, handover?.staged);
-        } catch (err) {
-          return this.stop("halted", undefined, `cannot plan ${active.kind}: ${errorLine(err)}`);
-        }
-        if (plan.steps.length === 0 && !handover) return this.finish(snap.inFlight.length > 0 ? "waiting" : "idle", undefined, plan.reason);
-        if (plan.steps.length > 0) {
-          const br = this.breaker();
-          if (br) return this.stop("halted", undefined, `breaker: ${br}`);
-          const wait = this.noProgress(plan);
-          if (wait) return this.finish("waiting", undefined, wait);
-          const capped = this.gasCapped(plan.steps);
-          if (capped) return this.finish("waiting", undefined, capped);
-        }
       }
+      const wait = this.noProgress(plan, HEDGE_BACKOFF_MS);
+      if (wait) return this.finish("waiting", undefined, wait);
+      if (plan.kind === "hedge") this.level = "L2";
+      return this.begin(active, plan);
     }
-    const id = this.log.begin({ goal: active, fingerprint: fingerprint(plan), plan, config: this.config, configHash: this.d.configHash, staged: handover?.staged ?? NO_STAGED });
-    await this.alert(plan.kind === "emergency" ? "critical" : "info", `${active.kind}: ${plan.kind}${plan.cause ? ` (${plan.cause})` : ""}: ${plan.reason}`);
+    const halt = this.venueHalt(snap);
+    if (halt) return this.haltWithout(halt);
+    let plan: EpisodePlan;
+    try {
+      plan = this.planFor(active, c, staged)!;
+    } catch (err) {
+      return this.haltWithout(`cannot plan ${active.kind}: ${errorLine(err)}`);
+    }
+    if (plan.steps.length === 0 && !handover) return this.finish(snap.inFlight.length > 0 ? "waiting" : "idle", undefined, plan.reason);
+    if (plan.steps.length > 0) {
+      const br = this.breaker();
+      if (br) return this.haltWithout(`breaker: ${br}`);
+      const wait = this.noProgress(plan);
+      if (wait) return this.finish("waiting", undefined, wait);
+      const capped = this.gasCapped(plan.steps);
+      if (capped) return this.finish("waiting", undefined, capped);
+    }
+    return this.begin(active, plan, staged);
+  }
+
+  /** A new episode of `goal` running `plan` (its planned entry, an alert), then its first group. */
+  private async begin(goal: Goal, plan: EpisodePlan, staged: Staged = NO_STAGED): Promise<TickResult> {
+    const id = this.log.begin({ goal, fingerprint: fingerprint(plan), plan, config: this.config, configHash: this.d.configHash, staged });
+    if (!sameStaged(staged, this.snap!.staged)) this.snap = withStaged(this.snap!, staged);
+    await this.alert(plan.kind === "emergency" ? "critical" : "info", `${goal.kind}: ${plan.kind}${plan.cause ? ` (${plan.cause})` : ""}: ${plan.reason}`);
     return this.runGroup(this.log.load(id));
   }
 
-  /** The goal's plan now (goals.ts). */
-  private planGoal(goal: Goal, c: GoalContext, staged = NO_STAGED): EpisodePlan {
+  /**
+   * The goal's plan now (goals.ts), or undefined when it cannot be re-planned (image). `replan`: L1's, from a fresh
+   * reading inside the episode: run re-plans without the arrival, start with the balances as they are, image not at all.
+   */
+  private planFor(goal: Goal, c: GoalContext, staged: Staged, replan = false): EpisodePlan | undefined {
     switch (goal.kind) {
-      case "run": {
-        const arrival = this.pendingArrival();
-        const p = arrival ? planRun(c, arrival) : undefined;
-        return p && p.steps.length > 0 ? p : planRun(c);
-      }
+      case "run":
+        return replan ? planRun(c) : this.arrivalOr(c, () => planRun(c));
       case "emergency-only":
-        return { kind: "none", steps: [], reason: "emergency-only: no emergency" };
+        return none(replan ? "emergency-only: the emergency is over" : "emergency-only: no emergency");
       case "start":
-        return planStart(c, this.startRebalances());
+        return planStart(c, !replan && startRebalances(this.log.newestFirst()));
       case "local":
         return planLocal(c, staged);
       case "flat":
         return planFlat(c, goal.consolidate);
-      case "image": {
-        if (this.imageDone(goal)) {
-          const arrival = this.pendingArrival();
-          const p = arrival && planRun(c, arrival);
-          return p && p.steps.length > 0 ? p : { kind: "none", steps: [], reason: "image: done" };
-        }
-        return planImage(c, goal.image);
-      }
+      case "image":
+        if (replan) return undefined;
+        return imageDone(this.log.newestFirst(), goal) ? this.arrivalOr(c, () => none("image: done")) : planImage(c, goal.image);
     }
+  }
+
+  /** The arrival of a transfer of ours (planArrival) when it plans steps, else `fallback`. */
+  private arrivalOr(c: GoalContext, fallback: () => EpisodePlan): EpisodePlan {
+    const a = this.pendingArrival();
+    const p = a && planRun(c, a);
+    return p && p.steps.length > 0 ? p : fallback();
   }
 
   // ── 5. one group ────────────────────────────────────────────────────────────────────────────────────────────────
@@ -421,30 +513,35 @@ class EpisodeEngine implements Engine {
     let expect: LegState | undefined;
     for (let n = 0; n < MAX_STEPS_PER_TICK; n++) {
       ep = this.log.load(ep.id);
+      const emergency = ep.plan.kind === "emergency";
       // L5 stops everything but an emergency (an emergency re-planned into a halted episode still runs).
-      if (ep.halted && ep.plan.kind !== "emergency") return this.finish("halted", ep, ep.halted.reason);
+      if (ep.halted && !emergency) return this.finish("halted", ep.id, ep.halted.reason);
       const snap = this.snap!;
       const order = this.remaining(ep);
-      const urgent = ep.plan.kind === "emergency";
-      // A venue that cannot be read: an emergency acts on the other one (as far as the other leg's safety allows);
-      // anything else halts, hedged.
-      const runnable = order.filter((x) => !this.blocked(x.step, snap, urgent));
-      if (runnable.length < order.length && !urgent) return this.halt(ep, `a venue cannot be read (${snap.down.base ?? snap.down.hl}): only an emergency acts`);
+      // A step whose key is open (its transfer in flight) waits for it; the rest of the group goes on.
+      const waiting = new Set(ep.open.map((o) => o.step));
+      const ready = order.filter((x) => !waiting.has(x.index));
+      // A venue that cannot be read (or holds a key of ours still settling): an emergency acts on the other one, as
+      // far as the other leg's safety allows; anything else halts, hedged.
+      const hlKeyed = this.hlKeyOpen();
+      const runnable = ready.filter((x) => !this.blocked(x.step, snap, emergency, hlKeyed));
+      if (runnable.length < ready.length && !emergency) return this.halt(ep.id, `${this.blockedBy(snap)}: only an emergency acts`);
       const next = runnable[0];
       if (!next) {
-        if (order.length > 0) return this.finish("ran", ep, `the emergency ran what it could; the rest waits for ${snap.down.base ? "Base" : "Hyperliquid"} (${snap.down.base ?? snap.down.hl})`);
+        if (ready.length > 0) return this.finish("ran", ep.id, `the emergency ran what it could; the rest waits for ${this.blockedBy(snap)}`);
         // A halted episode ends aborted (next tick, once its keys are settled), never completed.
-        if (ep.halted) return this.finish("halted", ep, ep.halted.reason);
+        if (ep.halted) return this.finish("halted", ep.id, ep.halted.reason);
         // An emergency ran beside a key still settling (principle 2): nothing else acts until it is known, the hedge
         // restore (L2) included; the next tick settles it.
-        if (ep.open.length > 0) return this.finish("waiting", ep, `the group ran; ${ep.open.length} key(s) still settling: only an emergency acts until they are known`);
-        // The group ran: the hedge is checked after every group.
-        const nd = netDelta(snap.policy, this.d.policy.maxNetDeltaRatio);
-        if (nd.netDeltaUsd > nd.toleranceUsd && ep.plan.kind !== "flat") {
-          const r = this.climb(ep, undefined, { level: "L2", reason: `unhedged after the group (net delta ${nd.netDeltaUsd.toFixed(2)} USD)`, failed: "other" });
+        const settling = ep.open.filter((o) => o.key.kind !== "bridge");
+        if (settling.length > 0) return this.finish("waiting", ep.id, `the group ran; ${settling.length} key(s) still settling: only an emergency acts until they are known`);
+        // The group ran: the hedge is checked after every group (beside a transfer in flight too: it holds no position).
+        if (unhedged(snap.policy, this.d.policy.maxNetDeltaRatio) && ep.plan.kind !== "flat") {
+          const r = this.climb(ep, undefined, { level: "L2", reason: `unhedged after the group (net delta ${this.netDeltaUsd(snap).toFixed(2)} USD)`, failed: "other" });
           if (r) return r;
           continue;
         }
+        if (order.length > 0 || ep.open.length > 0) return this.finish("waiting", ep.id, `the group ran; the transfer of step ${[...waiting].join(", ")} is in flight: the episode ends once it settles`);
         return this.complete(ep);
       }
       // Principle 3: the previous step's expected post-state, on the fresh reading, before the next acts.
@@ -456,6 +553,13 @@ class EpisodeEngine implements Engine {
           if (r) return r;
           continue;
         }
+      }
+      // Principle 3: a step the fresh reading no longer fits (the price moved since the plan) is re-planned.
+      const unfit = this.unfit(ep, next.index, next.step, snap);
+      if (unfit) {
+        const r = this.climb(ep, next.index, { level: "L1", reason: unfit });
+        if (r) return r;
+        continue;
       }
       // Principle 6: the bridge is quoted before anything is staged for it.
       const bridge = this.bridgeToQuote(ep, next.index, next.step, quoted);
@@ -469,9 +573,14 @@ class EpisodeEngine implements Engine {
         }
       }
       const out = await this.runStep(ep, next.index, next.step);
+      if (out.kind === "pending") continue;
+      if (out.kind === "preempted") {
+        this.replan(this.log.load(ep.id), out.emergency, `a new emergency during the retries of ${next.step.kind}: ${out.emergency.reason}`);
+        continue;
+      }
       if (out.kind === "failed") {
         // The rung is taken on what the venues show now (a last partial fill moved the short; L2 sizes from it).
-        if (out.rung.level !== "L5" && typeof (await this.reread(ep.id)) === "string") return this.halt(this.log.load(ep.id), `the venues cannot be read after ${next.step.kind} failed`);
+        if (out.rung.level !== "L5" && typeof (await this.reread(ep.id)) === "string") return this.halt(ep.id, `the venues cannot be read after ${next.step.kind} failed`);
         const r = this.climb(this.log.load(ep.id), next.index, out.rung);
         if (r) return r;
         continue;
@@ -480,26 +589,83 @@ class EpisodeEngine implements Engine {
       if (out.transferId) {
         const t = this.d.journal.action(out.transferId);
         const note = t ? transferFromJournal(t).note : undefined;
-        if (note?.includes(MANUAL)) return this.halt(this.log.load(ep.id), `transfer ${out.transferId}: ${note}`);
+        if (note?.includes(MANUAL)) return this.halt(ep.id, `transfer ${out.transferId}: ${note}`);
       }
-      if (typeof (await this.reread(ep.id)) === "string") return this.halt(this.log.load(ep.id), "the venues cannot be read after the step");
+      const fresh = await this.reread(ep.id);
+      if (typeof fresh === "string") return this.halt(ep.id, "the venues cannot be read after the step");
+      // Principle 3, matrix row 16: a new emergency on the fresh reading pre-empts the rest of the group.
+      if (!emergency) {
+        let em: EpisodePlan | undefined;
+        try {
+          em = this.emergencyPlan(fresh);
+        } catch (err) {
+          return this.halt(ep.id, `cannot plan on this reading: ${errorLine(err)}`);
+        }
+        const now = this.log.load(ep.id);
+        if (em && this.preempts(now, em)) {
+          this.replan(now, em, `a new emergency after ${next.step.kind}: ${em.reason}`);
+          expect = undefined;
+        }
+      }
     }
-    return this.halt(this.log.load(ep.id), `more than ${MAX_STEPS_PER_TICK} steps in one tick`);
+    return this.halt(ep.id, `more than ${MAX_STEPS_PER_TICK} steps in one tick`);
   }
 
   /**
-   * Whether a step must wait for a venue that cannot be read. An emergency acts on the other venue, but never takes a
-   * leg below the other while that one's venue cannot act unless the leg itself is below emergency.
+   * Whether a step must wait: its venue cannot be read, or (Hyperliquid) holds a key of ours still settling, which a
+   * new action there could double. An emergency acts on the other venue, but never takes a leg below the other while
+   * that one's venue cannot act unless the leg itself is below emergency. A Base key settling blocks nothing: TxLane
+   * orders sends by nonce and clears a lower one of ours that blocks it.
    */
-  private blocked(step: Step, snap: EngineSnapshot, urgent: boolean): boolean {
-    const venue = step.kind === "bridge" ? (step.direction === "fromHyperCore" ? "hl" : "base") : (STEP_VENUE[step.kind] as "base" | "hl");
-    if (snap.down[venue]) return true;
-    if (!urgent) return false;
+  private blocked(step: Step, snap: EngineSnapshot, emergency: boolean, hlKeyed: boolean): boolean {
+    const venue = venueOf(step);
+    if (snap.down[venue] || (venue === "hl" && hlKeyed)) return true;
+    if (!emergency) return false;
     const s = snap.policy;
     const d = distances(s, this.d.targets);
-    if (step.kind === "resizeLong" && snap.down.hl && step.collateral * s.ratio < s.short) return !(d.lending < this.d.targets.lending.emergency);
+    const hlActs = !snap.down.hl && !hlKeyed;
+    if (step.kind === "resizeLong" && !hlActs && step.collateral * s.ratio < s.short) return !(d.lending < this.d.targets.lending.emergency);
     if (step.kind === "resizeShort" && snap.down.base && step.size < (s.collateral + (s.walletCollateral ?? 0)) * s.ratio) return !(d.perp < this.d.targets.perp.emergency);
     return false;
+  }
+
+  /** What a blocked step waits for. */
+  private blockedBy(snap: EngineSnapshot): string {
+    if (snap.down.base) return `Base cannot be read (${snap.down.base})`;
+    if (snap.down.hl) return `Hyperliquid cannot be read (${snap.down.hl})`;
+    return "Hyperliquid, where a key of ours is still settling";
+  }
+
+  /** A Hyperliquid key of any open episode not settled yet (blocked()'s `hlKeyed`). */
+  private hlKeyOpen(): boolean {
+    return this.log.openIds().some((id) => this.log.load(id).open.some((o) => isHlKey(o.key)));
+  }
+
+  private bothUp(snap: EngineSnapshot): boolean {
+    return !snap.down.base && !snap.down.hl;
+  }
+
+  /**
+   * Why a step no longer fits the fresh reading (principle 3: the price moved since the plan), or undefined: a grow of
+   * the long, or a removal staging a withdrawal, that would leave its leg under its trigger at the prices now. Emergency,
+   * flat and start plans are exempt (they shrink, or open at the target with equity).
+   */
+  private unfit(ep: EpisodeState, index: number, step: Step, snap: EngineSnapshot): string | undefined {
+    if (ep.plan.kind === "emergency" || ep.plan.kind === "flat" || ep.goal.kind === "start") return undefined;
+    const s = snap.policy;
+    const t = this.d.targets;
+    const held = s.collateral + (s.walletCollateral ?? 0);
+    if (step.kind === "resizeLong" && step.collateral > held && !stepProgress(ep.steps.find((x) => x.index === index)).swapped) {
+      const debt = s.debt + (step.collateral - held) * s.mark * s.ratio;
+      const d = lendingDistance(debt / (step.collateral * s.oracle), t.lltv);
+      if (d < t.lending.trigger) return `growing the long to ${step.collateral} would leave lending ${pct(d)} from liquidation, under its ${pct(t.lending.trigger)} trigger, at the prices now`;
+    }
+    if (step.kind === "removeMargin" && staging(ep, index, step) && s.short > 0) {
+      const usd = step.usd - stepProgress(ep.steps.find((x) => x.index === index)).usd;
+      const d = perpDistance((s.margin - usd) / (s.short * s.mark), t.maintenanceMargin);
+      if (usd >= 0.01 && d < t.perp.trigger) return `removing ${usd.toFixed(2)} USD of margin would leave the perp ${pct(d)} from liquidation, under its ${pct(t.perp.trigger)} trigger, at the mark now`;
+    }
+    return undefined;
   }
 
   /** The bridge step to quote before `step` runs (principle 6): before its staging step, else before the bridge itself. */
@@ -541,11 +707,11 @@ class EpisodeEngine implements Engine {
   private async runStep(start: EpisodeState, index: number, step: Step): Promise<Outcome> {
     let ep = start;
     let attempt = this.nextAttempt(ep, index);
-    const urgent = ep.plan.kind === "emergency" || ep.plan.kind === "hedge";
     // L2's time limit, from when the hedge broke (journaled: a restart keeps it).
     const deadline = ep.l2Since !== undefined ? ep.l2Since + this.d.engine.maxUnhedgedSeconds * 1000 : undefined;
     for (let retries = 0, remainders = 0; ; attempt++) {
       const snap = this.snap!;
+      const urgent = this.urgent(ep);
       const pre = preOf(snap);
       const slippageBps = ep.plan.kind === "flat" && step.kind === "resizeShort" ? EXECUTION.buyBackSlippageBps[Math.min(retries, EXECUTION.buyBackSlippageBps.length - 1)] : undefined;
       const ctx = this.ctx(ep, index, step, attempt, pre, slippageBps);
@@ -563,7 +729,7 @@ class EpisodeEngine implements Engine {
         const prices = { ...snap.prices, ...defined(res.prices) } as PriceStamp;
         this.log.append(ep.id, "done", { observed: res.observed, prices, costUsd: res.costUsd, ...(res.transferId && { transferId: res.transferId }) }, index);
         if (res.prices.block !== undefined) this.minBlock = Math.max(this.minBlock ?? 0, res.prices.block);
-        const expect = this.lastExpected(this.log.load(ep.id), index);
+        const expect = this.lastApplied(this.log.load(ep.id), index)?.expectedPost ?? {};
         if (STEP_VENUE[step.kind] === "hl") this.hlExpect = hlFields(Object.keys(res.observed).length > 0 ? res.observed : expect);
         return { kind: "done", expect, ...(res.transferId && { transferId: res.transferId }) };
       }
@@ -572,23 +738,35 @@ class EpisodeEngine implements Engine {
       const observed = res?.observed ?? err?.observed;
       const costUsd = res && res.kind === "partial" ? res.costUsd : (err?.costUsd ?? 0);
       this.log.append(ep.id, "failed", { class: cls, attempt, error, costUsd, ...(observed && { observed }) }, index);
-      if (res?.kind === "partial" && STEP_VENUE[step.kind] === "hl") this.hlExpect = hlFields(res.observed);
-      let rung = nextRung({ cls, error, step, preShort: pre.short ?? 0, goal: ep.goal.kind, plan: ep.plan.kind, retries, remainders, maxRetries: this.d.engine.maxRetries, staging: staging(ep, index, step) });
+      ep = this.log.load(ep.id);
+      // A burn not mined when bridgeOnce stopped following it: its key is pending (the keys table), not unknown.
+      if (cls === "unknown" && step.kind === "bridge" && ep.open.some((o) => o.step === index && o.key.kind === "bridge")) return { kind: "pending" };
+      // Principle 4: what Hyperliquid must show of a key that applied before the next reading counts.
+      if (STEP_VENUE[step.kind] === "hl" && (cls === "partial" || cls === "diverged")) {
+        const applied = this.lastApplied(ep, index);
+        if (cls === "partial" && observed && Object.keys(observed).length > 0) this.hlExpect = hlFields(observed);
+        else if (applied?.key.kind === "hlOrder") return { kind: "failed", rung: { level: "L5", reason: `${step.kind}: an order filled in part and Hyperliquid does not show the fill yet: its remainder cannot be sized` } };
+        else if (applied) this.hlExpect = hlFields(applied.expectedPost);
+      }
+      const hedged = !unhedged(this.snap!.policy, this.d.policy.maxNetDeltaRatio);
+      let rung = nextRung({ cls, error, step, preShort: pre.short ?? 0, goal: ep.goal.kind, plan: ep.plan.kind, retries, remainders, maxRetries: this.d.engine.maxRetries, staging: staging(ep, index, step), hedged });
       if (rung.level === "L0" && deadline !== undefined && this.d.now() + rung.delayMs > deadline) rung = { level: "L5", reason: `the hedge is not restored within engine.maxUnhedgedSeconds (${this.d.engine.maxUnhedgedSeconds} s): ${error}` };
       if (rung.level !== "L0") return { kind: "failed", rung };
       if (cls === "partial") remainders++;
       else retries++;
       if (rung.delayMs > 0) await this.d.sleep(rung.delayMs);
-      // Fresh state for the retry; an emergency that appeared meanwhile pre-empts a non-emergency step (L1).
+      // Fresh state for the retry; an emergency that appeared meanwhile pre-empts the step of a plan that is not
+      // urgent (a flat closes the endangered leg itself).
       const fresh = await this.read(ep);
       if (typeof fresh === "string") return { kind: "failed", rung: { level: "L5", reason: fresh } };
+      if (urgent || ep.plan.kind === "flat") continue;
       let emergency: EpisodePlan | undefined;
       try {
-        emergency = urgent ? undefined : planEmergency(this.goalContext(fresh));
+        emergency = this.emergencyPlan(fresh);
       } catch (x) {
         return { kind: "failed", rung: { level: "L5", reason: `cannot plan on this reading: ${errorLine(x)}` } };
       }
-      if (emergency) return { kind: "failed", rung: { level: "L1", reason: "a new emergency during the retries" } };
+      if (emergency) return { kind: "preempted", emergency };
     }
   }
 
@@ -609,7 +787,11 @@ class EpisodeEngine implements Engine {
         return (ctx) => a.ensureLong({ collateral: step.collateral, ...(equityUsd !== undefined && { equityUsd }) }, ctx);
       }
       case "borrow": {
-        const usd = step.usd - done.usd;
+        // Never past the target LTV on the fresh oracle (the policy's cap, x ≤ targetLtv × q × oracle − debt); an image
+        // borrows past it by design (the state a drop leaves).
+        const want = step.usd - done.usd;
+        const room = ep.plan.kind === "image" ? want : this.d.targets.targetLtv * s.collateral * s.oracle - s.debt;
+        const usd = room < want - 0.01 ? room : want;
         if (usd < 0.01) return undefined;
         return (ctx) => a.ensureDebt({ debt: s.debt + usd }, ctx);
       }
@@ -621,8 +803,13 @@ class EpisodeEngine implements Engine {
         const debt = all ? 0 : Math.max(0.01, s.debt - Math.min(usd, pre.wallet ?? 0));
         return (ctx) => a.ensureDebt({ debt }, ctx);
       }
-      case "resizeShort":
+      case "resizeShort": {
+        // A remainder under Hyperliquid's $10 minimum (which reduce-only orders meet too, but the whole short's close)
+        // cannot be placed: hedged within the tolerance, the step is done.
+        const rest = Math.abs(step.size - Math.max(0, s.short));
+        if (step.size > 0 && rest > 0 && rest * s.mark < MIN_ORDER_USD && !unhedged(s, this.d.policy.maxNetDeltaRatio)) return undefined;
         return (ctx) => a.ensureShort({ size: step.size }, ctx);
+      }
       case "addMargin": {
         const usd = Math.min(step.usd - done.usd, this.addable(ep, index, snap));
         if (usd < 0.01 || !(s.short > 0)) return undefined;
@@ -634,20 +821,36 @@ class EpisodeEngine implements Engine {
         return (ctx) => a.ensureMargin({ rawMargin: snap.rawMargin - usd }, ctx);
       }
       case "bridge": {
-        // A consolidating flat moves what is free once the short is closed, less the withdrawal reserve.
-        const usd = ep.plan.kind === "flat" ? flatWithdrawal(pre.freeMargin ?? 0) : step.usd;
-        if (ep.plan.kind === "flat" && usd < this.d.policy.minTransferUsd) return undefined;
+        let usd = step.usd;
+        if (ep.plan.kind === "flat") {
+          // A consolidating flat moves what is free once the short is closed, less the withdrawal reserve.
+          usd = maxWithdrawalUsd(pre.freeMargin ?? 0);
+          if (usd < this.d.policy.minTransferUsd) return undefined;
+        } else if (step.direction === "toHyperCore" && this.stagedByBorrow(ep)) {
+          // What its borrow staged, which a borrow capped on the fresh oracle made less than planned.
+          if (ep.staged.chainUsd + 0.01 < usd) usd = Math.floor(ep.staged.chainUsd * 1e6) / 1e6;
+          if (usd < this.d.policy.minTransferUsd) return undefined;
+        }
         return (ctx) => a.bridgeOnce({ direction: step.direction, usd }, ctx);
       }
     }
   }
 
-  /** Free USDC an addMargin may take: what is free net of staging, less a withdrawal the plan still has to make. */
+  /** The plan stages USDC for its transfer to Hyperliquid with a borrow. */
+  private stagedByBorrow(ep: EpisodeState): boolean {
+    return ep.plan.steps.some((s, i) => s.kind === "borrow" && staging(ep, ep.planBase + i, s));
+  }
+
+  /**
+   * Free USDC an addMargin may take: what is free net of staging (under goal local, what is free at all: local re-adds
+   * the staged margin), less a withdrawal the plan still has to make.
+   */
   private addable(ep: EpisodeState, index: number, snap: EngineSnapshot): number {
     const done = new Set(ep.steps.filter((s) => s.done).map((s) => s.index));
     const withdrawal = ep.plan.steps.find((s, i) => s.kind === "bridge" && s.direction === "fromHyperCore" && !done.has(ep.planBase + i) && ep.planBase + i !== index);
     const keep = withdrawal && withdrawal.kind === "bridge" && ep.staged.hlUsd === 0 ? withdrawal.usd + HL_WITHDRAW_RESERVE_USD : 0;
-    return Math.max(0, snap.policy.freeMargin - keep);
+    const free = ep.goal.kind === "local" ? (preOf(snap).freeMargin ?? 0) : snap.policy.freeMargin;
+    return Math.max(0, free - keep);
   }
 
   // ── The ladder ──────────────────────────────────────────────────────────────────────────────────────────────────
@@ -665,68 +868,49 @@ class EpisodeEngine implements Engine {
       case "L0":
         return undefined;
       case "L1": {
-        const l1 = ep.recoveries.filter((r) => r.level === "L1").length;
-        if (l1 >= this.d.engine.maxReplans) {
+        if (ep.l1 >= this.d.engine.maxReplans) {
           // A leg below emergency with no working path while both venues respond: L4.
-          if (ep.plan.kind === "emergency" && hlUp && baseUp && ep.goal.kind !== "flat") return this.climb(ep, index, { level: "L4", reason: `the emergency has no working path after ${l1} re-plans: ${rung.reason}` });
-          return ep.open.length > 0 ? this.halt(ep, `out of re-plans: ${rung.reason}`) : this.abortResult(ep, `out of re-plans (${l1}): ${rung.reason}`);
+          if (ep.plan.kind === "emergency" && hlUp && baseUp && ep.goal.kind !== "flat") return this.climb(ep, index, { level: "L4", reason: `the emergency has no working path after ${ep.l1} re-plans: ${rung.reason}` });
+          return ep.open.length > 0 ? this.halt(ep.id, `out of re-plans: ${rung.reason}`) : this.abortResult(ep, `out of re-plans (${ep.l1}): ${rung.reason}`);
         }
         let plan: EpisodePlan | undefined;
         try {
-          plan = this.replanFor(ep, c);
+          // An emergency first, but under goal flat with both venues up (the flat closes the endangered leg itself).
+          const emergency = this.emergencyPlan(snap);
+          plan = emergency && !(ep.goal.kind === "flat" && hlUp && baseUp) ? emergency : this.planFor(ep.goal, c, ep.staged, true);
         } catch (err) {
-          return this.halt(ep, `cannot re-plan: ${errorLine(err)}`);
+          return this.halt(ep.id, `cannot re-plan: ${errorLine(err)}`);
         }
         this.recovery(ep, { level: "L1", reason: rung.reason, ...(index !== undefined && { step: index }) });
-        if (!plan) return ep.open.length > 0 ? this.halt(ep, rung.reason) : this.abortResult(this.log.load(ep.id), `${ep.goal.kind} cannot be re-planned: ${rung.reason}`);
+        if (!plan) return ep.open.length > 0 ? this.halt(ep.id, rung.reason) : this.abortResult(ep, `${ep.goal.kind} cannot be re-planned: ${rung.reason}`);
         this.replan(this.log.load(ep.id), plan, rung.reason);
         return undefined;
       }
       case "L2": {
-        const nd = netDelta(snap.policy, this.d.policy.maxNetDeltaRatio);
         // Hedged within tolerance after all: nothing to restore, the plan is re-made instead.
-        if (!(nd.netDeltaUsd > nd.toleranceUsd)) return this.climb(ep, index, { level: "L1", reason: `${rung.reason} (still hedged)` });
-        if (ep.recoveries.filter((r) => r.level === "L2").length >= MAX_L2) return this.halt(ep, `the hedge cannot be restored: ${rung.reason}`);
+        if (!unhedged(snap.policy, this.d.policy.maxNetDeltaRatio)) return this.climb(ep, index, { level: "L1", reason: `${rung.reason} (still hedged)` });
+        if (ep.recoveries.filter((r) => r.level === "L2").length >= MAX_L2) return this.halt(ep.id, `the hedge cannot be restored: ${rung.reason}`);
         const h = hedgeSteps(snap.policy, this.d.targets, rung.failed, hlUp, baseUp);
-        if ("halt" in h) return this.halt(ep, `${rung.reason}; ${h.halt}`);
+        if ("halt" in h) return this.halt(ep.id, `${rung.reason}; ${h.halt}`);
         // The rest of the episode is dropped: L2's steps are its plan from here (fold), timed from when the hedge broke.
         this.recovery(ep, { level: "L2", reason: rung.reason, ...(index !== undefined && { step: index }), steps: h.steps });
         return undefined;
       }
       case "L3": {
+        // The goal switch and its plan are two entries: a process that stops between them plans the goal on resume.
         this.recovery(ep, { level: "L3", reason: rung.reason, ...(index !== undefined && { step: index }), goal: { kind: "local" } });
         const now = this.log.load(ep.id);
         this.replan(now, planLocal(c, now.staged), `L3: ${rung.reason}`);
         return undefined;
       }
       case "L4": {
-        if (!hlUp || !baseUp) return this.halt(ep, `flat needs both venues (${snap.down.base ?? snap.down.hl}): the long is kept, hedged as it is; ${rung.reason}`);
+        if (!hlUp || !baseUp) return this.halt(ep.id, `flat needs both venues (${snap.down.base ?? snap.down.hl}): the long is kept, hedged as it is; ${rung.reason}`);
         this.recovery(ep, { level: "L4", reason: rung.reason, ...(index !== undefined && { step: index }), goal: { kind: "flat" } });
         this.replan(this.log.load(ep.id), planFlat(c), `L4: ${rung.reason}`);
         return undefined;
       }
       case "L5":
-        return this.halt(ep, rung.reason);
-    }
-  }
-
-  /** The active goal's plan again, from the fresh reading (L1); image cannot be re-planned (undefined). */
-  private replanFor(ep: EpisodeState, c: GoalContext): EpisodePlan | undefined {
-    const emergency = planEmergency(c);
-    if (emergency && ep.goal.kind !== "flat") return emergency;
-    switch (ep.goal.kind) {
-      case "run":
-        return planRun(c);
-      case "emergency-only":
-        return { kind: "none", steps: [], reason: "emergency-only: the emergency is over" };
-      case "start":
-        return planStart(c, false);
-      case "local":
-        return planLocal(c, ep.staged);
-      case "flat":
-        return planFlat(c, ep.goal.consolidate);
-      case "image":
-        return undefined;
+        return this.halt(ep.id, rung.reason);
     }
   }
 
@@ -736,9 +920,16 @@ class EpisodeEngine implements Engine {
     void this.alert(rungIndex(data.level) >= 4 ? "critical" : "warn", `episode ${ep.id}: ${data.level}: ${data.reason}`);
   }
 
-  /** A new plan for the episode, journaled `replanned` (maxReplans bounds the L1 recoveries, not these). */
+  /**
+   * A new plan for the episode, journaled `replanned` (maxReplans bounds the L1 recoveries, not these), with what stays
+   * staged: an emergency spends what was staged (it is planned on the reading with nothing staged); goal local keeps it
+   * (it unstages it); any other plan keeps only what a transfer it still makes was staged for.
+   */
   private replan(ep: EpisodeState, plan: EpisodePlan, reason: string): EpisodeState {
-    this.log.append(ep.id, "replanned", { plan, fingerprint: fingerprint(plan), count: ep.replans + 1, reason, staged: ep.staged });
+    const sends = (direction: "toHyperCore" | "fromHyperCore") => plan.steps.some((s) => s.kind === "bridge" && s.direction === direction);
+    const staged = plan.kind === "emergency" ? NO_STAGED : ep.goal.kind === "local" ? ep.staged : { chainUsd: sends("toHyperCore") ? ep.staged.chainUsd : 0, hlUsd: sends("fromHyperCore") ? ep.staged.hlUsd : 0 };
+    this.log.append(ep.id, "replanned", { plan, fingerprint: fingerprint(plan), count: ep.replans + 1, reason, staged });
+    if (!sameStaged(staged, this.snap!.staged)) this.snap = withStaged(this.snap!, staged);
     return this.log.load(ep.id);
   }
 
@@ -750,32 +941,42 @@ class EpisodeEngine implements Engine {
   // ── Ends ────────────────────────────────────────────────────────────────────────────────────────────────────────
 
   /** L5: the episode stays open, resume keeps settling its keys; it ends `aborted` once none is open. */
-  private halt(ep: EpisodeState, reason: string): TickResult {
-    const now = this.log.load(ep.id);
-    if (now.halted?.reason !== reason) this.log.append(ep.id, "halted", { reason, resolve: resolveCommands(now.open) });
+  private halt(id: string, reason: string): TickResult {
+    this.markHalted(id, reason);
+    return this.finish("halted", id, reason);
+  }
+
+  /** Journal L5 (once per reason) and alert with the exact `lfa resolve` commands. */
+  private markHalted(id: string, reason: string): EpisodeState {
+    const now = this.log.load(id);
+    if (now.halted?.reason !== reason) this.log.append(id, "halted", { reason, resolve: resolveCommands(now.open) });
     this.reached("L5");
-    void this.alert("critical", `episode ${ep.id} halted: ${reason}${now.open.length > 0 ? `; settle with: ${resolveCommands(now.open).join(" | ")}` : ""}`);
-    return this.finish("halted", this.log.load(ep.id), reason);
+    void this.alert("critical", `episode ${id} halted: ${reason}${now.open.length > 0 ? `; settle with: ${resolveCommands(now.open).join(" | ")}` : ""}`);
+    return this.log.load(id);
   }
 
   /**
    * The plan is done: `completed`, unless it was a rewind (L2, L3 or L4 took over from the goal, which was not
-   * reached): then `aborted` (`aborted:drill` when a drill fired), so a goal that keeps failing trips the breaker.
+   * reached): then `aborted` (`aborted:drill` when a drill caused it), so a goal that keeps failing trips the breaker.
    */
   private complete(ep: EpisodeState): TickResult {
     // An end is valid only with no key open (an older step's key still settling, e.g. under an emergency's re-plan).
-    if (ep.open.length > 0) return this.finish("waiting", ep, `the plan is done; ${ep.open.length} key(s) still settling before the episode ends`);
+    if (ep.open.length > 0) return this.finish("waiting", ep.id, `the plan is done; ${ep.open.length} key(s) still settling before the episode ends`);
     const rewind = ep.recoveries.find((r) => r.level === "L2" || r.level === "L3" || r.level === "L4");
     if (rewind) return this.abortResult(ep, `rewound (${rewind.level}): ${rewind.reason}`);
     this.log.end(ep.id, "completed", { costUsd: ep.costUsd });
-    return this.finish("ended", this.log.load(ep.id), `completed: ${ep.plan.reason}`, "completed");
+    return this.finish("ended", ep.id, `completed: ${ep.plan.reason}`, "completed");
   }
 
-  /** Ends the episode `aborted`, or `aborted:drill` when it fired an armed fault (not counted by the breakers); `next` hands over to that goal. */
+  /**
+   * Ends the episode `aborted`, or `aborted:drill` when the failure that ended it (its last failed attempt) hit an
+   * armed fault: a drill recovered at L0 and a real failure after it count for the breakers. `next` hands over to that goal.
+   */
   private abort(ep: EpisodeState, reason: string, next?: Goal): EpisodeEnd {
-    const point = ep.faultPoints.at(-1);
-    if (point && !next) {
-      this.log.end(ep.id, "aborted:drill", { reason, costUsd: ep.costUsd, point: point as FaultPoint });
+    const last = ep.lastFailure;
+    const fault = last && ep.steps.find((s) => s.index === last.step)?.faults.findLast((f) => f.attempt === last.attempt);
+    if (fault && !next) {
+      this.log.end(ep.id, "aborted:drill", { reason, costUsd: ep.costUsd, point: fault.point as FaultPoint });
       return "aborted:drill";
     }
     this.log.end(ep.id, "aborted", { reason, costUsd: ep.costUsd, ...(next && { next }) });
@@ -784,54 +985,42 @@ class EpisodeEngine implements Engine {
   }
 
   private abortResult(ep: EpisodeState, reason: string): TickResult {
-    const end = this.abort(ep, reason);
-    return this.finish("ended", this.log.load(ep.id), reason, end);
-  }
-
-  /**
-   * The goal an abort named, with what it left staged, while no episode of a goal has been planned since (an
-   * emergency or a hedge restore pre-empting it does not take the hand-over: it runs first, then the named goal).
-   */
-  private handover(): { goal: Goal; staged: EpisodeState["staged"] } | undefined {
-    for (const id of this.log.ids().reverse()) {
-      const ep = this.log.load(id);
-      if (ep.planKind === "emergency" || ep.planKind === "hedge") continue;
-      return ep.end === "aborted" && ep.next ? { goal: ep.next, staged: ep.staged } : undefined;
-    }
-    return undefined;
+    return this.finish("ended", ep.id, reason, this.abort(ep, reason));
   }
 
   // ── Guards ──────────────────────────────────────────────────────────────────────────────────────────────────────
 
-  /** The breakers over the last 24 h of episodes (newest first, stopping before the window). */
+  /** An invariant is at stake: an emergency, a leg below its emergency distance, or the hedge off. */
+  private invariant(emergency: EpisodePlan | undefined): boolean {
+    return emergency !== undefined || this.endangered() || unhedged(this.snap!.policy, this.d.policy.maxNetDeltaRatio);
+  }
+
+  /** Why work that is not an invariant halts: a venue that cannot be read, or a transfer marked CHECK MANUALLY. */
+  private venueHalt(snap: EngineSnapshot): string | undefined {
+    const down = snap.down.base ?? snap.down.hl;
+    if (down) return `${snap.down.base ? "Base" : "Hyperliquid"} cannot be read (${down}): only an emergency acts`;
+    const manual = snap.inFlight.find((t) => t.note?.includes(MANUAL));
+    return manual && `transfer ${manual.id}: ${manual.note}`;
+  }
+
+  /** The breakers over the last 24 h of episodes. */
   private breaker(): string | undefined {
-    const since = this.d.now() - EXECUTION.breakerWindowMs;
-    const recent: EpisodeState[] = [];
-    for (const id of this.log.ids().reverse()) {
-      const ep = this.log.load(id);
-      if (ep.end && ep.endedAt! < since) break;
-      recent.push(ep);
-    }
-    const why = breaker(recent, this.d.engine, this.d.now());
-    if (why) this.once("breaker", "critical", `breaker: ${why}; only emergencies act (no flatten)`);
+    const why = breaker(inWindow(this.log.newestFirst(), this.d.now()), this.d.engine, this.d.now());
+    if (why) this.once("breaker", "critical", `breaker: ${why}; only emergencies and the hedge restore act (no flatten)`);
     else this.alerted.delete("breaker");
     return why;
   }
 
-  /** Principle 8: the plan an episode ended with came back unchanged: wait, doubling per repeat (emergencies never wait). */
-  private noProgress(plan: EpisodePlan): string | undefined {
-    if (plan.kind === "emergency" || plan.kind === "hedge") return undefined;
+  /**
+   * Principle 8: the plan an episode ended with came back unchanged: wait, doubling per repeat, up to `backoff.max`
+   * (an emergency never waits; a hedge restore on HEDGE_BACKOFF_MS).
+   */
+  private noProgress(plan: EpisodePlan, backoff: { first: number; max: number } = NO_PROGRESS_BACKOFF_MS): string | undefined {
+    if (plan.kind === "emergency") return undefined;
     const fp = fingerprint(plan);
-    let streak = 0;
-    let lastEnd = 0;
-    for (const id of this.log.ids().reverse()) {
-      const ep = this.log.load(id);
-      if (ep.planFingerprint !== fp) break;
-      streak++;
-      lastEnd = Math.max(lastEnd, ep.endedAt ?? 0);
-    }
+    const { streak, lastEnd } = sameStreak(this.log.newestFirst(), fp);
     if (streak === 0) return undefined;
-    const until = lastEnd + Math.min(NO_PROGRESS_BACKOFF_MS.first * 2 ** (streak - 1), NO_PROGRESS_BACKOFF_MS.max);
+    const until = lastEnd + Math.min(backoff.first * 2 ** (streak - 1), backoff.max);
     if (this.d.now() >= until) return undefined;
     const why = `no progress: the same plan as the last ${streak} episode(s) (${plan.reason}); backing off until ${new Date(until).toISOString()}`;
     this.once(`no-progress:${fp}`, "warn", why);
@@ -850,28 +1039,12 @@ class EpisodeEngine implements Engine {
     return why;
   }
 
-  /** A start sizes from the balances as they are once its transfer arrived (the latest episode: a start that bridged). */
-  private startRebalances(): boolean {
-    const last = this.log.ids().at(-1);
-    if (!last) return true;
-    const ep = this.log.load(last);
-    return !(ep.planGoal.kind === "start" && ep.end === "completed" && ep.plan.steps.some((s) => s.kind === "bridge"));
-  }
-
-  /**
-   * image(x) is one-shot: done once an episode of it ended (completed, or aborted part-way: it is relative to the state
-   * it was planned on, so it is never run again on top of itself) and no other goal has run since.
-   */
-  private imageDone(goal: Extract<Goal, { kind: "image" }>): boolean {
-    for (const id of this.log.ids().reverse()) {
-      const ep = this.log.load(id);
-      if (ep.planGoal.kind !== "image") return false;
-      if (JSON.stringify(ep.planGoal) === JSON.stringify(goal) && ep.planKind === "image" && ep.end) return true;
-    }
-    return false;
-  }
-
   // ── The step's context ──────────────────────────────────────────────────────────────────────────────────────────
+
+  /** Whether the episode's steps act urgently now: an emergency or a hedge restore, or anything run while a leg is below emergency (a flat closing it). */
+  private urgent(ep: EpisodeState): boolean {
+    return urgentPlan(ep.plan.kind) || this.endangered();
+  }
 
   /**
    * The ActionContext of one attempt. record() journals `step:<i>:intent` (fsynced, principle 1) with the key's
@@ -886,7 +1059,7 @@ class EpisodeEngine implements Engine {
       step: index,
       attempt,
       pre,
-      urgent: ep.plan.kind === "emergency" || ep.plan.kind === "hedge",
+      urgent: this.urgent(ep),
       ...(slippageBps !== undefined && { slippageBps }),
       record: (key) => {
         const now = this.log.load(id);
@@ -919,11 +1092,11 @@ class EpisodeEngine implements Engine {
     return Math.max(-1, ...s.intents.map((x) => x.attempt), ...s.failed.map((x) => x.attempt), ...s.faults.map((x) => x.attempt)) + 1;
   }
 
-  /** The step's expected post-state: that of its last key applied (a cancel expects nothing). */
-  private lastExpected(ep: EpisodeState, index: number): LegState {
+  /** The step's last key applied (a cancel aside), whose expectedPost the venue must show next. */
+  private lastApplied(ep: EpisodeState, index: number): StepIntent | undefined {
     const s = ep.steps.find((x) => x.index === index);
     const applied = (s?.settled ?? []).map((x) => (x.status === "applied" ? s!.intents[x.intent]! : undefined)).filter((i) => i && !(i.key.kind === "baseTx" && i.key.cancelOf));
-    return applied.at(-1)?.expectedPost ?? {};
+    return applied.at(-1);
   }
 
   private async reread(id: string): Promise<EngineSnapshot | string> {
@@ -932,18 +1105,45 @@ class EpisodeEngine implements Engine {
 
   // ── Results and alerts ──────────────────────────────────────────────────────────────────────────────────────────
 
-  private finish(status: Status, ep: EpisodeState | undefined, reason: string, end?: EpisodeEnd): TickResult {
-    const open = this.log.openIds().flatMap((id) => this.log.load(id).open);
-    const safe: SafeVerdict = this.snap
-      ? isSafe(this.snap.policy, this.d.targets, this.d.policy.maxNetDeltaRatio, open)
-      : { safe: false, netDeltaUsd: 0, toleranceUsd: 0, reasons: ["no reading of the venues"] };
-    return { status, ...(ep && { episode: ep.id }), ...(end && { end }), ...(this.level && { recovery: this.level }), safe, open, reason };
+  private netDeltaUsd(snap: EngineSnapshot): number {
+    const s = snap.policy;
+    return Math.abs((s.collateral + (s.walletCollateral ?? 0)) * s.ratio - s.short) * s.mark;
   }
 
-  /** A result without an episode; a halt alerts once per reason. */
-  private stop(status: Status, ep: EpisodeState | undefined, reason: string): TickResult {
-    if (status === "halted") this.once("halt", "critical", reason);
-    return this.finish(status, ep, reason);
+  /**
+   * The tick's result. isSafe on this tick's reading, unsafe as well where that reading cannot vouch for a venue: one
+   * that could not be read (its fields are the last good reading), or a read after a step that failed.
+   */
+  private finish(status: Status, id: string | undefined, reason: string, end?: EpisodeEnd): TickResult {
+    const open = this.log.openIds().flatMap((x) => this.log.load(x).open);
+    const snap = this.snap;
+    const unseen = snap
+      ? [
+          ...(snap.down.base ? [`Base cannot be read (${snap.down.base}): its leg is the last good reading`] : []),
+          ...(snap.down.hl ? [`Hyperliquid cannot be read (${snap.down.hl}): its leg is the last good reading`] : []),
+          ...(this.stale ? [this.stale] : []),
+        ]
+      : [];
+    const safe: SafeVerdict = snap ? isSafe(snap.policy, this.d.targets, this.d.policy.maxNetDeltaRatio, open, unseen) : { safe: false, netDeltaUsd: 0, toleranceUsd: 0, reasons: ["no reading of the venues"] };
+    return { status, ...(id && { episode: id }), ...(end && { end }), ...(this.level && { recovery: this.level }), safe, open, reason };
+  }
+
+  /** L5 with no episode of this config to halt (`settling`: one of another config whose keys settle); alerted once per reason. */
+  private haltWithout(reason: string, settling?: EpisodeState): TickResult {
+    this.once("halt", "critical", reason);
+    return this.finish("halted", settling?.id, reason);
+  }
+
+  /** The alerts a reading raises: low ETH (for an urgent send at a spiking base fee too), a transfer slow to arrive. */
+  private alertOn(snap: EngineSnapshot): void {
+    const urgentEth = (URGENT_STEP_GAS * EXECUTION.baseFeeMultiple.urgent * URGENT_SPIKE * snap.baseFeeGwei) / 1e9;
+    const need = Math.max(this.d.engine.lowEthAlert, urgentEth);
+    if (snap.balances.walletEth < need) this.once("low-eth", "warn", `low ETH for gas on the chain: ${snap.balances.walletEth} (alert under ${need}: engine.lowEthAlert, or an urgent send of the largest step at ${URGENT_SPIKE}× today's base fee)`);
+    else this.alerted.delete("low-eth");
+    // A slow transfer is waited for (only emergencies act meanwhile, and it never escalates to a flatten): an alert.
+    for (const t of snap.inFlight) {
+      if (this.d.now() - Date.parse(t.startedAt) > BRIDGE_SLOW_MS) this.once(`slow:${t.id}`, "warn", `transfer ${t.id} (${t.direction}) still ${t.status} after ${BRIDGE_SLOW_MS / 60_000} min${t.note ? `: ${t.note}` : ""}`);
+    }
   }
 
   private once(key: string, severity: "info" | "warn" | "critical", text: string): void {
@@ -967,7 +1167,7 @@ class EpisodeEngine implements Engine {
  * steps 1; the bridge send to Hyperliquid (a Base burn) 2; Hyperliquid steps 3; a withdrawal from Hyperliquid 4 (it
  * sends what the Hyperliquid steps before it freed). Ties keep the plan's order.
  */
-export function groupRank(plan: Pick<EpisodePlan, "kind" | "steps">, step: Step, pos: number): number {
+function groupRank(plan: Pick<EpisodePlan, "kind">, step: Step, pos: number): number {
   if (plan.kind === "emergency" && pos === 0 && step.kind === "addMargin") return 0;
   if (step.kind === "bridge") return step.direction === "toHyperCore" ? 2 : 4;
   return STEP_VENUE[step.kind] === "base" ? 1 : 3;

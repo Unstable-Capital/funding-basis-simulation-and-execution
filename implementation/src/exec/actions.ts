@@ -55,8 +55,8 @@ import type { Journal, JournalEntry } from "../state/journal.ts";
 import { buyOracleCheck, sellOracleCheck } from "../strategy/long.ts";
 import { deriveTargets, perpDistance, type Targets } from "../strategy/targets.ts";
 import { bumpMinOut, DrillError, DrillReject, fireFault, isKill, killProcess } from "./drill.ts";
-import { awaitHlOrder, lookHlOrder, settleSigned, type HlKeyDeps, type HlOrderKey, type HlSignedKey } from "./hl-keys.ts";
-import { baseLegs, casMismatches, fundingSlack, hlLegs, hlShows, pollHl, readHl, type BaseReading, type BaseReads, type HlReading, type PollDeps } from "./snapshot.ts";
+import { awaitHlOrder, settleOrder, settleSigned, type HlKeyDeps, type HlOrderKey, type HlSignedKey } from "./hl-keys.ts";
+import { baseLegs, casMismatches, fundingSlack, hlLegs, hlShows, journaledBlock, pollHl, readHl, type BaseReading, type BaseReads, type HlReading, type PollDeps } from "./snapshot.ts";
 
 /** The lending leg: TxLane for every transaction, the resize API for the long, borrow and repay calls, pinned reads. */
 export interface BaseSide {
@@ -105,8 +105,8 @@ export const BRIDGE_FOLLOW_MS = EXECUTION.hlReadAfterWriteMs;
 const MIN_LONG_TRADE_USD = 1;
 /** A debt change below a cent is skipped. */
 const MIN_DEBT_MOVE_USD = 0.01;
-/** A margin change below a cent is skipped. */
-const MIN_MARGIN_MOVE_USD = 0.01;
+/** A margin change below a cent is skipped, and a move within a cent of its amount counts as all of it. */
+const MARGIN_EPSILON_USD = 0.01;
 /** Hyperliquid's clock is measured again after this long (KeyedHyperliquid.clockSkew). */
 const SKEW_TTL_MS = 10 * 60_000;
 /**
@@ -151,12 +151,19 @@ class JournaledActions implements Actions {
   private readonly kill: (point: FaultPoint) => never;
   private readonly coin: string;
   private skew?: { at: number; ms: number };
+  /**
+   * The newest Base block of ours this process knows (a receipt, a read-back, a block an action read at), seeded from
+   * the journal: every Base read of an action is pinned at or after it (principle 4), so a load-balanced RPC answering
+   * from a backend that has not seen our last transaction cannot make a compare-and-set find the venue "moved".
+   */
+  private baseFloor: number;
 
   constructor(private readonly d: ActionsDeps) {
     this.now = d.now ?? Date.now;
     this.sleep = d.sleep ?? ((ms) => new Promise((r) => setTimeout(r, ms)));
     this.kill = d.kill ?? killProcess;
     this.coin = d.market.hedge.coin;
+    this.baseFloor = journaledBlock(d.journal) ?? 0;
   }
 
   // ── Bridge ─────────────────────────────────────────────────────────────────────────────────────────────────────
@@ -349,7 +356,7 @@ class JournaledActions implements Actions {
       if (lacks(r.state.leverage.value) && r.state.position) {
         // Surplus margin first, down to the removal floor with headroom.
         const move = microUp(Math.min(this.removable(r), need(r.state.leverage.value) - free()));
-        if (move >= MIN_MARGIN_MOVE_USD) r = await this.moveMarginWithin(K, -move, r, ctx);
+        if (move >= MARGIN_EPSILON_USD) r = await this.moveMarginWithin(K, -move, r, ctx);
       }
       if (lacks(r.state.leverage.value)) {
         // Then the setting (raising keeps the margin), only as far as the grown short stays at or above the perp
@@ -385,19 +392,19 @@ class JournaledActions implements Actions {
       if (!p) throw new ActionError("infeasible", `no ${this.coin} position to move margin on`);
       const delta = target.rawMargin - p.rawMargin;
       const K: HlStepKind = delta < 0 ? "removeMargin" : "addMargin";
-      if (Math.abs(delta) < MIN_MARGIN_MOVE_USD) return this.hlDone(r, 0);
+      if (Math.abs(delta) < MARGIN_EPSILON_USD) return this.hlDone(r, 0);
       this.fire(ctx, `after:${K}.quote`);
       let usd: number;
       if (delta > 0) {
         usd = microDown(Math.min(delta, hlLegs(r).freeMargin!));
-        if (usd < MIN_MARGIN_MOVE_USD) throw new ActionError("infeasible", `no free USDC to add (${hlLegs(r).freeMargin} free)`);
+        if (usd < MARGIN_EPSILON_USD) throw new ActionError("infeasible", `no free USDC to add (${hlLegs(r).freeMargin} free)`);
       } else {
         // Removals stop at the removal floor, with headroom for the mark moving before the move lands.
         usd = -microDown(Math.min(-delta, this.removable(r)));
-        if (-usd < MIN_MARGIN_MOVE_USD) throw new ActionError("infeasible", `the margin is at the removal floor (max(notional / leverage, 10%) with ${ADVERSE_MOVE * 100}% headroom)`);
+        if (-usd < MARGIN_EPSILON_USD) throw new ActionError("infeasible", `the margin is at the removal floor (max(notional / leverage, 10%) with ${ADVERSE_MOVE * 100}% headroom)`);
       }
       const after = await this.moveMargin(K, usd, r, ctx);
-      const kind = Math.abs(usd) < Math.abs(delta) - MIN_MARGIN_MOVE_USD ? "partial" : "done";
+      const kind = Math.abs(usd) < Math.abs(delta) - MARGIN_EPSILON_USD ? "partial" : "done";
       return { kind, observed: after.shown ? hlLegs(after.reading) : {}, prices: { mark: (after.reading ?? r).market.mark, ts: this.now() }, costUsd: 0 };
     } catch (err) {
       throw this.failure(err);
@@ -411,10 +418,10 @@ class JournaledActions implements Actions {
     let s: Settlement;
     switch (key.kind) {
       case "baseTx":
-        // TxLane journals what it learns (and records a cancel past the deadline) itself.
-        return this.need(this.d.base, "Base").lane.settle(key, ctx);
+        // TxLane journals what it learns (and records a cancel past the deadline) itself; a receipt raises the floor.
+        return this.need(this.d.base, "Base").lane.settle(key, { ...ctx, settled: (k, x) => this.settledTx(ctx, k, x) });
       case "hlOrder":
-        s = (await lookHlOrder(key, this.hlDeps())).settlement;
+        s = await settleOrder(key, this.hlDeps());
         break;
       case "hlMargin":
       case "hlLeverage":
@@ -442,13 +449,27 @@ class JournaledActions implements Actions {
 
   // ── Base helpers ───────────────────────────────────────────────────────────────────────────────────────────────
 
-  private async readBase(minBlock?: number): Promise<BaseReading> {
+  /** A Base reading at or after the floor (our last receipt's block, or any block read since); it raises the floor. */
+  private async readBase(): Promise<BaseReading> {
+    let r: BaseReading;
     try {
-      return await this.need(this.d.base, "Base").reads.read({ minBlock });
+      r = await this.need(this.d.base, "Base").reads.read(this.baseFloor > 0 ? { minBlock: this.baseFloor } : {});
     } catch (err) {
       if (err instanceof ActionError) throw err;
       throw new ActionError("transient", `Base unreadable: ${errorLine(err)}`, { cause: err });
     }
+    this.seen(r.block);
+    return r;
+  }
+
+  private seen(block: number): void {
+    if (block > this.baseFloor) this.baseFloor = block;
+  }
+
+  /** ctx.settled for a TxLane key, a mined receipt raising the floor first. */
+  private settledTx(ctx: Pick<ActionContext, "settled">, key: ActionKey, s: KnownSettlement): void {
+    if (s.status === "applied" && s.block !== undefined) this.seen(s.block);
+    ctx.settled(key, s);
   }
 
   /** Send the calls in order through TxLane, one key each, each settled before the next; then read back at the last receipt's block. */
@@ -459,7 +480,7 @@ class JournaledActions implements Actions {
     for (const call of calls) {
       let out;
       try {
-        out = await b.lane.send(call, { record: (k) => ctx.record(k), settled: (k, s) => ctx.settled(k, s), urgent: ctx.urgent, at: (p) => this.txPoint(ctx, K, p) });
+        out = await b.lane.send(call, { record: (k) => ctx.record(k), settled: (k, s) => this.settledTx(ctx, k, s), urgent: ctx.urgent, at: (p) => this.txPoint(ctx, K, p) });
       } catch (err) {
         if (err instanceof TxRefusedError) throw new ActionError("refused", err.message, { cause: err, costUsd: await this.gas(costWei) });
         if (err instanceof TxPendingError) throw new ActionError("unknown", err.message, { cause: err, costUsd: await this.gas(costWei) });
@@ -469,10 +490,11 @@ class JournaledActions implements Actions {
       if (out.status === "reverted") throw new ActionError("reverted", `${call.description}: reverted (${out.note})`, { costUsd: await this.gas(costWei) });
       if (out.status === "cancelled") throw new ActionError("transient", `${call.description}: never landed (${out.note})`, { costUsd: await this.gas(costWei) });
       block = Number(out.receipt.blockNumber);
+      this.seen(block);
     }
     let r: BaseReading | undefined;
     try {
-      r = await b.reads.read({ minBlock: block });
+      r = await this.readBase();
     } catch (err) {
       // Every key is settled: the outcome is known, only the read-back failed; the engine's next reading pins at this block.
       this.d.log?.warn("actions.readback", { step: K, block, error: errorLine(err) });
@@ -604,7 +626,11 @@ class JournaledActions implements Actions {
     return limitPriceFor(r.market.mid, side, ctx.slippageBps ?? this.d.config.execution.slippageBps, r.market.szDecimals);
   }
 
-  /** One IOC order under this attempt's cloid, recorded first; a lost reply is followed by its cloid to its settle horizon. */
+  /**
+   * One IOC order under this attempt's cloid. Its key carries the exact signed order, recorded (fsynced) when
+   * placeOrder hands it over, before it is sent: a lost reply re-sends those bytes; a restarted process fences its nonce
+   * (settle). Without an answer it is followed by its cloid to its settle horizon.
+   */
   private async order(K: HlStepKind, o: { side: "buy" | "sell"; size: number; reduceOnly: boolean }, r: HlReading, ctx: ActionContext): Promise<ActionResult> {
     const hl = this.need(this.d.hl, "Hyperliquid");
     const cloid = cloidFor(ctx.episode, ctx.step, ctx.attempt);
@@ -620,24 +646,36 @@ class JournaledActions implements Actions {
     const size = formatSize(o.size, r.market.szDecimals);
     const limitPrice = this.limitPrice(r, o.side, ctx);
     const expiresAfter = this.now() + EXECUTION.hlExpiresAfterMs;
-    const key: HlOrderKey = { kind: "hlOrder", cloid, expiresAfter, side: o.side, size, reduceOnly: o.reduceOnly };
+    let key: HlOrderKey | undefined;
     this.fire(ctx, `before:${K}.intent`);
-    ctx.record(key);
-    this.beforeSending(ctx, K, key);
     let reply;
-    // The exact signed order, kept for a re-send if its reply is lost.
-    let signed: SignedHlAction | undefined;
     try {
-      reply = await hl.placeOrder({ asset: r.market.asset, side: o.side, size, limitPrice, reduceOnly: o.reduceOnly, cloid, expiresAfter, keep: (s) => void (signed = s) });
+      reply = await hl.placeOrder({
+        asset: r.market.asset,
+        side: o.side,
+        size,
+        limitPrice,
+        reduceOnly: o.reduceOnly,
+        cloid,
+        expiresAfter,
+        keep: (signed) => {
+          key = { kind: "hlOrder", cloid, expiresAfter, side: o.side, size, reduceOnly: o.reduceOnly, signed };
+          ctx.record(key);
+          this.beforeSending(ctx, K, key);
+        },
+      });
     } catch (err) {
-      if (!(err instanceof HlTransportError)) throw err;
+      // Not recorded (refused before signing) or stopped before the send (a drill, a refused record): rethrown as is.
+      if (!(err instanceof HlTransportError) || !key) throw err;
     }
+    // Principle 1: a trader that sent the order without handing over its payload left it unjournaled.
+    if (!key) throw new Error(`order ${cloid} went out without its signed payload journaled: the trader must call keep() before sending`);
     this.fire(ctx, `after:${K}.send`);
     let filled: number;
     let avgPrice = r.market.mid;
     // The reply was lost: the identical signed order goes again (resendOrder). A refusal of it means the first never
     // landed (Hyperliquid answers a used nonce "duplicate" before anything else) and nothing filled.
-    const resent = !reply && signed ? await this.resendOrder(signed) : undefined;
+    const resent = !reply ? await this.resendOrder(key.signed!) : undefined;
     if (reply?.status === "filled") {
       filled = reply.size;
       avgPrice = reply.avgPrice;

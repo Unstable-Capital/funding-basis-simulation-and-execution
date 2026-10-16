@@ -17,7 +17,7 @@ import { erc20Abi, formatUnits, isAddressEqual, type Address, type Hex } from "v
 import { errorLine, type PinnedReader } from "../chain/rpc.ts";
 import type { Bridge } from "../bridge/types.ts";
 import type { MarketConfig } from "../config/schema.ts";
-import { ActionError, EXECUTION, type EngineSnapshot, type FreshOptions, type LegState, type ReadFresh } from "../engine/types.ts";
+import { ActionError, EPISODE_KIND, EXECUTION, type EngineSnapshot, type FreshOptions, type LegState, type PriceStamp, type ReadFresh, type Staged } from "../engine/types.ts";
 import { positionOf, readMarketParams, readMorphoAt } from "../markets/morpho/adapter.ts";
 import { ORACLE_PRICE_SCALE, ratio, SECONDS_PER_YEAR } from "../markets/morpho/math.ts";
 import type { PositionSnapshot } from "../markets/types.ts";
@@ -26,6 +26,7 @@ import type { HlState, KeyedHyperliquid } from "../perp/keyed.ts";
 import { lotOf, type HyperliquidAccount, type PerpMarket } from "../perp/venue.ts";
 import { perpUsable } from "../strategy/short.ts";
 import { hedgeRatio } from "../strategy/hedge.ts";
+import type { Journal } from "../state/journal.ts";
 
 /** The lending leg and the wallet beside it, all read at one block. */
 export interface BaseReading {
@@ -161,6 +162,31 @@ export function preOf(s: EngineSnapshot): LegState {
     freeMargin: freeMarginOf(s.balances.hyperliquid, p.cross ?? false),
     ...(p.perpLeverage !== undefined && { perpLeverage: p.perpLeverage }),
   };
+}
+
+/**
+ * The snapshot with `staged` taken out of the policy's wallet and freeMargin instead of what it was read with (the raw
+ * balances are the same): a plan that changes what is staged (an emergency spends it all) is planned and acted on
+ * with the reading it implies, without reading the venues again.
+ */
+export function withStaged(s: EngineSnapshot, staged: Staged): EngineSnapshot {
+  const raw = preOf(s);
+  return { ...s, staged, policy: { ...s.policy, wallet: Math.max(0, raw.wallet! - staged.chainUsd), freeMargin: Math.max(0, raw.freeMargin! - staged.hlUsd) } };
+}
+
+/**
+ * The newest Base block the journal's episodes saw of ours (a settlement's receipt block, a step's read-back): where a
+ * restarted process pins its Base reads, so it never reads the chain from before what it already did (principle 4).
+ */
+export function journaledBlock(journal: Journal): number | undefined {
+  let out: number | undefined;
+  for (const a of journal.actions(EPISODE_KIND)) {
+    for (const e of a.steps) {
+      const b = (e.data.prices as PriceStamp | undefined)?.block ?? (e.data.block as number | undefined);
+      if (typeof b === "number" && b > (out ?? -1)) out = b;
+    }
+  }
+  return out;
 }
 
 /** Debt grows with interest between the engine's read and the action's: up to 1 bp of it, plus $0.01, still matches. */

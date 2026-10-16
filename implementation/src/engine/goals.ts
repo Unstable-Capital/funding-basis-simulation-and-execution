@@ -3,14 +3,14 @@
  * of inverse steps: local and flat plan from the state they find. Every plan is the policy's Step list, so all goals
  * share the engine's execution, journal and ladder.
  */
-import { HL_WITHDRAW_RESERVE_USD, floorCents } from "../bridge/hypercore.ts";
+import { floorCents, maxWithdrawalUsd } from "../bridge/hypercore.ts";
 import type { Config } from "../config/schema.ts";
 import { preOf } from "../exec/snapshot.ts";
-import { planArrival, planRebalance, type Policy, type Step } from "../rebalance/policy.ts";
+import { MIN_MARGIN_MOVE_USD, planArrival, planRebalance, type Policy, type Step } from "../rebalance/policy.ts";
 import { planStartup } from "../startup/plan.ts";
 import type { Targets } from "../strategy/targets.ts";
 import { hedgeSteps } from "./recover.ts";
-import { exposure, netDelta } from "./safe.ts";
+import { exposure, netDelta, onLots } from "./safe.ts";
 import type { Direction } from "../bridge/types.ts";
 import type { EngineSnapshot, EpisodePlan, ImageSpec, Staged } from "./types.ts";
 
@@ -21,13 +21,8 @@ export interface GoalContext {
   snap: EngineSnapshot;
 }
 
-/** Margin moves under a dollar are not worth an action (as the policy's). */
-const MIN_MARGIN_MOVE_USD = 1;
-
-const none = (reason: string): EpisodePlan => ({ kind: "none", steps: [], reason });
+export const none = (reason: string): EpisodePlan => ({ kind: "none", steps: [], reason });
 const coin = (c: GoalContext) => c.config.markets[c.config.strategy.market]!.hedge.coin;
-/** `size` in whole lots of the hedge coin, as a clean decimal (k × 10^−szDecimals). */
-const onLots = (c: GoalContext, size: number, round: (x: number) => number = Math.round) => (c.snap.lot > 0 ? Number((round(size / c.snap.lot + 1e-9) * c.snap.lot).toFixed(12)) : size);
 
 /** run: the arrival of the episode's own transfer when one landed, else the policy's plan (re-centre, relever, …). */
 export function planRun(c: GoalContext, arrival?: { direction: Direction; usd: number }): EpisodePlan {
@@ -41,7 +36,7 @@ export function planEmergency(c: GoalContext): EpisodePlan | undefined {
   return p.kind === "emergency" ? p : undefined;
 }
 
-/** The invariant hedge restore (L2, a gap with another cause): see recover.ts hedgeSteps. */
+/** The invariant hedge restore (L2, a gap with another cause), on the venue that responds (a down one named in snap.down): see recover.ts hedgeSteps. */
 export function planHedge(c: GoalContext): EpisodePlan | { halt: string } {
   const h = hedgeSteps(c.snap.policy, c.targets, "other", !c.snap.down.hl, !c.snap.down.base);
   if ("halt" in h) return h;
@@ -61,7 +56,7 @@ export function planStart(c: GoalContext, rebalance: boolean): EpisodePlan {
     const nd = netDelta(s, c.policy.maxNetDeltaRatio);
     if (!(s.collateral > 0 && nd.netLong && nd.netDeltaUsd > nd.toleranceUsd)) return none("start: a position is open");
     // The long opened and the short did not follow (a re-plan): the short, then its margin up to m_t × N.
-    const size = onLots(c, exposure(s), Math.floor);
+    const size = onLots(exposure(s), c.snap.lot, Math.floor);
     const add = c.targets.perpMarginRatio * size * s.mark - (s.margin + ((size - s.short) * s.mark) / c.targets.perpLeverage);
     const steps: Step[] = [{ kind: "resizeShort", size }, ...(add >= MIN_MARGIN_MOVE_USD ? [{ kind: "addMargin", usd: add } as Step] : [])];
     return { kind: "start", steps, reason: "start: the long is open, the short follows" };
@@ -75,7 +70,7 @@ export function planStart(c: GoalContext, rebalance: boolean): EpisodePlan {
     return { kind: "start", steps: [{ kind: "bridge", direction: t.direction, usd: t.amountUsd }], reason: `start: bridge ${t.amountUsd} USDC ${t.direction}, then open on arrival` };
   }
   if (!sp.check.ready) return none(`start: ${sp.check.issues.join("; ")}`);
-  const short = onLots(c, sp.legs.short, Math.floor);
+  const short = onLots(sp.legs.short, c.snap.lot, Math.floor);
   const opening = (short * s.mark) / c.targets.perpLeverage;
   const add = sp.legs.perpMargin - opening;
   const steps: Step[] = [{ kind: "resizeLong", collateral: sp.legs.collateral }, { kind: "resizeShort", size: short }, ...(add >= MIN_MARGIN_MOVE_USD ? [{ kind: "addMargin", usd: add } as Step] : [])];
@@ -92,14 +87,11 @@ export function planFlat(c: GoalContext, consolidate = false): EpisodePlan {
   if (s.collateral > 0) steps.push({ kind: "resizeLong", collateral: 0 });
   if (s.short > 0) steps.push({ kind: "resizeShort", size: 0 });
   if (consolidate) {
-    const usd = flatWithdrawal(c.snap.balances.hyperliquid.withdrawable + (s.short > 0 ? s.margin : 0));
+    const usd = maxWithdrawalUsd(c.snap.balances.hyperliquid.withdrawable + (s.short > 0 ? s.margin : 0));
     if (usd >= c.policy.minTransferUsd) steps.push({ kind: "bridge", direction: "fromHyperCore", usd });
   }
   return steps.length > 0 ? { kind: "flat", steps, reason: `flat: close both legs${consolidate ? ", then bring Hyperliquid's USDC to the chain" : ""}` } : none("flat: nothing open");
 }
-
-/** What a consolidating flat withdraws from `free` USDC: all of it but the withdrawal reserve, in whole cents. */
-export const flatWithdrawal = (free: number) => Math.max(0, floorCents(free - HL_WITHDRAW_RESERVE_USD));
 
 /**
  * local: run with transfers off. Staged USDC is unstaged first: the chain's repaid, Hyperliquid's free USDC (the margin
@@ -135,7 +127,7 @@ export function planImage(c: GoalContext, spec: ImageSpec): EpisodePlan {
     { kind: "resizeLong", collateral: s.collateral * (1 - f) },
     { kind: "borrow", usd },
     { kind: "bridge", direction: "toHyperCore", usd },
-    { kind: "resizeShort", size: onLots(c, s.short * (1 - f)) },
+    { kind: "resizeShort", size: onLots(s.short * (1 - f), c.snap.lot) },
     { kind: "addMargin", usd: s.margin * f },
   ];
   return { kind: "image", steps, reason: `image: the state a ${(f * 100).toFixed(2)}% drop leaves` };

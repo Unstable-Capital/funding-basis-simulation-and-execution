@@ -342,8 +342,10 @@ export function liveBridge(ctx: Context, journal: Journal): HyperCoreBridge {
       account: wallet.address,
       wallet: liveWallet(ctx, wallet.signer),
       gasMultiplier: ctx.config.execution.gasMultiplier,
-      // A transaction's nonce and receipt read on one endpoint, not through the fallback client.
+      // A transaction's nonce and receipt read on one endpoint, not through the fallback client; a receipt found there
+      // pins the client's and the wallet's reads at its block (read-your-writes).
       reader: createPinnedReader(ctx.chain.healthy.map((e) => e.url), ctx.chainCfg.chainId, { waitMs: 0 }),
+      floor: ctx.chain.floor,
     },
     hyperliquid: { info: new InfoClient({ transport }), account, exchange: new ExchangeClient({ transport, wallet: privateKeyToAccount(key), nonceManager: hlNonceManager }) },
     env: ctx.env,

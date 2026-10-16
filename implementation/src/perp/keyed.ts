@@ -82,10 +82,11 @@ export interface KeyedOrder {
   cloid: Hex;
   expiresAfter: number;
   /**
-   * Receives the exact signed order before it is sent (throwing stops the send). When the reply is lost the caller
-   * re-sends these bytes with `resubmit` until it gets an answer or the order expires: Hyperliquid refuses a reused
-   * nonce, so the order is placed at most once, and "duplicate nonce" means the first one was processed. The cloid alone
-   * does not protect against a double order (cloids are not unique on Hyperliquid); only the nonce does.
+   * Receives the exact signed order before it is sent (throwing stops the send); a trader that cannot hand it over
+   * refuses the order. The engine journals it as the order's key. When the reply is lost the caller re-sends these
+   * bytes with `resubmit` until it gets an answer or the order expires: Hyperliquid refuses a reused nonce, so the
+   * order is placed at most once, and "duplicate nonce" means the first one was processed. The cloid alone does not
+   * protect against a double order (cloids are not unique on Hyperliquid); only the nonce does.
    */
   keep?: (signed: SignedHlAction) => void;
 }

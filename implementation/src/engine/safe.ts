@@ -1,27 +1,47 @@
 /**
- * isSafe and the breakers (SERVICE-PLAN decision 5). isSafe is what every tick reports and every test of the engine
- * ends on; the breakers stop non-emergency work (L5) but never flatten.
+ * isSafe, the breakers and the other rules the engine reads from episode history (SERVICE-PLAN decision 5). isSafe is
+ * what every tick reports and every test of the engine ends on; the breakers stop non-emergency work (L5) but never
+ * flatten, and never stop an invariant (an emergency, or the hedge restore).
  */
-import { distances, type PolicyState } from "../rebalance/policy.ts";
+import { distances, hedgeToleranceUsd, type PolicyState } from "../rebalance/policy.ts";
 import type { Targets } from "../strategy/targets.ts";
 import type { EpisodeState } from "./episode.ts";
-import { EXECUTION, type EngineConfig, type OpenAction, type SafeVerdict } from "./types.ts";
+import { EXECUTION, type EngineConfig, type Goal, type OpenAction, type SafeVerdict, type Staged } from "./types.ts";
 
 /** The long's hedge-coin exposure, the collateral still in the wallet counted with it (as the policy counts it). */
 export const exposure = (s: Pick<PolicyState, "collateral" | "walletCollateral" | "ratio">) => (s.collateral + (s.walletCollateral ?? 0)) * s.ratio;
 
-/** |Q·r − S| × mark, and what isSafe allows of it: max(maxNetDeltaRatio × N, $10 + 1 lot), N the larger leg. */
+/** `size` in whole lots of `lot` (rounded by `round`), as a clean decimal (k × 10^−szDecimals); as is without a lot. */
+export const onLots = (size: number, lot: number, round: (x: number) => number = Math.round) => (lot > 0 ? Number((round(size / lot + 1e-9) * lot).toFixed(12)) : size);
+
+/** |Q·r − S| × mark, and what isSafe allows of it: the policy's hedge tolerance (hedgeToleranceUsd), Q with the wallet's collateral. */
 export function netDelta(s: PolicyState, maxNetDeltaRatio: number): { netDeltaUsd: number; toleranceUsd: number; netLong: boolean } {
   const q = exposure(s);
   return {
     netDeltaUsd: Math.abs(q - s.short) * s.mark,
-    toleranceUsd: Math.max(maxNetDeltaRatio * Math.max(q, s.short) * s.mark, EXECUTION.netDeltaFloorUsd + (s.lot ?? 0) * s.mark),
+    toleranceUsd: hedgeToleranceUsd({ ...s, collateral: q / s.ratio }, maxNetDeltaRatio),
     netLong: q > s.short,
   };
 }
 
-/** Hedged within tolerance, both legs at or above their emergency distances, and no key open (an outcome not known yet). */
-export function isSafe(s: PolicyState, t: Targets, maxNetDeltaRatio: number, open: readonly OpenAction[]): SafeVerdict {
+/** The hedge is off by more than its tolerance. */
+export function unhedged(s: PolicyState, maxNetDeltaRatio: number): boolean {
+  const nd = netDelta(s, maxNetDeltaRatio);
+  return nd.netDeltaUsd > nd.toleranceUsd;
+}
+
+/** A leg is below its emergency distance. */
+export function belowEmergency(s: PolicyState, t: Targets): boolean {
+  const d = distances(s, t);
+  return d.lending < t.lending.emergency || d.perp < t.perp.emergency;
+}
+
+/**
+ * Hedged within tolerance, both legs at or above their emergency distances, and no key open (an outcome not known yet).
+ * `unseen`: why the reading may not show the venues as they are (a venue down, a read after a step that failed); each
+ * makes the verdict unsafe, since what it does not show cannot be vouched for.
+ */
+export function isSafe(s: PolicyState, t: Targets, maxNetDeltaRatio: number, open: readonly OpenAction[], unseen: readonly string[] = []): SafeVerdict {
   const { netDeltaUsd, toleranceUsd } = netDelta(s, maxNetDeltaRatio);
   const d = distances(s, t);
   const reasons = [
@@ -29,18 +49,21 @@ export function isSafe(s: PolicyState, t: Targets, maxNetDeltaRatio: number, ope
     ...(d.lending < t.lending.emergency ? [`lending ${(d.lending * 100).toFixed(2)}% from liquidation, below its ${(t.lending.emergency * 100).toFixed(2)}% emergency`] : []),
     ...(d.perp < t.perp.emergency ? [`perp ${(d.perp * 100).toFixed(2)}% from liquidation, below its ${(t.perp.emergency * 100).toFixed(2)}% emergency`] : []),
     ...(open.length > 0 ? [`${open.length} key(s) open: ${open.map((o) => `${o.episode}:${o.step}:${o.intent}`).join(", ")}`] : []),
+    ...unseen,
   ];
   return { safe: reasons.length === 0, netDeltaUsd, toleranceUsd, reasons };
 }
+
+// ── Rules over episode history (newest first) ────────────────────────────────────────────────────────────────────
 
 /**
  * The breakers, over a rolling EXECUTION.breakerWindowMs (journal times): an episode costing more than
  * maxEpisodeCostUsd, the window's cost over maxDailyCostUsd, or EXECUTION.maxAbortedEpisodes aborted episodes. An
  * episode aborted at an armed fault point (`aborted:drill`) counts for none of them. Returns why one trips.
  */
-export function breaker(episodes: readonly EpisodeState[], e: EngineConfig, now: number): string | undefined {
+export function breaker(episodes: Iterable<EpisodeState>, e: EngineConfig, now: number): string | undefined {
   const since = now - EXECUTION.breakerWindowMs;
-  const counted = episodes.filter((x) => x.end !== "aborted:drill" && (x.endedAt === undefined || x.endedAt >= since));
+  const counted = [...episodes].filter((x) => x.end !== "aborted:drill" && (x.endedAt === undefined || x.endedAt >= since));
   const costly = counted.find((x) => x.costUsd > e.maxEpisodeCostUsd);
   if (costly) return `episode ${costly.id} cost ${costly.costUsd.toFixed(2)} USD, over engine.maxEpisodeCostUsd (${e.maxEpisodeCostUsd})`;
   const daily = counted.reduce((a, x) => a + x.costs.filter((c) => c.at >= since).reduce((b, c) => b + c.usd, 0), 0);
@@ -48,4 +71,57 @@ export function breaker(episodes: readonly EpisodeState[], e: EngineConfig, now:
   const aborted = counted.filter((x) => x.end === "aborted").length;
   if (aborted >= EXECUTION.maxAbortedEpisodes) return `${aborted} episodes aborted in 24 h (at most ${EXECUTION.maxAbortedEpisodes - 1})`;
   return undefined;
+}
+
+/** The episodes newest first while they ended inside the breakers' window (and any still open). */
+export function inWindow(newestFirst: Iterable<EpisodeState>, now: number): EpisodeState[] {
+  const since = now - EXECUTION.breakerWindowMs;
+  const out: EpisodeState[] = [];
+  for (const ep of newestFirst) {
+    if (ep.end && ep.endedAt! < since) break;
+    out.push(ep);
+  }
+  return out;
+}
+
+/** Principle 8: how many of the latest episodes were planned with `fingerprint` in a row, and when the last of them ended. */
+export function sameStreak(newestFirst: Iterable<EpisodeState>, fingerprint: string): { streak: number; lastEnd: number } {
+  let streak = 0;
+  let lastEnd = 0;
+  for (const ep of newestFirst) {
+    if (ep.planFingerprint !== fingerprint) break;
+    streak++;
+    lastEnd = Math.max(lastEnd, ep.endedAt ?? 0);
+  }
+  return { streak, lastEnd };
+}
+
+/**
+ * The goal an abort named, with what it left staged, while no episode of a goal has been planned since (an emergency
+ * or a hedge restore pre-empting it does not take the hand-over: it runs first, then the named goal).
+ */
+export function handoverOf(newestFirst: Iterable<EpisodeState>): { goal: Goal; staged: Staged } | undefined {
+  for (const ep of newestFirst) {
+    if (ep.planKind === "emergency" || ep.planKind === "hedge") continue;
+    return ep.end === "aborted" && ep.next ? { goal: ep.next, staged: ep.staged } : undefined;
+  }
+  return undefined;
+}
+
+/**
+ * image(x) is one-shot: done once an episode of it ended (completed, or aborted part-way: it is relative to the state
+ * it was planned on, so it is never run again on top of itself) and no other goal has run since.
+ */
+export function imageDone(newestFirst: Iterable<EpisodeState>, goal: Extract<Goal, { kind: "image" }>): boolean {
+  for (const ep of newestFirst) {
+    if (ep.planGoal.kind !== "image") return false;
+    if (JSON.stringify(ep.planGoal) === JSON.stringify(goal) && ep.planKind === "image" && ep.end) return true;
+  }
+  return false;
+}
+
+/** A start sizes from the balances as they are once its transfer arrived (the latest episode: a start that bridged). */
+export function startRebalances(newestFirst: Iterable<EpisodeState>): boolean {
+  for (const ep of newestFirst) return !(ep.planGoal.kind === "start" && ep.end === "completed" && ep.plan.steps.some((s) => s.kind === "bridge"));
+  return true;
 }

@@ -72,8 +72,7 @@ export interface EpisodeState extends Episode {
   planned: number;
   /** Each done's and failed's cost with its journal time (ms), for the rolling breakers. */
   costs: { at: number; usd: number }[];
-  /** Journal time (ms) of the planned entry and of the end. */
-  startedAt: number;
+  /** Journal time (ms) of the end. */
   endedAt?: number;
   /** The fault points fired in it (drills), in order. */
   faultPoints: EpisodeData<"fault">["point"][];
@@ -87,6 +86,18 @@ export interface EpisodeState extends Episode {
    * step whose failure took the first L2 (else of that recovery entry). Read from the journal, so a restart keeps it.
    */
   l2Since?: number;
+  /**
+   * The L1 re-plans engine.maxReplans bounds: those since the plan last became an emergency (an emergency pre-empting
+   * a plan gets its own budget, so one that replaces a plan out of re-plans is not flattened at its first stale step).
+   */
+  l1: number;
+  /**
+   * A rung that switched the goal (L3 local, L4 flat) whose new plan is not journaled yet: the process died between
+   * the recovery entry and its replanned. Resume plans that goal before anything runs (never the abandoned plan).
+   */
+  unplanned?: "L3" | "L4";
+  /** The last failed attempt, in journal order: whether a drill caused the failure that ended the episode. */
+  lastFailure?: { step: number; attempt: number };
 }
 
 function fail(id: string, why: string): never {
@@ -134,8 +145,8 @@ export function fold(entries: readonly EpisodeEntry[]): EpisodeState {
     planBase: 0,
     planned: p.plan.steps.length,
     costs: [],
-    startedAt: Date.parse(first.at),
     faultPoints: [],
+    l1: 0,
     planKind: p.plan.kind,
     planFingerprint: p.fingerprint,
   };
@@ -171,6 +182,7 @@ export function fold(entries: readonly EpisodeEntry[]): EpisodeState {
         case "failed":
           s.failed.push(e.data);
           ep.costs.push({ at, usd: e.data.costUsd });
+          ep.lastFailure = { step: e.index, attempt: e.data.attempt };
           break;
         case "fault":
           s.faults.push(e.data);
@@ -184,14 +196,21 @@ export function fold(entries: readonly EpisodeEntry[]): EpisodeState {
         fail(id, "a second planned");
         break;
       case "replanned":
+        // An emergency pre-empting another plan starts its own L1 budget.
+        if (e.data.plan.kind === "emergency" && ep.plan.kind !== "emergency") ep.l1 = 0;
         newPlan(ep, e.data.plan, e.data.fingerprint);
         ep.replans += 1;
         ep.staged = e.data.staged;
+        ep.unplanned = undefined;
         break;
       case "recovery":
         ep.recoveries.push(e.data);
+        if (e.data.level === "L1") ep.l1 += 1;
         if (e.data.level === "L2" && ep.l2Since === undefined) ep.l2Since = (e.data.step !== undefined ? steps.get(e.data.step)?.first : undefined) ?? at;
-        if (e.data.goal) ep.goal = e.data.goal;
+        if (e.data.goal) {
+          ep.goal = e.data.goal;
+          if (e.data.level === "L3" || e.data.level === "L4") ep.unplanned = e.data.level;
+        }
         // L2's hedge-restoring steps are the episode's plan from then on.
         if (e.data.steps) {
           const plan: EpisodePlan = { kind: "hedge", cause: "hedge", steps: e.data.steps, reason: e.data.reason };
@@ -240,6 +259,11 @@ export class EpisodeLog {
   /** Every episode id, oldest first. */
   ids(): string[] {
     return this.journal.actions(EPISODE_KIND).map((a) => a.id);
+  }
+
+  /** Every episode folded, newest first, folded as it is reached (the rules over history stop early). */
+  *newestFirst(): Generator<EpisodeState> {
+    for (const id of this.ids().reverse()) yield this.load(id);
   }
 
   /** Episodes not ended, oldest first. */

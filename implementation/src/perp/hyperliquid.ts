@@ -242,9 +242,10 @@ export class HyperliquidTrader extends HyperliquidVenue implements PerpTrader, K
         { orders: [{ a: o.asset, b: o.side === "buy", p: o.limitPrice, s: o.size, r: o.reduceOnly, t: { limit: { tif: "Ioc" } }, c: o.cloid }], grouping: "na" },
         { expiresAfter: o.expiresAfter },
       );
-    // The signed payload goes to `keep` (for a re-send byte for byte) before it can reach the venue. Without a keeping
-    // transport there is nothing to keep: the caller then follows a lost order by its cloid alone.
-    const keep = this.keeper && o.keep;
+    // The signed payload goes to `keep` (the caller journals it, for a re-send byte for byte) before it can reach the
+    // venue. Without a keeping transport there is nothing to hand over: an order whose payload must be kept is refused.
+    if (o.keep && !this.keeper) throw new Error(`order ${o.cloid}: its signed payload must be kept, and this trader has no keeping transport (build it with HyperliquidTrader.fromKey); nothing was sent`);
+    const keep = o.keep;
     let kept = !keep;
     try {
       res = keep
