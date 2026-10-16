@@ -208,6 +208,8 @@ export async function runStart(ctx: Pick<Context, "market" | "key" | "log" | "st
     // amount). The move is between the account's own balances; the next plan reads them again, so a lost reply is
     // never moved twice. At most one before the withdrawal and one before the open.
     for (let moves = 0; r.outcome === "idle" && moves < 2; moves++) {
+      // A start refused (gas, size, signer…) moves nothing: it checks before it sends anything.
+      if (!lastPlan?.check.ready) break;
       const withdrawal = lastPlan?.transfer?.direction === "fromHyperCore";
       const move = !lastPlan ? 0 : withdrawal ? lastPlan.transfer!.spotToPerps : lastPlan.transfer ? 0 : lastPlan.perpsFromSpot;
       if (!(move > 0)) break;
