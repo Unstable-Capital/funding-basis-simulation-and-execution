@@ -12,7 +12,7 @@ import { bridgeRouteFor, type Bridge } from "../bridge/types.ts";
 import { freePerpUsdc } from "../capital/deposits.ts";
 import { requiredDeposits } from "../capital/plan.ts";
 import { startRehearsal } from "../chain/rehearsal.ts";
-import { createPinnedReader, viemChain } from "../chain/rpc.ts";
+import { createPinnedReader, readYourWrites, viemChain } from "../chain/rpc.ts";
 import { sendCalls, type TxFees } from "../chain/send.ts";
 import { bindWallet } from "../config/data-dir.ts";
 import type { Config } from "../config/schema.ts";
@@ -310,7 +310,7 @@ export function testnetFloat(ctx: Context, journal: Journal, user: Address, usdc
 
 /** Signs for the strategy wallet on the market's chain, over its healthy RPCs. */
 const liveWallet = (ctx: Context, signer: PrivateKeyAccount): Wallet =>
-  createWalletClient({ account: signer, chain: viemChain(ctx.chainCfg.chainId), transport: fallback(ctx.chain.healthy.map((e) => http(e.url))) });
+  createWalletClient({ account: signer, chain: viemChain(ctx.chainCfg.chainId), transport: readYourWrites(fallback(ctx.chain.healthy.map((e) => http(e.url))), ctx.chain.floor) });
 
 /** The bridge's EVM side for the market: its chain, whose USDC must be the deposit asset (another needs a swap, P4). */
 function bridgeChain(ctx: Context): EvmChain {
