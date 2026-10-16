@@ -16,8 +16,8 @@
 import { erc20Abi, formatUnits, isAddressEqual, type Address, type Hex } from "viem";
 import { errorLine, type PinnedReader } from "../chain/rpc.ts";
 import type { Bridge } from "../bridge/types.ts";
-import type { MarketConfig } from "../config/schema.ts";
-import { ActionError, EXECUTION, type EngineSnapshot, type FreshOptions, type LegState, type ReadFresh } from "../engine/types.ts";
+import type { Config, MarketConfig } from "../config/schema.ts";
+import { ActionError, EPISODE_KIND, EXECUTION, type EngineSnapshot, type FreshOptions, type LegState, type PriceStamp, type ReadFresh, type Staged } from "../engine/types.ts";
 import { positionOf, readMarketParams, readMorphoAt } from "../markets/morpho/adapter.ts";
 import { ORACLE_PRICE_SCALE, ratio, SECONDS_PER_YEAR } from "../markets/morpho/math.ts";
 import type { PositionSnapshot } from "../markets/types.ts";
@@ -26,6 +26,7 @@ import type { HlState, KeyedHyperliquid } from "../perp/keyed.ts";
 import { lotOf, type HyperliquidAccount, type PerpMarket } from "../perp/venue.ts";
 import { perpUsable } from "../strategy/short.ts";
 import { hedgeRatio } from "../strategy/hedge.ts";
+import type { Journal } from "../state/journal.ts";
 
 /** The lending leg and the wallet beside it, all read at one block. */
 export interface BaseReading {
@@ -161,6 +162,57 @@ export function preOf(s: EngineSnapshot): LegState {
     freeMargin: freeMarginOf(s.balances.hyperliquid, p.cross ?? false),
     ...(p.perpLeverage !== undefined && { perpLeverage: p.perpLeverage }),
   };
+}
+
+/**
+ * The snapshot with `staged` taken out of the policy's wallet and freeMargin instead of what it was read with (the raw
+ * balances are the same): a plan that changes what is staged (an emergency spends it all) is planned and acted on
+ * with the reading it implies, without reading the venues again.
+ */
+export function withStaged(s: EngineSnapshot, staged: Staged): EngineSnapshot {
+  const raw = preOf(s);
+  return { ...s, staged, policy: { ...s.policy, wallet: Math.max(0, raw.wallet! - staged.chainUsd), freeMargin: Math.max(0, raw.freeMargin! - staged.hlUsd) } };
+}
+
+/** Which chain a block height belongs to: the config's mode (a fork's heights are its own) and the market's chain id. */
+export interface ChainScope {
+  mode: string;
+  chainId: number;
+}
+
+/** The chain the config trades on (its market's), as journaledBlock scopes it. */
+export function chainScope(config: Pick<Config, "mode" | "chains" | "markets" | "strategy">): ChainScope {
+  const market = config.markets[config.strategy.market]!;
+  return { mode: config.mode, chainId: config.chains[market.chain]!.chainId };
+}
+
+/** The chain an episode's blocks are on, from the config its `planned` entry journaled; undefined when it names none. */
+function episodeChain(config: unknown): ChainScope | undefined {
+  const c = config as { mode?: unknown; strategy?: { market?: unknown }; markets?: Record<string, { chain?: unknown }>; chains?: Record<string, { chainId?: unknown }> } | undefined;
+  const market = typeof c?.strategy?.market === "string" ? c.markets?.[c.strategy.market] : undefined;
+  const chainId = typeof market?.chain === "string" ? c?.chains?.[market.chain]?.chainId : undefined;
+  return typeof c?.mode === "string" && typeof chainId === "number" ? { mode: c.mode, chainId } : undefined;
+}
+
+/**
+ * The newest Base block the journal's episodes on `chain` saw of ours (a settlement's receipt block, a step's
+ * read-back): where a restarted process pins its Base reads, so it never reads the chain from before what it already
+ * did (principle 4). Only episodes whose journaled config trades on the same chain in the same mode count: another
+ * chain's heights (a market moved, say from Base to Ethereum) or a fork's would pin every read at a block this chain
+ * may not reach for years. The account does not narrow it further: a height of this chain that another signer's
+ * episode saw (a rotated key, the same data directory) is one the chain has passed, so it never holds a read back.
+ */
+export function journaledBlock(journal: Journal, chain: ChainScope): number | undefined {
+  let out: number | undefined;
+  for (const a of journal.actions(EPISODE_KIND)) {
+    const on = episodeChain(a.steps[0]?.data.config);
+    if (on?.mode !== chain.mode || on.chainId !== chain.chainId) continue;
+    for (const e of a.steps) {
+      const b = (e.data.prices as PriceStamp | undefined)?.block ?? (e.data.block as number | undefined);
+      if (typeof b === "number" && b > (out ?? -1)) out = b;
+    }
+  }
+  return out;
 }
 
 /** Debt grows with interest between the engine's read and the action's: up to 1 bp of it, plus $0.01, still matches. */

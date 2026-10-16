@@ -20,9 +20,9 @@ import {
   type WalletClient,
 } from "viem";
 import { NonceAllocator } from "../chain/nonce.ts";
-import { PinnedReader } from "../chain/rpc.ts";
+import { PinnedReader, type ReadFloor } from "../chain/rpc.ts";
 import { sendCalls } from "../chain/send.ts";
-import { baseFees, receiptOf } from "../chain/txlane.ts";
+import { baseFees, FOREIGN_RECHECKS, receiptOf } from "../chain/txlane.ts";
 import type { Logger } from "../log/logger.ts";
 import { prepareApproval } from "../markets/approval.ts";
 import type { Call } from "../markets/types.ts";
@@ -71,7 +71,11 @@ export interface HyperCoreBridgeDeps {
      * fallback client the receipt could come from a node behind the one that counted the nonce. Default: `client`.
      */
     reader?: PinnedReader;
+    /** The chain's read-your-writes floor (chain/rpc.ts), raised by a receipt `reader` finds (as TxLane does). */
+    floor?: ReadFloor;
   };
+  /** Pauses between re-reads of a transaction's nonce and receipt; default real time. */
+  sleep?: (ms: number) => Promise<void>;
   /** On the bridge's network. `exchange` must sign with the account's own key: withdrawals cannot be signed by an API wallet. */
   hyperliquid: { info: InfoClient; account: Address; exchange?: ExchangeClient };
   /** Read-only HyperEVM client; defaults to config.hyperEvmRpcUrl or the network's public RPC. */
@@ -423,14 +427,26 @@ export class HyperCoreBridge implements Bridge {
    * harmless if it was sent, and it completes a send interrupted before its broadcast).
    */
   private async settleTx(tx: SignedTx): Promise<TransactionReceipt | "pending" | "replaced"> {
-    const { wallet, account } = this.d.evm;
-    // On one endpoint: its head, the nonce a few blocks under it, then the receipt (one mined that long ago is there).
-    const { value } = await this.evmReader.read(async ({ client, blockNumber: head }) => {
-      const used = await client.getTransactionCount({ address: account, blockNumber: head > NONCE_DEPTH ? head - NONCE_DEPTH : 0n });
-      const receipt = await receiptOf(client, tx.hash);
-      return receipt ?? (used > tx.nonce ? ("replaced" as const) : undefined);
-    });
-    if (value) return value;
+    const { wallet, account, floor } = this.d.evm;
+    for (let i = 0; ; i++) {
+      // On one endpoint: its head, the nonce a few blocks under it, then the receipt (one mined that long ago is there).
+      const { value } = await this.evmReader.read(async ({ client, blockNumber: head }) => {
+        const used = await client.getTransactionCount({ address: account, blockNumber: head > NONCE_DEPTH ? head - NONCE_DEPTH : 0n });
+        const receipt = await receiptOf(client, tx.hash);
+        return receipt ?? (used > tx.nonce ? ("replaced" as const) : undefined);
+      });
+      if (value && value !== "replaced" && floor) {
+        if (value.blockNumber > floor.block) floor.block = value.blockNumber;
+        floor.at = Date.now();
+      }
+      // Replaced only if it holds across re-reads: a load-balanced endpoint's receipt query can reach a backend behind
+      // the one that counted the nonce, and a mined burn read as replaced would be sent again (FOREIGN_RECHECKS).
+      if (value !== "replaced" || i >= FOREIGN_RECHECKS.times) {
+        if (value) return value;
+        break;
+      }
+      await (this.d.sleep ?? ((ms: number) => new Promise((r) => setTimeout(r, ms))))(FOREIGN_RECHECKS.everyMs);
+    }
     await wallet?.sendRawTransaction({ serializedTransaction: tx.raw }).catch(() => undefined);
     return "pending";
   }

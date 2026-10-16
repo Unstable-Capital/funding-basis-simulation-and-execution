@@ -26,13 +26,6 @@ import type { Journal, JournalEntry } from "../state/journal.ts";
 import type { Targets } from "../strategy/targets.ts";
 import type { SwapQuote, SwapSettings } from "../swap/aggregator.ts";
 
-type Phase = "P5d";
-function stub<F extends (...args: never[]) => unknown>(phase: Phase, name: string): F {
-  return (() => {
-    throw new Error(`not implemented: ${phase} (${name})`);
-  }) as unknown as F;
-}
-
 type Same<A, B> = [A] extends [B] ? ([B] extends [A] ? true : false) : false;
 type Assert<T extends true> = T;
 
@@ -87,7 +80,13 @@ export const stepSchema = z.discriminatedUnion("kind", [
 ]);
 type _StepIsJournaled = Assert<Same<z.infer<typeof stepSchema>, Step>>;
 
-/** Where each step acts. One group runs its Base steps (each confirmed), then its HL steps, then its bridge sends. */
+/**
+ * Where each step acts (a bridge step from the venue it leaves: a send to Hyperliquid is a Base burn). One group runs
+ * its Base steps, each confirmed; then the bridge send to Hyperliquid; then its Hyperliquid steps (those needing the
+ * bridged USDC wait for its arrival, a later group); then a withdrawal from Hyperliquid, after the Hyperliquid steps that
+ * free its USDC (engine.ts groupRank). Exceptions: a perp emergency puts free Hyperliquid USDC on the short first; an
+ * emergency, or a hedge restore, acts on the venue that responds.
+ */
 export const STEP_VENUE = {
   resizeLong: "base",
   borrow: "base",
@@ -159,8 +158,14 @@ export const actionKeySchema = z.discriminatedUnion("kind", [
    * still unused past its cancel's deadline (or a lower one blocking it) gets a further cancel at the urgent price.
    */
   z.strictObject({ kind: z.literal("baseTx"), nonce: count, raw: hex(), hash: hex(32), deadline: epochMs, cancelOf: hex(32).optional() }),
-  /** An HL IOC order, cloid = cloidFor(…). orderStatus(cloid): a fill is applied; `unknownOid` is pending until hlSettleAt(expiresAfter), none after it. */
-  z.strictObject({ kind: z.literal("hlOrder"), cloid: hex(16), expiresAfter: epochMs, side: z.enum(["buy", "sell"]), size: z.string().min(1), reduceOnly: z.boolean() }),
+  /**
+   * An HL IOC order, cloid = cloidFor(…). orderStatus(cloid): a fill is applied; `unknownOid` is pending until
+   * hlSettleAt(expiresAfter), none after it. `signed` (R2): the exact signed order, recorded as the trader hands it over
+   * (KeyedOrder.keep), before it is sent: a lost reply re-sends those bytes until answered or expired; on resume its
+   * nonce is fenced by a noop (accepted or too low: none at once; duplicate: orderStatus), never re-sent. A key without
+   * it settles by the cloid and the horizon alone.
+   */
+  z.strictObject({ kind: z.literal("hlOrder"), cloid: hex(16), expiresAfter: epochMs, side: z.enum(["buy", "sell"]), size: z.string().min(1), reduceOnly: z.boolean(), signed: signedHlActionSchema.optional() }),
   /**
    * An isolated-margin move of `usd` (< 0 removes). Before `expiresAfter` the identical payload is re-submitted (a
    * used-nonce refusal means it applied); past hlSettleAt, rawMargin is compared with pre.rawMargin (+ usd), which
@@ -442,7 +447,7 @@ export interface Episode {
  * the step has another open key (other than the tx a cancel names); a done before its keys settled; an end that
  * follows an open key; any entry after the end.
  */
-export const foldEpisode = stub<(entries: EpisodeEntry[]) => Episode>("P5d", "foldEpisode");
+export type FoldEpisode = (entries: EpisodeEntry[]) => Episode;
 
 /** sha256 of the effective config as canonical JSON (keys sorted): an open episode continues only under its own hash. */
 export function configHash(config: unknown): string {
@@ -506,7 +511,10 @@ export interface ActionContext {
    * and freeMargin within $0.01.
    */
   pre: LegState;
-  /** An emergency: no gas cap, the urgent Base deadline and fee multiple. */
+  /**
+   * The urgent Base deadline and fee multiple (TxLane): an emergency, a hedge restore (L2), or any step run while a leg
+   * is below its emergency distance (a flat closing it). Such plans also wait for no gas cap or breaker.
+   */
   urgent: boolean;
   /**
    * Set only for L4's and flat's reduce-only buy-back: EXECUTION.buyBackSlippageBps[attempt]. Otherwise absent, and
@@ -580,7 +588,8 @@ export interface Actions {
    * resume(): where an open key stands, journaling what it learns through ctx.settled (whichever of a tx and its cancel
    * mines settles both). A Base key past its deadline is cancelled at its nonce, the cancel recorded through ctx.record
    * before it is broadcast (then pending); a bridge key adopts only the transfer its intent started (journal order,
-   * direction and amount); HL keys follow hlSettleAt.
+   * direction and amount); an HL order whose signed payload is journaled has its nonce fenced by a noop; HL keys
+   * otherwise follow hlSettleAt.
    */
   settle(open: OpenAction, ctx: Pick<ActionContext, "record" | "settled" | "fault" | "urgent">): Promise<Settlement>;
 }
@@ -729,12 +738,15 @@ export interface Engine {
   /**
    * One tick: resume() settles every open key through Actions.settle (an open episode continues only under its
    * journaled configHash, else it is aborted to `local`) → readFresh() → invariants pre-empt the goal (an emergency,
-   * then the hedge) → continue the open episode or plan `goal` → run one group (Base steps each confirmed, then HL
-   * steps, then bridge sends; a group ends before any step that needs an arrival).
+   * then the hedge) → continue the open episode or plan `goal` → run one group: Base steps, each confirmed; then the
+   * bridge send to Hyperliquid; then Hyperliquid steps; then a withdrawal from Hyperliquid (after the steps that free
+   * its USDC). A group ends before any step that needs an arrival. A Hyperliquid action whose reply is lost is re-sent
+   * as the identical signed payload (same nonce) until answered or expired; only past its settle horizon, its order
+   * not found, does a new attempt sign anew (a restarted process fences the journaled nonce instead).
    */
   tick(goal: Goal): Promise<TickResult>;
 }
-export const createEngine = stub<(deps: EngineDeps) => Engine>("P5d", "createEngine");
+export type CreateEngine = (deps: EngineDeps) => Engine;
 
 // ── The lfa CLI (P7b) and the acceptance stages (P8a) ────────────────────────────────────────────────────────────
 

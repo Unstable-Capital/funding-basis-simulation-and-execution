@@ -3,7 +3,10 @@
  *
  * - **hlOrder**: `orderStatus(cloid)`. A record with something filled is applied; one with nothing filled (refused,
  *   unmatched) is none. `unknownOid` is pending until the settle horizon (HL may show an order accepted just before its
- *   expiry that late), none after it: the order can no longer land, and the next attempt gets a new cloid.
+ *   expiry that late), none after it: the order can no longer land, and the next attempt gets a new cloid. On resume
+ *   (settleOrder), an order whose signed payload is journaled has its nonce fenced by a noop first: accepted or too low,
+ *   it never landed and never will (none at once, no waiting out the horizon); duplicate, it was processed and
+ *   orderStatus tells its fill. It is never re-sent after a restart: its limit price and compare-and-set are stale.
  * - **hlMargin / hlLeverage**: before `expiresAfter`, the identical journaled payload is re-submitted: ok means it
  *   executed now; `duplicate nonce` means it was processed before (executed, refused or expired), so the effect is
  *   confirmed from state. Past `expiresAfter` (or when the re-submission is lost), a noop fences the nonce: accepted or
@@ -62,6 +65,25 @@ export async function lookHlOrder(key: HlOrderKey, d: HlKeyDeps): Promise<OrderL
   }
   if (d.now() < until) return { settlement: { status: "pending", note: `order ${key.cloid} not found yet; it could still show until ${new Date(until).toISOString()}` } };
   return { settlement: { status: "none", note: `order ${key.cloid} never placed: unknownOid past its settle horizon` }, filled: 0, found: false };
+}
+
+/**
+ * Settle an order key on resume (the process that placed it stopped, or gave up following it). A journaled payload's
+ * nonce is fenced by a noop: accepted or too low → none at once; duplicate (processed), or a fence that cannot be
+ * sent or answered, or no payload journaled → orderStatus(cloid) and the settle horizon (lookHlOrder).
+ */
+export async function settleOrder(key: HlOrderKey, d: HlKeyDeps): Promise<Settlement> {
+  if (key.signed) {
+    let fence: "accepted" | "duplicate" | "tooLow" | undefined;
+    try {
+      fence = await d.hl.fence(key.signed.nonce);
+    } catch {
+      // Lost or refused: the cloid and the horizon decide, as for a key without a payload.
+    }
+    if (fence === "accepted") return { status: "none", note: `order ${key.cloid}: fenced by a noop at its nonce ${key.signed.nonce}; it never landed and never will` };
+    if (fence === "tooLow") return { status: "none", note: `order ${key.cloid}: its nonce ${key.signed.nonce} was never seen and is now below the signer's window; it can never land` };
+  }
+  return (await lookHlOrder(key, d)).settlement;
 }
 
 /**

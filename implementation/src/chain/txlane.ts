@@ -1,4 +1,5 @@
 import {
+  formatEther,
   keccak256,
   parseTransaction,
   TransactionReceiptNotFoundError,
@@ -15,7 +16,7 @@ import { EXECUTION, type ActionContext, type ActionKey, type KnownSettlement, ty
 import type { Logger } from "../log/logger.ts";
 import type { Call } from "../markets/types.ts";
 import type { JournaledTx, NonceAllocator } from "./nonce.ts";
-import { errorLine, PinnedReader } from "./rpc.ts";
+import { errorLine, PinnedReader, type ReadFloor } from "./rpc.ts";
 import type { TxFees } from "./send.ts";
 
 /** A Base transaction's key (decision 5): its nonce, the signed bytes, their hash and the deadline. */
@@ -54,6 +55,12 @@ export interface TxLaneDeps {
   pollMs?: number;
   /** How often a send that is not mined broadcasts its bytes again; default 10 s. */
   rebroadcastMs?: number;
+  /**
+   * The chain's read-your-writes floor (chain/rpc.ts readYourWrites), shared with the client and the wallet: a receipt
+   * TxLane finds on its own reader raises it, so the client's reads and the wallet's "pending" nonce that follow (an
+   * estimate, an allowance, the bridge's approval) never come from a backend that has not seen our transaction.
+   */
+  floor?: ReadFloor;
   log?: Logger;
 }
 
@@ -92,6 +99,15 @@ type Seen = { mined?: { tx: JournaledTx; receipt: TransactionReceipt } };
 
 /** A nonce counts as taken by someone else only this many blocks deep, where any node in sync also has our own receipt. */
 const NONCE_DEPTH = 5n;
+/**
+ * A nonce used with none of our journaled receipts found is asked again this many times, this far apart, before it
+ * counts as taken by a transaction outside the journal: on a load-balanced endpoint the receipt query can reach a
+ * backend behind the one that counted the nonce, and a mined transaction of ours read as never landed would be sent
+ * again (a second borrow).
+ */
+export const FOREIGN_RECHECKS = { times: 3, everyMs: 2_000 };
+/** An urgent send whose fee the wallet cannot pay at the urgent multiple goes at a lower one, never under this one. */
+const MIN_URGENT_MULTIPLE = 2n;
 /** A cancel is a 0-value send to ourselves. */
 const CANCEL_GAS = 21_000n;
 
@@ -165,7 +181,7 @@ export class TxLane {
       throw new TxRefusedError(`${call.description}: refused by its simulation (${errorLine(err)}); nothing was sent`, { cause: err });
     }
     const gas = (estimate * BigInt(Math.round(gasMultiplier * 100))) / 100n;
-    const fees = await baseFees(client, ctx.urgent, this.d.tip);
+    const fees = await this.affordable(call, gas, await baseFees(client, ctx.urgent, this.d.tip), ctx.urgent);
     const key = await this.d.nonces.withNonce(async (nonce) => {
       const raw = await this.sign({ to: call.to, data, gas, nonce, ...fees });
       const k: BaseTxKey = { kind: "baseTx", nonce, raw, hash: keccak256(raw), deadline: this.now() + deadlineMs(ctx.urgent) };
@@ -179,6 +195,33 @@ export class TxLane {
     await this.broadcast(key.raw);
     await ctx.at?.("after:send");
     return this.follow(key, ctx);
+  }
+
+  /**
+   * The fees the wallet's ETH pays for: a node refuses a transaction whose gas × maxFeePerGas the balance does not
+   * cover, and a send it refuses only waits out its deadline and a cancel. An urgent send goes at the multiple the
+   * balance affords (at least MIN_URGENT_MULTIPLE × the base fee, enough for the next block); otherwise it is refused
+   * here, nothing signed, naming the ETH it needs.
+   */
+  private async affordable(call: Call, gas: bigint, fees: TxFees, urgent: boolean): Promise<TxFees> {
+    let balance: bigint;
+    try {
+      balance = await this.d.client.getBalance({ address: this.account });
+    } catch (err) {
+      // Unreadable: the node judges it at the broadcast.
+      this.d.log?.warn("txlane.balance", { error: errorLine(err) });
+      return fees;
+    }
+    const need = gas * fees.maxFeePerGas;
+    if (balance >= need) return fees;
+    const multiple = BigInt(EXECUTION.baseFeeMultiple[urgent ? "urgent" : "normal"]);
+    const baseFee = (fees.maxFeePerGas - fees.maxPriorityFeePerGas) / multiple;
+    const affords = balance / gas;
+    if (urgent && affords >= MIN_URGENT_MULTIPLE * baseFee + fees.maxPriorityFeePerGas) {
+      this.d.log?.warn("txlane.fee", { description: call.description, maxFeePerGas: affords, wanted: fees.maxFeePerGas, balance: formatEther(balance) });
+      return { maxFeePerGas: affords, maxPriorityFeePerGas: fees.maxPriorityFeePerGas };
+    }
+    throw new TxRefusedError(`${call.description}: the wallet holds ${formatEther(balance)} ETH; its gas at ${urgent ? "the urgent" : "the"} fee needs ${formatEther(need)} ETH: need ${formatEther(need - balance)} more ETH; nothing was sent`);
   }
 
   /**
@@ -292,14 +335,27 @@ export class TxLane {
     const ours = await this.d.nonces.at(key.nonce);
     // Another signer's or chain's key (a rotated key, a moved market): this account's nonce says nothing about it.
     if (!ours.some((t) => t.hash === key.hash)) throw new Error(`txlane: ${key.hash} is not a journaled transaction of ${this.account} on this chain; settle it by hand`);
-    const { value } = await this.reader.read(async ({ client, blockNumber: head }): Promise<Seen | undefined> => {
-      const used = await client.getTransactionCount({ address: this.account, blockNumber: head > NONCE_DEPTH ? head - NONCE_DEPTH : 0n });
-      const receipts = await Promise.all(ours.map(async (tx) => ({ tx, receipt: await receiptOf(client, tx.hash) })));
-      const mined = receipts.find((r) => r.receipt);
-      if (mined) return { mined: { tx: mined.tx, receipt: mined.receipt! } };
-      return used > key.nonce ? {} : undefined;
-    });
-    return value;
+    for (let i = 0; ; i++) {
+      const { value } = await this.reader.read(async ({ client, blockNumber: head }): Promise<Seen | undefined> => {
+        const used = await client.getTransactionCount({ address: this.account, blockNumber: head > NONCE_DEPTH ? head - NONCE_DEPTH : 0n });
+        const receipts = await Promise.all(ours.map(async (tx) => ({ tx, receipt: await receiptOf(client, tx.hash) })));
+        const mined = receipts.find((r) => r.receipt);
+        if (mined) return { mined: { tx: mined.tx, receipt: mined.receipt! } };
+        return used > key.nonce ? {} : undefined;
+      });
+      if (value?.mined) this.raiseFloor(value.mined.receipt.blockNumber);
+      // Used, and none of our receipts found: asked again before it counts as someone else's (FOREIGN_RECHECKS).
+      if (!value || value.mined || i >= FOREIGN_RECHECKS.times) return value;
+      await this.sleep(FOREIGN_RECHECKS.everyMs);
+    }
+  }
+
+  /** A receipt of ours at `block`: the chain's reads pin at or after it from now on (readYourWrites). */
+  private raiseFloor(block: bigint): void {
+    const f = this.d.floor;
+    if (!f) return;
+    if (block > f.block) f.block = block;
+    f.at = this.now();
   }
 
   private settlementOf(key: BaseTxKey, seen: Seen): KnownSettlement {

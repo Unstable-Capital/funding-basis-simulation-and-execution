@@ -11,7 +11,6 @@ import {
   ACCEPTANCE_STAGES,
   cloidFor,
   configHash,
-  createEngine,
   engineConfigSchema,
   episodeEntrySchema,
   episodePlanSchema,
@@ -19,7 +18,6 @@ import {
   EPISODE_KIND,
   faultSpecSchema,
   faultsArmed,
-  foldEpisode,
   goalSchema,
   hlSettleAt,
   keyRef,
@@ -180,15 +178,6 @@ test("engine types: step names round-trip, and a policy plan is an episode plan"
   assert.ok(goalSchema.safeParse({ kind: "image", image: { kind: "drop", fraction: 0.05 } }).success);
   assert.ok(!goalSchema.safeParse({ kind: "image", image: { kind: "drop", fraction: 5 } }).success);
   assert.ok(!goalSchema.safeParse({ kind: "rewind" }).success);
-});
-
-// The merge that lands a stub's implementation deletes the stub and its case here.
-test("engine types: the stubs throw until their phase implements them", () => {
-  const stubs: [string, () => unknown][] = [
-    ["P5d", () => createEngine({} as never)],
-    ["P5d", () => foldEpisode([])],
-  ];
-  for (const [phase, call] of stubs) assert.throws(call, new RegExp(`^Error: not implemented: ${phase} \\(`));
 });
 
 test("engine types: keys, config hash, faults gate, config blocks and commands", () => {

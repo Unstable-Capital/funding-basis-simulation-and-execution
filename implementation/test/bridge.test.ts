@@ -619,6 +619,7 @@ function makeBridge(p: {
     hyperliquid: { info: p.info ?? fakeInfo(network), account: p.account ?? ME, exchange: p.exchange },
     hyperEvm: p.hyperEvm ?? fakeHyperEvm({ chainId: network === "mainnet" ? 999 : 998 }),
     apis: { iris: p.iris ?? fakeIris(), ...p.apis },
+    sleep: async () => {},
   });
   return { bridge, journal, a: bridgeAddresses(network, chain) };
 }
@@ -834,6 +835,26 @@ test("resume (EVM send interrupted after its write-ahead step): settled by the j
   const early = makeBridge({ evm: fakeEvm({ chainId: 8453 }) });
   t = await early.bridge.status(seed(early.journal, intent, []));
   assert.deepEqual([t.status, t.note], ["failed", "stopped before anything was sent; nothing was bridged"]);
+});
+
+test("resume: a burn whose nonce is used and whose receipt a lagging backend does not show yet is asked again, not called replaced (a second burn)", async () => {
+  const a = bridgeAddresses("mainnet", "base");
+  const intent = { route: "cctp-fast", direction: "toHyperCore", amount: 1_000_000_000n, fee: 400_000n };
+  const call = burnToHyperCoreCall(a, { amount: 1_000_000_000n, maxFee: 400_000n, speed: "fast", recipient: ME });
+  const tx = signedTx(8453, call.to, call.data, 3);
+  const burnLog = messageSentLog(a, toHyperCoreMessage(a, 1_000_000_000n, 400_000n));
+  const evm = fakeEvm({ chainId: 8453, latestNonce: 4, mined: { [tx.hash]: { status: "success", logs: [burnLog] } } });
+  const client = evm.client as unknown as { getTransactionReceipt: (p: { hash: Hex }) => Promise<unknown> };
+  const receipt = client.getTransactionReceipt.bind(client);
+  let hidden = 2;
+  client.getTransactionReceipt = async (p) => {
+    if (hidden-- > 0) throw new TransactionReceiptNotFoundError({ hash: p.hash });
+    return receipt(p);
+  };
+  const lagging = makeBridge({ evm });
+  const t = await lagging.bridge.status(seed(lagging.journal, intent, [["sending", { tx }]]));
+  assert.deepEqual([t.status, t.sourceTx], ["sent", tx.hash]);
+  assert.ok(hidden < 0, "asked again");
 });
 
 test("resume (CCTP to HyperCore): sent → attested → arrived as Iris and HyperEVM report, without sending anything", async () => {

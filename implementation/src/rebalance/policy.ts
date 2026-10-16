@@ -160,8 +160,8 @@ export interface Policy {
 
 /** resize() skips a long trade below $1 (and then leaves the short alone too). */
 const MIN_RESIZE_USD = 1;
-/** Live: no margin moves below $1. */
-const MIN_MARGIN_MOVE_USD = 1;
+/** Live: no margin moves below $1 (the engine's goals take the same floor). */
+export const MIN_MARGIN_MOVE_USD = 1;
 /** Live: wallet stablecoins over this are repaid by the next plan acting on the chain (less is not worth a transaction). */
 export const MIN_IDLE_USD = 1;
 /**

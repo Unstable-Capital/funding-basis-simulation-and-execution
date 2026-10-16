@@ -57,8 +57,9 @@ export interface PaperFaults {
   /**
    * The next request is lost before it reaches the venue (HlTransportError). With `deliverAt` (a time, or one derived
    * from the signed payload) it arrives then, processed as of that time; an order's record shows `visibleAfterMs` later.
+   * With `resends`, every re-submission of that payload (resubmit, the same nonce) is lost too until it expires.
    */
-  timeoutBeforeApply(o?: { deliverAt?: number | ((s: SignedHlAction) => number); visibleAfterMs?: number }): void;
+  timeoutBeforeApply(o?: { deliverAt?: number | ((s: SignedHlAction) => number); visibleAfterMs?: number; resends?: boolean }): void;
   /** Every request, reads included, fails (HlTransportError) until up() or clear(). */
   down(): void;
   up(): void;
@@ -132,6 +133,8 @@ export class PaperHyperliquid implements PerpTrader, KeyedHyperliquid {
   private nextOid = 1;
   private readonly orders: OrderRecord[] = [];
   private readonly inTransit: { signed: SignedHlAction; deliverAt: number; visibleAfterMs: number }[] = [];
+  /** Nonces whose re-submissions are lost until their expiresAfter (timeoutBeforeApply `resends`). */
+  private readonly lostResends = new Map<number, number>();
   /** Every action processed, in order. */
   readonly processed: ProcessedAction[] = [];
 
@@ -151,7 +154,7 @@ export class PaperHyperliquid implements PerpTrader, KeyedHyperliquid {
       this.armed.partial = r;
     },
     timeoutAfterApply: (o = {}) => void (this.armed.after = { visibleAfterMs: o.visibleAfterMs ?? 0 }),
-    timeoutBeforeApply: (o = {}) => void (this.armed.before = { deliverAt: o.deliverAt, visibleAfterMs: o.visibleAfterMs ?? 0 }),
+    timeoutBeforeApply: (o = {}) => void (this.armed.before = { deliverAt: o.deliverAt, visibleAfterMs: o.visibleAfterMs ?? 0, resends: o.resends ?? false }),
     down: () => void (this.armed.down = true),
     up: () => void (this.armed.down = false),
     clear: () => void (this.armed = PaperHyperliquid.unarmed()),
@@ -163,7 +166,7 @@ export class PaperHyperliquid implements PerpTrader, KeyedHyperliquid {
       rejectUntil: undefined as number | undefined,
       partial: undefined as number | undefined,
       after: undefined as { visibleAfterMs: number } | undefined,
-      before: undefined as { deliverAt?: number | ((s: SignedHlAction) => number); visibleAfterMs: number } | undefined,
+      before: undefined as { deliverAt?: number | ((s: SignedHlAction) => number); visibleAfterMs: number; resends: boolean } | undefined,
       down: false,
       /** Order records of the request being processed show this long after it. */
       visibleAfterMs: 0,
@@ -302,7 +305,9 @@ export class PaperHyperliquid implements PerpTrader, KeyedHyperliquid {
   // ── Keyed (perp/keyed.ts) ──────────────────────────────────────────────────────────────────────────────────────
 
   async placeOrder(o: KeyedOrder): Promise<OrderReply> {
-    const r = await this.exchange(this.sign(orderAction(o), o.expiresAfter), true);
+    const signed = this.sign(orderAction(o), o.expiresAfter);
+    o.keep?.(structuredClone(signed));
+    const r = await this.exchange(signed, true);
     return r.ok ? { status: "filled", ...r.fill! } : { status: "refused", error: r.error };
   }
 
@@ -396,9 +401,12 @@ export class PaperHyperliquid implements PerpTrader, KeyedHyperliquid {
   /** One /exchange request: lost on the way (a fault), processed, and its reply lost (a fault). */
   private async exchange(signed: SignedHlAction, fresh: boolean): Promise<Reply> {
     this.reach();
+    const lostUntil = fresh ? undefined : this.lostResends.get(signed.nonce);
+    if (lostUntil !== undefined && this.clock() <= lostUntil) throw new HlTransportError("paper Hyperliquid: the re-submission was lost before it reached the venue");
     const before = this.armed.before;
     if (before) {
       this.armed.before = undefined;
+      if (before.resends) this.lostResends.set(signed.nonce, signed.expiresAfter);
       const at = typeof before.deliverAt === "function" ? before.deliverAt(signed) : before.deliverAt;
       if (at !== undefined) this.inTransit.push({ signed: structuredClone(signed), deliverAt: at, visibleAfterMs: before.visibleAfterMs });
       throw new HlTransportError("paper Hyperliquid: the request was lost before it reached the venue");
