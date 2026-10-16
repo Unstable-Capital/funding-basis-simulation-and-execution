@@ -6,7 +6,7 @@
  * the same way each time it is built:
  * - a child restarted with the same overlay gets the same configHash, so it resumes its episode;
  * - the daemon's config (the base, no overlay) has another hash, so an episode a dead parent left is aborted to local.
- * Overlays exist only here (the child's `--overlay` in P8a2): `lfa run` refuses them.
+ * Overlays exist only here (a supervised child's `--overlay <file>`, P8a2): `lfa run` refuses them.
  */
 import { existsSync, readFileSync } from "node:fs";
 import { join } from "node:path";

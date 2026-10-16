@@ -170,7 +170,7 @@ export interface SupervisorOptions {
   stopWaitMs?: number;
   /** How long the watcher may take to take the journal's lock (default 2 min: lfa run reads both venues and the clock first). */
   startWaitMs?: number;
-  /** How long the daemon may run before it acts at all (default 5 intervals). */
+  /** How long the daemon may run, once it holds the journal, before it acts at all (default 5 intervals). */
   idleLimitMs?: number;
   /** `lfa <command>` as this build runs it (default lfaCommand). */
   command?: typeof lfaCommand;
@@ -286,6 +286,9 @@ export function processSupervisor(o: SupervisorOptions): Supervisor {
       void p.exited.then((e) => (exit = e));
       const started = o.now();
       const idleLimit = o.idleLimitMs ?? 5 * o.intervalMs;
+      const startLimit = o.startWaitMs ?? 120_000;
+      /** When it took the journal (its start-up done: the signer, the executor, the clock). */
+      let heldAt: number | undefined;
       let quietSince: number | undefined;
       let why: "quiescent" | "deadline" | "idle" | "exited" = "deadline";
       for (;;) {
@@ -293,6 +296,7 @@ export function processSupervisor(o: SupervisorOptions): Supervisor {
           why = "exited";
           break;
         }
+        if (heldAt === undefined && holder() === p.pid) heldAt = o.now();
         const began = o.journal.actions(EPISODE_KIND).filter((a) => a.steps[0]!.seq > d.fromSeq);
         const quiet = began.length > 0 && new EpisodeLog(o.journal).openIds().length === 0 && o.journal.open(BRIDGE_KIND).length === 0;
         if (quiet) quietSince ??= o.now();
@@ -301,7 +305,8 @@ export function processSupervisor(o: SupervisorOptions): Supervisor {
           why = "quiescent";
           break;
         }
-        if (began.length === 0 && o.now() - started >= idleLimit) {
+        // Nothing planned within idleLimit of its start-up (or no start-up at all within startLimit): it has nothing to do.
+        if (began.length === 0 && (heldAt !== undefined ? o.now() - heldAt >= idleLimit : o.now() - started >= startLimit + idleLimit)) {
           why = "idle";
           break;
         }
@@ -318,7 +323,7 @@ export function processSupervisor(o: SupervisorOptions): Supervisor {
       const base = { exit: "done" as const, ticks: [], swaps: [], ...(ep && { reason: `${ep.id}: ${ep.planKind}${ep.plan.cause ? `/${ep.plan.cause}` : ""} ${ep.end ?? "open"}` }) };
       if (why === "exited") return { ...base, outcome: "failed", error: `lfa run exited (${stopped}) before it was stopped: ${tail(log, 3)}`, ...(ep === undefined && { started: false as const }) };
       if (!end || end.code !== 0) return { ...base, outcome: "failed", error: `lfa run did not stop cleanly on SIGTERM (${stopped}): ${tail(log, 3)}` };
-      if (why === "idle") return { ...base, outcome: "failed", error: `lfa run planned nothing within ${idleLimit / 1000} s` };
+      if (why === "idle") return { ...base, outcome: "failed", error: `lfa run planned nothing within ${idleLimit / 1000} s of its start-up${heldAt === undefined ? " (it never took the journal)" : ""}` };
       if (why === "deadline") return { ...base, outcome: ep?.halted && !ep.end ? "halted" : "timeout", error: `lfa run had not settled by the stage deadline (${base.reason ?? "no episode"})` };
       return { ...base, outcome: ep?.end === "aborted" || ep?.end === "aborted:drill" ? "aborted" : "idle" };
     },

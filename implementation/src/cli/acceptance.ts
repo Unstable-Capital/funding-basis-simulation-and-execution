@@ -208,6 +208,17 @@ async function child(values: { stage?: string; overlay?: string; call?: string; 
       if (stop.signal.aborted) process.exit(130);
       stop.abort();
     });
+  // A supervisor that dies (its child re-parented): the call stops after its tick, and an episode it leaves open under
+  // the stage's overlay is the next `lfa run`'s, which aborts it to local (the daemon's stand-in, a watcher meant to
+  // outlive its supervisor, goes on).
+  if (!a.daemon) {
+    const ppid = process.ppid;
+    setInterval(() => {
+      if (process.ppid === ppid || stop.signal.aborted) return;
+      console.log("the supervisor died: stopping after the tick in progress (an episode left open is the next `lfa run`'s, which aborts it to local)");
+      stop.abort();
+    }, 1_000).unref();
+  }
   const goal = a.call ? decodeJson<ChildCall>(readFileSync(a.call, "utf8")).run : undefined;
   const flat = goal !== undefined && "goal" in goal && goal.goal.kind === "flat";
   const alerter = createAlerter(ctx.log);

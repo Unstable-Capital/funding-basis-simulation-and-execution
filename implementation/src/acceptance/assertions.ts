@@ -194,11 +194,16 @@ export function assertSwaps(ev: StageEvidence, o: { allowList: readonly string[]
   // than SUPPLY_ONLY_USD at its oracle (A8 allows ≤ 1000 sats in the wallet, ≈ $1) traded.
   // The long after the step: its done's observation, else (a done journaled after a restart observes nothing) the next step's reading.
   const after = (ep: EpisodeState, index: number, observed?: number) => observed ?? ep.steps.find((x) => x.index > index && x.intents[0]?.pre.collateral !== undefined)?.intents[0]!.pre.collateral;
-  const resized = stepsOf(ev, "resizeLong").filter(({ ep, s }) => {
+  const traded = stepsOf(ev, "resizeLong").filter(({ ep, s }) => {
     const pre = s.intents[0]!.pre.collateral;
     const post = s.done && after(ep, s.index, s.done.observed.collateral);
     return s.done !== undefined && pre !== undefined && post !== undefined && Math.abs(post - pre) * s.done.prices.oracle > SUPPLY_ONLY_USD;
-  }).length;
+  });
+  // A supervised daemon phase's resizes (L5's `lfa run`) were quoted in a process that records none: the executor's
+  // history judges them where it can be read.
+  const daemonEpisodes = new Set(ev.phases.filter((p) => p.unrecorded).flatMap((p) => p.episodes));
+  const byDaemon = traded.filter(({ ep }) => daemonEpisodes.has(ep.id)).length;
+  const resized = traded.length - byDaemon;
   if (o.recorded && resized > ev.swaps.length) problems.push(`${resized} resizeLong confirmed, ${ev.swaps.length} quote(s) recorded: a resize confirmed without a synthetic quote`);
   const max = o.maxOracleDeviationBps / 10_000;
   const allowed = (r: string) => o.allowList.some((x) => x.toLowerCase() === r.toLowerCase());
@@ -220,6 +225,7 @@ export function assertSwaps(ev: StageEvidence, o: { allowList: readonly string[]
   }
   const executor = o.executor ? checkSwaps({ executor: o.executor, maxOracleDeviationBps: o.maxOracleDeviationBps }) : undefined;
   if (executor?.status === "fail") problems.push(executor.detail);
+  if (byDaemon > 0) lines.push(`${byDaemon} resize(s) by lfa run (it records no quote): ${executor ? "judged on the executor's history" : "not judged: the executor's history could not be read"}`);
   if (lines.length === 0 && !executor && problems.length === 0) return na("A6", resized > 0 && !o.recorded ? `${resized} resizeLong confirmed; this venue does not record its swaps (sim-world's actions hard-wire paperResizer): not judged` : "no swap quoted in this stage");
   const detail = [...lines, ...(executor ? [executor.detail] : [])].join("; ") || "no quote";
   return result("A6", problems.length === 0, problems.length ? `${problems.join("; ")} · ${detail}` : detail);

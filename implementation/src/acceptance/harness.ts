@@ -589,7 +589,10 @@ async function runStage(d: StageDeps): Promise<StageRecord> {
       deadline,
       spend,
     };
-    if (phase.daemon && venue.supervisor) d.supervision.push(`${label}: \`lfa run\` (the unmodified daemon, LFA_FAULTS and --drill stripped) until quiescent, then SIGTERM`);
+    if (phase.daemon && venue.supervisor) {
+      d.supervision.push(`${label}: \`lfa run\` (the unmodified daemon, LFA_FAULTS and --drill stripped) until quiescent, then SIGTERM`);
+      run.unrecorded = "lfa run quotes and signs its own resizes: no quote is recorded (A6 judges them on the executor's history)";
+    }
     let killed: string | undefined;
     for (let restarts = 0; ; restarts++) {
       const r = phase.daemon && venue.supervisor ? await venue.supervisor.daemon({ fromSeq: run.fromSeq, deadline }) : await children.run(call, { restarted: restarts > 0 });
@@ -955,6 +958,7 @@ function phaseRecord(p: PhaseRun) {
     ...(p.setup && { setup: p.setup }),
     ...(p.drill && { drill: p.drill }),
     ...(p.undrilled && { undrilled: p.undrilled }),
+    ...(p.unrecorded && { unrecorded: p.unrecorded }),
     ...(p.predicted && { predicted: { kind: p.predicted.kind, cause: p.predicted.cause, steps: p.predicted.steps, reason: p.predicted.reason } }),
     ...(p.check && { check: { ok: p.check.ok, problems: p.check.problems, transfer: p.check.transfer } }),
     outcome: p.outcome,

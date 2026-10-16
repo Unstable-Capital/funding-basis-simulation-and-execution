@@ -1,12 +1,12 @@
 /**
  * The harness on a real Venue (cli/venue.ts): the live one (liveVenue) or a fork rehearsal of it
- * (rehearseThenExecute). Each "child" is P6b's engineVenue on that venue under the stage's config and faults, on the
- * one journal of the run, its kill a SimulatedKill the harness restarts from (P8a2 makes it a child process and a
- * SIGKILL); its resizes are recorded for A6 through recordingResizer around the commands' printing resizer. The
- * operator's transfer is bridge/command.ts runTransfer on the engine's bridge (one nonce allocator). A rehearsal of a
- * hedged live state mirrors the live short onto its paper Hyperliquid first (rehearsalPerp copies balances only).
- * The harness's own Hyperliquid info reads (BTC's hour, the ledger) wait up to INFO_TIMEOUT_MS: this server sometimes
- * waits over 10 s for an answer.
+ * (rehearseThenExecute), or the scripted fork twin's (fork.ts). Each engine is P6b's engineVenue on that venue under the
+ * stage's config and faults, on the one journal of the run; its resizes are recorded for A6 through recordingResizer
+ * around the commands' printing resizer. In-process a drilled kill is a SimulatedKill the harness restarts from; in a
+ * child process (P8a2, `child`) it is the SIGKILL engineVenue gives it. The operator's transfer is bridge/command.ts
+ * runTransfer on the engine's bridge (one nonce allocator). A rehearsal of a hedged live state mirrors the live short
+ * onto its paper Hyperliquid first (rehearsalPerp copies balances only). The harness's own Hyperliquid info reads
+ * (BTC's hour, the ledger) wait up to INFO_TIMEOUT_MS: this server sometimes waits over 10 s for an answer.
  */
 import { HttpTransport, InfoClient } from "@nktkas/hyperliquid";
 import { formatUnits, type Address } from "viem";
