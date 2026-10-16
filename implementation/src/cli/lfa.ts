@@ -1,26 +1,44 @@
 /**
  * The `lfa` binary: one entry point over the commands, which also run from source (`npm run status`, ...). Each
  * command takes its usual options, and every one takes `--data-dir` (or LFA_DATA_DIR): see dataDir in
- * config/data-dir.ts. start, open, close, flatten and rehearse run the engine (cli/engine-venue.ts); resolve settles its
- * open keys. P7b adds `run` (the daemon) and `demo`.
+ * config/data-dir.ts. start, open, rebalance, close, flatten and rehearse run the engine (cli/engine-venue.ts); `run`
+ * is the daemon (cli/run.ts); `demo` the whole scenario on a fork (cli/demo.ts); resolve settles open keys.
+ *
+ * Each command has a lock kind (LFA_COMMANDS in engine/types.ts; daemon/lock.ts LOCK_KINDS): a writer takes the data
+ * directory's journal when it acts for real (`run`, a one-shot --execute, `resolve --applied|--none`), and is refused
+ * here, before it rehearses, while another process holds it (`lfa run`); its one-shot --execute rehearses on a fork
+ * first. `none` commands only read (or, `demo`, journal in their own) and run beside the daemon; `acceptance` is a
+ * supervisor (it never takes the lock: its children do).
  *
  *   lfa status
  *   lfa start --fund 1000 --data-dir /tmp/lfa-trial
  *   npx tsx src/cli/lfa.ts status    # the same from source
  */
+import { resolve } from "node:path";
 import { redactUrls } from "../chain/rpc.ts";
-import { dataDir, takeDataDirFlag } from "../config/data-dir.ts";
+import { dataDir, existingDataDir, takeDataDirFlag } from "../config/data-dir.ts";
+import { loadConfig } from "../config/load.ts";
+import { LOCK_KINDS, refuseWhileHeld, writesJournal } from "../daemon/lock.ts";
+import { Refusal } from "../daemon/refuse.ts";
 import pkg from "../../package.json" with { type: "json" };
 
 /** Replaced with the git commit by scripts/build.mjs; absent from source. */
 declare const LFA_BUILD: string | undefined;
 const build = typeof LFA_BUILD === "string" ? LFA_BUILD : "source";
 
+/** A command whose module is not in this build yet: says so and exits 2. */
+const notBuilt = (command: string, module: string) => async () => {
+  console.error(`lfa ${command}: not built yet (${module} is not in this build)`);
+  process.exitCode = 2;
+};
+
 const COMMANDS: Record<string, { about: string; load: () => Promise<unknown> }> = {
   status: { about: "read-only status: config, RPC endpoints, both legs, state", load: () => import("./status.ts") },
   deposits: { about: "check the USDC on both sides and plan the position (state idle ↔ funded)", load: () => import("./deposits.ts") },
   start: { about: "the engine's start: bridge to the split (grossed up for its fee), open both legs (rehearses; --execute)", load: () => import("./start.ts") },
   open: { about: "the engine's start from the balances as they are, no transfer (--equity; rehearses; --execute)", load: () => import("./open.ts") },
+  run: { about: "the daemon: goal run every monitor interval, single writer (--emergency-only: invariants only); SIGHUP reloads the config", load: () => import("./run.ts") },
+  rebalance: { about: "the engine's goal run until quiescent, or --once for one tick (rehearses; --execute)", load: () => import("./rebalance.ts") },
   close: { about: "the engine's flat: the long closed first, then the short (--consolidate; rehearses; --execute)", load: () => import("./close.ts") },
   flatten: { about: "flat from any state: an open episode abandoned once its keys settle (rehearses; --execute)", load: () => import("./flatten.ts") },
   resolve: { about: "list open action keys; --applied|--none <episode>:<step>:<intent> --note <why> settles one", load: () => import("./resolve.ts") },
@@ -29,6 +47,8 @@ const COMMANDS: Record<string, { about: string; load: () => Promise<unknown> }> 
   check: { about: "read-only checks A1–A6: targets, hedge, split, transfers, swaps (exit 1 on a failure)", load: () => import("./check.ts") },
   monitor: { about: "watch both legs and alert (read-only; --once)", load: () => import("./monitor.ts") },
   rehearse: { about: "the whole lifecycle on the engine on a local fork, nothing sent (--equity)", load: () => import("./rehearse.ts") },
+  demo: { about: "fork only: start → −5% → +5% → close on the fork price kit, rebalanced by the daemon's loop (--fork-url resumes)", load: () => import("./demo.ts") },
+  acceptance: { about: "the live acceptance stages L0–L8, a supervisor of `lfa acceptance --child` writers (--plan|--rehearse|--execute)", load: notBuilt("acceptance", "P8a1's src/cli/acceptance.ts") },
 };
 
 const usage = () =>
@@ -37,8 +57,8 @@ const usage = () =>
     "",
     "Usage: lfa <command> [options] [--data-dir <dir>]",
     "",
-    "Commands:",
-    ...Object.entries(COMMANDS).map(([name, c]) => `  ${name.padEnd(11)} ${c.about}`),
+    "Commands (lock: writer takes the journal when it acts for real, none only reads, supervisor spawns writers):",
+    ...Object.entries(COMMANDS).map(([name, c]) => `  ${name.padEnd(11)} ${(LOCK_KINDS[name] ?? "none").padEnd(10)} ${c.about}`),
     "",
     `Data directory: ${dataDir()}`,
     "  config/local.json, .env, state/ and logs/. Set with --data-dir or LFA_DATA_DIR (absolute); the default is",
@@ -46,6 +66,21 @@ const usage = () =>
     "  A strategy wallet has one: its first --execute binds it there (~/.local/state/lfa/<address>.json), and",
     "  --execute from another is refused; after moving state/ with .env, --rebind moves the binding.",
   ].join("\n");
+
+/** The writer's refusal while another process holds the journal (daemon/lock.ts); a config that does not load is left to the command. */
+function refuseHeldJournal(command: string, args: readonly string[]): void {
+  // `lfa run` refuses a held journal itself, after it has set up its alerts: refused here it would exit silently, and
+  // systemd would retry every 30 s with nobody told (a lock left by an unclean shutdown, its pid reused).
+  if (command === "run" || !writesJournal(command, args)) return;
+  let path: string;
+  try {
+    const dir = existingDataDir(dataDir());
+    path = resolve(dir, loadConfig(dir).config.paths.journal);
+  } catch {
+    return;
+  }
+  refuseWhileHeld(command, args, path);
+}
 
 function main() {
   takeDataDirFlag();
@@ -58,6 +93,7 @@ function main() {
     process.exitCode = 2;
     return;
   }
+  refuseHeldJournal(command, process.argv.slice(3));
   // The command parses the rest of the arguments itself, as when run on its own.
   process.argv.splice(2, 1);
   // Importing the command runs it (runCli prints its errors); this catches only a failure to load it.
@@ -70,6 +106,7 @@ function main() {
 try {
   main();
 } catch (err) {
-  console.error(`lfa: ${err instanceof Error ? err.message : String(err)}`);
-  process.exit(2);
+  const message = redactUrls(err instanceof Error ? err.message : String(err));
+  console.error(err instanceof Refusal ? message : `lfa: ${message}`);
+  process.exit(err instanceof Refusal ? err.exitCode : 2);
 }
