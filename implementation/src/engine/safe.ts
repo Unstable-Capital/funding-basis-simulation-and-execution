@@ -1,7 +1,7 @@
 /**
  * isSafe, the breakers and the other rules the engine reads from episode history (SERVICE-PLAN decision 5). isSafe is
  * what every tick reports and every test of the engine ends on; the breakers stop non-emergency work (L5) but never
- * flatten, and never stop an invariant (an emergency, or the hedge restore).
+ * flatten, and never stop an invariant (an emergency, or the hedge restore) or a flat (it only reduces exposure).
  */
 import { distances, hedgeToleranceUsd, type PolicyState, type Step } from "../rebalance/policy.ts";
 import type { Targets } from "../strategy/targets.ts";
@@ -90,7 +90,10 @@ export function waitsForKeys(step: Step, open: readonly ActionKey[], emergency: 
 /**
  * The breakers, over a rolling EXECUTION.breakerWindowMs (journal times): an episode costing more than
  * maxEpisodeCostUsd, the window's cost over maxDailyCostUsd, or EXECUTION.maxAbortedEpisodes aborted episodes. An
- * episode aborted at an armed fault point (`aborted:drill`) counts for none of them. Returns why one trips.
+ * episode aborted at an armed fault point (`aborted:drill`) counts for none of them. The operator's own exits are no
+ * failure of the strategy and never count as aborted: an episode planned for goal flat (`close`, `flatten`; one that
+ * halted is aborted when the operator runs it again) and one the operator ended (`by: operator`, flatten's hand-over).
+ * Returns why one trips.
  */
 export function breaker(episodes: Iterable<EpisodeState>, e: EngineConfig, now: number): string | undefined {
   const since = now - EXECUTION.breakerWindowMs;
@@ -99,7 +102,7 @@ export function breaker(episodes: Iterable<EpisodeState>, e: EngineConfig, now: 
   if (costly) return `episode ${costly.id} cost ${costly.costUsd.toFixed(2)} USD, over engine.maxEpisodeCostUsd (${e.maxEpisodeCostUsd})`;
   const daily = counted.reduce((a, x) => a + x.costs.filter((c) => c.at >= since).reduce((b, c) => b + c.usd, 0), 0);
   if (daily > e.maxDailyCostUsd) return `${daily.toFixed(2)} USD spent in 24 h, over engine.maxDailyCostUsd (${e.maxDailyCostUsd})`;
-  const aborted = counted.filter((x) => x.end === "aborted").length;
+  const aborted = counted.filter((x) => x.end === "aborted" && x.endedBy !== "operator" && x.planGoal.kind !== "flat").length;
   if (aborted >= EXECUTION.maxAbortedEpisodes) return `${aborted} episodes aborted in 24 h (at most ${EXECUTION.maxAbortedEpisodes - 1})`;
   return undefined;
 }

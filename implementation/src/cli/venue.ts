@@ -1,18 +1,19 @@
 import { generatePrivateKey as generateDisposableKey, privateKeyToAccount as disposableAccountFromKey } from "viem/accounts";
 import { ExchangeClient, HttpTransport, InfoClient } from "@nktkas/hyperliquid";
 import { createWalletClient, fallback, formatUnits, http, isAddressEqual, parseEther, parseUnits, zeroAddress, type Account, type Address, type Chain, type PublicClient, type TransactionReceipt, type Transport, type WalletClient } from "viem";
-import { privateKeyToAccount, type PrivateKeyAccount } from "viem/accounts";
-import { CCTP_CHAINS, type EvmChain } from "../bridge/addresses.ts";
+import { privateKeyToAccount, toAccount, type LocalAccount, type PrivateKeyAccount } from "viem/accounts";
+import { CCTP_CHAINS, type BridgeNetwork, type EvmChain } from "../bridge/addresses.ts";
 import { HyperCoreBridge } from "../bridge/bridge.ts";
 import { FakeBridge, forkUsdc } from "../bridge/fake.ts";
 import { HL_WITHDRAW_FEE_USD } from "../bridge/hypercore.ts";
 import { BRIDGE_COMMAND_KIND } from "../bridge/command.ts";
 import { hyperliquidFloat, TestnetFloatBridge } from "../bridge/testnet-float.ts";
-import { bridgeRouteFor, type Bridge } from "../bridge/types.ts";
+import { bridgeRouteFor, type Bridge, type StandIn } from "../bridge/types.ts";
 import { freePerpUsdc } from "../capital/deposits.ts";
 import { requiredDeposits } from "../capital/plan.ts";
+import type { NonceAllocator } from "../chain/nonce.ts";
 import { startRehearsal } from "../chain/rehearsal.ts";
-import { createPinnedReader, readYourWrites, viemChain } from "../chain/rpc.ts";
+import { createPinnedReader, PinnedReader, readYourWrites, viemChain, type ReadFloor } from "../chain/rpc.ts";
 import { sendCalls, type TxFees } from "../chain/send.ts";
 import { bindWallet } from "../config/data-dir.ts";
 import type { Config } from "../config/schema.ts";
@@ -21,11 +22,11 @@ import { installPriceKit, type PriceKit } from "../fork/price.ts";
 import { usd } from "../format.ts";
 import { createLendingMarket, type Call, type LendingMarket } from "../markets/index.ts";
 import { HyperliquidTrader } from "../perp/hyperliquid.ts";
+import type { KeyedHyperliquid } from "../perp/keyed.ts";
 import { hlNonceManager } from "../perp/nonce.ts";
 import { PaperHyperliquid } from "../perp/paper.ts";
-import type { PerpTrader } from "../perp/venue.ts";
 import { EPISODE_KIND } from "../engine/types.ts";
-import { STARTUP_KIND } from "../startup/start.ts";
+import { STARTUP_KIND } from "../startup/plan.ts";
 import { Journal } from "../state/journal.ts";
 import { deriveTargets } from "../strategy/targets.ts";
 import { swapSettings, type ScriptedQuoter, type SwapSettings } from "../swap/aggregator.ts";
@@ -34,6 +35,12 @@ import type { Context } from "./context.ts";
 
 /** A fresh local rehearsal account is available when --fund is used without a configured wallet. */
 const disposableForkAccount = disposableAccountFromKey(generateDisposableKey());
+/**
+ * How far above the wallet's live nonce a rehearsal signing with the strategy key starts: its transactions (valid
+ * signatures for the live chain id) then sit at nonces the live wallet will never reach, so the bytes its throwaway
+ * journal holds can never be mined on the live chain, even when the rehearsal is killed before it removes them.
+ */
+export const REHEARSAL_NONCE_OFFSET = 1_000_000_000;
 /** A fork-funded paper account gets this much more than the deposit plan asks for, for fees and price differences. */
 const PAPER_HEADROOM = 1.1;
 /**
@@ -43,6 +50,8 @@ const PAPER_HEADROOM = 1.1;
 const REHEARSAL_BRIDGE_FEE = 250_000n;
 
 type Wallet = WalletClient<Transport, Chain, Account>;
+/** A wallet that signs locally, as TxLane requires (it journals the signed bytes before broadcasting them). */
+export type LocalWallet = WalletClient<Transport, Chain, LocalAccount>;
 
 /**
  * How a venue quotes its swaps: the aggregators (swapSettings), or in mode "fork" only `scripted` (the fork price kit's
@@ -52,6 +61,34 @@ type Wallet = WalletClient<Transport, Chain, Account>;
 export function venueSwap(config: Config, scripted?: ScriptedQuoter): SwapSettings {
   if (scripted && config.mode !== "fork") throw new Error(`the scripted quoter prices swaps in mode "fork" only; mode "${config.mode}" quotes the aggregators`);
   return { ...swapSettings(config), ...(scripted && { scripted }) };
+}
+
+/**
+ * What the engine (cli/engine-venue.ts) needs of a venue's chain beyond `client`: a local signer for TxLane, the pinned
+ * reads, the chain's read-your-writes floor and the fee tip, and which bridge's transfers in the journal are this
+ * venue's.
+ */
+export interface VenueChain {
+  /**
+   * Signs as `user` locally. Live: the strategy key, its reads and nonces through the read-your-writes floor. On a
+   * rehearsal: the strategy key when STRATEGY_PRIVATE_KEY is set (its transactions reach only the fork; the rehearsal's
+   * journal is thrown away), the disposable fork account's key for the test account, else a signer that refuses (a rehearsal that
+   * sends nothing still runs, e.g. a close with nothing open).
+   */
+  wallet: LocalWallet;
+  /**
+   * Pinned reads (chain/rpc.ts PinnedReader) over the chain's RPCs, each endpoint its own client: live every healthy
+   * one in priority order, on a rehearsal the fork. waitMs is its default 10 s (P6b constraint): the engine and the
+   * actions pin every Base read at our last receipt, and a shorter wait reads one block of lag as Base down. Live it
+   * also pins at `floor` while that is fresh: the bridge's own receipts (its approval, its burn) raise only the floor.
+   */
+  reader: PinnedReader;
+  /** Live: the chain's read-your-writes floor, shared with `client` and `wallet`, raised by every receipt of ours. */
+  floor?: ReadFloor;
+  /** The priority fee transactions pay; a rehearsal pays the live chain's (forkFees). Default the client's estimate. */
+  tip?: () => Promise<bigint>;
+  /** Which of the journal's transfers belong to this venue's bridge (bridge/types.ts transferOf). */
+  route: { chain: EvmChain; network: BridgeNetwork | StandIn };
 }
 
 /** Where one run's transactions and orders go: the rehearsal (a local fork, a paper or testnet short), or live. */
@@ -73,19 +110,25 @@ export interface Venue {
   prices?: PriceKit;
   /** Send calls in order as `user` (see sendCalls), printing each one. */
   send(calls: Call[]): Promise<TransactionReceipt[]>;
-  /** Where the short trades, created on first use (one instance per run): see {@link rehearsalPerp} and {@link liveTrader}. */
-  perp(): Promise<PerpTrader>;
+  /**
+   * Where the short trades, created on first use (one instance per run): see {@link rehearsalPerp} and
+   * {@link liveTrader}. Both traders (PaperHyperliquid, HyperliquidTrader) implement the keyed API the engine's actions use.
+   */
+  perp(): Promise<KeyedHyperliquid>;
   /**
    * What moves USDC between `user` and the perp account, journaled in `journal` (the process's one writer): on a
    * rehearsal a fake bridge (`fake` sets its delay, clock or fee), in mode "testnet" the testnet float
    * ({@link TestnetFloatBridge}: burn or mint on the fork, Hyperliquid testnet's own USDC between spot and perps),
-   * live the real one ({@link liveBridge}).
+   * live the real one ({@link liveBridge}), its Base transactions taking their nonces from `nonces` when given (the
+   * engine's TxLane allocator; one per journal and account either way).
    */
-  bridge(journal: Journal, fake?: FakeSettings): Promise<Bridge>;
+  bridge(journal: Journal, fake?: FakeSettings, nonces?: NonceAllocator): Promise<Bridge>;
+  /** What the engine signs and reads with: see {@link VenueChain}. */
+  chain: VenueChain;
 }
 
 /** A rehearsal bridge's delivery delay and clock (its fees are the rehearsal's, REHEARSAL_BRIDGE_FEE and Hyperliquid's $1). */
-type FakeSettings = { delayMs?: number; now?: () => number };
+export type FakeSettings = { delayMs?: number; now?: () => number };
 
 const once = <T>(f: () => Promise<T>) => {
   let p: Promise<T> | undefined;
@@ -123,10 +166,11 @@ export const forkFees = (fork: PublicClient, live: PublicClient) => async (): Pr
 };
 
 /**
- * Take the live journal's writer lock for a command that acts on the venues outside the engine (close, deploy, open,
- * open-long, close-long with --execute): refused while another process holds it (start, bridge, the daemon), and while
- * a start-up, an engine episode or a bridge command is open in it (their next step relies on the wallet as they left
- * it, and shares its nonces). Held until `close()` or the process exits.
+ * Take the live journal's writer lock for a command that acts on the venues outside the engine (deploy with
+ * --execute): refused while another process holds it (an engine command, bridge, the daemon), and while P6's
+ * start-up, an engine episode or a bridge command is open in it (their next step relies on the wallet as they left it,
+ * and shares its nonces). Held until `close()` or the process exits. The engine's own commands (start, open, close,
+ * flatten) open the journal themselves (engine-command.ts engineJournal): the engine resumes its episodes.
  */
 export function lockJournal(ctx: Pick<Context, "path" | "config">): Journal {
   const journal = new Journal(ctx.path(ctx.config.paths.journal));
@@ -134,7 +178,7 @@ export function lockJournal(ctx: Pick<Context, "path" | "config">): Journal {
   if (open.length > 0) {
     journal.close();
     throw new Error(
-      `${open.map((a) => `${a.kind} ${a.id}`).join(", ")} is open in the journal: finish it first (\`npm run start\` resumes a start-up, \`npm run bridge\` a transfer command, \`lfa resolve\` an episode), then run this again.`,
+      `${open.map((a) => `${a.kind} ${a.id}`).join(", ")} is open in the journal: finish it first (\`npm run close -- --execute\` or \`npm run start -- --execute\` resumes an engine episode, \`lfa resolve\` settles its open keys, \`npm run bridge\` resumes a transfer command, \`npm run close -- --execute\` ends P6's start-up once both legs are flat), then run this again.`,
     );
   }
   return journal;
@@ -167,7 +211,8 @@ export async function rehearseThenExecute(
   // Held from before the rehearsal to the end of the live run: nothing else writes from this wallet meanwhile.
   const held = opts.execute && opts.lock !== false ? lockJournal(ctx) : undefined;
   try {
-    await rehearseThenExecuteAs(ctx, { ...opts, user, signer, strategyWallet: wallet !== undefined }, body);
+    const fork = forkSigner(user, wallet?.signer);
+    await rehearseThenExecuteAs(ctx, { ...opts, user, signer, forkSigner: fork, signsLive: fork === wallet?.signer, strategyWallet: wallet !== undefined }, body);
   } finally {
     held?.close();
   }
@@ -176,7 +221,18 @@ export async function rehearseThenExecute(
 /** rehearseThenExecute once its checks passed: as `user` (the strategy wallet, or the test account), `signer` live. */
 async function rehearseThenExecuteAs(
   ctx: Context,
-  opts: { fundUsd?: number; fundPerpUsd?: number; scripted?: boolean; executor?: boolean; user: Address; signer?: PrivateKeyAccount; strategyWallet: boolean },
+  opts: {
+    fundUsd?: number;
+    fundPerpUsd?: number;
+    scripted?: boolean;
+    executor?: boolean;
+    user: Address;
+    signer?: PrivateKeyAccount;
+    forkSigner: LocalAccount;
+    /** forkSigner is the strategy key: what it signs on the fork would be valid live (REHEARSAL_NONCE_OFFSET). */
+    signsLive: boolean;
+    strategyWallet: boolean;
+  },
   body: (v: Venue) => Promise<void>,
 ): Promise<void> {
   const { user, signer } = opts;
@@ -204,9 +260,9 @@ async function rehearseThenExecuteAs(
     return { executor: await deployExecutor(client, signer, fees), executorBlock };
   };
   const venue = (
-    v: { live: boolean; client: PublicClient; signer: Wallet; fees?: () => Promise<TxFees>; lending: LendingMarket; executor: Address; executorBlock?: bigint; swap: SwapSettings; prices?: PriceKit },
-    trader: () => Promise<PerpTrader>,
-    bridge: (perp: PerpTrader, journal: Journal, fake?: FakeSettings) => Bridge,
+    v: { live: boolean; client: PublicClient; signer: Wallet; fees?: () => Promise<TxFees>; lending: LendingMarket; executor: Address; executorBlock?: bigint; swap: SwapSettings; prices?: PriceKit; chain: VenueChain },
+    trader: () => Promise<KeyedHyperliquid>,
+    bridge: (perp: KeyedHyperliquid, journal: Journal, fake?: FakeSettings, nonces?: NonceAllocator) => Bridge,
   ): Venue => ({
     live: v.live,
     client: v.client,
@@ -218,12 +274,18 @@ async function rehearseThenExecuteAs(
     ...(v.prices && { prices: v.prices }),
     send: send(v.client, v.signer, v.fees),
     perp: trader,
-    bridge: async (journal, fake) => bridge(await trader(), journal, fake),
+    bridge: async (journal, fake, nonces) => bridge(await trader(), journal, fake, nonces),
+    chain: v.chain,
   });
 
   console.log(`— Rehearsal on a local fork of ${ctx.market.chain} —`);
   const r = await startRehearsal(ctx.chain.healthy[0]!.url, user, viemChain(ctx.chainCfg.chainId));
   try {
+    // The engine signs the rehearsal's transactions with the strategy key itself: at nonces far above the live ones.
+    if (opts.signsLive) {
+      const nonce = (await r.client.getTransactionCount({ address: user, blockTag: "pending" })) + REHEARSAL_NONCE_OFFSET;
+      await r.test.setNonce({ address: user, nonce });
+    }
     const deposit = ctx.market.depositAsset;
     if (opts.fundUsd !== undefined) await r.fund(deposit.address, parseUnits(opts.fundUsd.toFixed(deposit.decimals), deposit.decimals));
     // Gas on the fork only, so a wallet without ETH can still rehearse. Not before --execute: there the
@@ -240,7 +302,7 @@ async function rehearseThenExecuteAs(
     // Hyperliquid testnet: its spot USDC stands in for USDC outside Hyperliquid.
     const usdc = forkUsdc(r.test, r.client, deposit.address);
     const whole = (x: bigint) => Number(formatUnits(x, 6));
-    const fakeBridge = (perp: PerpTrader, journal: Journal, fake?: FakeSettings) => {
+    const fakeBridge = (perp: KeyedHyperliquid, journal: Journal, fake?: FakeSettings) => {
       if (bridgeRouteFor(ctx.config.mode) === "testnet-float") return testnetFloat(ctx, journal, user, usdc, fake);
       const paper = perp instanceof PaperHyperliquid ? perp : undefined;
       return new FakeBridge({
@@ -268,7 +330,15 @@ async function rehearseThenExecuteAs(
       : undefined;
     if (prices) console.log(`(fork price kit: ${ctx.market.hedge.coin} at ${prices.price()} on the Morpho oracle, the swap router and the paper mark)`);
     const swap = venueSwap(ctx.config, prices?.quoter);
-    await body(venue({ live: false, client: r.client, signer: r.wallet, fees, lending, executor, executorBlock, swap, prices }, trader, fakeBridge));
+    const chain = viemChain(ctx.chainCfg.chainId);
+    const forkChain: VenueChain = {
+      wallet: createWalletClient({ account: opts.forkSigner, chain, transport: http(r.url, { timeout: 180_000 }) }),
+      reader: new PinnedReader([{ name: "fork", client: r.client }]),
+      // The live chain's priority fee over the fork's base fee, as forkFees prices the rehearsal's other sends.
+      tip: () => ctx.chain.client.estimateMaxPriorityFeePerGas(),
+      route: { chain: bridgeChain(ctx), network: bridgeRouteFor(ctx.config.mode) === "testnet-float" ? "testnet-float" : "fake" },
+    };
+    await body(venue({ live: false, client: r.client, signer: r.wallet, fees, lending, executor, executorBlock, swap, prices, chain: forkChain }, trader, fakeBridge));
   } finally {
     r.stop();
   }
@@ -281,10 +351,54 @@ async function rehearseThenExecuteAs(
     ctx.store.save({ ...ctx.store.load(), executor, executorBlock: String(executorBlock) });
     console.log(`Deployed executor ${executor} (after block ${executorBlock})`);
   }
-  const swap = venueSwap(ctx.config);
-  await body(
-    venue({ live: true, client: ctx.chain.client, signer: live, lending: ctx.lending, executor, executorBlock, swap }, once(async () => liveTrader(ctx)), (_, journal) => liveBridge(ctx, journal)),
-  );
+  await body(liveVenue(ctx, signer, { executor, ...(executorBlock !== undefined && { executorBlock }) }));
+}
+
+/**
+ * The live venue (mode "live", --execute): the market's chain through the CLI's read-your-writes client and `signer`'s
+ * wallet, Hyperliquid mainnet's keyed trader (liveTrader) and the real bridge (liveBridge). rehearseThenExecute builds
+ * it after the rehearsal; the daemon (P7b) builds it directly, with the executor state records.
+ */
+export function liveVenue(ctx: Context, signer: PrivateKeyAccount, o: { executor: Address; executorBlock?: bigint }): Venue {
+  if (ctx.config.mode !== "live") throw new Error('the live venue needs mode "live"');
+  const wallet = liveWallet(ctx, signer);
+  const trader = once(async (): Promise<KeyedHyperliquid> => liveTrader(ctx));
+  return {
+    live: true,
+    client: ctx.chain.client,
+    lending: ctx.lending,
+    user: signer.address,
+    executor: o.executor,
+    ...(o.executorBlock !== undefined && { executorBlock: o.executorBlock }),
+    swap: venueSwap(ctx.config),
+    send: (calls) =>
+      sendCalls(ctx.chain.client, wallet, calls, { gasMultiplier: ctx.config.execution.gasMultiplier, onSent: (c, r) => console.log(`  ✓ ${c.description} (gas ${r.gasUsed})`) }),
+    perp: trader,
+    bridge: async (journal, _fake, nonces) => liveBridge(ctx, journal, nonces),
+    chain: {
+      wallet,
+      reader: createPinnedReader(
+        ctx.chain.healthy.map((e) => e.url),
+        ctx.chainCfg.chainId,
+        { floor: ctx.chain.floor },
+      ),
+      floor: ctx.chain.floor,
+      route: { chain: bridgeChain(ctx), network: "mainnet" },
+    },
+  };
+}
+
+/**
+ * The local signer of a rehearsal's engine (VenueChain.wallet) for `user`: the strategy key when configured, anvil's
+ * the disposable fork account's key for the test account, else one that refuses to sign (naming STRATEGY_PRIVATE_KEY).
+ */
+export function forkSigner(user: Address, strategy?: PrivateKeyAccount): LocalAccount {
+  if (strategy && isAddressEqual(strategy.address, user)) return strategy;
+  if (isAddressEqual(user, disposableForkAccount.address)) return disposableForkAccount;
+  const refuse = async (): Promise<never> => {
+    throw new Error(`the rehearsal cannot sign for ${user}: the engine signs each transaction locally (set STRATEGY_PRIVATE_KEY, or rehearse as the test account: STRATEGY_ADDRESS= with --fund)`);
+  };
+  return toAccount({ address: user, signMessage: refuse, signTransaction: refuse, signTypedData: refuse });
 }
 
 /**
@@ -309,7 +423,7 @@ export function testnetFloat(ctx: Context, journal: Journal, user: Address, usdc
 }
 
 /** Signs for the strategy wallet on the market's chain, over its healthy RPCs. */
-const liveWallet = (ctx: Context, signer: PrivateKeyAccount): Wallet =>
+const liveWallet = (ctx: Context, signer: PrivateKeyAccount): LocalWallet =>
   createWalletClient({ account: signer, chain: viemChain(ctx.chainCfg.chainId), transport: readYourWrites(fallback(ctx.chain.healthy.map((e) => http(e.url))), ctx.chain.floor) });
 
 /** The bridge's EVM side for the market: its chain, whose USDC must be the deposit asset (another needs a swap, P4). */
@@ -326,7 +440,7 @@ function bridgeChain(ctx: Context): EvmChain {
  * mode (mode "live" only). Withdrawals from Hyperliquid need HL_SIGNER_PRIVATE_KEY to be the account's own key (the
  * bridge refuses an API wallet); deposits to it need no Hyperliquid signature.
  */
-export function liveBridge(ctx: Context, journal: Journal): HyperCoreBridge {
+export function liveBridge(ctx: Context, journal: Journal, nonces?: NonceAllocator): HyperCoreBridge {
   const wallet = loadStrategyWallet(ctx.env);
   const { HL_ACCOUNT_ADDRESS: account, HL_SIGNER_PRIVATE_KEY: key } = ctx.env;
   if (ctx.config.mode !== "live") throw new Error('the real bridge needs mode "live"');
@@ -346,6 +460,7 @@ export function liveBridge(ctx: Context, journal: Journal): HyperCoreBridge {
       // pins the client's and the wallet's reads at its block (read-your-writes).
       reader: createPinnedReader(ctx.chain.healthy.map((e) => e.url), ctx.chainCfg.chainId, { waitMs: 0 }),
       floor: ctx.chain.floor,
+      ...(nonces && { nonces }),
     },
     hyperliquid: { info: new InfoClient({ transport }), account, exchange: new ExchangeClient({ transport, wallet: privateKeyToAccount(key), nonceManager: hlNonceManager }) },
     env: ctx.env,
@@ -354,7 +469,7 @@ export function liveBridge(ctx: Context, journal: Journal): HyperCoreBridge {
 }
 
 /** Hyperliquid mainnet, for live runs only (mode "live" and both Hyperliquid variables set). */
-export function liveTrader(ctx: Context): PerpTrader {
+export function liveTrader(ctx: Context): HyperliquidTrader {
   const { HL_ACCOUNT_ADDRESS: account, HL_SIGNER_PRIVATE_KEY: key } = ctx.env;
   if (ctx.config.mode !== "live") throw new Error('trading on Hyperliquid mainnet needs mode "live"');
   if (!account || !key) throw new Error("live trading needs HL_ACCOUNT_ADDRESS and HL_SIGNER_PRIVATE_KEY");
@@ -368,7 +483,7 @@ export function liveTrader(ctx: Context): PerpTrader {
  * a rehearsal of a live run checks the real balance; a standard account's spot USDC stays in spot, to be moved to
  * perps as it would be live).
  */
-export async function rehearsalPerp(ctx: Context, user: Address, fundUsd?: number, fundPerpUsd?: number): Promise<PerpTrader> {
+export async function rehearsalPerp(ctx: Context, user: Address, fundUsd?: number, fundPerpUsd?: number): Promise<KeyedHyperliquid> {
   const { HL_ACCOUNT_ADDRESS: account, HL_SIGNER_PRIVATE_KEY: key } = ctx.env;
   if (ctx.config.mode === "testnet") {
     if (!account || !key) throw new Error('mode "testnet" needs HL_ACCOUNT_ADDRESS and HL_SIGNER_PRIVATE_KEY of an account holding test USDC');

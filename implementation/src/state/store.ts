@@ -7,7 +7,12 @@ const STATE_VERSION = 1;
 export interface StrategyState {
   version: number;
   updatedAt: string;
-  /** Lifecycle of the position: deposits checked ("funded"), then the long open, then both legs. */
+  /**
+   * The position as the commands last left it, for `status`: deposits checked ("funded", `deposits`), both legs open
+   * ("hedged", the engine's start), none ("idle", close and flatten). The engine never reads it: it plans from the
+   * venues and resumes from the journal. "long-open" was P6's single-leg open, gone since P6b; an old state file may
+   * still hold it.
+   */
   stage: "idle" | "funded" | "long-open" | "hedged";
   market?: string;
   /** Capital plan recorded when deposits were confirmed (USDC). */
@@ -16,7 +21,7 @@ export interface StrategyState {
   executor?: string;
   /** A block at or before the executor's deployment (decimal): where `check` reads its history from. */
   executorBlock?: string;
-  /** Long leg as opened (base units as decimal strings). */
+  /** Long leg as opened (base units as decimal strings; txHash "engine" when the engine's start opened it). */
   long?: { openedAt: string; collateral: string; debt: string; txHash: string };
   /** Short leg as opened (size in coins, average fill price in USDC). */
   short?: { openedAt: string; coin: string; size: number; avgPrice: number };

@@ -94,11 +94,14 @@ export async function baseFees(client: PublicClient, urgent: boolean, tip?: () =
   return { maxFeePerGas: multiple * (block.baseFeePerGas ?? 0n) + t, maxPriorityFeePerGas: t };
 }
 
-/** What took a nonce: one of our journaled transactions (`mined`), or one the journal does not know (`{}`). */
-type Seen = { mined?: { tx: JournaledTx; receipt: TransactionReceipt } };
+/**
+ * What took a nonce: one of our journaled transactions (`mined`), or one the journal does not know (no `mined`).
+ * `head`: the block of the endpoint that answered (the nonce was read NONCE_DEPTH blocks under it).
+ */
+export type Seen = { mined?: { tx: JournaledTx; receipt: TransactionReceipt }; head: bigint };
 
 /** A nonce counts as taken by someone else only this many blocks deep, where any node in sync also has our own receipt. */
-const NONCE_DEPTH = 5n;
+export const NONCE_DEPTH = 5n;
 /**
  * A nonce used with none of our journaled receipts found is asked again this many times, this far apart, before it
  * counts as taken by a transaction outside the journal: on a load-balanced endpoint the receipt query can reach a
@@ -324,30 +327,11 @@ export class TxLane {
     }
   }
 
-  /**
-   * The known outcome of nonce `key.nonce`, if any: the receipt of whichever of our journaled transactions at it mined
-   * (the key, a cancel, a bridge transaction), or the nonce taken by one the journal does not know. On one endpoint
-   * (the reader's), its head is read, then the nonce NONCE_DEPTH blocks under it, then the receipts (the bridge's
-   * settleTx order): a transaction counted there mined that many blocks before the receipts were asked for, so that
-   * endpoint has its receipt if it is ours.
-   */
+  /** lookupNonce on this lane's reader and allocator; a receipt found raises the read-your-writes floor. */
   private async lookAll(key: BaseTxKey): Promise<Seen | undefined> {
-    const ours = await this.d.nonces.at(key.nonce);
-    // Another signer's or chain's key (a rotated key, a moved market): this account's nonce says nothing about it.
-    if (!ours.some((t) => t.hash === key.hash)) throw new Error(`txlane: ${key.hash} is not a journaled transaction of ${this.account} on this chain; settle it by hand`);
-    for (let i = 0; ; i++) {
-      const { value } = await this.reader.read(async ({ client, blockNumber: head }): Promise<Seen | undefined> => {
-        const used = await client.getTransactionCount({ address: this.account, blockNumber: head > NONCE_DEPTH ? head - NONCE_DEPTH : 0n });
-        const receipts = await Promise.all(ours.map(async (tx) => ({ tx, receipt: await receiptOf(client, tx.hash) })));
-        const mined = receipts.find((r) => r.receipt);
-        if (mined) return { mined: { tx: mined.tx, receipt: mined.receipt! } };
-        return used > key.nonce ? {} : undefined;
-      });
-      if (value?.mined) this.raiseFloor(value.mined.receipt.blockNumber);
-      // Used, and none of our receipts found: asked again before it counts as someone else's (FOREIGN_RECHECKS).
-      if (!value || value.mined || i >= FOREIGN_RECHECKS.times) return value;
-      await this.sleep(FOREIGN_RECHECKS.everyMs);
-    }
+    const seen = await lookupNonce({ reader: this.reader, nonces: this.d.nonces, sleep: this.sleep }, key);
+    if (seen?.mined) this.raiseFloor(seen.mined.receipt.blockNumber);
+    return seen;
   }
 
   /** A receipt of ours at `block`: the chain's reads pin at or after it from now on (readYourWrites). */
@@ -359,17 +343,7 @@ export class TxLane {
   }
 
   private settlementOf(key: BaseTxKey, seen: Seen): KnownSettlement {
-    const n = key.nonce;
-    if (!seen.mined) return { status: "none", note: `nonce ${n} went to a transaction not in the journal; ${key.hash} can never land` };
-    const { tx, receipt } = seen.mined;
-    const block = Number(receipt.blockNumber);
-    if (tx.hash === key.hash) {
-      if (receipt.status !== "success") return { status: "none", note: `${key.cancelOf ? "cancel" : "transaction"} ${key.hash} reverted in block ${block}` };
-      return { status: "applied", note: key.cancelOf ? `cancel mined in block ${block}: ${key.cancelOf} never lands` : `mined in block ${block}`, block };
-    }
-    if (tx.cancelOf === key.hash) return { status: "none", note: `cancelled: ${tx.hash} took nonce ${n} in block ${block}` };
-    if (key.cancelOf === tx.hash) return { status: "none", note: `${tx.hash} mined first at nonce ${n} (block ${block}); the cancel never lands` };
-    return { status: "none", note: `nonce ${n} went to ${tx.hash} (${tx.source} ${tx.ref}) in block ${block}` };
+    return nonceSettlement(key, seen);
   }
 
   /** Settle the key and its cancels from what took their nonce. The mined one is journaled first. */
@@ -472,6 +446,49 @@ export class TxLane {
     if (id !== this.d.wallet.chain.id) throw new Error(`txlane: the client is on chain ${id}, the signer on ${this.d.wallet.chain.id}`);
     this.chainChecked = true;
   }
+}
+
+/**
+ * The known outcome of nonce `key.nonce`, if any (TxLane's lookup; `lfa resolve` checks the operator's word with the
+ * same one): the receipt of whichever of the account's journaled transactions at it mined (the key, a cancel, a
+ * bridge transaction), or the nonce taken by one the journal does not know; undefined while the nonce is unused. On
+ * one endpoint (the reader's), its head is read, then the nonce NONCE_DEPTH blocks under it, then the receipts (the
+ * bridge's settleTx order): a transaction counted there mined that many blocks before the receipts were asked for, so
+ * that endpoint has its receipt if it is ours. A nonce used with none of our receipts found is asked again
+ * FOREIGN_RECHECKS times before it counts as someone else's.
+ */
+export async function lookupNonce(d: { reader: PinnedReader; nonces: NonceAllocator; sleep: (ms: number) => Promise<void> }, key: BaseTxKey): Promise<Seen | undefined> {
+  const account = d.nonces.account;
+  const ours = await d.nonces.at(key.nonce);
+  // Another signer's or chain's key (a rotated key, a moved market): this account's nonce says nothing about it.
+  if (!ours.some((t) => t.hash === key.hash)) throw new Error(`txlane: ${key.hash} is not a journaled transaction of ${account} on this chain; settle it by hand`);
+  for (let i = 0; ; i++) {
+    const { value } = await d.reader.read(async ({ client, blockNumber: head }): Promise<Seen | undefined> => {
+      const used = await client.getTransactionCount({ address: account, blockNumber: head > NONCE_DEPTH ? head - NONCE_DEPTH : 0n });
+      const receipts = await Promise.all(ours.map(async (tx) => ({ tx, receipt: await receiptOf(client, tx.hash) })));
+      const mined = receipts.find((r) => r.receipt);
+      if (mined) return { mined: { tx: mined.tx, receipt: mined.receipt! }, head };
+      return used > key.nonce ? { head } : undefined;
+    });
+    // Used, and none of our receipts found: asked again before it counts as someone else's (FOREIGN_RECHECKS).
+    if (!value || value.mined || i >= FOREIGN_RECHECKS.times) return value;
+    await d.sleep(FOREIGN_RECHECKS.everyMs);
+  }
+}
+
+/** What `seen` (lookupNonce's answer) settles `key` as: applied only when the key's own transaction mined successfully. */
+export function nonceSettlement(key: BaseTxKey, seen: Seen): KnownSettlement {
+  const n = key.nonce;
+  if (!seen.mined) return { status: "none", note: `nonce ${n} went to a transaction not in the journal; ${key.hash} can never land` };
+  const { tx, receipt } = seen.mined;
+  const block = Number(receipt.blockNumber);
+  if (tx.hash === key.hash) {
+    if (receipt.status !== "success") return { status: "none", note: `${key.cancelOf ? "cancel" : "transaction"} ${key.hash} reverted in block ${block}` };
+    return { status: "applied", note: key.cancelOf ? `cancel mined in block ${block}: ${key.cancelOf} never lands` : `mined in block ${block}`, block };
+  }
+  if (tx.cancelOf === key.hash) return { status: "none", note: `cancelled: ${tx.hash} took nonce ${n} in block ${block}` };
+  if (key.cancelOf === tx.hash) return { status: "none", note: `${tx.hash} mined first at nonce ${n} (block ${block}); the cancel never lands` };
+  return { status: "none", note: `nonce ${n} went to ${tx.hash} (${tx.source} ${tx.ref}) in block ${block}` };
 }
 
 /** A transaction's receipt, or undefined while there is none. */

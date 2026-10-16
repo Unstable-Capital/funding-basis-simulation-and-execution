@@ -194,8 +194,12 @@ export const cloidFor = (episode: string, step: number, attempt: number): Hex =>
 export const knownSettlementSchema = z.discriminatedUnion("status", [
   /** Mined successfully (`block`: the receipt's, for pinned reads), filled, applied, or the transfer sent (`transferId`). */
   z.strictObject({ status: z.literal("applied"), note: z.string(), block: count.optional(), transferId: z.string().optional() }),
-  /** Never happened (cancelled, reverted, refused, expired unplaced, no transfer): the step may run again with a new key. */
-  z.strictObject({ status: z.literal("none"), note: z.string() }),
+  /**
+   * Never happened (cancelled, reverted, refused, expired unplaced, no transfer): the step may run again with a new key.
+   * `block`: where the chain showed it (the block whose nonce count or receipt settled it; `lfa resolve --none` of a
+   * Base tx), so the next reads pin at it.
+   */
+  z.strictObject({ status: z.literal("none"), note: z.string(), block: count.optional() }),
 ]);
 export type KnownSettlement = z.infer<typeof knownSettlementSchema>;
 /**
@@ -345,8 +349,11 @@ export const EPISODE_DATA = {
    */
   halted: z.strictObject({ reason: z.string(), resolve: z.array(z.string()) }),
   completed: z.strictObject({ costUsd: z.number() }),
-  /** `next`: the goal it hands over to, e.g. local after a config-hash mismatch. */
-  aborted: z.strictObject({ reason: z.string(), costUsd: z.number(), next: goalSchema.optional() }),
+  /**
+   * `next`: the goal it hands over to, e.g. local after a config-hash mismatch. `by: operator`: ended by the operator
+   * (`npm run flatten` handing over to flat), not a failure of the strategy: the breakers do not count it.
+   */
+  aborted: z.strictObject({ reason: z.string(), costUsd: z.number(), next: goalSchema.optional(), by: z.literal("operator").optional() }),
   /** Aborted at an armed fault point: not counted by the breakers. */
   "aborted:drill": z.strictObject({ reason: z.string(), costUsd: z.number(), point: faultPointSchema }),
 } as const;
@@ -620,6 +627,11 @@ export interface FreshOptions {
   /** HL is polled until it shows this (our last action) for up to EXECUTION.hlReadAfterWriteMs, else ActionError("unknown"). */
   hlExpect?: LegState;
   staged: Staged;
+  /**
+   * The goal the reading is for (the open episode's, else the tick's). A wiring may read more for one goal than for
+   * another: cli/engine-venue.ts startReads quotes the start's transfer and waits for its credit only for goal start.
+   */
+  goal?: Goal;
 }
 export type ReadFresh = (o: FreshOptions) => Promise<EngineSnapshot>;
 

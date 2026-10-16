@@ -137,6 +137,20 @@ export function transferSettlement(t: Transfer): Settlement {
   return { status: "applied", note: `transfer ${t.id} ${t.status}${t.note ? ` (${t.note})` : ""}`, transferId: t.id };
 }
 
+/**
+ * The transfer a bridge intent started ("transfers are adopted by id"): the one its settlement named (`transferId`),
+ * else the first transfer on `route` of the key's direction and amount journaled after the intent. By journal order,
+ * as bridge/command.ts startedAfter: a clock stepped back between the two appends cannot hide it. The actions settle
+ * and resume a bridge step by it, and `lfa resolve` checks the operator's word against it (cli/resolve-keys.ts).
+ */
+export function transferOfIntent(journal: Journal, route: { chain: string; network: BridgeNetwork | StandIn }, intent: JournalEntry, transferId?: string): Transfer | undefined {
+  const key = intent.data.key as Extract<ActionKey, { kind: "bridge" }>;
+  const amount = parseUnits(key.usd.toFixed(6), 6);
+  const ours = journal.actions(BRIDGE_KIND).filter((a) => transferOf(a, route.chain, route.network));
+  const a = transferId !== undefined ? ours.find((x) => x.id === transferId) : ours.find((x) => x.steps[0]!.seq > intent.seq && transferFromJournal(x).direction === key.direction && transferFromJournal(x).amount === amount);
+  return a && transferFromJournal(a);
+}
+
 /** What a transfer costs on its source beyond the route's fee: Hyperliquid debits its withdrawal fee on top of the amount. */
 const sourceFeeUsd = (direction: Transfer["direction"]) => (direction === "fromHyperCore" ? HL_WITHDRAW_FEE_USD : 0);
 
@@ -845,18 +859,9 @@ class JournaledActions implements Actions {
     return this.d.journal.action(episode)?.steps.filter((e) => e.kind === EPISODE_KIND && e.step === episodeStep("intent", step)) ?? [];
   }
 
-  /**
-   * The transfer a bridge intent started: the one its settlement named (`transferId`), else the bridge's first
-   * transfer of the key's direction and amount journaled after the intent. By journal order, as bridge/command.ts
-   * startedAfter: a clock stepped back between the two appends cannot hide it.
-   */
+  /** The transfer a bridge intent started, on this venue's route (see the free transferOfIntent). */
   private transferOfIntent(intent: JournalEntry, transferId?: string): Transfer | undefined {
-    const { route } = this.need(this.d.bridge, "the bridge");
-    const key = intent.data.key as Extract<ActionKey, { kind: "bridge" }>;
-    const amount = parseUnits(key.usd.toFixed(6), 6);
-    const ours = this.d.journal.actions(BRIDGE_KIND).filter((a) => transferOf(a, route.chain, route.network));
-    const a = transferId !== undefined ? ours.find((x) => x.id === transferId) : ours.find((x) => x.steps[0]!.seq > intent.seq && transferFromJournal(x).direction === key.direction && transferFromJournal(x).amount === amount);
-    return a && transferFromJournal(a);
+    return transferOfIntent(this.d.journal, this.need(this.d.bridge, "the bridge").route, intent, transferId);
   }
 
   /** A transfer an earlier intent of this step started (see transferOfIntent), unless it failed before its burn. */

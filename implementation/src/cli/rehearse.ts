@@ -1,8 +1,9 @@
 /**
- * Rehearse the whole lifecycle on one local fork of the market's chain, sending nothing real: fund the wallet on
- * the fork, open both legs, take one monitor reading with its rebalancing plan, close both legs, and report what
- * the long's round trip cost. The short goes to a paper Hyperliquid (mode "fork" or "live") or to Hyperliquid
- * testnet (mode "testnet"), and is closed again.
+ * Rehearse the whole lifecycle on one local fork of the market's chain, on the engine, sending nothing real: fund the
+ * wallet on the fork, open both legs (goal start with no transfer, as `open`), take one monitor reading with its
+ * rebalancing plan, close both legs (goal flat), and report what the long's round trip cost. The short goes to a
+ * paper Hyperliquid (mode "fork" or "live") or to Hyperliquid testnet (mode "testnet"), and is closed again. The engine
+ * journals in a throwaway journal of its own.
  *
  *   npm run rehearse                    # 1000 USDC of lending equity
  *   npm run rehearse -- --equity 5000
@@ -15,7 +16,7 @@ import { computeHealth } from "../monitor/health.ts";
 import { readSnapshot, stakingRate } from "../monitor/snapshot.ts";
 import { planRebalance, rebalancePolicy } from "../rebalance/policy.ts";
 import { contextTargets, openContext, runCli } from "./context.ts";
-import { closePosition, openPosition } from "./lifecycle.ts";
+import { openCap, openConfig, openPreflight, runFlat, runStart, withEngine } from "./engine-command.ts";
 import { rehearseThenExecute } from "./venue.ts";
 
 runCli(async () => {
@@ -25,6 +26,7 @@ runCli(async () => {
   const ctx = await openContext();
   const { config, market } = ctx;
   const deposit = market.depositAsset;
+  const t = await contextTargets(ctx);
 
   // Never `execute`: the body runs on the fork only, and the short never goes to Hyperliquid mainnet.
   await rehearseThenExecute(ctx, { execute: false, fundUsd: equityUsd }, async (v) => {
@@ -36,22 +38,30 @@ runCli(async () => {
     const stablesBefore = await stables();
 
     console.log("\n1. Open");
-    await openPosition(ctx, v, equityUsd);
-
-    try {
-      console.log("\n2. Monitor reading");
-      const stakingApy = stakingRate(market, (err) => console.log(`  (staking APR unavailable, counted as 0: ${(err as Error).message})`));
-      const snap = await readSnapshot({ config, market, lending: v.lending, client: v.client, perp, user: v.user, hlAccount: perp.account, stakingApy });
-      const policy = rebalancePolicy(config, await contextTargets(ctx));
-      const h = computeHealth(snap.input);
-      console.log(`  ${h.band}: long room ${pct(h.longRoom)} · short room ${pct(h.shortRoom)} · net delta ${pct(h.netDeltaRatio)} · leverage ${h.leverage.toFixed(2)}x on ${usd(h.equityUsd)} · carry ${pct(h.carryApr)} APR`);
-      const plan = planRebalance({ ...snap.legs, inFlight: false }, policy);
-      console.log(`  rebalance: ${plan.kind} — ${plan.reason}`);
-    } finally {
-      // Also after a failed reading, so that a testnet short is not left open.
-      console.log("\n3. Close");
-      await closePosition(ctx, v);
-    }
+    const equity = await openPreflight(ctx, v, t, equityUsd);
+    await withEngine(
+      ctx,
+      v,
+      undefined,
+      async (ev, report) => {
+        await runStart(ctx, ev, report, { capBy: openCap(equity) });
+        try {
+          console.log("\n2. Monitor reading");
+          const stakingApy = stakingRate(market, (err) => console.log(`  (staking APR unavailable, counted as 0: ${(err as Error).message})`));
+          const snap = await readSnapshot({ config, market, lending: v.lending, client: v.client, perp, user: v.user, hlAccount: perp.account, stakingApy });
+          const policy = rebalancePolicy(config, t);
+          const h = computeHealth(snap.input);
+          console.log(`  ${h.band}: long room ${pct(h.longRoom)} · short room ${pct(h.shortRoom)} · net delta ${pct(h.netDeltaRatio)} · leverage ${h.leverage.toFixed(2)}x on ${usd(h.equityUsd)} · carry ${pct(h.carryApr)} APR`);
+          const plan = planRebalance({ ...snap.legs, inFlight: false }, policy);
+          console.log(`  rebalance: ${plan.kind} — ${plan.reason}`);
+        } finally {
+          // Also after a failed reading, so that a testnet short is not left open.
+          console.log("\n3. Close");
+          await runFlat(ctx, ev, report);
+        }
+      },
+      { config: openConfig(config, t, equity) },
+    );
 
     const cost = stablesBefore - (await stables());
     const gasEth = Number(formatEther(ethBefore - (await v.client.getBalance({ address: v.user }))));

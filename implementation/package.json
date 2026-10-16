@@ -9,11 +9,11 @@
   "scripts": {
     "status": "tsx src/cli/status.ts",
     "deposits": "tsx src/cli/deposits.ts",
-    "open-long": "tsx src/cli/open-long.ts",
-    "close-long": "tsx src/cli/close-long.ts",
     "open": "tsx src/cli/open.ts",
     "start": "tsx src/cli/start.ts",
     "close": "tsx src/cli/close.ts",
+    "flatten": "tsx src/cli/flatten.ts",
+    "resolve": "tsx src/cli/resolve.ts",
     "bridge": "tsx src/cli/bridge.ts",
     "deploy": "tsx src/cli/deploy.ts",
     "check": "tsx src/cli/check.ts",

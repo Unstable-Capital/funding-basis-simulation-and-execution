@@ -48,7 +48,7 @@ export interface DeployReport {
 }
 
 /** How to close a canary long left open. */
-const CLOSE_CANARY = "close it with `npm run close-long -- --execute`";
+const CLOSE_CANARY = "close it with `npm run close -- --execute` (the engine's flat closes a long without its short)";
 
 /** `v.executor` is ready to trade for `v.user`, then a canary round trip through it (see the module comment). */
 export async function deployAndCanary(

@@ -50,7 +50,9 @@
  *     engine.maxUnhedgedSeconds of the failure, else L5); L3 and L4 switch the goal to local or flat and re-plan
  *     (resume plans that goal if the process died between the two entries).
  *   - An episode a rewind (L2, L3, L4) finished ends `aborted` (`aborted:drill` when the failure that ended it hit a
- *     drill's fault), so a goal that keeps failing trips the breakers (3 aborted in 24 h → L5, never a flatten).
+ *     drill's fault), so a goal that keeps failing trips the breakers (3 aborted in 24 h → L5, never a flatten). A
+ *     flat (goal flat, or a goal switched to it) is never stopped by a breaker: it only reduces exposure (the gas cap
+ *     and the venue-down halt still apply); the operator's exits are not counted as aborted (safe.ts breaker).
  *
  * Principles 1-8, where they live: 1 intent before action: ctx().record (journaled and fsynced before the action
  * runs); 2 an unknown outcome halts (L5) and is never resent: nextRung, climb, continueEpisode; 3 call() derives each
@@ -78,7 +80,7 @@ import { EpisodeLog, fingerprint, keyId, mayRecord, NO_STAGED, openIntents, type
 import { diverges, expectedPost, staging, stagedAfter, stepProgress } from "./expect.ts";
 import { none, planEmergency, planFlat, planHedge, planImage, planLocal, planRun, planStart, type GoalContext } from "./goals.ts";
 import { hedgeSteps, nextRung, resolveCommands, rungIndex, type Rung } from "./recover.ts";
-import { belowEmergency, breaker, handoverOf, imageDone, inWindow, isSafe, orderOpen, sameStreak, startRebalances, unhedged, venueOf, waitsForKeys } from "./safe.ts";
+import { belowEmergency, breaker, exposure, handoverOf, imageDone, inWindow, isSafe, onLots, orderOpen, sameStreak, startRebalances, unhedged, venueOf, waitsForKeys } from "./safe.ts";
 import {
   ActionError,
   configHash,
@@ -171,6 +173,8 @@ class EpisodeEngine implements Engine {
   private readonly alerted = new Map<string, string>();
   // This tick's reading, why it may not show the venues as they are (a read that failed after it), and highest rung.
   private snap?: EngineSnapshot;
+  /** This tick's goal: what a reading outside an episode is for (FreshOptions.goal). */
+  private tickGoal?: Goal;
   private stale?: string;
   private level?: RecoveryLevel;
 
@@ -185,6 +189,7 @@ class EpisodeEngine implements Engine {
 
   async tick(input: Goal): Promise<TickResult> {
     const goal = goalSchema.parse(input);
+    this.tickGoal = goal;
     this.snap = undefined;
     this.stale = undefined;
     this.level = undefined;
@@ -329,7 +334,8 @@ class EpisodeEngine implements Engine {
     const hlExpect = this.hlExpect;
     this.hlExpect = undefined;
     try {
-      this.snap = await this.d.readFresh({ ...(this.minBlock !== undefined && { minBlock: this.minBlock }), ...(hlExpect && { hlExpect }), staged: ep?.staged ?? NO_STAGED });
+      const goal = ep?.goal ?? this.tickGoal;
+      this.snap = await this.d.readFresh({ ...(this.minBlock !== undefined && { minBlock: this.minBlock }), ...(hlExpect && { hlExpect }), staged: ep?.staged ?? NO_STAGED, ...(goal && { goal }) });
       this.stale = undefined;
       return this.snap;
     } catch (err) {
@@ -387,7 +393,7 @@ class EpisodeEngine implements Engine {
     if (!(ep.plan.kind === "hedge" || this.invariant(emergency))) {
       const why = this.venueHalt(snap);
       if (why) return this.halt(ep.id, why);
-      const br = this.breaker();
+      const br = this.breaker(ep.goal);
       if (br) return this.halt(ep.id, `breaker: ${br}`);
       const capped = this.gasCapped(this.remaining(ep).map((x) => x.step));
       if (capped) return this.finish("waiting", ep.id, capped);
@@ -447,7 +453,7 @@ class EpisodeEngine implements Engine {
     }
     if (plan.steps.length === 0 && !handover) return this.finish(snap.inFlight.length > 0 ? "waiting" : "idle", undefined, plan.reason);
     if (plan.steps.length > 0) {
-      const br = this.breaker();
+      const br = this.breaker(active);
       if (br) return this.haltWithout(`breaker: ${br}`);
       const wait = this.noProgress(plan);
       if (wait) return this.finish("waiting", undefined, wait);
@@ -805,11 +811,14 @@ class EpisodeEngine implements Engine {
         return (ctx) => a.ensureDebt({ debt }, ctx);
       }
       case "resizeShort": {
+        // Principle 5 (P6's hedged open): a start's short follows the long as it was confirmed, collateral × ratio in
+        // whole lots (rounded down), not the plan's estimate of what the long's swap would return.
+        const size = ep.plan.kind === "start" && step.size > 0 && s.collateral > 0 ? onLots(exposure(s), snap.lot, Math.floor) : step.size;
         // A remainder under Hyperliquid's $10 minimum (which reduce-only orders meet too, but the whole short's close)
         // cannot be placed: hedged within the tolerance, the step is done.
-        const rest = Math.abs(step.size - Math.max(0, s.short));
-        if (step.size > 0 && rest > 0 && rest * s.mark < MIN_ORDER_USD && !unhedged(s, this.d.policy.maxNetDeltaRatio)) return undefined;
-        return (ctx) => a.ensureShort({ size: step.size }, ctx);
+        const rest = Math.abs(size - Math.max(0, s.short));
+        if (size > 0 && rest > 0 && rest * s.mark < MIN_ORDER_USD && !unhedged(s, this.d.policy.maxNetDeltaRatio)) return undefined;
+        return (ctx) => a.ensureShort({ size }, ctx);
       }
       case "addMargin": {
         const usd = Math.min(step.usd - done.usd, this.addable(ep, index, snap));
@@ -1004,8 +1013,12 @@ class EpisodeEngine implements Engine {
     return manual && `transfer ${manual.id}: ${manual.note}`;
   }
 
-  /** The breakers over the last 24 h of episodes. */
-  private breaker(): string | undefined {
+  /**
+   * The breakers over the last 24 h of episodes, for work toward `goal`. Never for a flat: it only reduces exposure, so
+   * neither the aborted count nor the cost breakers keep an operator's close or flatten (or an L4) from exiting.
+   */
+  private breaker(goal: Goal): string | undefined {
+    if (goal.kind === "flat") return undefined;
     const why = breaker(inWindow(this.log.newestFirst(), this.d.now()), this.d.engine, this.d.now());
     if (why) this.once("breaker", "critical", `breaker: ${why}; only emergencies and the hedge restore act (no flatten)`);
     else this.alerted.delete("breaker");

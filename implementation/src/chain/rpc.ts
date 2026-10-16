@@ -211,6 +211,12 @@ export interface Pinned {
 export interface PinnedReaderOptions {
   /** How long to wait for an endpoint to reach the minimum block; default 10 s (Base makes a block every 2 s). */
   waitMs?: number;
+  /**
+   * The chain's read-your-writes floor (see readYourWrites): while it is fresh (READ_PIN_MS), every read's minimum
+   * block is at least its block, so a receipt the reader's own caller never saw (the bridge's burn, raised there)
+   * still pins the reads after it.
+   */
+  floor?: ReadFloor;
   /** Pause between passes over the endpoints; default 500 ms. */
   pollMs?: number;
   now?: () => number;
@@ -241,10 +247,11 @@ export class PinnedReader {
     this.sleep = o.sleep ?? ((ms) => new Promise((r) => setTimeout(r, ms)));
   }
 
-  /** Run `read` on the first endpoint at or past `minBlock` that answers, pinned at its head. */
+  /** Run `read` on the first endpoint at or past `minBlock` (and the floor, while fresh) that answers, pinned at its head. */
   async read<T>(read: (p: Pinned) => Promise<T>, { minBlock = 0n }: { minBlock?: bigint | number } = {}): Promise<{ value: T; blockNumber: bigint; endpoint: string }> {
-    const { waitMs = 10_000, pollMs = 500 } = this.o;
-    const min = BigInt(minBlock);
+    const { waitMs = 10_000, pollMs = 500, floor } = this.o;
+    const pinned = floor && floor.block > 0n && this.now() - floor.at < READ_PIN_MS ? floor.block : 0n;
+    const min = BigInt(minBlock) > pinned ? BigInt(minBlock) : pinned;
     const deadline = this.now() + waitMs;
     for (;;) {
       const why: string[] = [];

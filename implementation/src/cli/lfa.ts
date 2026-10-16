@@ -1,7 +1,8 @@
 /**
  * The `lfa` binary: one entry point over the commands, which also run from source (`npm run status`, ...). Each
  * command takes its usual options, and every one takes `--data-dir` (or LFA_DATA_DIR): see dataDir in
- * config/data-dir.ts. Minimal for now; P7b adds `run` (the daemon) and `demo`.
+ * config/data-dir.ts. start, open, close, flatten and rehearse run the engine (cli/engine-venue.ts); resolve settles its
+ * open keys. P7b adds `run` (the daemon) and `demo`.
  *
  *   lfa status
  *   lfa start --fund 1000 --data-dir /tmp/lfa-trial
@@ -18,16 +19,16 @@ const build = typeof LFA_BUILD === "string" ? LFA_BUILD : "source";
 const COMMANDS: Record<string, { about: string; load: () => Promise<unknown> }> = {
   status: { about: "read-only status: config, RPC endpoints, both legs, state", load: () => import("./status.ts") },
   deposits: { about: "check the USDC on both sides and plan the position (state idle ↔ funded)", load: () => import("./deposits.ts") },
-  start: { about: "from stablecoins to a hedged position: bridge to the split, open both legs (rehearses; --execute)", load: () => import("./start.ts") },
-  open: { about: "open the long and its short (rehearses; --execute)", load: () => import("./open.ts") },
-  close: { about: "close both legs, the chain's first (rehearses; --execute)", load: () => import("./close.ts") },
+  start: { about: "the engine's start: bridge to the split (grossed up for its fee), open both legs (rehearses; --execute)", load: () => import("./start.ts") },
+  open: { about: "the engine's start from the balances as they are, no transfer (--equity; rehearses; --execute)", load: () => import("./open.ts") },
+  close: { about: "the engine's flat: the long closed first, then the short (--consolidate; rehearses; --execute)", load: () => import("./close.ts") },
+  flatten: { about: "flat from any state: an open episode abandoned once its keys settle (rehearses; --execute)", load: () => import("./flatten.ts") },
+  resolve: { about: "list open action keys; --applied|--none <episode>:<step>:<intent> --note <why> settles one", load: () => import("./resolve.ts") },
   bridge: { about: "move USDC: --to base|hl --usd N|--all (rehearses; --execute)", load: () => import("./bridge.ts") },
   deploy: { about: "deploy the executor, allow the routers, authorize it, run a $20 canary (rehearses; --execute)", load: () => import("./deploy.ts") },
   check: { about: "read-only checks A1–A6: targets, hedge, split, transfers, swaps (exit 1 on a failure)", load: () => import("./check.ts") },
-  "open-long": { about: "open the long alone (rehearses; --execute)", load: () => import("./open-long.ts") },
-  "close-long": { about: "close or shrink the long alone (--fraction; rehearses; --execute)", load: () => import("./close-long.ts") },
   monitor: { about: "watch both legs and alert (read-only; --once)", load: () => import("./monitor.ts") },
-  rehearse: { about: "the whole lifecycle on a local fork, nothing sent (--equity)", load: () => import("./rehearse.ts") },
+  rehearse: { about: "the whole lifecycle on the engine on a local fork, nothing sent (--equity)", load: () => import("./rehearse.ts") },
 };
 
 const usage = () =>

@@ -297,8 +297,9 @@ export class PaperHyperliquid implements PerpTrader, KeyedHyperliquid {
 
   async transferToPerp(usd: number): Promise<void> {
     this.reach();
-    if (!(usd > 0 && usd <= this.spot)) throw new Error(`Insufficient spot balance to transfer ${usd} USDC.`);
-    this.spot -= usd;
+    // In micro-USDC, as Hyperliquid counts it: a balance a float hair under the amount (10000 − 6659.1) holds it.
+    if (!(usd > 0 && Math.round(usd * 1e6) <= Math.round(this.spot * 1e6))) throw new Error(`Insufficient spot balance to transfer ${usd} USDC.`);
+    this.spot = Math.max(0, this.spot - usd);
     this.free += usd;
   }
 
