@@ -29,6 +29,11 @@
  *   down, and beside a key of ours still open on every step that key cannot be doubled by (blocked(), safe.ts
  *   waitsForKeys: only an open order holds Hyperliquid's orders). A start that must bridge sends the transfer alone and
  *   opens both legs on its arrival, so no leg waits unhedged for a transfer.
+ *   A venue that cannot be read after a step (read READS_AFTER_STEP times first when a step there is still to run)
+ *   shows as our last step there left it (withConfirmed), never as its pre-step reading: a new emergency on that
+ *   reading pre-empts the group at once; the steps left on the venue that responds run once none is left on the other
+ *   (the short following the long, a flat's buy-back), and a group with nothing left completes; a step still to run on
+ *   the venue that cannot be read halts the group, the hedge restored first (haltHedged).
  *
  * How a re-plan happens (the ladder, recover.ts nextRung, taken by climb()):
  *   - A failed attempt is journaled `failed` with its class. transient, refused and reverted retry the same step (L0:
@@ -59,12 +64,13 @@
  * amount from the fresh reading (less what the step's applied keys already did: expect.ts stepProgress; a borrow
  * capped at the target LTV on the fresh oracle), runGroup checks the previous step's expected post-state, whether the
  * next step still fits (unfit) and whether a new emergency pre-empts, and each intent journals the staged USDC once it
- * applies (expect.ts stagedAfter); 4 read() passes minBlock and hlExpect; 5 groupRank (chain first, but an
- * emergency's free-margin step); 6 bridgeToQuote and preQuote before the staging step; 7 the invariants skip the
- * transfer, breaker, gas and back-off checks, an emergency (or a flat run while a leg is below emergency) runs urgent
- * and acts beside an episode of another config, planned on the reading with nothing staged, and a group that halts on
- * a transfer marked CHECK MANUALLY restores the hedge (L2) before it stops (runGroup); 8 noProgress() (a hedge restore
- * that keeps failing too, on a shorter back-off).
+ * applies (expect.ts stagedAfter); 4 read() passes minBlock and hlExpect, and shows a venue it cannot read as our last
+ * step there left it (withConfirmed); 5 groupRank (chain first, but an emergency's free-margin step); 6 bridgeToQuote
+ * and preQuote before the staging step; 7 the invariants skip the transfer, breaker, gas and back-off checks, an
+ * emergency (or a flat run while a leg is below emergency) runs urgent and acts beside an episode of another config,
+ * planned on the reading with nothing staged, an emergency puts everything free on the short (call()), and a group
+ * that halts on a transfer marked CHECK MANUALLY or a venue it cannot read restores the hedge (L2) before it stops
+ * (haltHedged); 8 noProgress() (a hedge restore that keeps failing too, on a shorter back-off).
  */
 import { formatUnits } from "viem";
 import { HL_WITHDRAW_RESERVE_USD, maxWithdrawalUsd } from "../bridge/hypercore.ts";
@@ -133,6 +139,12 @@ export const URGENT_STEP_GAS = 1_200_000;
 const URGENT_SPIKE = 5;
 /** Steps (attempts aside) one tick may run: every rung is bounded; this bounds a bug. */
 const MAX_STEPS_PER_TICK = 64;
+/**
+ * A reading after a step that leaves a venue unread under a step still to run is asked this many times in all, over
+ * EXECUTION.hlReadAfterWriteMs, before the group stops on it: a slow read (HL's info API past its 10 s, a pinned Base
+ * read behind our receipt) is no outage.
+ */
+const READS_AFTER_STEP = 3;
 /** L2 at most twice per episode: the short, then (that venue having failed) the long. */
 const MAX_L2 = 2;
 const MANUAL = "CHECK MANUALLY";
@@ -156,6 +168,12 @@ type Outcome =
   | { kind: "pending" };
 type Status = TickResult["status"];
 type Unknown = { open: OpenAction; note: string };
+/**
+ * A venue's legs as our last step there left them, known from the step (its read-back, else what its keys lead to and,
+ * for the long, its target): what a reading shows of that venue while it cannot be read (withConfirmed). `supplied`:
+ * a resize of the long, which supplies the wallet's collateral.
+ */
+type Confirmed = Pick<LegState, "collateral" | "debt" | "short" | "margin" | "rawMargin" | "perpLeverage"> & { supplied?: boolean };
 
 /** Plans whose steps act urgently (TxLane's urgent fee and deadline) and never wait on the no-progress guard's long back-off. */
 const urgentPlan = (k: EpisodePlan["kind"]) => k === "emergency" || k === "hedge";
@@ -170,6 +188,12 @@ class EpisodeEngine implements Engine {
   private minBlock?: number;
   /** What Hyperliquid must show of our last action before a reading counts (principle 4). */
   private hlExpect?: LegState;
+  /**
+   * Principle 4: each venue's legs as our last step there left them, until that venue is read again. A venue that
+   * cannot be read gives its last good reading, from before that step: a reading shows it as the step left it instead
+   * (withConfirmed), so nothing is judged, planned or reported (the hedge) on the state before our own step.
+   */
+  private readonly confirmed: { base?: Confirmed; hl?: Confirmed } = {};
   /** Alerts of a lasting condition already sent, by condition. */
   private readonly alerted = new Map<string, string>();
   // This tick's reading, why it may not show the venues as they are (a read that failed after it), and highest rung.
@@ -336,15 +360,47 @@ class EpisodeEngine implements Engine {
     this.hlExpect = undefined;
     try {
       const goal = ep?.goal ?? this.tickGoal;
-      this.snap = await this.d.readFresh({ ...(this.minBlock !== undefined && { minBlock: this.minBlock }), ...(hlExpect && { hlExpect }), staged: ep?.staged ?? NO_STAGED, ...(goal && { goal }) });
+      this.snap = this.withConfirmed(await this.d.readFresh({ ...(this.minBlock !== undefined && { minBlock: this.minBlock }), ...(hlExpect && { hlExpect }), staged: ep?.staged ?? NO_STAGED, ...(goal && { goal }) }));
       this.stale = undefined;
       return this.snap;
     } catch (err) {
       if (isKill(err)) throw err;
       const why = err instanceof ActionError && err.failure === "unknown" ? `outcome unknown: ${err.message}` : `cannot read the venues: ${errorLine(err)}`;
-      if (this.snap) this.stale = `the last reading is older than the last step (${why})`;
+      if (this.snap) {
+        this.stale = `the last reading is older than the last step (${why})`;
+        this.snap = this.withConfirmed(this.snap, true);
+      }
       return why;
     }
+  }
+
+  /**
+   * `snap` with each venue it could not read (`all`: each venue) shown as our last step there left it (`confirmed`); a
+   * venue read fresh drops what was confirmed of it (the reading shows it now).
+   */
+  private withConfirmed(snap: EngineSnapshot, all = false): EngineSnapshot {
+    let out = snap;
+    for (const venue of ["base", "hl"] as const) {
+      const c = this.confirmed[venue];
+      if (!all && !snap.down[venue]) delete this.confirmed[venue];
+      else if (c) {
+        const legs = defined({ collateral: c.collateral, debt: c.debt, short: c.short, margin: c.margin, perpLeverage: c.perpLeverage });
+        out = { ...out, policy: { ...out.policy, ...legs, ...(c.supplied && { walletCollateral: 0 }) }, ...(c.rawMargin !== undefined && { rawMargin: c.rawMargin }) };
+      }
+    }
+    return out;
+  }
+
+  /**
+   * Keep what a step done left on its venue (`confirmed`): its read-back (`observed`), else what its keys lead to
+   * (`expect`); a resize of the long at its target (the receipt confirms its swap), the wallet's collateral supplied.
+   */
+  private confirm(step: Step, observed: LegState, expect: LegState): void {
+    const venue = venueOf(step);
+    const long = step.kind === "resizeLong";
+    const post = { ...(long && { collateral: step.collateral }), ...expect, ...observed };
+    const legs = defined({ collateral: post.collateral, debt: post.debt, short: post.short, margin: post.margin, rawMargin: post.rawMargin, perpLeverage: post.perpLeverage });
+    this.confirmed[venue] = { ...this.confirmed[venue], ...legs, ...(long && { supplied: true }) };
   }
 
   private goalContext(snap: EngineSnapshot): GoalContext {
@@ -517,24 +573,40 @@ class EpisodeEngine implements Engine {
     let ep = start;
     const quoted = new Set<number>();
     let expect: LegState | undefined;
-    /** The hedge restore L2 took as the group halted on a transfer marked CHECK MANUALLY (principle 7): it runs halted. */
-    let restoring = false;
+    /**
+     * Why the group halted while L2 restores the hedge it left off (principle 7: haltHedged): that restore runs in the
+     * halted episode, and nothing else does but an emergency.
+     */
+    let restoring: string | undefined;
+    // While restoring, only L2's own escalation goes on: any other rung halts (a halted episode's goal is never re-planned).
+    const climb = (e: EpisodeState, index: number | undefined, rung: Rung): TickResult | undefined =>
+      restoring && rung.level !== "L0" && rung.level !== "L5" && !(rung.level === "L2" && unhedged(this.snap!.policy, this.d.policy.maxNetDeltaRatio))
+        ? this.finish("halted", e.id, `${restoring}; the hedge restore stopped at ${rung.level}: ${rung.reason}`)
+        : this.climb(e, index, rung);
     for (let n = 0; n < MAX_STEPS_PER_TICK; n++) {
       ep = this.log.load(ep.id);
       const emergency = ep.plan.kind === "emergency";
       // L5 stops everything but an emergency (an emergency re-planned into a halted episode still runs) and the hedge
-      // restore of a group halted on a transfer.
-      if (ep.halted && !emergency && !restoring) return this.finish("halted", ep.id, ep.halted.reason);
+      // restore of a group that halted.
+      if (ep.halted && !emergency && !(restoring && ep.plan.kind === "hedge")) return this.finish("halted", ep.id, ep.halted.reason);
       const snap = this.snap!;
       const order = this.remaining(ep);
       // A step whose key is open (its transfer in flight) waits for it; the rest of the group goes on.
       const waiting = new Set(ep.open.map((o) => o.step));
       const ready = order.filter((x) => !waiting.has(x.index));
       // A venue that cannot be read (or a key of ours still settling that a step there could double): an emergency
-      // acts on the rest, as far as the other leg's safety allows; anything else halts, hedged.
+      // acts on the rest, as far as the other leg's safety allows; anything else halts, hedged (haltHedged). The
+      // steps on the venue that responds run only once none is left on the other (Base first: they may follow it).
       const keys = this.openKeys();
       const runnable = ready.filter((x) => !this.blocked(x.step, snap, emergency, keys));
-      if (runnable.length < ready.length && !emergency) return this.halt(ep.id, `${this.blockedBy(snap, false)}: only an emergency acts`);
+      if (runnable.length < ready.length && !emergency) {
+        const why = `${this.blockedBy(snap, false)}: only an emergency acts`;
+        const r = this.haltHedged(ep, why, restoring);
+        if (r) return r;
+        restoring = why;
+        expect = undefined;
+        continue;
+      }
       const next = runnable[0];
       if (!next) {
         if (ready.length > 0) return this.finish("ran", ep.id, `the emergency ran what it could; the rest waits for ${this.blockedBy(snap, true)}`);
@@ -558,7 +630,7 @@ class EpisodeEngine implements Engine {
         const off = diverges(expect, preOf(snap), snap.lot, 0.001 * snap.policy.short * snap.policy.mark);
         expect = undefined;
         if (off.length > 0) {
-          const r = this.climb(ep, next.index, { level: "L1", reason: `diverged from the previous step's expected post-state: ${off.join(", ")}` });
+          const r = climb(ep, next.index, { level: "L1", reason: `diverged from the previous step's expected post-state: ${off.join(", ")}` });
           if (r) return r;
           continue;
         }
@@ -566,7 +638,7 @@ class EpisodeEngine implements Engine {
       // Principle 3: a step the fresh reading no longer fits (the price moved since the plan) is re-planned.
       const unfit = this.unfit(ep, next.index, next.step, snap);
       if (unfit) {
-        const r = this.climb(ep, next.index, { level: "L1", reason: unfit });
+        const r = climb(ep, next.index, { level: "L1", reason: unfit });
         if (r) return r;
         continue;
       }
@@ -576,7 +648,7 @@ class EpisodeEngine implements Engine {
         quoted.add(bridge.index);
         const rung = await this.preQuote(ep, bridge.index, bridge.step);
         if (rung) {
-          const r = this.climb(ep, bridge.index, rung);
+          const r = climb(ep, bridge.index, rung);
           if (r) return r;
           continue;
         }
@@ -590,39 +662,26 @@ class EpisodeEngine implements Engine {
       if (out.kind === "failed") {
         // The rung is taken on what the venues show now (a last partial fill moved the short; L2 sizes from it).
         if (out.rung.level !== "L5" && typeof (await this.reread(ep.id)) === "string") return this.halt(ep.id, `the venues cannot be read after ${next.step.kind} failed`);
-        const r = this.climb(this.log.load(ep.id), next.index, out.rung);
+        const r = climb(this.log.load(ep.id), next.index, out.rung);
         if (r) return r;
         continue;
       }
       expect = out.expect;
-      if (out.transferId) {
-        const t = this.d.journal.action(out.transferId);
-        const note = t ? transferFromJournal(t).note : undefined;
-        if (note?.includes(MANUAL)) {
-          // L5, the hedge kept (principle 7: no CHECK MANUALLY transfer stops the hedge restore). The group's Base steps
-          // ran and its Hyperliquid steps will not: restored now, on the venue that responds, not a tick later (a
-          // one-shot command stops at this halt).
-          const why = `transfer ${out.transferId}: ${note}`;
-          this.markHalted(ep.id, why);
-          const fresh = await this.reread(ep.id);
-          if (restoring || ep.plan.kind === "flat" || typeof fresh === "string" || !unhedged(fresh.policy, this.d.policy.maxNetDeltaRatio)) return this.finish("halted", ep.id, why);
-          const r = this.climb(this.log.load(ep.id), undefined, { level: "L2", reason: `unhedged as the group halts on ${why} (net delta ${this.netDeltaUsd(fresh).toFixed(2)} USD)`, failed: "other" });
-          if (r) return r;
-          restoring = true;
-          expect = undefined;
-          continue;
-        }
+      // A transfer marked CHECK MANUALLY: L5 (the group stops after the checks below, the hedge kept).
+      const manual = this.manual(out.transferId);
+      if (manual) this.markHalted(ep.id, manual);
+      // The reading after the step. A venue that cannot be read under a step still to run is asked again first.
+      let fresh = await this.reread(ep.id);
+      for (let i = 1; i < READS_AFTER_STEP && typeof fresh !== "string" && !emergency && !restoring && !manual && this.stopsOn(ep.id, fresh); i++) {
+        await this.d.sleep(EXECUTION.hlReadAfterWriteMs / (READS_AFTER_STEP - 1));
+        fresh = await this.reread(ep.id);
       }
-      const fresh = await this.reread(ep.id);
-      if (typeof fresh === "string") return this.halt(ep.id, "the venues cannot be read after the step");
-      // A venue that cannot be read after the step: its fields are its last good reading, from before the step. Nothing
-      // is checked or re-planned on them (principle 4): anything but an emergency halts (decision 5 rows 9 and 10), and
-      // an emergency acts on, without checking the step's post-state on a venue it cannot read.
-      if (fresh.down.base || fresh.down.hl) {
-        if (!emergency) return this.halt(ep.id, `${fresh.down.base ? `Base cannot be read (${fresh.down.base})` : `Hyperliquid cannot be read (${fresh.down.hl})`} after ${next.step.kind}: only an emergency acts`);
-        if (fresh.down[venueOf(next.step)]) expect = undefined;
-      }
-      // Principle 3, matrix row 16: a new emergency on the fresh reading pre-empts the rest of the group.
+      if (typeof fresh === "string") return manual ? this.finish("halted", ep.id, manual) : this.halt(ep.id, "the venues cannot be read after the step");
+      // The step's own venue cannot be read: its post-state is not judged on that venue's last good reading, from before
+      // the step (principle 4); the reading shows it as the step left it (withConfirmed).
+      if (fresh.down[venueOf(next.step)]) expect = undefined;
+      // Principle 3, matrix row 16: a new emergency on the fresh reading pre-empts the rest of the group, a venue down or
+      // not (the emergency acts on the venue that responds: rows 9 and 10).
       if (!emergency) {
         let em: EpisodePlan | undefined;
         try {
@@ -634,10 +693,49 @@ class EpisodeEngine implements Engine {
         if (em && this.preempts(now, em)) {
           this.replan(now, em, `a new emergency after ${next.step.kind}: ${em.reason}`);
           expect = undefined;
+          continue;
         }
+      }
+      if (manual) {
+        const r = this.haltHedged(this.log.load(ep.id), manual, restoring);
+        if (r) return r;
+        restoring = manual;
+        expect = undefined;
       }
     }
     return this.halt(ep.id, `more than ${MAX_STEPS_PER_TICK} steps in one tick`);
+  }
+
+  /**
+   * L5 that keeps the hedge (principle 7): the group stops on `why` (a transfer marked CHECK MANUALLY, a venue that
+   * cannot be read under a step still to run), and when this reading shows the hedge off (the group's Base steps ran,
+   * its Hyperliquid steps will not), L2 restores it on the venue that responds before the tick ends: a one-shot command
+   * stops at this halt, and the halt may last hours. Returns the tick's result, or undefined for the group to run L2's
+   * step (in the halted episode). Not for a flat (its buy-back is its hedge restore), a hedge restore (it is one), a
+   * reading older than the last step, or a group already restoring.
+   */
+  private haltHedged(ep: EpisodeState, why: string, restoring: string | undefined): TickResult | undefined {
+    if (ep.halted?.reason !== why) this.markHalted(ep.id, why);
+    const snap = this.snap!;
+    if (restoring || ep.plan.kind === "flat" || ep.plan.kind === "hedge" || this.stale || !unhedged(snap.policy, this.d.policy.maxNetDeltaRatio)) return this.finish("halted", ep.id, why);
+    return this.climb(this.log.load(ep.id), undefined, { level: "L2", reason: `unhedged as the group halts on ${why} (net delta ${this.netDeltaUsd(snap).toFixed(2)} USD)`, failed: "other" });
+  }
+
+  /** `transfer <id>: <note>` when the step's transfer is marked CHECK MANUALLY. */
+  private manual(transferId: string | undefined): string | undefined {
+    const t = transferId ? this.d.journal.action(transferId) : undefined;
+    const note = t ? transferFromJournal(t).note : undefined;
+    return note?.includes(MANUAL) ? `transfer ${transferId}: ${note}` : undefined;
+  }
+
+  /** The group would stop on `snap`: a step it still has to run is on a venue that cannot be read, and no emergency shows. */
+  private stopsOn(id: string, snap: EngineSnapshot): boolean {
+    if (!this.remaining(this.log.load(id)).some((x) => snap.down[venueOf(x.step)])) return false;
+    try {
+      return !this.emergencyPlan(snap);
+    } catch {
+      return false;
+    }
   }
 
   /**
@@ -761,6 +859,7 @@ class EpisodeEngine implements Engine {
         this.log.append(ep.id, "done", { observed: res.observed, prices, costUsd: res.costUsd, ...(res.transferId && { transferId: res.transferId }) }, index);
         if (res.prices.block !== undefined) this.minBlock = Math.max(this.minBlock ?? 0, res.prices.block);
         const expect = this.stepExpect(this.log.load(ep.id), index);
+        this.confirm(step, res.observed, expect);
         if (STEP_VENUE[step.kind] === "hl") this.hlExpect = hlFields(Object.keys(res.observed).length > 0 ? res.observed : expect);
         return { kind: "done", expect, ...(res.transferId && { transferId: res.transferId }) };
       }
@@ -845,7 +944,10 @@ class EpisodeEngine implements Engine {
         return (ctx) => a.ensureShort({ size }, ctx);
       }
       case "addMargin": {
-        const usd = Math.min(step.usd - done.usd, this.addable(ep, index, snap));
+        // An emergency puts everything free on the short (it stages and withdraws nothing, and its re-add runs after the
+        // reduction, on a fresh reading): the policy plans the released margin net of a cushion (ADVERSE_MOVE) that would
+        // leave the perp under its trigger. Anything else adds at most its plan.
+        const usd = ep.plan.kind === "emergency" ? this.addable(ep, index, snap) : Math.min(step.usd - done.usd, this.addable(ep, index, snap));
         if (usd < 0.01 || !(s.short > 0)) return undefined;
         return (ctx) => a.ensureMargin({ rawMargin: snap.rawMargin + usd }, ctx);
       }
@@ -1163,15 +1265,17 @@ class EpisodeEngine implements Engine {
 
   /**
    * The tick's result. isSafe on this tick's reading, unsafe as well where that reading cannot vouch for a venue: one
-   * that could not be read (its fields are the last good reading), or a read after a step that failed.
+   * that could not be read (its fields are the last good reading, or what our last step there left: withConfirmed), or
+   * a read after a step that failed.
    */
   private finish(status: Status, id: string | undefined, reason: string, end?: EpisodeEnd): TickResult {
     const open = this.log.openIds().flatMap((x) => this.log.load(x).open);
     const snap = this.snap;
+    const leg = (venue: "base" | "hl") => (this.confirmed[venue] && Object.keys(this.confirmed[venue]).length > 0 ? "as our last step there left it, not read back" : "the last good reading");
     const unseen = snap
       ? [
-          ...(snap.down.base ? [`Base cannot be read (${snap.down.base}): its leg is the last good reading`] : []),
-          ...(snap.down.hl ? [`Hyperliquid cannot be read (${snap.down.hl}): its leg is the last good reading`] : []),
+          ...(snap.down.base ? [`Base cannot be read (${snap.down.base}): its leg is ${leg("base")}`] : []),
+          ...(snap.down.hl ? [`Hyperliquid cannot be read (${snap.down.hl}): its leg is ${leg("hl")}`] : []),
           ...(this.stale ? [this.stale] : []),
         ]
       : [];
