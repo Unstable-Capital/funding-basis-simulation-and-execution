@@ -52,7 +52,7 @@ export async function checkEndpoint(url: string, timeoutMs = 8000): Promise<Endp
       latencyMs: Date.now() - started,
     };
   } catch (err) {
-    return { url, ok: false, error: err instanceof Error ? err.message.split("\n")[0] : String(err) };
+    return { url, ok: false, error: errorLine(err) };
   }
 }
 
@@ -109,7 +109,8 @@ export interface PinnedReaderOptions {
   sleep?: (ms: number) => Promise<void>;
 }
 
-const isRevert = (err: unknown) => err instanceof BaseError && err.walk((e) => e instanceof ContractFunctionRevertedError || e instanceof ExecutionRevertedError) !== null;
+/** Whether a viem error has a revert in its chain of causes (a transport error that mentions "revert" has none). */
+export const isViemRevert = (err: unknown) => err instanceof BaseError && err.walk((e) => e instanceof ContractFunctionRevertedError || e instanceof ExecutionRevertedError) !== null;
 
 /**
  * Base reads at or after a minimum block: our last receipt's, so a read never sees the chain from before our own
@@ -154,7 +155,7 @@ export class PinnedReader {
         try {
           return { value: await read({ client, blockNumber: head, endpoint: name }), blockNumber: head, endpoint: name };
         } catch (err) {
-          if (isRevert(err)) throw err;
+          if (isViemRevert(err)) throw err;
           why.push(`${name}: ${errorLine(err)}`);
         }
       }

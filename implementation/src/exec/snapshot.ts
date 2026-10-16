@@ -13,7 +13,7 @@
  * Hourly funding settles into the isolated rawUsd at :00 UTC (HL-RULES "Funding"), so a rawMargin compared across an
  * hour boundary is allowed one funding payment per boundary (fundingSlack).
  */
-import { erc20Abi, formatUnits, isAddressEqual, type Address, type Hex, type PublicClient } from "viem";
+import { erc20Abi, formatUnits, isAddressEqual, type Address, type Hex } from "viem";
 import { errorLine, type PinnedReader } from "../chain/rpc.ts";
 import type { Bridge } from "../bridge/types.ts";
 import type { MarketConfig } from "../config/schema.ts";
@@ -21,8 +21,9 @@ import { ActionError, EXECUTION, type EngineSnapshot, type FreshOptions, type Le
 import { positionOf, readMarketParams, readMorphoAt } from "../markets/morpho/adapter.ts";
 import { ORACLE_PRICE_SCALE, ratio, SECONDS_PER_YEAR } from "../markets/morpho/math.ts";
 import type { PositionSnapshot } from "../markets/types.ts";
+import type { StartBalances } from "../startup/plan.ts";
 import type { HlState, KeyedHyperliquid } from "../perp/keyed.ts";
-import type { PerpMarket } from "../perp/venue.ts";
+import { lotOf, type HyperliquidAccount, type PerpMarket } from "../perp/venue.ts";
 import { perpUsable } from "../strategy/short.ts";
 import { hedgeRatio } from "../strategy/hedge.ts";
 
@@ -44,6 +45,8 @@ export interface BaseReading {
   walletLoan: bigint;
   /** The loan token when it is not the deposit asset (USDT), whole tokens. */
   otherStables: { symbol: string; amount: number }[];
+  /** The collateral token in the wallet, not supplied (a router's or a close's dust), base units. */
+  walletCollateral: bigint;
   walletEth: number;
 }
 
@@ -54,12 +57,12 @@ export interface BaseReads {
 
 /**
  * BaseReads over a PinnedReader: Morpho's market, the user's position, the oracle and the IRM rate at one block (the
- * debt accrued to that block's time, as MorphoBlueMarket reads it), the wallet's stablecoins and ETH, the base fee.
+ * debt accrued to that block's time, as MorphoBlueMarket reads it), the wallet's stablecoins, collateral and ETH, the
+ * base fee.
  */
-export function pinnedBaseReads(p: { reader: PinnedReader; market: MarketConfig; user: Address; ratio?: (client: PublicClient) => Promise<number> }): BaseReads {
+export function pinnedBaseReads(p: { reader: PinnedReader; market: MarketConfig; user: Address }): BaseReads {
   const { market, user } = p;
   const id = market.marketId as Hex;
-  const ratioOf = p.ratio ?? ((client: PublicClient) => hedgeRatio(client, market));
   return {
     async read({ minBlock } = {}) {
       const { value } = await p.reader.read(
@@ -68,11 +71,13 @@ export function pinnedBaseReads(p: { reader: PinnedReader; market: MarketConfig;
           // A market's parameters never change: they need no pinning.
           const [block, params] = await Promise.all([client.getBlock(at), readMarketParams(client, id)]);
           const stables = isAddressEqual(market.loan.address, market.depositAsset.address) ? [market.depositAsset] : [market.depositAsset, market.loan];
-          const [morpho, eth, balances, hedge] = await Promise.all([
+          const balanceOf = (token: Address) => client.readContract({ address: token, abi: erc20Abi, functionName: "balanceOf", args: [user], ...at });
+          const [morpho, eth, balances, collateral, hedge] = await Promise.all([
             readMorphoAt(client, id, params, block, user),
             client.getBalance({ address: user, ...at }),
-            Promise.all(stables.map((t) => client.readContract({ address: t.address, abi: erc20Abi, functionName: "balanceOf", args: [user], ...at }))),
-            ratioOf(client),
+            Promise.all(stables.map((t) => balanceOf(t.address))),
+            balanceOf(market.collateral.address),
+            hedgeRatio(client, market),
           ]);
           const whole = (x: bigint, decimals: number) => Number(formatUnits(x, decimals));
           return {
@@ -86,6 +91,7 @@ export function pinnedBaseReads(p: { reader: PinnedReader; market: MarketConfig;
             walletUsdc: whole(balances[0]!, market.depositAsset.decimals),
             walletLoan: balances.at(-1)!,
             otherStables: stables.slice(1).map((t, i) => ({ symbol: t.symbol, amount: whole(balances[i + 1]!, t.decimals) })),
+            walletCollateral: collateral,
             walletEth: whole(eth, 18),
           } satisfies BaseReading;
         },
@@ -110,16 +116,21 @@ export async function readHl(hl: KeyedHyperliquid, coin: string, now: () => numb
   return { state, market, at };
 }
 
+/** The wallet's stablecoins (the deposit asset and another loan token), taken as USD. */
+export const walletUsd = (b: Pick<StartBalances, "walletUsdc" | "otherStables">) => b.walletUsdc + b.otherStables.reduce((a, s) => a + s.amount, 0);
+
+/** Free perps USDC: none beside a cross position (its equity is the whole perp account); a cross setting alone takes nothing. */
+export const freeMarginOf = (account: HyperliquidAccount, cross: boolean) => (cross ? 0 : perpUsable(account));
+
 /** The leg quantities a Hyperliquid reading shows, in the policy's units (raw: nothing staged taken out). */
 export function hlLegs(r: Pick<HlReading, "state">): LegState {
   const p = r.state.position;
-  // A cross position's equity is the whole perp account: nothing is free beside it. A cross setting alone takes nothing.
   const cross = p !== null && r.state.leverage.type === "cross";
   return {
     short: p ? Math.max(0, -p.size) : 0,
     margin: p ? p.margin : 0,
     rawMargin: p ? p.rawMargin : 0,
-    freeMargin: cross ? 0 : perpUsable(r.state.account),
+    freeMargin: freeMarginOf(r.state.account, cross),
     ...(p ? { perpLeverage: r.state.leverage.value } : {}),
   };
 }
@@ -129,7 +140,7 @@ export function baseLegs(r: BaseReading, market: MarketConfig): LegState {
   return {
     collateral: Number(formatUnits(r.position.collateral, market.collateral.decimals)),
     debt: Number(formatUnits(r.position.debt, market.loan.decimals)),
-    wallet: r.walletUsdc + r.otherStables.reduce((a, s) => a + s.amount, 0),
+    wallet: walletUsd(r),
   };
 }
 
@@ -143,13 +154,34 @@ export function preOf(s: EngineSnapshot): LegState {
   return {
     collateral: p.collateral,
     debt: p.debt,
-    wallet: s.balances.walletUsdc + s.balances.otherStables.reduce((a, x) => a + x.amount, 0),
+    wallet: walletUsd(s.balances),
     short: Math.max(0, p.short),
     margin: p.margin,
     rawMargin: s.rawMargin,
-    freeMargin: p.cross ? 0 : perpUsable(s.balances.hyperliquid),
+    freeMargin: freeMarginOf(s.balances.hyperliquid, p.cross ?? false),
     ...(p.perpLeverage !== undefined && { perpLeverage: p.perpLeverage }),
   };
+}
+
+/** Debt grows with interest between the engine's read and the action's: up to 1 bp of it, plus $0.01, still matches. */
+const DEBT_DRIFT = 1e-4;
+
+/**
+ * Where `seen` (the venue now) differs from `expect` (an action's ctx.pre, or the result it waits to see), field by
+ * field; only fields both carry are compared: collateral within half a unit, the short within half a lot, the setting
+ * exactly, debt from `expect` up to its interest since, rawMargin (± `rawSlack`, for funding), wallet and freeMargin
+ * within $0.01.
+ */
+export function casMismatches(expect: LegState, seen: LegState, o: { lot?: number; collateralUnit?: number; rawSlack?: number } = {}): string[] {
+  const off: string[] = [];
+  const both = <K extends keyof LegState>(k: K) => expect[k] !== undefined && seen[k] !== undefined;
+  const diff = (k: keyof LegState) => Math.abs((expect[k] as number) - (seen[k] as number));
+  if (both("collateral") && diff("collateral") > (o.collateralUnit ?? 0) / 2 + 1e-12) off.push(`collateral ${seen.collateral} (expected ${expect.collateral})`);
+  if (both("short") && diff("short") >= (o.lot ?? 1e-9) / 2) off.push(`short ${seen.short} (expected ${expect.short})`);
+  if (both("perpLeverage") && expect.perpLeverage !== seen.perpLeverage) off.push(`leverage ${seen.perpLeverage}x (expected ${expect.perpLeverage}x)`);
+  if (both("debt") && (seen.debt! < expect.debt! - 0.01 || seen.debt! > expect.debt! * (1 + DEBT_DRIFT) + 0.01)) off.push(`debt ${seen.debt} (expected ${expect.debt} plus interest)`);
+  for (const k of ["rawMargin", "wallet", "freeMargin"] as const) if (both(k) && diff(k) > 0.01 + (k === "rawMargin" ? (o.rawSlack ?? 0) : 0)) off.push(`${k} ${seen[k]} (expected ${expect[k]})`);
+  return off;
 }
 
 const HOUR_MS = 3_600_000;
@@ -175,20 +207,9 @@ export function fundingSlack(r: Pick<HlReading, "state" | "market">, since: numb
   return fundingPayment(r) * (near(since) + (hoursCrossed(since, now) > 0 ? near(now) : 0));
 }
 
-/**
- * Whether a Hyperliquid reading shows `expect`: the short in whole lots, rawMargin (± `rawSlack`, for funding) and
- * freeMargin within $0.01, the setting exactly. Returns what differs.
- */
-export function hlShows(r: HlReading, expect: LegState, o: { rawSlack?: number } = {}): string[] {
-  const got = hlLegs(r);
-  const lot = 1 / 10 ** r.market.szDecimals;
-  const off: string[] = [];
-  if (expect.short !== undefined && Math.abs(got.short! - expect.short) >= lot / 2) off.push(`short ${got.short} (expected ${expect.short})`);
-  if (expect.rawMargin !== undefined && Math.abs(got.rawMargin! - expect.rawMargin) > 0.01 + (o.rawSlack ?? 0)) off.push(`rawMargin ${got.rawMargin} (expected ${expect.rawMargin})`);
-  if (expect.freeMargin !== undefined && Math.abs(got.freeMargin! - expect.freeMargin) > 0.01) off.push(`freeMargin ${got.freeMargin} (expected ${expect.freeMargin})`);
-  if (expect.perpLeverage !== undefined && got.perpLeverage !== undefined && got.perpLeverage !== expect.perpLeverage) off.push(`leverage ${got.perpLeverage}x (expected ${expect.perpLeverage}x)`);
-  return off;
-}
+/** Whether a Hyperliquid reading shows `expect` (casMismatches, at the coin's lot); returns what differs. */
+export const hlShows = (r: HlReading, expect: LegState, o: { rawSlack?: number } = {}): string[] =>
+  casMismatches(expect, hlLegs(r), { lot: lotOf(r.market.szDecimals), rawSlack: o.rawSlack });
 
 export interface PollDeps {
   now(): number;
@@ -295,6 +316,7 @@ export function createReadFresh(d: ReadFreshDeps): ReadFresh {
     const p = hl.state.position;
     const cross = p !== null && hl.state.leverage.type === "cross";
     const inFlight = d.bridge.inFlight();
+    const lot = lotOf(hl.market.szDecimals);
     return {
       policy: {
         collateral: b.collateral!,
@@ -308,7 +330,9 @@ export function createReadFresh(d: ReadFreshDeps): ReadFresh {
         margin: p ? (cross ? hl.state.account.perpEquity : p.margin) : 0,
         freeMargin: Math.max(0, h.freeMargin! - o.staged.hlUsd),
         wallet: Math.max(0, b.wallet! - o.staged.chainUsd),
-        ...(p && { perpLeverage: hl.state.leverage.value, cross }),
+        ...(p && { perpLeverage: hl.state.leverage.value, cross, entryPrice: p.entryPrice }),
+        walletCollateral: Number(formatUnits(base.walletCollateral, d.market.collateral.decimals)),
+        lot,
         inFlight: inFlight.length > 0,
       },
       balances: {
@@ -322,7 +346,7 @@ export function createReadFresh(d: ReadFreshDeps): ReadFresh {
       rawMargin: h.rawMargin!,
       staged: o.staged,
       prices: { oracle: base.oracle, block: base.block, mark: hl.market.mark, ts: poll.now() },
-      lot: 1 / 10 ** hl.market.szDecimals,
+      lot,
       baseFeeGwei: base.baseFeeGwei,
       inFlight,
       down,

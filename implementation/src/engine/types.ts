@@ -6,7 +6,8 @@
  *
  * - Types, schemas and constants here are final; journal entries of kind "episode" must pass episodeEntrySchema.
  * - A throwing stub marks each function a later phase implements. The phase writes it in its own module with the
- *   type given here (`satisfies typeof <stub>`), and the merge that lands it deletes the stub.
+ *   type given here (`satisfies typeof <stub>`), and the merge that lands it replaces the stub by its type (as
+ *   ParseFaults, LoadFaults) or deletes it (longResizer: LongResizer).
  * - Existing types are reused, not copied: the policy's Step and Plan, the bridge's Transfer and Direction, the
  *   executor's plans, Journal. Compile-time checks fail if the policy's Step or Plan drift from the schemas here.
  */
@@ -25,7 +26,7 @@ import type { Journal, JournalEntry } from "../state/journal.ts";
 import type { Targets } from "../strategy/targets.ts";
 import type { SwapQuote, SwapSettings } from "../swap/aggregator.ts";
 
-type Phase = "P5b" | "P5c" | "P5d";
+type Phase = "P5d";
 function stub<F extends (...args: never[]) => unknown>(phase: Phase, name: string): F {
   return (() => {
     throw new Error(`not implemented: ${phase} (${name})`);
@@ -154,7 +155,8 @@ export const actionKeySchema = z.discriminatedUnion("kind", [
   /**
    * A Base tx (TxLane; the bridge shares its nonce allocator), settled by the receipt for `hash` (success: applied;
    * reverted: none). Before `deadline` the same `raw` bytes are rebroadcast; past it a 0-value self-send at `nonce`
-   * cancels it (its own key, `cancelOf` set), and whichever mines settles both. No fee bump, no re-quote.
+   * cancels it (its own key, `cancelOf` set), and whichever mines settles both. No fee bump, no re-quote; a nonce
+   * still unused past its cancel's deadline (or a lower one blocking it) gets a further cancel at the urgent price.
    */
   z.strictObject({ kind: z.literal("baseTx"), nonce: count, raw: hex(), hash: hex(32), deadline: epochMs, cancelOf: hex(32).optional() }),
   /** An HL IOC order, cloid = cloidFor(…). orderStatus(cloid): a fill is applied; `unknownOid` is pending until hlSettleAt(expiresAfter), none after it. */
@@ -168,7 +170,8 @@ export const actionKeySchema = z.discriminatedUnion("kind", [
   /** A leverage setting, settled like a margin move against the setting it found. */
   z.strictObject({ kind: z.literal("hlLeverage"), signed: signedHlActionSchema, leverage: z.number().int().positive(), pre: z.strictObject({ leverage: z.number().int().positive() }) }),
   /**
-   * A transfer, journaled by the bridge itself; bridgeOnce adopts the one started at or after this intent and never
+   * A transfer, journaled by the bridge itself; bridgeOnce adopts the one this intent started (its settlement's
+   * transferId, else the bridge's first transfer of this direction and amount journaled after the intent) and never
    * sends a second. Applied once it is `sent` or later (a failure after the burn too: CHECK MANUALLY → L5); pending
    * while `pending` or send() threw TransferInFlightError; none when none started, or it failed before the burn.
    */
@@ -254,19 +257,21 @@ export const NO_FAULTS: Faults = Object.freeze({ armed: false, at: () => undefin
 export const faultsArmed = (env: NodeJS.ProcessEnv, argv: readonly string[]) => Boolean(env.LFA_FAULTS) && argv.includes("--drill");
 
 /**
- * LFA_FAULTS: comma-separated `<kind>@<point>[×<n>][ until:<recovery|L1…L5>]`. A bare step kind as the point means
- * `before:<kind>.send`, or `after:<kind>.quote` for a minOutBump. E.g. `reject@resizeShort until:recovery`,
- * `minOutBump@resizeLong×1`, `kill@after:bridge.sent`, `reject@bridge until:recovery`.
+ * parseFaults (exec/faults.ts). LFA_FAULTS: comma-separated `<kind>@<point>[×<n>][ until:<recovery|L1…L5>]`. A bare
+ * step kind as the point means `before:<kind>.send`, except a minOutBump (`after:<kind>.quote`) and a reject on a Base
+ * step (resizeLong, borrow, repay), which means `before:<kind>.intent`: a Base-step reject at `after:<kind>.intent` or
+ * `before:<kind>.send` is refused, since TxLane has already signed and journaled the tx at its nonce there. E.g.
+ * `reject@resizeShort until:recovery`, `minOutBump@resizeLong×1`, `kill@after:bridge.sent`, `reject@bridge until:recovery`.
  */
-export const parseFaults = stub<(spec: string) => FaultSpec[]>("P5b", "parseFaults");
+export type ParseFaults = (spec: string) => FaultSpec[];
 
 /**
- * The only production constructor of Faults: NO_FAULTS unless faultsArmed(env, argv), else LFA_FAULTS's specs.
- * `journaled`: the drill's episode entries so far (P8a scopes them to the stage run). Each `fault` entry consumes a
- * firing and a `recovery` at or past a `reject until`'s rung disarms it, so a restarted child re-arms nothing that
- * already fired. Sim-world builds its faults through a test-only helper, never through this.
+ * loadFaults (exec/faults.ts), the only production constructor of Faults: NO_FAULTS unless faultsArmed(env, argv),
+ * else LFA_FAULTS's specs. `journaled`: the drill's episode entries so far (P8a scopes them to the stage run). Each
+ * `fault` entry consumes a firing and a `recovery` at or past a `reject until`'s rung disarms it, so a restarted child
+ * re-arms nothing that already fired. Sim-world builds its faults through a test-only helper, never through this.
  */
-export const loadFaults = stub<(env: NodeJS.ProcessEnv, argv: readonly string[], journaled: readonly EpisodeEntry[]) => Faults>("P5b", "loadFaults");
+export type LoadFaults = (env: NodeJS.ProcessEnv, argv: readonly string[], journaled: readonly EpisodeEntry[]) => Faults;
 
 // ── Episode journal (kind "episode") ─────────────────────────────────────────────────────────────────────────────
 
@@ -303,7 +308,7 @@ export const EPISODE_DATA = {
    * Before each external action of step i, once per key, fsynced; the amount was derived from `pre`, read fresh.
    * `staged`: the staged balances once this key applies (a staging borrow or removeMargin adds its amount, the bridge
    * send or a local repay or re-add takes it off, a cancel and most keys leave it). A step records its next key only
-   * once the previous one settled, except a cancel (cancelOf) of the open tx.
+   * once the previous one settled, except a cancel (cancelOf) beside its open txs (see ActionContext.record).
    */
   intent: z.strictObject({ target: stepSchema, attempt: count, pre: legStateSchema, expectedPost: legStateSchema, key: actionKeySchema, staged: stagedSchema }),
   /**
@@ -404,7 +409,7 @@ export interface OpenAction {
   intent: number;
   attempt: number;
   key: ActionKey;
-  /** When its intent was journaled (ISO time): a bridge key adopts only a transfer started at or after it. */
+  /** When its intent was journaled (ISO time). A bridge key adopts by journal order, not by this time (clocks step back). */
   since: string;
 }
 /** How `lfa resolve` names an open key: `<episode>:<step>:<intent>`. */
@@ -460,8 +465,10 @@ export interface FakeBridgeFaults {
 }
 
 /**
- * Grows or shrinks the long through LeverageExecutor with no contract change (P5c, executor/executor.ts). ensureLong
- * reads the collateral Q fresh and moves it by |target − Q| for the policy's resizeLong target.
+ * Grows or shrinks the long through LeverageExecutor with no contract change (P5c, executor/executor.ts longResizer).
+ * ensureLong reads the collateral Q fresh and moves it by |target − Q| for the policy's resizeLong target. `check` (the
+ * oracle-deviation bound, strategy/long.ts buyOracleCheck / sellOracleCheck) judges the first quote and the re-quote
+ * right before the call is sent.
  */
 export interface LongResizer {
   /**
@@ -469,12 +476,14 @@ export interface LongResizer {
    * wallet, equityToken = market.loan) into ≥ minCollateral, supply, and borrow `debt` back. Zero equity needs room
    * under the LLTV, so opening from no collateral (`start`) takes equity.
    */
-  prepareGrow(p: LongResizeContext & { debt: bigint; equity?: bigint; check?: (minCollateral: bigint) => string[] }): Promise<OpenPlan>;
+  prepareGrow(p: LongResizeContext & { debt: bigint; equity?: bigint; check: (minCollateral: bigint) => string[] }): Promise<OpenPlan>;
   /**
-   * Sell `collateral` base units with flash = repayAssets = the quote's minOut, so all proceeds repay (prepareClose's
-   * fraction returns about 25% to the wallet). A full close stays prepareClose(fraction 1).
+   * Sell `collateral` base units. While the quote's minOut is below the debt, flash = repayAssets = minOut, so all the
+   * guaranteed proceeds repay (prepareClose's fraction returns about 25% to the wallet); from the debt up, all of it is
+   * repaid by shares (flash = debt + 0.1%), only `collateral` is withdrawn and the rest reaches the wallet. A long with
+   * no debt cannot be shrunk this way. A full close stays prepareClose(fraction 1).
    */
-  prepareShrink(p: LongResizeContext & { position: Pick<PositionSnapshot, "collateral" | "debt">; collateral: bigint; check?: (q: SwapQuote) => string[] }): Promise<ClosePlan>;
+  prepareShrink(p: LongResizeContext & { position: Pick<PositionSnapshot, "collateral" | "debt">; collateral: bigint; check: (q: SwapQuote) => string[] }): Promise<ClosePlan>;
 }
 export interface LongResizeContext {
   client: PublicClient;
@@ -483,7 +492,6 @@ export interface LongResizeContext {
   user: Address;
   swap: SwapSettings;
 }
-export const longResizer: LongResizer = { prepareGrow: stub("P5c", "prepareGrow"), prepareShrink: stub("P5c", "prepareShrink") };
 
 /** What one attempt of a step gets from the engine. */
 export interface ActionContext {
@@ -507,7 +515,9 @@ export interface ActionContext {
   slippageBps?: number;
   /**
    * Journal `step:<step>:intent` for this key (the engine adds target, attempt, pre, expectedPost and staged), fsynced,
-   * before its external action. Throws while the step has another open key, unless this one cancels it (cancelOf).
+   * before its external action. Throws while the step has another open key, unless this one is a cancel (a baseTx key
+   * with cancelOf) beside open baseTx keys: of the open tx, a further one at its nonce, or one clearing a lower
+   * journaled nonce that blocks it (TxLane).
    */
   record(key: ActionKey): void;
   /**
@@ -564,13 +574,13 @@ export interface Actions {
   ensureShort(target: { size: number }, ctx: ActionContext): Promise<ActionResult>;
   /** addMargin / removeMargin: the short's rawMargin to `rawMargin`; removals stop at the removal floor. */
   ensureMargin(target: { rawMargin: number }, ctx: ActionContext): Promise<ActionResult>;
-  /** bridge: one transfer for stepKey(episode, step), adopting one started since its intent; never resent. Done once sent. */
+  /** bridge: one transfer for stepKey(episode, step), adopting one an intent of the step started; never resent. Done once sent. */
   bridgeOnce(target: { direction: Direction; usd: number }, ctx: ActionContext): Promise<ActionResult>;
   /**
    * resume(): where an open key stands, journaling what it learns through ctx.settled (whichever of a tx and its cancel
    * mines settles both). A Base key past its deadline is cancelled at its nonce, the cancel recorded through ctx.record
-   * before it is broadcast (then pending); a bridge key adopts only a transfer started at or after `open.since`; HL
-   * keys follow hlSettleAt.
+   * before it is broadcast (then pending); a bridge key adopts only the transfer its intent started (journal order,
+   * direction and amount); HL keys follow hlSettleAt.
    */
   settle(open: OpenAction, ctx: Pick<ActionContext, "record" | "settled" | "fault" | "urgent">): Promise<Settlement>;
 }

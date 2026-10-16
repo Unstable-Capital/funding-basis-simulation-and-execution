@@ -1,7 +1,7 @@
 import { erc20Abi, formatUnits, isAddressEqual, type Address, type PublicClient } from "viem";
 import type { Config, MarketConfig } from "../config/schema.ts";
 import type { LendingMarket, PositionSnapshot } from "../markets/types.ts";
-import { maintenanceMargin, type PerpPosition, type PerpVenue } from "../perp/venue.ts";
+import { lotOf, maintenanceMargin, type PerpPosition, type PerpVenue } from "../perp/venue.ts";
 import type { PolicyState } from "../rebalance/policy.ts";
 import { hedgeRatio } from "../strategy/hedge.ts";
 import { perpUsable } from "../strategy/short.ts";
@@ -89,7 +89,7 @@ export async function readSnapshot(p: {
     debt: loanUsd(position.debt),
     oracle: lendingMarket.collateralPrice,
     mark: perpMarket.mark,
-    lot: 10 ** -perpMarket.szDecimals,
+    lot: lotOf(perpMarket.szDecimals),
     ratio,
     // A perp long comes out as a negative short (the policy refuses it).
     short: short ? -short.size : 0,
@@ -99,7 +99,7 @@ export async function readSnapshot(p: {
     // A cross position's equity is the whole perp account: nothing is free beside it.
     freeMargin: cross ? 0 : perpUsable(account),
     wallet: wallet.reduce((a, b) => a + b, 0),
-    ...(short && { perpLeverage: short.leverage.value, cross }),
+    ...(short && { perpLeverage: short.leverage.value, cross, entryPrice: short.entryPrice }),
   };
   return {
     at: new Date().toISOString(),

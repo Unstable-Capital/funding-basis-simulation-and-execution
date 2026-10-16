@@ -17,7 +17,7 @@
  *   approval it gave in the window went to one (or to Morpho), each swap it ran in the window went through an allowed
  *   router, and each one's minimum out stayed within maxOracleDeviationBps of its input's oracle value.
  */
-import { HL_WITHDRAW_GAS_MAX_USD, HL_WITHDRAW_RESERVE_USD } from "../bridge/hypercore.ts";
+import { HL_WITHDRAW_RESERVE_USD } from "../bridge/hypercore.ts";
 import type { Transfer } from "../bridge/types.ts";
 import { pct, usd } from "../format.ts";
 import { countedWallet, distances, hedgeToleranceUsd, type PolicyState } from "../rebalance/policy.ts";
@@ -34,8 +34,6 @@ export interface CheckResult {
 
 /** Tolerances of the acceptance assertions (SERVICE-PLAN.md P8c). */
 export const CHECK_TOLERANCE = {
-  /** A5: a withdrawal's ledger fee may exceed HL_WITHDRAW_FEE_USD by HyperEVM's gas, this much at most. */
-  withdrawGasUsd: HL_WITHDRAW_GAS_MAX_USD,
   /** A1: d_L within ± this of its target. */
   lending: 0.006,
   /** A2: d_P within −below / +above of its target. */

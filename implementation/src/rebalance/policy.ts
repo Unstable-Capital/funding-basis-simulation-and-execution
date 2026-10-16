@@ -86,6 +86,12 @@ export interface PolicyState {
   /** The short is cross-margined: refused, the plans move isolated margin. */
   cross?: boolean;
   /**
+   * Live: the short's entry price. Its removal floor is taken on the notional at the higher of the entry and the mark:
+   * R0b could not tell which Hyperliquid uses (HL-RULES row 3), and they differ most where a withdrawal matters, a
+   * short's profit after a fall (entry over the mark).
+   */
+  entryPrice?: number;
+  /**
    * Live: collateral tokens in the strategy's wallet, not supplied (what a router or a close left there). Counted with
    * the long (its equity and hedge, and a resize's target), and supplied by the long's next resize: a resizeLong
    * target includes it, and the action supplies it before trading the rest. The lending distance stays Morpho's.
@@ -163,6 +169,13 @@ export const MIN_IDLE_USD = 1;
  * the floor, growth asks for that much more free USDC, and margin released by a reduction is counted net of its loss.
  */
 export const ADVERSE_MOVE = 0.005;
+
+/**
+ * Live: how far under the mark a growth's fill is budgeted, as a share of the mark. Hyperliquid takes notional /
+ * leverage at the mark plus size × (mark − fill) of free USDC to open (HL-RULES test 6: fills 1–4.4 bps under the
+ * mark), on top of the room ADVERSE_MOVE keeps for the mark itself.
+ */
+export const GROWTH_FILL_ALLOWANCE = 0.001;
 
 /**
  * The live policy. Gas is paid in ETH, not added to the debt, and swap costs are known only once quoted, so the plan
@@ -497,21 +510,22 @@ function hedge(s: PolicyState, p: Policy): Plan {
 
 /**
  * Live: Hyperliquid's isolated margin at the short's leverage setting, the mark taken ADVERSE_MOVE higher: the margin
- * a removal must leave on a short of `size` (the removal floor there, plus the loss getting there), what of `margin`
- * can move out (none below $1), and the free USDC one more coin of short takes. `grow`: at the setting a growth
- * raises it to (ensureShort, before the order), the target's if higher (the setting is never lowered); a removal
- * planned before the growth runs at the current setting.
+ * a removal must leave on a short of `size` (the removal floor on its notional at the higher of that and the entry,
+ * plus the loss getting there), what of `margin` can move out (none below $1), and the free USDC one more coin of short
+ * takes (its margin at the moved mark, and its fill GROWTH_FILL_ALLOWANCE under the mark). `grow`: at the setting a
+ * growth raises it to (ensureShort, before the order), the target's if higher (the setting is never lowered); a
+ * removal planned before the growth runs at the current setting.
  */
 function isolated(s: PolicyState, p: Policy, grow = false) {
   const setting = s.perpLeverage ?? p.targets.perpLeverage;
   const lev = grow ? Math.max(setting, p.targets.perpLeverage) : setting;
   const moved = s.mark * (1 + ADVERSE_MOVE);
-  const floor = (size: number) => removalFloor(size * moved, lev) + size * (moved - s.mark);
+  const floor = (size: number) => removalFloor(size * Math.max(moved, s.entryPrice ?? 0), lev) + size * (moved - s.mark);
   const surplus = (margin: number, size: number) => {
     const above = margin - floor(size);
     return above >= MIN_MARGIN_MOVE_USD ? above : 0;
   };
-  return { lev, floor, surplus, unit: moved / lev };
+  return { lev, floor, surplus, unit: moved / lev + s.mark * GROWTH_FILL_ALLOWANCE };
 }
 
 /**

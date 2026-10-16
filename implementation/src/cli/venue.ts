@@ -4,15 +4,16 @@ import { createWalletClient, fallback, formatUnits, http, isAddressEqual, parseE
 import { privateKeyToAccount, type PrivateKeyAccount } from "viem/accounts";
 import { CCTP_CHAINS, type EvmChain } from "../bridge/addresses.ts";
 import { HyperCoreBridge } from "../bridge/bridge.ts";
-import { FakeBridge, forkUsdc, type FakeBridgeOptions } from "../bridge/fake.ts";
+import { FakeBridge, forkUsdc } from "../bridge/fake.ts";
 import { HL_WITHDRAW_FEE_USD } from "../bridge/hypercore.ts";
+import { BRIDGE_COMMAND_KIND } from "../bridge/command.ts";
 import { hyperliquidFloat, TestnetFloatBridge } from "../bridge/testnet-float.ts";
 import { bridgeRouteFor, type Bridge } from "../bridge/types.ts";
 import { freePerpUsdc } from "../capital/deposits.ts";
 import { requiredDeposits } from "../capital/plan.ts";
 import { startRehearsal } from "../chain/rehearsal.ts";
-import { viemChain } from "../chain/rpc.ts";
-import { sendCalls } from "../chain/send.ts";
+import { createPinnedReader, viemChain } from "../chain/rpc.ts";
+import { sendCalls, type TxFees } from "../chain/send.ts";
 import { bindWallet } from "../config/data-dir.ts";
 import type { Config } from "../config/schema.ts";
 import { deployExecutor, prepareRouters, verifyExecutor } from "../executor/executor.ts";
@@ -23,7 +24,9 @@ import { HyperliquidTrader } from "../perp/hyperliquid.ts";
 import { hlNonceManager } from "../perp/nonce.ts";
 import { PaperHyperliquid } from "../perp/paper.ts";
 import type { PerpTrader } from "../perp/venue.ts";
-import type { Journal } from "../state/journal.ts";
+import { EPISODE_KIND } from "../engine/types.ts";
+import { STARTUP_KIND } from "../startup/start.ts";
+import { Journal } from "../state/journal.ts";
 import { deriveTargets } from "../strategy/targets.ts";
 import { swapSettings, type ScriptedQuoter, type SwapSettings } from "../swap/aggregator.ts";
 import { loadStrategyWallet } from "../wallet/accounts.ts";
@@ -81,7 +84,8 @@ export interface Venue {
   bridge(journal: Journal, fake?: FakeSettings): Promise<Bridge>;
 }
 
-type FakeSettings = Partial<Pick<FakeBridgeOptions, "delayMs" | "now" | "fee">>;
+/** A rehearsal bridge's delivery delay and clock (its fees are the rehearsal's, REHEARSAL_BRIDGE_FEE and Hyperliquid's $1). */
+type FakeSettings = { delayMs?: number; now?: () => number };
 
 const once = <T>(f: () => Promise<T>) => {
   let p: Promise<T> | undefined;
@@ -109,8 +113,37 @@ export async function claimLive(ctx: Context, opts: { fundUsd?: number; rebind?:
 }
 
 /**
+ * Fees for a fork rehearsal's transactions at the live chain's levels: the live chain's priority fee over the fork's
+ * own base fee (forked from the live one). anvil suggests a 1 gwei tip, ~140× Base's, so a rehearsal under --execute,
+ * which spends the wallet's real ETH on the fork, would need far more than the live run.
+ */
+export const forkFees = (fork: PublicClient, live: PublicClient) => async (): Promise<TxFees> => {
+  const [block, tip] = await Promise.all([fork.getBlock({ blockTag: "latest" }), live.estimateMaxPriorityFeePerGas()]);
+  return { maxFeePerGas: 2n * (block.baseFeePerGas ?? 0n) + tip, maxPriorityFeePerGas: tip };
+};
+
+/**
+ * Take the live journal's writer lock for a command that acts on the venues outside the engine (close, deploy, open,
+ * open-long, close-long with --execute): refused while another process holds it (start, bridge, the daemon), and while
+ * a start-up, an engine episode or a bridge command is open in it (their next step relies on the wallet as they left
+ * it, and shares its nonces). Held until `close()` or the process exits.
+ */
+export function lockJournal(ctx: Pick<Context, "path" | "config">): Journal {
+  const journal = new Journal(ctx.path(ctx.config.paths.journal));
+  const open = [...journal.open(STARTUP_KIND), ...journal.open(EPISODE_KIND), ...journal.open(BRIDGE_COMMAND_KIND)];
+  if (open.length > 0) {
+    journal.close();
+    throw new Error(
+      `${open.map((a) => `${a.kind} ${a.id}`).join(", ")} is open in the journal: finish it first (\`npm run start\` resumes a start-up, \`npm run bridge\` a transfer command, \`lfa resolve\` an episode), then run this again.`,
+    );
+  }
+  return journal;
+}
+
+/**
  * Run `body` first on a local fork of the market's chain with the strategy wallet impersonated (always), then, with
- * `execute`, for real, after {@link claimLive}'s checks (`rebind` goes with `execute`). `fundUsd` gives the wallet
+ * `execute`, for real, after {@link claimLive}'s checks (`rebind` goes with `execute`) and holding the live journal's
+ * writer lock ({@link lockJournal}; `lock: false` for a command that holds it itself, start and bridge). `fundUsd` gives the wallet
  * that much of the deposit asset on the fork, and a paper short the margin it pairs with, or `fundPerpUsd` when given
  * (rehearsals only). The executor contract recorded in state is reused when present (verified, any missing router
  * allowed); otherwise one is deployed (and, for real, recorded with the block before its deployment). `executor:
@@ -120,7 +153,7 @@ export async function claimLive(ctx: Context, opts: { fundUsd?: number; rebind?:
  */
 export async function rehearseThenExecute(
   ctx: Context,
-  opts: { execute: boolean; rebind?: boolean; fundUsd?: number; fundPerpUsd?: number; scripted?: boolean; executor?: boolean },
+  opts: { execute: boolean; rebind?: boolean; fundUsd?: number; fundPerpUsd?: number; scripted?: boolean; executor?: boolean; lock?: boolean },
   body: (v: Venue) => Promise<void>,
 ): Promise<void> {
   const wallet = loadStrategyWallet(ctx.env);
@@ -131,29 +164,47 @@ export async function rehearseThenExecute(
   if (opts.rebind && !opts.execute) throw new Error("--rebind goes with --execute");
   if (opts.scripted && opts.executor === false) throw new Error("the fork price kit allows its router on the executor: it needs one");
   const signer = opts.execute ? (await claimLive(ctx, opts)).signer : undefined;
+  // Held from before the rehearsal to the end of the live run: nothing else writes from this wallet meanwhile.
+  const held = opts.execute && opts.lock !== false ? lockJournal(ctx) : undefined;
+  try {
+    await rehearseThenExecuteAs(ctx, { ...opts, user, signer, strategyWallet: wallet !== undefined }, body);
+  } finally {
+    held?.close();
+  }
+}
+
+/** rehearseThenExecute once its checks passed: as `user` (the strategy wallet, or the test account), `signer` live. */
+async function rehearseThenExecuteAs(
+  ctx: Context,
+  opts: { fundUsd?: number; fundPerpUsd?: number; scripted?: boolean; executor?: boolean; user: Address; signer?: PrivateKeyAccount; strategyWallet: boolean },
+  body: (v: Venue) => Promise<void>,
+): Promise<void> {
+  const { user, signer } = opts;
   // The recorded executor belongs to the strategy wallet; a rehearsal as the test account deploys its own.
-  const state = wallet ? ctx.store.load() : undefined;
+  const state = opts.strategyWallet ? ctx.store.load() : undefined;
   const recorded = state?.executor as Address | undefined;
 
-  const send = (client: PublicClient, signer: Wallet) => (calls: Call[]) =>
+  // Live, the wallet's own fee estimate; on the fork, the live chain's levels (forkFees).
+  const send = (client: PublicClient, signer: Wallet, fees?: () => Promise<TxFees>) => (calls: Call[]) =>
     sendCalls(client, signer, calls, {
       gasMultiplier: ctx.config.execution.gasMultiplier,
       onSent: (c, r) => console.log(`  ✓ ${c.description} (gas ${r.gasUsed})`),
+      ...(fees && { fees }),
     });
-  const getExecutor = async (client: PublicClient, signer: Wallet): Promise<{ executor: Address; executorBlock?: bigint }> => {
+  const getExecutor = async (client: PublicClient, signer: Wallet, fees?: () => Promise<TxFees>): Promise<{ executor: Address; executorBlock?: bigint }> => {
     if (opts.executor === false) return { executor: zeroAddress };
     if (recorded && (await client.getCode({ address: recorded }))) {
       await verifyExecutor(client, recorded, user);
       // An executor deployed before an aggregator router was added allows it first.
-      await send(client, signer)(await prepareRouters(client, recorded));
+      await send(client, signer, fees)(await prepareRouters(client, recorded));
       return { executor: recorded, ...(state?.executorBlock !== undefined && { executorBlock: BigInt(state.executorBlock) }) };
     }
     // Its history starts after this block (A6 reads its RouterSet events from there).
     const executorBlock = await client.getBlockNumber();
-    return { executor: await deployExecutor(client, signer), executorBlock };
+    return { executor: await deployExecutor(client, signer, fees), executorBlock };
   };
   const venue = (
-    v: { live: boolean; client: PublicClient; signer: Wallet; lending: LendingMarket; executor: Address; executorBlock?: bigint; swap: SwapSettings; prices?: PriceKit },
+    v: { live: boolean; client: PublicClient; signer: Wallet; fees?: () => Promise<TxFees>; lending: LendingMarket; executor: Address; executorBlock?: bigint; swap: SwapSettings; prices?: PriceKit },
     trader: () => Promise<PerpTrader>,
     bridge: (perp: PerpTrader, journal: Journal, fake?: FakeSettings) => Bridge,
   ): Venue => ({
@@ -165,7 +216,7 @@ export async function rehearseThenExecute(
     ...(v.executorBlock !== undefined && { executorBlock: v.executorBlock }),
     swap: v.swap,
     ...(v.prices && { prices: v.prices }),
-    send: send(v.client, v.signer),
+    send: send(v.client, v.signer, v.fees),
     perp: trader,
     bridge: async (journal, fake) => bridge(await trader(), journal, fake),
   });
@@ -178,11 +229,12 @@ export async function rehearseThenExecute(
     // Gas on the fork only, so a wallet without ETH can still rehearse. Not before --execute: there the
     // rehearsal runs on the real balance, so a wallet that cannot pay for every live send fails here, before
     // e.g. `close` buys back the short and then cannot afford to close the long.
-    if (!opts.execute && (await r.client.getBalance({ address: user })) < parseEther("0.05")) {
+    if (!signer && (await r.client.getBalance({ address: user })) < parseEther("0.05")) {
       await r.test.setBalance({ address: user, value: parseEther("1") });
       console.log("(fork: gave the wallet 1 ETH for rehearsal gas)");
     }
-    const { executor, executorBlock } = await getExecutor(r.client, r.wallet);
+    const fees = forkFees(r.client, ctx.chain.client);
+    const { executor, executorBlock } = await getExecutor(r.client, r.wallet, fees);
     // The fake bridge burns or mints the deposit asset (USDC) in the fork wallet and debits (with Hyperliquid's
     // withdrawal fee) or credits a paper Hyperliquid. In mode testnet the testnet float does the same against
     // Hyperliquid testnet: its spot USDC stands in for USDC outside Hyperliquid.
@@ -195,10 +247,11 @@ export async function rehearseThenExecute(
         journal,
         chain: bridgeChain(ctx),
         delayMs: 1_000,
-        fee: REHEARSAL_BRIDGE_FEE,
+        fee: { toHyperCore: { fixed: REHEARSAL_BRIDGE_FEE }, fromHyperCore: { fixed: REHEARSAL_BRIDGE_FEE, sourceDebit: BigInt(HL_WITHDRAW_FEE_USD * 1e6) } },
         ...fake,
         recipients: { toHyperCore: perp.account, fromHyperCore: user },
-        debit: async (t) => (t.direction === "toHyperCore" ? usdc.burn(user, t.amount) : paper?.withdraw(whole(t.amount) + HL_WITHDRAW_FEE_USD)),
+        // A withdrawal debits Hyperliquid's fee on top of the amount (`total`).
+        debit: async (t, total) => (t.direction === "toHyperCore" ? usdc.burn(user, t.amount) : paper?.withdraw(whole(total))),
         credit: async (t, amount) => (t.direction === "toHyperCore" ? paper?.credit(whole(amount)) : usdc.mint(user, amount)),
       });
     };
@@ -215,7 +268,7 @@ export async function rehearseThenExecute(
       : undefined;
     if (prices) console.log(`(fork price kit: ${ctx.market.hedge.coin} at ${prices.price()} on the Morpho oracle, the swap router and the paper mark)`);
     const swap = venueSwap(ctx.config, prices?.quoter);
-    await body(venue({ live: false, client: r.client, signer: r.wallet, lending, executor, executorBlock, swap, prices }, trader, fakeBridge));
+    await body(venue({ live: false, client: r.client, signer: r.wallet, fees, lending, executor, executorBlock, swap, prices }, trader, fakeBridge));
   } finally {
     r.stop();
   }
@@ -242,20 +295,16 @@ export function testnetFloat(ctx: Context, journal: Journal, user: Address, usdc
   const { HL_ACCOUNT_ADDRESS: account, HL_SIGNER_PRIVATE_KEY: key } = ctx.env;
   if (ctx.config.mode !== "testnet") throw new Error('the testnet float bridges mode "testnet" only');
   if (!account || !key) throw new Error('the testnet float needs HL_ACCOUNT_ADDRESS and HL_SIGNER_PRIVATE_KEY (the account\'s own key)');
-  // The float moves real testnet USDC at one fee and delay; per-direction fake settings have no meaning here.
-  if ((fake?.fee !== undefined && typeof fake.fee !== "bigint") || (fake?.delayMs !== undefined && typeof fake.delayMs !== "number")) {
-    throw new Error("the testnet float takes one flat fee and delay, not one per direction");
-  }
   return new TestnetFloatBridge({
     journal,
     chain: bridgeChain(ctx),
     user,
     fork: usdc,
     hl: hyperliquidFloat(account, key),
-    fee: (fake?.fee as bigint | undefined) ?? REHEARSAL_BRIDGE_FEE,
+    fee: REHEARSAL_BRIDGE_FEE,
     withdrawFee: BigInt(HL_WITHDRAW_FEE_USD * 1e6),
     // Never a fake clock: the clock signs Hyperliquid nonces, which must be near real time.
-    delayMs: (fake?.delayMs as number | undefined) ?? 1_000,
+    delayMs: fake?.delayMs ?? 1_000,
   });
 }
 
@@ -288,7 +337,14 @@ export function liveBridge(ctx: Context, journal: Journal): HyperCoreBridge {
     chain: bridgeChain(ctx),
     config: ctx.config.bridge,
     journal,
-    evm: { client: ctx.chain.client, account: wallet.address, wallet: liveWallet(ctx, wallet.signer), gasMultiplier: ctx.config.execution.gasMultiplier },
+    evm: {
+      client: ctx.chain.client,
+      account: wallet.address,
+      wallet: liveWallet(ctx, wallet.signer),
+      gasMultiplier: ctx.config.execution.gasMultiplier,
+      // A transaction's nonce and receipt read on one endpoint, not through the fallback client.
+      reader: createPinnedReader(ctx.chain.healthy.map((e) => e.url), ctx.chainCfg.chainId, { waitMs: 0 }),
+    },
     hyperliquid: { info: new InfoClient({ transport }), account, exchange: new ExchangeClient({ transport, wallet: privateKeyToAccount(key), nonceManager: hlNonceManager }) },
     env: ctx.env,
     log: ctx.log,

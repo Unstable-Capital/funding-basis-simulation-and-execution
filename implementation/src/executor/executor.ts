@@ -1,19 +1,24 @@
 import { encodeFunctionData, type Account, type Address, type Chain, type Hex, type PublicClient, type Transport, type WalletClient } from "viem";
+import type { TxFees } from "../chain/send.ts";
 import type { MarketConfig } from "../config/schema.ts";
 import type { LongResizer } from "../engine/types.ts";
 import { prepareApproval } from "../markets/approval.ts";
 import { morphoBlueAbi } from "../markets/morpho/abi.ts";
-import { MORPHO_BLUE, readMarketParams } from "../markets/morpho/adapter.ts";
+import { MORPHO_BLUE, readMarketParams, withInterestBuffer } from "../markets/morpho/adapter.ts";
 import type { Call } from "../markets/types.ts";
 import { quoteSwap, routersFor, type SwapQuote, type SwapSettings, type SwapToken } from "../swap/aggregator.ts";
 import { leverageExecutorAbi, leverageExecutorBytecode } from "./artifact.ts";
 
-/** Deploy a LeverageExecutor owned by the wallet's account, allowing every aggregator router on the chain. */
-export async function deployExecutor(client: PublicClient, wallet: WalletClient<Transport, Chain, Account>): Promise<Address> {
+/**
+ * Deploy a LeverageExecutor owned by the wallet's account, allowing every aggregator router on the chain; `fees` (a fork
+ * rehearsal's, cli/venue.ts forkFees) or the wallet's own estimate.
+ */
+export async function deployExecutor(client: PublicClient, wallet: WalletClient<Transport, Chain, Account>, fees?: () => Promise<TxFees>): Promise<Address> {
   const hash = await wallet.deployContract({
     abi: leverageExecutorAbi,
     bytecode: leverageExecutorBytecode,
     args: [MORPHO_BLUE, wallet.account.address, routersFor(await client.getChainId())],
+    ...(fees && (await fees())),
   });
   const receipt = await client.waitForTransactionReceipt({ hash });
   if (receipt.status !== "success" || !receipt.contractAddress) throw new Error(`executor deployment ${hash} failed`);
@@ -146,7 +151,7 @@ export interface ClosePlan {
 }
 
 /** What one close call repays, given its swap's quote. */
-type CloseTerms = Pick<ClosePlan, "flash" | "repayAssets" | "repayShares">;
+export type CloseTerms = Pick<ClosePlan, "flash" | "repayAssets" | "repayShares">;
 
 /**
  * The executor `close` call selling `collateral` (see prepareClose and prepareShrink): the swap is quoted, `terms`
@@ -219,7 +224,7 @@ export async function prepareClose(p: {
   const repayAssets = full ? 0n : scale(p.position.debt);
   const repayShares = full ? p.position.borrowShares : 0n;
   // A full repay by shares owes a little more interest by the time it lands; flash a 0.1% buffer.
-  const flash = full ? p.position.debt + p.position.debt / 1000n + 1n : repayAssets;
+  const flash = full ? withInterestBuffer(p.position.debt) : repayAssets;
   return prepareCloseCall({
     ...p,
     collateral,
@@ -245,7 +250,6 @@ export async function prepareClose(p: {
  */
 export async function prepareGrow(p: Parameters<LongResizer["prepareGrow"]>[0]): Promise<OpenPlan> {
   const equity = p.equity ?? 0n;
-  if (!p.check) throw new Error("grow long: an oracle-deviation check is required");
   if (p.debt <= 0n) throw new Error(`grow long: debt must be positive (Morpho refuses an empty flash loan), got ${p.debt}`);
   if (equity < 0n) throw new Error(`grow long: equity must not be negative, got ${equity}`);
   return prepareOpen({ ...p, equityToken: { address: p.market.loan.address, decimals: p.market.loan.decimals }, equity });
@@ -256,13 +260,12 @@ export async function prepareGrow(p: Parameters<LongResizer["prepareGrow"]>[0]):
  * guarantees repaying debt: flash = repayAssets = the quote's minimum out while it is below `position.debt`, so only
  * the swap's surplus over its minimum reaches the wallet (prepareClose with a fraction returns about a quarter). From
  * the debt up, all of it is repaid by shares (borrowShares, read here) on a flash of the debt plus 0.1%, as in a full
- * close, and the rest reaches the wallet; the remaining collateral stays. The terms are derived again from the
- * re-quote right before the close is sent (the ClosePlan then describes the signed close). `check` (sellOracleCheck)
- * is required: the terms put no floor under the price.
+ * close, and the rest reaches the wallet; the remaining collateral stays (shrinkTerms). The terms are derived again from
+ * the re-quote right before the close is sent (the ClosePlan then describes the signed close). `check`
+ * (sellOracleCheck) is required: the terms put no floor under the price.
  */
 export async function prepareShrink(p: Parameters<LongResizer["prepareShrink"]>[0]): Promise<ClosePlan> {
   const { collateral, position, market } = p;
-  if (!p.check) throw new Error("shrink long: an oracle-deviation check is required");
   if (collateral <= 0n) throw new Error(`shrink long: collateral to sell must be positive, got ${collateral}`);
   if (collateral > position.collateral) throw new Error(`shrink long: cannot sell ${collateral} ${market.collateral.symbol} base units of a position holding ${position.collateral}`);
   // Only this wallet's own repays and borrows move its shares (one writer), so one read serves every re-quote.
@@ -271,21 +274,24 @@ export async function prepareShrink(p: Parameters<LongResizer["prepareShrink"]>[
   if (borrowShares === 0n) throw new Error("shrink long: the long has no debt to repay; the executor's close cannot sell collateral alone");
   return prepareCloseCall({
     ...p,
-    terms: (q) => {
-      // Repaying the whole debt by assets could round to more shares than the user owes: by shares, with the flash a
-      // 0.1% buffer over the debt for the interest until it lands (only the repayment must come back from the swap).
-      const all = q.minAmountOut >= position.debt;
-      return {
-        flash: all ? position.debt + position.debt / 1000n + 1n : q.minAmountOut,
-        repayAssets: all ? 0n : q.minAmountOut,
-        repayShares: all ? borrowShares : 0n,
-        issues: q.minAmountOut === 0n ? [`selling ${collateral} collateral is quoted to return nothing`] : [],
-      };
-    },
+    terms: (q) => ({
+      ...shrinkTerms(q.minAmountOut, position.debt, borrowShares),
+      issues: q.minAmountOut === 0n ? [`selling ${collateral} collateral is quoted to return nothing`] : [],
+    }),
     describe: (t) =>
       `shrink long: sell ${collateral} ${market.collateral.symbol} base units, ` +
       (t.repayShares > 0n ? `repay all the debt (the rest of the quote's minimum to the wallet)` : `repay ${t.repayAssets} ${market.loan.symbol} (all the quote's minimum)`),
   });
+}
+
+/**
+ * What a shrink selling for at least `minOut` repays: all of it while it is below `debt` (flash = repayAssets = minOut);
+ * from the debt up, all the debt by its `borrowShares` (repaying the whole debt by assets could round to more shares
+ * than the user owes), on a flash of the debt plus the interest buffer, the rest of the proceeds to the wallet.
+ */
+export function shrinkTerms(minOut: bigint, debt: bigint, borrowShares: bigint): CloseTerms {
+  const all = minOut >= debt;
+  return { flash: all ? withInterestBuffer(debt) : minOut, repayAssets: all ? 0n : minOut, repayShares: all ? borrowShares : 0n };
 }
 
 /** The resize API the engine's ensureLong uses (engine/types.ts LongResizer). */

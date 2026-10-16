@@ -24,11 +24,8 @@ import {
   hlSettleAt,
   keyRef,
   LFA_COMMANDS,
-  loadFaults,
-  longResizer,
   NO_FAULTS,
   parseEpisodeStep,
-  parseFaults,
   stepKey,
   type ActionKey,
   type EpisodeData,
@@ -190,10 +187,6 @@ test("engine types: the stubs throw until their phase implements them", () => {
   const stubs: [string, () => unknown][] = [
     ["P5d", () => createEngine({} as never)],
     ["P5d", () => foldEpisode([])],
-    ["P5b", () => parseFaults("reject@resizeShort until:recovery")],
-    ["P5b", () => loadFaults({}, [], [])],
-    ["P5c", () => longResizer.prepareGrow({} as never)],
-    ["P5c", () => longResizer.prepareShrink({} as never)],
   ];
   for (const [phase, call] of stubs) assert.throws(call, new RegExp(`^Error: not implemented: ${phase} \\(`));
 });

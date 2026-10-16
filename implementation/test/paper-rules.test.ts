@@ -7,6 +7,7 @@ const paperActor = disposableAccountFromKey(generateDisposableKey()).address;
  */
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { close } from "./helpers/assert.ts";
 import type { Hex } from "viem";
 import { cloidFor, type SignedHlAction } from "../src/engine/types.ts";
 import { HlTransportError, type KeyedOrder } from "../src/perp/keyed.ts";
@@ -15,7 +16,6 @@ import { TAKER_FEE, type HyperliquidAccount, type PerpMarket } from "../src/perp
 
 const ME = paperActor;
 const BTC = { coin: "BTC", asset: 0, mark: 80_000, fundingRateHourly: 0, maxLeverage: 40, szDecimals: 5 };
-const close = (a: number, b: number, eps = 1e-6) => assert.ok(Math.abs(a - b) < eps, `${a} != ${b}`);
 const T0 = 1_800_000_000_000;
 
 function venue(usdc = 1_000) {

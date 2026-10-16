@@ -53,7 +53,7 @@ runCli(async () => {
   }
 
   // A rehearsal journals in a throwaway file: its transfers and fork exist only for this run.
-  await rehearseThenExecute(ctx, { execute: values.execute, rebind: values.rebind, fundUsd: funded ? (chainUsd ?? 0) : undefined, fundPerpUsd: funded ? (perpUsd ?? 0) : undefined }, async (v) => {
+  await rehearseThenExecute(ctx, { execute: values.execute, rebind: values.rebind, fundUsd: funded ? (chainUsd ?? 0) : undefined, fundPerpUsd: funded ? (perpUsd ?? 0) : undefined, lock: false }, async (v) => {
     if (v.live) return void (await startPosition(ctx, v, live!));
     const j = new Journal(join(mkdtempSync(join(tmpdir(), "lfa-start-")), "journal.ndjson"));
     await startPosition(ctx, v, { journal: j, bridge: await v.bridge(j), wait: { pollMs: 250 } });

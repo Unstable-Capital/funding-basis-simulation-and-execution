@@ -180,6 +180,14 @@ test("send: a refused simulation signs, journals and sends nothing, and leaves t
   assert.equal(out.key.nonce, 0); // the refused call used up nothing
 });
 
+test("send: a re-quote that fails its checks (Call.refresh throws) is refused: nothing signed, journaled or sent", async () => {
+  const w = world({ automine: true });
+  const rec = keyRecorder(w.journal);
+  const quoted: Call = { ...call(), refresh: async () => Promise.reject(new Error("re-quoted open long refused: minimum below the oracle bound; not sent")) };
+  await assert.rejects(w.lane.send(quoted, rec), (err: unknown) => err instanceof TxRefusedError && /re-quote refused \(re-quoted open long refused: minimum below the oracle bound; not sent\); nothing was sent/.test(err.message));
+  assert.deepEqual([rec.keys(), w.chain.broadcasts, w.chain.calls.filter((m) => m === "eth_estimateGas")], [[], [], []]);
+});
+
 test("send: not mined → the same bytes again (also after the node dropped them); past the deadline a cancel at the nonce, fees × 1.5, recorded before its broadcast; the cancel mines: tx none, cancel applied", async () => {
   const w = world();
   const rec = keyRecorder(w.journal);
@@ -249,7 +257,7 @@ test("send: the tx mines after its cancel was recorded (the cancel never reached
   assertOnePerNonce(w, rec, 0, key.hash);
 });
 
-test("send: neither mines by the cancel's deadline: TxPendingError with both keys open; resume broadcasts the cancel only, then settles both", async () => {
+test("send: neither mines by the cancel's deadline: one further cancel at the urgent multiple of the base fee now, then TxPendingError with every key open; resume broadcasts the latest cancel only (it pays the urgent price: no fee spiral), then settles all", async () => {
   const w = world();
   const rec = keyRecorder(w.journal);
   w.onSleep = () => void w.chain.mine({ baseFee: 1_000n * w.chain.baseFee });
@@ -258,14 +266,73 @@ test("send: neither mines by the cancel's deadline: TxPendingError with both key
     (e: unknown) => e,
   );
   assert.ok(err instanceof TxPendingError);
-  const [key, cancel] = rec.open() as [BaseTxKey, BaseTxKey];
+  const [key, cancel, further] = rec.open() as [BaseTxKey, BaseTxKey, BaseTxKey];
   assert.equal(cancel.cancelOf, key.hash);
+  assert.deepEqual([further.cancelOf, further.nonce], [key.hash, key.nonce]);
+  // 10 × the base fee now + the tip, and both fees above the cancel's × 1.5; the urgent deadline of its own.
+  assert.deepEqual(fees(further.raw), { maxFeePerGas: 10n * w.chain.baseFee + w.chain.tip, tip: bumped(fees(cancel.raw).tip) });
+  assert.ok(further.deadline - EXECUTION.baseDeadlineMs.urgent >= cancel.deadline);
   const sent = w.chain.broadcasts.length;
-  assert.deepEqual(await resume(w, rec), ["pending", "pending"]);
-  assert.deepEqual(w.chain.broadcasts.slice(sent), [cancel.raw, cancel.raw]);
+  assert.deepEqual(await resume(w, rec), ["pending", "pending", "pending"]);
+  assert.deepEqual(w.chain.broadcasts.slice(sent), [further.raw, further.raw, further.raw]);
+  assert.equal(rec.keys().length, 3);
   w.chain.mine();
-  assert.deepEqual(await resume(w, rec), ["none", "applied"]);
-  assertOnePerNonce(w, rec, 0, cancel.hash);
+  assert.deepEqual(await resume(w, rec), ["none", "none", "applied"]);
+  assertOnePerNonce(w, rec, 0, further.hash);
+});
+
+test("send (urgent): a lower nonce of ours stays unused (a bridge burn priced before a base-fee jump): at the 30 s deadline its own cancel and a further cancel at the lower nonce, at 10 × the base fee now; it mines, the burn's transfer fails (nothing bridged), every key settles", async () => {
+  const a = bridgeAddresses("mainnet", "base");
+  const w = world();
+  // The bridge's burn at nonce 0, journaled and broadcast, priced just over the old base fee.
+  const burn = await w.wallet.signTransaction({ to: a.evm.tokenMessenger, data: "0x01", gas: 50_000n, nonce: 0, maxFeePerGas: 6_000_000n, maxPriorityFeePerGas: 1_000_000n, chain: base });
+  w.journal.append("bridge-stuck", BRIDGE_KIND, "intent", { route: "cctp-fast", chain: "base", network: "mainnet", direction: "toHyperCore", amount: 1n, fee: 0n, recipient: ME });
+  w.journal.append("bridge-stuck", BRIDGE_KIND, "sending", { tx: { nonce: 0, hash: keccak256(burn), raw: burn } });
+  await w.client.sendRawTransaction({ serializedTransaction: burn });
+  w.chain.baseFee = 50_000_000n; // ×10: the burn can no longer pay it
+  const rec = keyRecorder(w.journal, { urgent: true });
+  w.onSleep = () => void w.chain.mine();
+  const out = await w.lane.send(call(), rec);
+  const [key, cancel, unblock] = rec.keys() as [BaseTxKey, BaseTxKey, BaseTxKey];
+  assert.equal(key.nonce, 1);
+  assert.deepEqual([cancel.nonce, cancel.cancelOf], [1, key.hash]);
+  assert.deepEqual([unblock.nonce, unblock.cancelOf], [0, keccak256(burn)]);
+  assert.deepEqual([cancel.deadline - EXECUTION.baseDeadlineMs.urgent, unblock.deadline - EXECUTION.baseDeadlineMs.urgent], [key.deadline, key.deadline], "both at the key's deadline");
+  assert.deepEqual(fees(unblock.raw), { maxFeePerGas: 10n * w.chain.baseFee + w.chain.tip, tip: bumped(1_000_000n) });
+  assert.equal(out.status, "cancelled");
+  assert.deepEqual([0, 1].map((n) => w.chain.minedAt(w.account.address, n).map((t) => t.hash)), [[unblock.hash], [cancel.hash]]);
+  assert.deepEqual(rec.open(), []);
+  const s = rec.settlements();
+  assert.deepEqual([key, cancel, unblock].map((k) => s.get(k.hash)!.status), ["none", "applied", "applied"]);
+  // The burn's nonce went to the cancel: once it is 5 blocks deep, its transfer fails before the burn.
+  for (let i = 0; i < 5; i++) w.chain.mine();
+  const t = await w.bridge().status("bridge-stuck");
+  assert.equal(t.status, "failed");
+  assert.match(t.note!, /nonce 0 went to another transaction.*nothing was bridged/);
+});
+
+test("resume: a key journaled before a crash, resumed past its deadline after a base-fee jump: its cancel (× 1.5 the stale fees) cannot mine; past that cancel's deadline a further one at 10 × the base fee now does", async () => {
+  const w = world();
+  const rec = keyRecorder(w.journal);
+  await assert.rejects(w.lane.send(call(), { ...rec, at: crashAt("after:intent") }), Crash);
+  w.restart();
+  const r = keyRecorder(w.journal, { episode: rec.episode });
+  const [key] = r.open() as [BaseTxKey];
+  w.chain.baseFee = 100_000_000n; // ×20
+  w.clock.t = key.deadline + 1;
+  assert.deepEqual(await resume(w, r), ["pending"]);
+  const [, cancel] = r.keys();
+  assert.deepEqual(fees(cancel!.raw), { maxFeePerGas: bumped(fees(key.raw).maxFeePerGas), tip: bumped(fees(key.raw).tip) });
+  w.chain.mine();
+  assert.deepEqual(w.chain.minedAt(w.account.address, 0), [], "the cancel is under the base fee");
+  w.clock.t = cancel!.deadline + 1;
+  assert.deepEqual(await resume(w, r), ["pending", "pending"]);
+  const [, , further] = r.keys() as BaseTxKey[];
+  assert.deepEqual([further!.nonce, further!.cancelOf], [0, key.hash]);
+  assert.equal(fees(further!.raw).maxFeePerGas, 10n * w.chain.baseFee + w.chain.tip);
+  w.chain.mine();
+  assert.deepEqual(await resume(w, r), ["none", "none", "applied"]);
+  assertOnePerNonce(w, r, 0, further!.hash);
 });
 
 test("send: a reverted receipt (atomic, only gas paid): outcome reverted with its gas, the key settled none; resumed after a crash before its settlement: none, nothing sent again", async () => {
@@ -424,7 +491,7 @@ test("resume: crash after the receipt, before its settlement: settled applied, n
   assertOnePerNonce(w, r, 0, r.keys()[0]!.hash);
 });
 
-test("resume: crash after the cancel was recorded, before its broadcast: the journaled cancel goes out; whichever mines settles both", async () => {
+test("resume: crash after the cancel was recorded, before its broadcast: the journaled cancel goes out; past its own deadline a further cancel at the urgent multiple; whichever mines settles all", async () => {
   const w = world();
   const rec = keyRecorder(w.journal, { crashAfterRecord: (k) => k.cancelOf !== undefined });
   w.onSleep = () => void w.chain.mine({ baseFee: 1_000n * w.chain.baseFee });
@@ -435,13 +502,18 @@ test("resume: crash after the cancel was recorded, before its broadcast: the jou
   const [key, cancel] = r.open() as [BaseTxKey, BaseTxKey];
   assert.equal(cancel.cancelOf, key.hash);
   assert.ok(!w.chain.broadcasts.includes(cancel.raw));
-  w.clock.t = cancel.deadline + 1; // past the cancel's own deadline too: never a second cancel, never a fee bump
+  w.clock.t = cancel.deadline - 1; // within the cancel's deadline: it goes out, nothing new is signed
   assert.deepEqual(await resume(w, r), ["pending", "pending"]);
   assert.equal(r.keys().length, 2);
   assert.ok(w.count(cancel.raw) >= 1);
+  w.clock.t = cancel.deadline + 1; // past it: one further cancel, then only broadcasts
+  assert.deepEqual(await resume(w, r), ["pending", "pending"]);
+  assert.deepEqual(await resume(w, r), ["pending", "pending", "pending"]);
+  const further = r.keys()[2]!;
+  assert.deepEqual([r.keys().length, further.cancelOf, fees(further.raw).maxFeePerGas], [3, key.hash, 10n * w.chain.baseFee + w.chain.tip]);
   w.chain.mine();
-  assert.deepEqual(await resume(w, r), ["none", "applied"]);
-  assertOnePerNonce(w, r, 0, cancel.hash);
+  assert.deepEqual(await resume(w, r), ["none", "none", "applied"]);
+  assertOnePerNonce(w, r, 0, further.hash);
 });
 
 test("resume: crash between the two settlements: the other key settles from the same receipt, once", async () => {
@@ -564,8 +636,10 @@ test("the bridge signs and journals inside the allocator's lock: a burn and a Tx
   const journaledFirst: boolean[] = [];
   w.chain.onBroadcast = (tx) => journaledFirst.push(journaledHashes(w.journal).includes(tx.hash));
   const [t, out] = await Promise.all([bridge.send(q), w.lane.send(call(), rec)]);
-  const burn = w.journal.action(t.id)!.data.tx as { nonce: number; hash: Hex };
+  const burn = w.journal.action(t.id)!.data.tx as { nonce: number; hash: Hex; raw: Hex };
   assert.deepEqual([burn.nonce, out.key.nonce], [0, 1]);
+  // Signed with TxLane's fee rule: 3 × the base fee + the tip (viem's default would be ~1.2 × the base fee).
+  assert.deepEqual(fees(burn.raw), { maxFeePerGas: 3n * w.chain.baseFee + w.chain.tip, tip: w.chain.tip });
   assert.deepEqual([t.status, out.status], ["sent", "success"]);
   assert.deepEqual(journaledFirst, [true, true]);
   assert.deepEqual([0, 1].map((n) => w.chain.minedAt(w.account.address, n).map((x) => x.hash)), [[burn.hash], [out.key.hash]]);

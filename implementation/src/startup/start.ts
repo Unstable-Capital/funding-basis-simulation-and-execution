@@ -13,7 +13,8 @@
  */
 import { formatUnits, isAddressEqual, parseUnits, type Address } from "viem";
 import { HL_WITHDRAW_FEE_USD } from "../bridge/hypercore.ts";
-import { BRIDGE_KIND, errorLine, TransferInFlightError, waitForArrival, type Bridge, type Transfer, type WaitOptions } from "../bridge/types.ts";
+import { startedAfter } from "../bridge/command.ts";
+import { errorLine, TransferInFlightError, waitForArrival, type Bridge, type Transfer, type WaitOptions } from "../bridge/types.ts";
 import { freePerpUsdc, readDepositBalances, tokenBalance } from "../capital/deposits.ts";
 import type { Context } from "../cli/context.ts";
 import { openPosition } from "../cli/lifecycle.ts";
@@ -141,17 +142,21 @@ export async function runStartup(s: StartupSteps): Promise<{ id: string; exposur
 }
 
 /**
- * Where start-up `prior`'s transfer stands, every transfer in flight having been followed to its end: the last one
- * sent since it last planned (a stop during the send leaves it journaled by the bridge only) is journaled here and,
- * if it arrived, waited for on its destination. Returns whether one of the start-up's transfers arrived: it then
- * plans with the balances as they are and sends no other, since a read that missed the credit would send it again.
+ * Where start-up `prior`'s transfer stands, every transfer in flight having been followed to its end: the one its last
+ * plan sent (its `bridging` step names it; a stop during the send leaves it journaled by the bridge only: the first
+ * transfer of the plan's direction and amount journaled after the plan, startedAfter) is journaled here and, if it
+ * arrived, waited for on its destination. Never "the last transfer after the plan": another operation's is not its.
+ * Returns whether one of the start-up's transfers arrived: it then plans with the balances as they are and sends no
+ * other, since a read that missed the credit would send it again.
  */
 async function resumeTransfer(s: StartupSteps, prior: JournalAction, step: (name: string, data: Record<string, unknown>) => void): Promise<boolean> {
   const planned = prior.steps.findLast((e) => e.step === "planned");
-  const sent = planned && s.journal.actions(BRIDGE_KIND).findLast((a) => a.steps[0]!.seq > planned.seq);
+  const want = planned?.data.transfer as StartPlan["transfer"] | undefined;
+  const named = planned && (prior.steps.findLast((e) => e.step === "bridging" && e.seq > planned.seq)?.data.transfer as string | undefined);
+  const sent = named ?? (planned && want ? startedAfter(s.journal, planned.seq, want) : undefined);
   const earlier = prior.steps.some((e) => e.step === "bridged" && e.data.status === "arrived");
   if (!planned || !sent) return earlier;
-  const t = await s.bridge.status(sent.id);
+  const t = await s.bridge.status(sent);
   if (prior.step !== "bridged") step("bridged", { transfer: t.id, status: t.status });
   if (t.status !== "arrived") {
     console.log(`Transfer ${t.id} failed (${t.note}); planning again from the balances.`);

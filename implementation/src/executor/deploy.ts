@@ -56,7 +56,6 @@ export async function deployAndCanary(
   v: Pick<Venue, "live" | "client" | "lending" | "user" | "executor" | "swap" | "send">,
   o: { notionalUsd?: number; aggregators?: AggregatorName[] } = {},
 ): Promise<DeployReport> {
-  const { config, market } = ctx;
   const chainId = await v.client.getChainId();
   await verifyExecutor(v.client, v.executor, v.user);
   console.log(`Executor ${v.executor}: owned by ${v.user}, on Morpho Blue ${MORPHO_BLUE}`);

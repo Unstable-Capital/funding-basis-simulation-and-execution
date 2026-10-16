@@ -53,10 +53,11 @@ export function positionOf(position: readonly [bigint, bigint, bigint], totals: 
 }
 
 /**
- * What a repay of all the debt approves: Morpho pulls only what is owed at the mined block (by shares), so 0.1% over
- * today's debt covers over an hour of interest even at the IRM's maximum rate (~800% APR).
+ * The debt with a 0.1% buffer for the interest until a repay of all of it lands (by shares, Morpho takes only what is
+ * owed at the mined block): over an hour of interest even at the IRM's maximum rate (~800% APR). What a repay of all
+ * the debt approves, and the flash loan of an executor close that repays all of it.
  */
-export const repayAllPull = (debt: bigint) => debt + debt / 1000n + 1n;
+export const withInterestBuffer = (debt: bigint) => debt + debt / 1000n + 1n;
 
 export class MorphoBlueMarket implements LendingMarket {
   private params?: MarketParams;
@@ -170,7 +171,7 @@ export class MorphoBlueMarket implements LendingMarket {
       // Repaying by shares clears the debt exactly, whatever interest accrues before the call is included.
       const pos = await this.readPosition(user);
       shares = pos.borrowShares;
-      pull = repayAllPull(pos.debt);
+      pull = withInterestBuffer(pos.debt);
     } else {
       assets = amount;
       pull = amount;

@@ -35,41 +35,46 @@ async function horizon(expiresAfter: number, d: HlKeyDeps): Promise<number> {
   return hlSettleAt(expiresAfter) + Math.max(0, skew - EXECUTION.hlClockSkewMs);
 }
 
-/** With what filled, and whether the order was found (none and not found: never placed). */
-export type OrderSettlement = Settlement & { filled?: number; found?: boolean };
+/** An order key's settlement, with what filled and whether the order was found (none and not found: never placed). */
+export interface OrderLook {
+  settlement: Settlement;
+  filled?: number;
+  found?: boolean;
+}
 
 /** One look at an order key. */
-export async function lookHlOrder(key: HlOrderKey, d: HlKeyDeps): Promise<OrderSettlement> {
+export async function lookHlOrder(key: HlOrderKey, d: HlKeyDeps): Promise<OrderLook> {
   let st;
   try {
     st = await d.hl.orderStatus(key.cloid);
   } catch (err) {
-    return { status: "unknown", note: `Hyperliquid unreachable for order ${key.cloid}: ${errorLine(err)}` };
+    return { settlement: { status: "unknown", note: `Hyperliquid unreachable for order ${key.cloid}: ${errorLine(err)}` } };
   }
   if (st.status === "order") {
-    if (st.filled > 0) return { status: "applied", note: `order ${st.oid} (${key.cloid}) filled ${st.filled} of ${st.origSize} (${st.venueStatus})`, filled: st.filled, found: true };
-    return { status: "none", note: `order ${st.oid} (${key.cloid}) filled nothing (${st.venueStatus})`, filled: 0, found: true };
+    if (st.filled > 0) return { settlement: { status: "applied", note: `order ${st.oid} (${key.cloid}) filled ${st.filled} of ${st.origSize} (${st.venueStatus})` }, filled: st.filled, found: true };
+    return { settlement: { status: "none", note: `order ${st.oid} (${key.cloid}) filled nothing (${st.venueStatus})` }, filled: 0, found: true };
   }
   let until: number;
   try {
     until = await horizon(key.expiresAfter, d);
   } catch (err) {
-    return { status: "unknown", note: `order ${key.cloid} not found, and Hyperliquid's clock cannot be checked: ${errorLine(err)}` };
+    return { settlement: { status: "unknown", note: `order ${key.cloid} not found, and Hyperliquid's clock cannot be checked: ${errorLine(err)}` } };
   }
-  if (d.now() < until) return { status: "pending", note: `order ${key.cloid} not found yet; it could still show until ${new Date(until).toISOString()}` };
-  return { status: "none", note: `order ${key.cloid} never placed: unknownOid past its settle horizon`, filled: 0, found: false };
+  if (d.now() < until) return { settlement: { status: "pending", note: `order ${key.cloid} not found yet; it could still show until ${new Date(until).toISOString()}` } };
+  return { settlement: { status: "none", note: `order ${key.cloid} never placed: unknownOid past its settle horizon` }, filled: 0, found: false };
 }
 
 /**
  * Follow an order key to a known outcome: poll orderStatus until it shows, or until its horizon passes (none). While
  * Hyperliquid cannot be read, keep trying until hlSettleAt + hlReadAfterWriteMs, then give up: unknown.
  */
-export async function awaitHlOrder(key: HlOrderKey, d: HlKeyDeps): Promise<OrderSettlement> {
+export async function awaitHlOrder(key: HlOrderKey, d: HlKeyDeps): Promise<OrderLook> {
   const giveUp = hlSettleAt(key.expiresAfter) + EXECUTION.hlReadAfterWriteMs;
   for (;;) {
-    const s = await lookHlOrder(key, d);
-    if (s.status === "applied" || s.status === "none") return s;
-    if (s.status === "unknown" && d.now() >= giveUp) return s;
+    const look = await lookHlOrder(key, d);
+    const { status } = look.settlement;
+    if (status === "applied" || status === "none") return look;
+    if (status === "unknown" && d.now() >= giveUp) return look;
     await d.sleep(d.pollMs ?? 1_000);
   }
 }

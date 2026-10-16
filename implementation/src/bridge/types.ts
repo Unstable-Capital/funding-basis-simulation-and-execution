@@ -1,6 +1,6 @@
 import type { Address, Hex } from "viem";
 import { errorLine } from "../chain/rpc.ts";
-import type { JournalAction } from "../state/journal.ts";
+import type { Journal, JournalAction } from "../state/journal.ts";
 import type { AcrossDeposit } from "./across.ts";
 import type { BridgeNetwork, EvmChain } from "./addresses.ts";
 
@@ -68,6 +68,11 @@ export interface Transfer {
   status: TransferStatus;
   /** EVM burn or deposit; for a HyperCore withdrawal, the CoreDepositWallet's burn on HyperEVM. */
   sourceTx?: Hex;
+  /**
+   * A stand-in's source has moved though it has no transaction (the testnet float's burn on the fork, its class
+   * transfer out of perps): after the burn, as `sourceTx` is for the real bridge.
+   */
+  sourceMoved?: true;
   /** HyperCore withdrawal: the action's nonce. */
   hlNonce?: number;
   /** Across deposit id. */
@@ -132,6 +137,7 @@ export function transferFromJournal(a: JournalAction): Transfer {
     recipient: d.recipient as Address,
     status: STATUS_OF_STEP[a.step] ?? "pending",
     sourceTx: d.sourceTx as Hex | undefined,
+    ...(a.data.sourceMoved === true ? { sourceMoved: true as const } : {}),
     hlNonce: d.hlNonce as number | undefined,
     depositId: d.depositId as string | undefined,
     messageNonce: d.messageNonce as Hex | undefined,
@@ -171,6 +177,36 @@ export function once<T>(running: Map<string, Promise<T>>, id: string, check: () 
     running.set(id, run);
   }
   return run;
+}
+
+/**
+ * The bookkeeping every Bridge shares over its journaled transfers (`owns`: which are this bridge's): inFlight(),
+ * status() of a transfer (refused unless it is this bridge's; a done one, or one send() is still writing, read as
+ * journaled; otherwise `advance`d, concurrent checks acting once), and `track`, which send() runs a transfer under.
+ */
+export function journaledTransfers(journal: Journal, owns: (a: JournalAction) => boolean) {
+  /** Transfers send() is writing right now: status() must not reconcile them under its feet. */
+  const active = new Set<string>();
+  /** status() checks running now, shared by concurrent callers so that each step is taken once. */
+  const running = new Map<string, Promise<Transfer>>();
+  return {
+    inFlight: (): Transfer[] => journal.open(BRIDGE_KIND).filter(owns).map(transferFromJournal),
+    async status(id: string, advance: (a: JournalAction) => Promise<Transfer>): Promise<Transfer> {
+      const a = journal.action(id);
+      if (!a || a.kind !== BRIDGE_KIND) throw new Error(`no bridge transfer ${id} in the journal`);
+      if (!owns(a)) throw new Error(`transfer ${id} belongs to another bridge (${[a.data.route, a.data.network, a.data.chain].filter(Boolean).join(" ")})`);
+      if (a.done || active.has(id)) return transferFromJournal(a);
+      return once(running, id, () => advance(a));
+    },
+    async track<T>(id: string, send: () => Promise<T>): Promise<T> {
+      active.add(id);
+      try {
+        return await send();
+      } finally {
+        active.delete(id);
+      }
+    },
+  };
 }
 
 /** How a transfer is polled until it arrives. */

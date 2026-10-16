@@ -6,7 +6,7 @@ import { longAmounts, pct, swapLine, usd } from "../format.ts";
 import type { StrategyState } from "../state/store.ts";
 import { hedgeExposure, hedgeRatio } from "../strategy/hedge.ts";
 import { planClose, planLong } from "../strategy/long.ts";
-import { closeChainFirst, openHedged } from "../strategy/open.ts";
+import { closeChainFirst, LongStillOpenError, openHedged } from "../strategy/open.ts";
 import { checkShortAccount, closeShort, openShort } from "../strategy/short.ts";
 import { deriveTargets, notionalForLendingEquity, shortMargin, type Prices } from "../strategy/targets.ts";
 import type { Context } from "./context.ts";
@@ -149,9 +149,16 @@ export async function closePosition(ctx: Context, v: Venue) {
       return true;
     },
     afterLong: async () => {
-      // For real, recorded as soon as it is closed: a failed buy-back then leaves an accurate state.
-      if (v.live) store.save({ ...store.load(), long: undefined });
-      console.log(`Long remaining: ${longAmounts(market, await v.lending.readPosition(v.user))}`);
+      // For real, recorded as soon as it is closed (a failed buy-back then leaves an accurate state), unless the read
+      // still shows it: then the short stays (a read that fails cannot tell, and the buy-back goes ahead).
+      const forget = () => v.live && store.save({ ...store.load(), long: undefined });
+      const left = await v.lending.readPosition(v.user).catch((err: unknown) => {
+        forget();
+        throw err;
+      });
+      if (left.collateral > 0n || left.debt > 0n) throw new LongStillOpenError(`the long's close was confirmed, but the position still shows ${longAmounts(market, left)}`);
+      forget();
+      console.log(`Long remaining: ${longAmounts(market, left)}`);
     },
     closeShort: async () => {
       const fill = await closeShort(perp, { coin, slippageBps: config.execution.slippageBps });

@@ -32,6 +32,19 @@ export function orderable(from: number, to: number, price: number, lot: number):
  */
 export const wholeLots = (coins: number, szDecimals: number) => Math.round(coins * 10 ** szDecimals) / 10 ** szDecimals;
 
+/**
+ * One lot of a coin with `szDecimals`, 10^−szDecimals coins, as 1 / 10^szDecimals: correctly rounded on every Node
+ * (`10 ** -5` is not, and Node 22 and 24 round it differently).
+ */
+export const lotOf = (szDecimals: number) => 1 / 10 ** szDecimals;
+
+/**
+ * An IOC's limit price `bps` beyond the mid (under it for a sell, over it for a buy), formatted to the coin's tick.
+ * Whole basis points keep the product exact (2500 × 1.005 in floats is 2512.4999…, which formatPrice truncates).
+ */
+export const limitPriceFor = (mid: number, side: "sell" | "buy", bps: number, szDecimals: number) =>
+  formatPrice((mid * (10_000 + (side === "sell" ? -bps : bps))) / 10_000, szDecimals);
+
 /** Hyperliquid releases margin (withdrawals, isolated-margin removal) only down to max(notional / leverage, 10% of notional). */
 export const REMOVAL_FLOOR = 0.1;
 export const removalFloor = (notionalUsd: number, leverage: number) => Math.max(notionalUsd / leverage, REMOVAL_FLOOR * notionalUsd);
@@ -133,7 +146,6 @@ export interface PerpTrader extends PerpVenue {
 export async function planPerpOrder(venue: PerpVenue, p: { coin: string; size: number; slippageBps: number; side: "sell" | "buy" }): Promise<PerpOrder> {
   const market = await venue.readMarket(p.coin);
   const size = formatSize(p.size, market.szDecimals);
-  // Whole basis points keep the product exact (2500 × 1.005 in floats is 2512.4999…, which formatPrice truncates).
-  const limitPrice = formatPrice((market.mid * (10_000 + (p.side === "sell" ? -p.slippageBps : p.slippageBps))) / 10_000, market.szDecimals);
+  const limitPrice = limitPriceFor(market.mid, p.side, p.slippageBps, market.szDecimals);
   return { ...market, side: p.side, size, limitPrice, notionalUsd: Number(size) * market.mid };
 }

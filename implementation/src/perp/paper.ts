@@ -1,7 +1,7 @@
 import { isAddressEqual, keccak256, stringToHex, type Address, type Hex } from "viem";
 import { RECOVERY_LEVELS, type RecoveryLevel, type SignedHlAction } from "../engine/types.ts";
 import { classifyRefusal, fenceResult, HlTransportError, type HlOrderStatus, type HlReply, type HlState, type KeyedHyperliquid, type KeyedOrder, type OrderReply, type SignedSend } from "./keyed.ts";
-import { maintenanceMargin, MIN_ORDER_USD, removalFloor, TAKER_FEE, type Fill, type HyperliquidAccount, type PerpMarket, type PerpOrder, type PerpTrader, type PerpVenue } from "./venue.ts";
+import { lotOf, maintenanceMargin, MIN_ORDER_USD, removalFloor, TAKER_FEE, wholeLots, type Fill, type HyperliquidAccount, type PerpMarket, type PerpOrder, type PerpTrader, type PerpVenue } from "./venue.ts";
 
 interface Position {
   /** Signed size in coins; negative for a short. */
@@ -206,6 +206,7 @@ export class PaperHyperliquid implements PerpTrader, KeyedHyperliquid {
     return paper;
   }
 
+  /** Test control: the clock the paper venue's nonces and `expiresAfter` are taken from (ms). */
   now(): number {
     return this.clock();
   }
@@ -244,6 +245,7 @@ export class PaperHyperliquid implements PerpTrader, KeyedHyperliquid {
     };
   }
 
+  /** Test control: the coin's rawUsd (0 without a position). */
   async rawMargin(coin: string): Promise<number> {
     return (await this.readState(coin)).position?.rawMargin ?? 0;
   }
@@ -476,7 +478,7 @@ export class PaperHyperliquid implements PerpTrader, KeyedHyperliquid {
       return { ok: false, error };
     };
     if (o.a !== this.market.asset) return refuse(`unknown asset ${o.a}`);
-    const lot = 10 ** -szDecimals;
+    const lot = lotOf(szDecimals);
     const lots = Math.round(Number(o.s) / lot);
     if (!(lots > 0) || Math.abs(lots * lot - Number(o.s)) > lot * 1e-6) return refuse(`Order has invalid size ${o.s}`);
     if (!validPrice(o.p, szDecimals)) return refuse(`Order has invalid price ${o.p}`, "tickRejected");
@@ -507,9 +509,9 @@ export class PaperHyperliquid implements PerpTrader, KeyedHyperliquid {
     if (growing === 0 && reducing === 0) return refuse("Insufficient margin to place order.", "perpMarginRejected");
     // Sizes as the decimals Hyperliquid deals in (lots × 10^−szDecimals is not exact in binary floating point, and
     // Node 22 and 24 even round 10 ** −5 differently): a full fill moves exactly the margin its order size implies.
-    if (reducing > 0) this.reduce(round(reducing * lot, szDecimals), mid);
-    if (growing > 0) this.grow(dir * round(growing * lot, szDecimals), mid);
-    const size = round((reducing + growing) * lot, szDecimals);
+    if (reducing > 0) this.reduce(wholeLots(reducing * lot, szDecimals), mid);
+    if (growing > 0) this.grow(dir * wholeLots(growing * lot, szDecimals), mid);
+    const size = wholeLots((reducing + growing) * lot, szDecimals);
     // Hyperliquid reports an IOC cut short by free USDC as "filled" (measured); one cut short by the book (a
     // partialFill fault) as "canceled" (not measured).
     const oid = this.record(action, at, size, mid, share !== undefined ? "canceled" : "filled");
@@ -550,7 +552,7 @@ export class PaperHyperliquid implements PerpTrader, KeyedHyperliquid {
     this.free -= take;
     p.margin += take - Math.abs(size) * fill * TAKER_FEE;
     p.entry = (Math.abs(p.size) * p.entry + Math.abs(size) * fill) / (Math.abs(p.size) + Math.abs(size));
-    p.size = round(p.size + size, szDecimals);
+    p.size = wholeLots(p.size + size, szDecimals);
   }
 
   private reduce(size: number, fill: number) {
@@ -561,7 +563,7 @@ export class PaperHyperliquid implements PerpTrader, KeyedHyperliquid {
     const released = p.margin * share;
     p.margin -= released;
     this.free += released + size * (fill - p.entry) * Math.sign(p.size);
-    p.size = round(p.size - size * Math.sign(p.size), szDecimals);
+    p.size = wholeLots(p.size - size * Math.sign(p.size), szDecimals);
     if (p.size === 0) {
       this.free += p.margin;
       this.position = null;
@@ -598,7 +600,6 @@ function signatureOf(action: unknown, nonce: number, expiresAfter: number): Sign
 
 const replyOf = (r: Reply): HlReply => (r.ok ? { status: "ok" } : classifyRefusal(r.error));
 
-const round = (x: number, decimals: number) => Math.round(x * 10 ** decimals) / 10 ** decimals;
 
 /** At most 5 significant figures and 6 − szDecimals decimals; whole numbers always pass. */
 function validPrice(price: string, szDecimals: number): boolean {

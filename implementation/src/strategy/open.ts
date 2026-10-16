@@ -57,6 +57,9 @@ async function unwind(steps: HedgedSteps, cause?: unknown) {
   }
 }
 
+/** The long's close was confirmed, yet a read of the position still shows collateral or debt: the short must stay. */
+export class LongStillOpenError extends Error {}
+
 /** What a chain-first close does on the venues; closePosition (cli/lifecycle.ts) wires them, tests fake them. */
 export interface CloseSteps {
   /**
@@ -66,8 +69,9 @@ export interface CloseSteps {
    */
   closeLong(): Promise<boolean>;
   /**
-   * Once the long's close is confirmed: record and report it. Its failure (a read, a write) does not undo the close,
-   * so it is logged and the buy-back goes ahead.
+   * Once the long's close is confirmed: read the position back, record and report it. A read that shows the long still
+   * there (LongStillOpenError) stops the buy-back: the short stays, hedging what is left. Any other failure (a read, a
+   * write) does not undo the close, so it is logged and the buy-back goes ahead.
    */
   afterLong?(): Promise<void>;
   /** Buy back whatever short the account holds (reduce-only); null when there is none. */
@@ -96,7 +100,14 @@ export async function closeChainFirst(steps: CloseSteps, log: (line: string) => 
     throw new Error(`closing the long failed, so the short was left in place (the position is still hedged): ${(err as Error).message}`, { cause: err });
   }
   if (long && steps.afterLong) {
-    await steps.afterLong().catch((err: Error) => log(`  The long's close is confirmed, but reading or recording it afterwards failed (${err.message}): buying back the short.`));
+    try {
+      await steps.afterLong();
+    } catch (err) {
+      if (err instanceof LongStillOpenError) {
+        throw new Error(`${err.message}, so the short was left in place (the position is still hedged): check \`npm run status\`, then run the close again`, { cause: err });
+      }
+      log(`  The long's close is confirmed, but reading or recording it afterwards failed (${(err as Error).message}): buying back the short.`);
+    }
   }
   try {
     return { long, short: await steps.closeShort() };

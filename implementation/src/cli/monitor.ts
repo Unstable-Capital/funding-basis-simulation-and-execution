@@ -8,7 +8,7 @@
  */
 import { parseArgs } from "node:util";
 import { BRIDGE_KIND, bridgeRouteFor, transferOf } from "../bridge/types.ts";
-import { errorLine, redactUrls } from "../chain/rpc.ts";
+import { errorLine } from "../chain/rpc.ts";
 import { boundElsewhere } from "../config/data-dir.ts";
 import { pct, usd } from "../format.ts";
 import { createAlerter } from "../monitor/alerts.ts";

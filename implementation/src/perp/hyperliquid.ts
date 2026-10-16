@@ -170,10 +170,6 @@ export class HyperliquidTrader extends HyperliquidVenue implements PerpTrader, K
 
   // ── Keyed (perp/keyed.ts) ─────────────────────────────────────────────────────────────────────────────────────
 
-  now(): number {
-    return Date.now();
-  }
-
   async readState(coin: string): Promise<HlState> {
     const user = this.account;
     const [abstraction, perp, spot] = await Promise.all([this.info.userAbstraction({ user }), this.info.clearinghouseState({ user }), this.info.spotClearinghouseState({ user })]);
@@ -193,10 +189,6 @@ export class HyperliquidTrader extends HyperliquidVenue implements PerpTrader, K
         : null,
       leverage: { type: leverage.type, value: leverage.value },
     };
-  }
-
-  async rawMargin(coin: string): Promise<number> {
-    return (await this.readState(coin)).position?.rawMargin ?? 0;
   }
 
   async fundingSince(coin: string, since: number): Promise<number> {

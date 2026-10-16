@@ -8,6 +8,7 @@ import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { ExchangeClient, type InfoClient } from "@nktkas/hyperliquid";
+import { ApiRequestError } from "@nktkas/hyperliquid/api/exchange";
 import {
   concat,
   decodeFunctionData,
@@ -37,7 +38,7 @@ import {
 import { privateKeyToAccount } from "viem/accounts";
 import { decodeHandlerMessage, spokePoolAbi, validateAcrossQuote } from "../src/bridge/across.ts";
 import { bridgeAddresses, CCTP_CHAINS, type BridgeAddresses, type BridgeNetwork, type EvmChain } from "../src/bridge/addresses.ts";
-import { HyperCoreBridge, type HyperCoreBridgeDeps } from "../src/bridge/bridge.ts";
+import { BRIDGE_RECEIPT_WAIT_MS, HyperCoreBridge, type HyperCoreBridgeDeps } from "../src/bridge/bridge.ts";
 import {
   burnToHyperCoreCall,
   cctpFee,
@@ -460,6 +461,9 @@ function fakeEvm(o: FakeEvmOptions) {
       return nonce;
     },
     getBlockNumber: async () => 1000n,
+    // TxLane's fee rule (baseFees): 3 × the base fee + the tip.
+    getBlock: async () => ({ baseFeePerGas: 1n }),
+    estimateMaxPriorityFeePerGas: async () => 1n,
     readContract: async ({ functionName, args }: { functionName: string; args: unknown[] }) => {
       if (functionName === "allowance") {
         const value = (behind("allowance") ? before : synced).allowance.get(args[1] as Address) ?? 0n;
@@ -674,10 +678,17 @@ test("send (Base, CCTP fast): exact approval to TokenMessengerV2, the burn signe
       return burn(tx);
     },
   });
+  // Every receipt send() waits for (the approval's, the burn's) is waited for at most BRIDGE_RECEIPT_WAIT_MS: the
+  // engine's tick waits for bridgeOnce, and an emergency must not wait for a transfer.
+  const waits: (number | undefined)[] = [];
+  const wait = evm.client.waitForTransactionReceipt;
+  evm.client.waitForTransactionReceipt = ((w: { hash: Hex; timeout?: number }) => (waits.push(w.timeout), wait(w))) as typeof wait;
   const { bridge } = makeBridge({ journal, evm });
   const q = await bridge.quote(1_000_000_000n, "toHyperCore");
   assert.deepEqual([q.route, q.chain, q.fee], ["cctp-fast", "base", 156_000n + 256_706n]); // the fee is the burn's maxFee
   const t = await bridge.send(q);
+  assert.deepEqual(waits, [BRIDGE_RECEIPT_WAIT_MS, BRIDGE_RECEIPT_WAIT_MS]);
+  assert.ok(BRIDGE_RECEIPT_WAIT_MS <= 30_000);
   const { tx } = journal.action(t.id)!.data as { tx: { nonce: number; hash: Hex } };
   assert.deepEqual([t.status, t.sourceTx, t.note], ["sent", tx.hash, undefined]);
   assert.ok(journaledBeforeBurn, "the write-ahead step precedes the broadcast");
@@ -717,11 +728,11 @@ test("send: after the approval, waits until a lagging RPC shows it; the burn is 
   const never = makeBridge({ evm: blind });
   const err = await rejection(fastForward(ctx, async () => never.bridge.send(await never.bridge.quote(1_000_000_000n, "toHyperCore"))));
   assert.ok(!(err instanceof TransferInFlightError));
-  assert.match(String(err), /the approval 0x[0-9a-f]{64} was mined but the RPC has not shown it for 60 s/);
+  assert.match(String(err), /the approval 0x[0-9a-f]{64} was mined but the RPC has not shown it for 10 s/);
   const [failed] = never.journal.actions(BRIDGE_KIND);
   assert.deepEqual(failed!.steps.map((s) => s.step), ["intent", "failed"]);
-  assert.match(failed!.data.note as string, /^nothing was bridged: the approval 0x[0-9a-f]{64} was mined but the RPC has not shown it for 60 s$/);
-  assert.deepEqual([blind.sent.length, blind.log.filter((x) => x.startsWith("allowance")).length], [1, 1 + 30]);
+  assert.match(failed!.data.note as string, /^nothing was bridged: the approval 0x[0-9a-f]{64} was mined but the RPC has not shown it for 10 s$/);
+  assert.deepEqual([blind.sent.length, blind.log.filter((x) => x.startsWith("allowance")).length], [1, 1 + 5]);
   assert.ok(!blind.log.some((x) => x.startsWith("simulate") || x.startsWith("broadcast")));
   assert.deepEqual(never.bridge.inFlight(), []);
 
@@ -1001,9 +1012,11 @@ test("resume (HyperCore → EVM, self-mint): mints once, in the mode it was sent
   await Promise.all([both.bridge.status(both.id), both.bridge.status(both.id)]);
   assert.equal(both.evm.sent.length, 1);
 
-  // The mint is not mined in time: later checks broadcast the same bytes again, never a second mint.
+  // The mint is not mined in time: status() does not wait for it; later checks broadcast the same bytes again, never a
+  // second mint.
   const slow = withdrawalSetup({ mint: "self", hold: true });
-  await assert.rejects(slow.bridge.status(slow.id), /timed out/);
+  const first = await slow.bridge.status(slow.id);
+  assert.deepEqual([first.status, first.note, slow.evm.sent.length], ["attested", "the mint transaction is pending", 1]);
   const pending = await slow.bridge.status(slow.id);
   assert.deepEqual([pending.status, pending.note], ["attested", "the mint transaction is pending"]);
   await slow.bridge.status(slow.id);
@@ -1019,12 +1032,36 @@ test("resume (HyperCore → EVM, self-mint): mints once, in the mode it was sent
   assert.equal(again.evm.sent.length, 0);
 });
 
-test("resume (HyperCore → EVM): a withdrawal Hyperliquid never recorded and nothing burned fails after 15 minutes", async () => {
-  const s = withdrawalSetup({ mint: "forwarded", ledger: false });
-  const hyperEvmNothing = fakeHyperEvm({ chainId: 998, head: 110n });
-  const made = makeBridge({ network: "testnet", chain: "ethereum", evm: s.evm, journal: s.journal, info: fakeInfo("testnet", { userNonFundingLedgerUpdates: async () => [] }), hyperEvm: hyperEvmNothing });
-  const t = await made.bridge.status(s.id); // the recorded nonce is long past
-  assert.deepEqual([t.status, t.note], ["failed", "Hyperliquid has no record of the withdrawal and nothing was burned; nothing left HyperCore"]);
+test("resume (HyperCore → EVM): a withdrawal Hyperliquid never recorded and nothing burned is fenced by a noop at its nonce after 15 minutes: accepted or too low, failed; duplicate, CHECK MANUALLY in flight; no signer, failed unfenced", async () => {
+  const fenced: number[] = [];
+  /** A testnet exchange client whose noop answers `reply` (null: accepted). */
+  const exchange = (reply: string | null) =>
+    ({
+      config_: { transport: { isTestnet: true } },
+      noop: async ({ nonce }: { nonce: number }) => {
+        fenced.push(nonce);
+        if (reply) throw new ApiRequestError({ status: "err", response: reply } as never, reply);
+        return { status: "ok", response: { type: "default" } };
+      },
+    }) as unknown as ExchangeClient;
+  const cases: [string | null | undefined, string, RegExp][] = [
+    [null, "failed", /^Hyperliquid has no record of the withdrawal and nothing was burned; nothing left HyperCore, and a noop at its nonce fenced it out: it never will$/],
+    ["Invalid nonce: nonce too low 5 < 7", "failed", /a noop at its nonce found it never seen: it never will$/],
+    ["Invalid nonce: duplicate nonce 5", "pending", /^CHECK MANUALLY: the withdrawal's nonce \d+ was used \(a noop at it is a duplicate\), but neither the ledger nor HyperEVM shows it$/],
+    [undefined, "failed", /^Hyperliquid has no record of the withdrawal and nothing was burned; nothing left HyperCore \(not fenced: no Hyperliquid signer\)$/],
+  ];
+  for (const [reply, status, note] of cases) {
+    const s = withdrawalSetup({ mint: "forwarded", ledger: false });
+    const hyperEvmNothing = fakeHyperEvm({ chainId: 998, head: 110n });
+    const made = makeBridge({
+      network: "testnet", chain: "ethereum", evm: s.evm, journal: s.journal, info: fakeInfo("testnet", { userNonFundingLedgerUpdates: async () => [] }), hyperEvm: hyperEvmNothing,
+      ...(reply !== undefined && { exchange: exchange(reply) }),
+    });
+    const t = await made.bridge.status(s.id); // the recorded nonce is long past
+    assert.equal(t.status, status, `${reply}`);
+    assert.match(t.note!, note);
+  }
+  assert.equal(fenced.length, 3);
 });
 
 test("send (Across): the quoted deposit is checked again before signing; exact approval to the SpokePool; deposit id from FundsDeposited", async () => {

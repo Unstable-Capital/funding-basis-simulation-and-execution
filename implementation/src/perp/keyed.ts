@@ -96,11 +96,7 @@ export interface SignedSend {
 }
 
 export interface KeyedHyperliquid extends PerpTrader {
-  /** The clock nonces and `expiresAfter` are taken from (ms). */
-  now(): number;
   readState(coin: string): Promise<HlState>;
-  /** The coin's rawUsd (0 without a position). */
-  rawMargin(coin: string): Promise<number>;
   /**
    * Funding settled into the coin's position since `since` (ms), in USDC: + received, − paid (Hyperliquid's userFunding
    * ledger, which shows an hour's entry ~20 s after it settled into rawUsd).

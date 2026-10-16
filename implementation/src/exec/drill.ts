@@ -5,13 +5,15 @@
  * - throw: an unexpected error (DrillError);
  * - kill: SIGKILL of this process (sim-world passes a `kill` that throws SimulatedKill, a crash the test restarts from);
  * - reject: the venue's refusal with nothing sent (DrillReject), which the action turns into ActionError("refused")
- *   after settling `none` any key it recorded but never sent; valid only at or before `before:<kind>.send`;
+ *   after settling `none` any key it recorded but never sent; valid only where nothing went out (faults.ts
+ *   rejectAllowed: at or before `before:<kind>.send`, and for a Base step before its intent);
  * - minOutBump: returned to the action, which raises its swap's minimum out (only at after:resizeLong.quote).
  */
 import { decodeFunctionData, encodeFunctionData, type Hex } from "viem";
 import type { ActionContext, FaultKind, FaultPoint } from "../engine/types.ts";
 import { leverageExecutorAbi } from "../executor/artifact.ts";
 import type { Call } from "../markets/types.ts";
+import { rejectAllowed } from "./faults.ts";
 
 /** A drilled `throw`. */
 export class DrillError extends Error {}
@@ -37,20 +39,12 @@ export function killProcess(point: FaultPoint): never {
 /** Errors an action must let through untouched: they stand for the process stopping, not for an outcome. */
 export const isKill = (err: unknown) => err instanceof SimulatedKill;
 
-/** Where a reject is truthful: nothing has gone out yet (decision 5; parseFaults enforces it for LFA_FAULTS). */
-const rejectableAt = (point: FaultPoint) => /^(?:before|after):\w+\.(?:quote|intent)$|^before:\w+\.send$/.test(point);
-
 /**
- * The fault armed at `point`, applied: throws for throw, kill and reject; returns "minOutBump" for the caller to apply;
- * undefined when nothing fired.
+ * The fault armed at `point`, applied: throws for throw, kill and reject (a reject only where it is truthful,
+ * faults.ts rejectAllowed, the rule parseFaults enforces); returns "minOutBump" for the caller to apply; undefined when
+ * nothing fired.
  */
-export function fireFault(
-  ctx: Pick<ActionContext, "fault">,
-  point: FaultPoint,
-  kill: (point: FaultPoint) => never = killProcess,
-  /** Whether a reject may fire here; default: at or before before:<kind>.send. A Base step passes false past its intent. */
-  rejectable = rejectableAt(point),
-): "minOutBump" | undefined {
+export function fireFault(ctx: Pick<ActionContext, "fault">, point: FaultPoint, kill: (point: FaultPoint) => never = killProcess): "minOutBump" | undefined {
   const kind: FaultKind | undefined = ctx.fault(point);
   switch (kind) {
     case undefined:
@@ -60,7 +54,7 @@ export function fireFault(
     case "kill":
       return kill(point);
     case "reject":
-      if (!rejectable) throw new DrillError(`drill: a reject at ${point} would claim nothing was sent after the send; refused`);
+      if (!rejectAllowed(point)) throw new DrillError(`drill: a reject at ${point} would claim nothing was sent where something was; refused`);
       throw new DrillReject(point);
     case "minOutBump":
       if (point !== "after:resizeLong.quote") throw new DrillError(`drill: minOutBump applies only at after:resizeLong.quote, not at ${point}`);

@@ -2,10 +2,11 @@ import { ExchangeClient, HttpTransport, InfoClient } from "@nktkas/hyperliquid";
 import { ApiRequestError } from "@nktkas/hyperliquid/api/exchange";
 import { formatUnits, isAddressEqual, type Address, type Hex } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
+import { classifyRefusal, fenceResult } from "../perp/keyed.ts";
 import { nextHlNonce } from "../perp/nonce.ts";
 import { Journal, type JournalAction } from "../state/journal.ts";
 import type { EvmChain } from "./addresses.ts";
-import { BRIDGE_KIND, errorLine, once, resumeAll, transferFromJournal, TransferInFlightError, transferOf, type Bridge, type BridgeQuote, type Direction, type Transfer } from "./types.ts";
+import { BRIDGE_KIND, errorLine, journaledTransfers, resumeAll, transferFromJournal, TransferInFlightError, transferOf, type Bridge, type BridgeQuote, type Direction, type Transfer } from "./types.ts";
 
 const ROUTE = "testnet-float";
 /**
@@ -46,6 +47,11 @@ export interface FloatAccount {
   classTransfers(since: number): Promise<ClassTransferEntry[]>;
   /** Free spot USDC: the float. Throws unless the account keeps spot and perps apart (a standard account). */
   float(): Promise<number>;
+  /**
+   * A noop at `nonce` (HL-RULES 9b: user-signed actions share the signer's nonces): accepted or too low, a lost class
+   * transfer at it never landed and never will; duplicate, it was processed. Throws when the answer is lost.
+   */
+  fence(nonce: number): Promise<"accepted" | "duplicate" | "tooLow">;
 }
 
 /** Hyperliquid testnet as the float, signed by the account's own key (an API wallet cannot move USDC). */
@@ -70,6 +76,15 @@ export function hyperliquidFloat(account: Address, key: Hex): FloatAccount {
     async classTransfers(since) {
       const updates = await info.userNonFundingLedgerUpdates({ user: account, startTime: Math.max(0, since) });
       return updates.flatMap((u) => (u.delta.type === "accountClassTransfer" ? [{ time: u.time, hash: u.hash, usd: Number(u.delta.usdc), toPerp: u.delta.toPerp }] : []));
+    },
+    async fence(nonce) {
+      try {
+        await new ExchangeClient({ transport, wallet }).noop({ nonce });
+        return "accepted";
+      } catch (err) {
+        if (err instanceof ApiRequestError) return fenceResult(classifyRefusal(err.message));
+        throw err;
+      }
     },
     async float() {
       const [abstraction, spot] = await Promise.all([info.userAbstraction({ user: account }), info.spotClearinghouseState({ user: account })]);
@@ -114,7 +129,8 @@ const usd = (x: bigint) => formatUnits(x, 6);
  * is journaled with its nonce before it is signed and never sent twice for one nonce, and a credit whose outcome is
  * unknown is never sent again; a fork write is journaled with the wallet's balance before it and settled by that
  * balance (one writer, so nothing else moves it in between); an outcome send() cannot settle throws
- * TransferInFlightError.
+ * TransferInFlightError. Once the source has moved (the fork burn, the debit out of perps; an ambiguous burn too) the
+ * transfer carries `sourceMoved`, so a later failure is one after the burn (CHECK MANUALLY), never "nothing moved".
  *
  * The ledger shows a class transfer's amount, direction and time, not its nonce, so a transfer claims its entry (its
  * sourceTx or destinationTx) before it moves on, and only one class transfer is open (sent and not yet claimed, or
@@ -126,12 +142,12 @@ export class TestnetFloatBridge implements Bridge {
   private readonly now: () => number;
   private readonly delayMs: number;
   /** As in the real bridge: status() leaves a transfer alone while send() runs, and concurrent checks act once. */
-  private readonly active = new Set<string>();
-  private readonly running = new Map<string, Promise<Transfer>>();
+  private readonly transfers: ReturnType<typeof journaledTransfers>;
 
   constructor(private readonly o: TestnetFloatOptions) {
     this.now = o.now ?? Date.now;
     this.delayMs = o.delayMs ?? 1_000;
+    this.transfers = journaledTransfers(o.journal, (a) => transferOf(a, o.chain, ROUTE));
   }
 
   private get fee() {
@@ -152,14 +168,11 @@ export class TestnetFloatBridge implements Bridge {
     const busy = this.inFlight().find((t) => t.status === "pending" || (q.direction === "fromHyperCore" && this.classTransferOpen(t)));
     if (busy) throw new Error(`testnet float: transfer ${busy.id} has not settled its source yet; follow it with status() before sending another`);
     const id = Journal.newId(BRIDGE_KIND);
-    this.active.add(id);
-    try {
+    return this.transfers.track(id, async () => {
       if (q.direction === "toHyperCore") await this.sendFromFork(id, q);
       else await this.sendFromHyperCore(id, q);
       return this.transfer(id);
-    } finally {
-      this.active.delete(id);
-    }
+    });
   }
 
   private async sendFromFork(id: string, q: BridgeQuote): Promise<void> {
@@ -179,7 +192,7 @@ export class TestnetFloatBridge implements Bridge {
       }
       if (burned === undefined) throw new TransferInFlightError(this.transfer(id), err);
     }
-    this.step(id, "sent", { dueAt: this.now() + this.delayMs });
+    this.step(id, "sent", { dueAt: this.now() + this.delayMs, sourceMoved: true });
   }
 
   private async sendFromHyperCore(id: string, q: BridgeQuote): Promise<void> {
@@ -197,24 +210,17 @@ export class TestnetFloatBridge implements Bridge {
       // The answer was lost: status() settles it from the ledger; until then it may still apply.
       throw new TransferInFlightError(this.transfer(id), err);
     }
-    // Applied. Its ledger entry is claimed now, or by status() before the mint.
+    // Applied: perps were debited (the source moved). Its ledger entry is claimed now, or by status() before the mint.
     const found = await this.ledgerEntry(debit, false, hlNonce).catch(() => undefined);
-    this.step(id, "sent", { dueAt: this.now() + this.delayMs, ...(found && { sourceTx: found.hash }) });
+    this.step(id, "sent", { dueAt: this.now() + this.delayMs, sourceMoved: true, ...(found && { sourceTx: found.hash }) });
   }
 
-  async status(id: string): Promise<Transfer> {
-    const a = this.o.journal.action(id);
-    if (!a || a.kind !== BRIDGE_KIND) throw new Error(`no bridge transfer ${id} in the journal`);
-    if (!transferOf(a, this.o.chain, ROUTE)) throw new Error(`transfer ${id} belongs to another bridge (${a.data.route} ${a.data.chain})`);
-    if (a.done || this.active.has(id)) return transferFromJournal(a);
-    return once(this.running, id, () => this.advance(a));
+  status(id: string): Promise<Transfer> {
+    return this.transfers.status(id, (a) => this.advance(a));
   }
 
   inFlight(): Transfer[] {
-    return this.o.journal
-      .open(BRIDGE_KIND)
-      .filter((a) => transferOf(a, this.o.chain, ROUTE))
-      .map(transferFromJournal);
+    return this.transfers.inFlight();
   }
 
   resume(): Promise<Transfer[]> {
@@ -256,17 +262,35 @@ export class TestnetFloatBridge implements Bridge {
   /** An intent left by a crash before its fork burn was recorded: the wallet's balance says whether it happened. */
   private async settleBurn(a: JournalAction): Promise<void> {
     const burned = await this.forkMoved(this.o.user, BigInt(a.data.forkBefore as string), -BigInt(a.data.amount as string));
-    if (burned === true) this.step(a.id, "sent", { dueAt: this.now() + this.delayMs });
+    if (burned === true) this.step(a.id, "sent", { dueAt: this.now() + this.delayMs, sourceMoved: true });
     else if (burned === false) this.end(a.id, "failed", { note: "stopped before the fork burn: nothing moved" });
-    else this.end(a.id, "failed", { note: "CHECK MANUALLY: the fork wallet's USDC changed since the intent, so whether the burn happened is unknown" });
+    // It may have burned: counted as after the burn (applied, CHECK MANUALLY: L5), never as nothing moved.
+    else this.end(a.id, "failed", { sourceMoved: true, note: "CHECK MANUALLY: the fork wallet's USDC changed since the intent, so whether the burn happened is unknown" });
   }
 
-  /** A debit not answered (lost, or a crash): sent once the ledger shows it; never applied once FLOAT_SETTLE_MS passed without. */
+  /**
+   * A debit not answered (lost, or a crash): sent once the ledger shows it. Past FLOAT_SETTLE_MS without, a noop at its
+   * nonce fences it: accepted or too low, it never applied and never will (failed, nothing moved); duplicate, it was
+   * processed though the ledger does not show it (CHECK MANUALLY, failed as after the debit).
+   */
   private async settleDebit(a: JournalAction): Promise<void> {
     const nonce = Number(a.data.hlNonce);
     const found = await this.ledgerEntry(BigInt(a.data.debit as string), false, nonce);
-    if (found) this.step(a.id, "sent", { dueAt: this.now() + this.delayMs, sourceTx: found.hash });
-    else if (this.now() >= nonce + FLOAT_SETTLE_MS) this.end(a.id, "failed", { note: `Hyperliquid never applied the class transfer to spot (nonce ${nonce}): nothing moved` });
+    if (found) return this.step(a.id, "sent", { dueAt: this.now() + this.delayMs, sourceMoved: true, sourceTx: found.hash });
+    if (this.now() < nonce + FLOAT_SETTLE_MS) return;
+    const fence = await this.fence(a, nonce);
+    if (fence === "duplicate") this.end(a.id, "failed", { sourceMoved: true, note: `CHECK MANUALLY: the class transfer to spot (nonce ${nonce}) was processed (a noop at its nonce is a duplicate), but the ledger does not show it` });
+    else if (fence) this.end(a.id, "failed", { note: `Hyperliquid never applied the class transfer to spot (nonce ${nonce}; fenced by a noop at it): nothing moved` });
+  }
+
+  /** A noop at a class transfer's nonce (FloatAccount.fence); undefined, noted on the transfer, when its answer is lost. */
+  private async fence(a: JournalAction, nonce: number): Promise<"accepted" | "duplicate" | "tooLow" | undefined> {
+    try {
+      return await this.o.hl.fence(nonce);
+    } catch (err) {
+      this.step(a.id, a.step, { note: `fencing the class transfer at its nonce ${nonce} failed (${errorLine(err)}); tried again at the next check` });
+      return undefined;
+    }
   }
 
   /** An applied debit claims its ledger entry before the mint; past FLOAT_SETTLE_MS without one the mint goes ahead. */
@@ -297,20 +321,23 @@ export class TestnetFloatBridge implements Bridge {
 
   /**
    * A credit sent: arrived once its ledger entry is claimed. Past FLOAT_SETTLE_MS without one, an applied credit
-   * arrives anyway; an unknown one is failed for an operator, never sent again (a late request could still apply it).
+   * arrives anyway; an unknown one is fenced by a noop at its nonce: accepted or too low, it never applied and never
+   * will, so it is credited again under a new nonce at the next check; duplicate, it was processed though the ledger
+   * does not show it: failed for an operator (CHECK MANUALLY), never sent again.
    */
   private async settleCredit(a: JournalAction): Promise<void> {
     const nonce = Number(a.data.creditNonce);
     const credit = BigInt(a.data.amount as string) - BigInt(a.data.fee as string);
     const found = await this.ledgerEntry(credit, true, nonce);
-    if (found) this.end(a.id, "arrived", { note: null, destinationTx: found.hash });
-    else if (this.now() < nonce + FLOAT_SETTLE_MS) return;
-    else if (a.data.credited) this.end(a.id, "arrived", { note: `Hyperliquid applied the credit (nonce ${nonce}), but its ledger entry was not found` });
-    else {
+    if (found) return this.end(a.id, "arrived", { note: null, destinationTx: found.hash });
+    if (this.now() < nonce + FLOAT_SETTLE_MS) return;
+    if (a.data.credited) return this.end(a.id, "arrived", { note: `Hyperliquid applied the credit (nonce ${nonce}), but its ledger entry was not found` });
+    const fence = await this.fence(a, nonce);
+    if (fence === "duplicate") {
       this.end(a.id, "failed", {
-        note: `CHECK MANUALLY: the credit to perps (nonce ${nonce}) went unanswered and is not in the ledger after ${FLOAT_SETTLE_MS / 60_000} min; not sent again, as it may still apply (the fork side was burned)`,
+        note: `CHECK MANUALLY: the credit to perps (nonce ${nonce}) went unanswered and is not in the ledger after ${FLOAT_SETTLE_MS / 60_000} min, though its nonce was used (a noop at it is a duplicate); not sent again (the fork side was burned)`,
       });
-    }
+    } else if (fence) this.step(a.id, "sent", { creditNonce: null, note: `the credit at nonce ${nonce} never applied (fenced by a noop at it); credited again at the next check` });
   }
 
   /** fromHyperCore, due: mint on the fork, the wallet's balance journaled first. */

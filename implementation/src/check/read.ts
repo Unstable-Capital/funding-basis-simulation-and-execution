@@ -8,6 +8,7 @@
 import type { InfoClient } from "@nktkas/hyperliquid";
 import { decodeFunctionData, erc20Abi, formatUnits, isAddressEqual, parseAbiItem, parseEventLogs, type Address, type Hex, type PublicClient } from "viem";
 import { BRIDGE_KIND, bridgeRouteFor, isStandIn, transferFromJournal, transferOf, type Transfer } from "../bridge/types.ts";
+import { errorLine } from "../chain/rpc.ts";
 import type { Config, MarketConfig } from "../config/schema.ts";
 import { leverageExecutorAbi } from "../executor/artifact.ts";
 import type { LendingMarket } from "../markets/types.ts";
@@ -178,7 +179,7 @@ async function deploymentBlock(client: PublicClient, executor: Address, head: bi
       else lo = mid + 1n;
     }
   } catch (err) {
-    throw new Error(`cannot find executor ${executor}'s deployment block (state has no executorBlock, and the RPC serves no state at block ${(lo + hi) / 2n}): ${(err as Error).message.split("\n")[0]}`, { cause: err });
+    throw new Error(`cannot find executor ${executor}'s deployment block (state has no executorBlock, and the RPC serves no state at block ${(lo + hi) / 2n}): ${errorLine(err)}`, { cause: err });
   }
   return lo;
 }

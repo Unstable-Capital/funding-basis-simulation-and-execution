@@ -10,8 +10,8 @@ import {
   type FaultPoint,
   type Faults,
   type FaultSpec,
-  type loadFaults as LoadFaults,
-  type parseFaults as ParseFaults,
+  type LoadFaults,
+  type ParseFaults,
   type RecoveryLevel,
 } from "../engine/types.ts";
 
@@ -34,6 +34,9 @@ function rejectRefusal(point: FaultSpec["point"]): string | undefined {
   if (isBase(kind!)) return `a reject on a Base step must come at or before before:${kind}.intent (its tx is signed at its nonce and journaled there), not at ${point}`;
   return undefined;
 }
+
+/** Whether a drilled reject is truthful at `point` (rejectRefusal finds nothing wrong): the one rule parseFaults and fireFault apply. */
+export const rejectAllowed = (point: FaultPoint) => rejectRefusal(point) === undefined;
 
 /**
  * LFA_FAULTS → the specs it arms, each validated by faultSpecSchema. A bare step kind is `before:<kind>.send`, except a
@@ -72,7 +75,7 @@ export const parseFaults = ((spec: string): FaultSpec[] => {
     if (f.kind === "minOutBump" && f.point !== "after:resizeLong.quote") throw new Error(`LFA_FAULTS: "${item}": minOutBump applies only at after:resizeLong.quote (the swap's minimum), not at ${f.point}`);
     return f;
   });
-}) satisfies typeof ParseFaults;
+}) satisfies ParseFaults;
 
 /** "recovery" is any rung past L0. */
 const rung = (u: NonNullable<FaultSpec["until"]>) => (u === "recovery" ? 1 : RECOVERY_LEVELS.indexOf(u));
@@ -134,4 +137,4 @@ export const loadFaults = ((env: NodeJS.ProcessEnv, argv: readonly string[], jou
     else if (e.phase === "recovery") faults.reached(e.data.level);
   }
   return faults;
-}) satisfies typeof LoadFaults;
+}) satisfies LoadFaults;

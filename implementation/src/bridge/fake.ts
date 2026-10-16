@@ -2,7 +2,7 @@ import { encodeAbiParameters, erc20Abi, keccak256, toHex, type Address, type Pub
 import type { FakeBridgeFaults } from "../engine/types.ts";
 import { Journal } from "../state/journal.ts";
 import type { EvmChain } from "./addresses.ts";
-import { BRIDGE_KIND, once, resumeAll, transferFromJournal, transferOf, type Bridge, type BridgeQuote, type Direction, type Transfer } from "./types.ts";
+import { BRIDGE_KIND, journaledTransfers, resumeAll, transferFromJournal, transferOf, type Bridge, type BridgeQuote, type Direction, type Transfer } from "./types.ts";
 
 /** What one direction of the fake bridge charges, in USDC base units. */
 export interface FakeFee {
@@ -59,8 +59,7 @@ const MANUAL = "CHECK MANUALLY";
 export class FakeBridge implements Bridge {
   private readonly now: () => number;
   /** As in the real bridge: status() leaves a transfer alone while send() runs, and concurrent checks act once. */
-  private readonly active = new Set<string>();
-  private readonly running = new Map<string, Promise<Transfer>>();
+  private readonly transfers: ReturnType<typeof journaledTransfers>;
   private armed = FakeBridge.unarmed();
 
   readonly faults: FakeBridgeFaults = {
@@ -83,6 +82,7 @@ export class FakeBridge implements Bridge {
 
   constructor(private readonly o: FakeBridgeOptions) {
     this.now = o.now ?? Date.now;
+    this.transfers = journaledTransfers(o.journal, (a) => transferOf(a, o.chain, "fake"));
   }
 
   private static unarmed() {
@@ -123,8 +123,7 @@ export class FakeBridge implements Bridge {
     const id = Journal.newId(BRIDGE_KIND);
     const j = this.o.journal;
     const sourceDebit = this.feeOf(q.direction).sourceDebit ?? 0n;
-    this.active.add(id);
-    try {
+    await this.transfers.track(id, async () => {
       j.append(id, BRIDGE_KIND, "intent", { route: "fake", chain: this.o.chain, direction: q.direction, amount: q.amount, fee: q.fee, recipient: this.o.recipients[q.direction], ...(sourceDebit ? { sourceDebit } : {}) });
       if (this.armed.fail.send > 0) {
         // As the real bridge refused before its burn: journaled failed, a plain error, nothing moved.
@@ -144,18 +143,12 @@ export class FakeBridge implements Bridge {
       } else {
         j.append(id, BRIDGE_KIND, "sent", { dueAt });
       }
-    } finally {
-      this.active.delete(id);
-    }
+    });
     return transferFromJournal(j.action(id)!);
   }
 
-  async status(id: string): Promise<Transfer> {
-    const a = this.o.journal.action(id);
-    if (!a || a.kind !== BRIDGE_KIND) throw new Error(`no bridge transfer ${id} in the journal`);
-    if (!transferOf(a, this.o.chain, "fake")) throw new Error(`transfer ${id} belongs to another bridge (${a.data.route} ${a.data.chain})`);
-    if (a.done || this.active.has(id)) return transferFromJournal(a);
-    return once(this.running, id, () => this.deliver(id));
+  status(id: string): Promise<Transfer> {
+    return this.transfers.status(id, (a) => this.deliver(a.id));
   }
 
   private async deliver(id: string): Promise<Transfer> {
@@ -172,10 +165,7 @@ export class FakeBridge implements Bridge {
   }
 
   inFlight(): Transfer[] {
-    return this.o.journal
-      .open(BRIDGE_KIND)
-      .filter((a) => transferOf(a, this.o.chain, "fake"))
-      .map(transferFromJournal);
+    return this.transfers.inFlight();
   }
 
   resume(): Promise<Transfer[]> {

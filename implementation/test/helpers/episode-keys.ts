@@ -68,7 +68,7 @@ export interface RecorderOptions<K extends ActionKey> {
 
 /**
  * What the engine's ActionContext does with keys (P5d builds the real one), for one step of one episode: `record`
- * journals `step:<i>:intent` before the action and refuses a key while another is open (a cancel of the open tx
+ * journals `step:<i>:intent` before the action and refuses a key while another is open (a cancel beside open txs
  * excepted); `settled` journals `step:<i>:settled` once per intent (a key recorded again, as a bridge key across
  * attempts, settles its open intent first). State lives only in the journal, so a recorder made again on a reopened
  * journal continues where a crashed one stopped. `crashAfterRecord` / `crashAfterSettled` throw right after the
@@ -89,8 +89,10 @@ export function keyRecorder<K extends ActionKey = BaseTxKey>(journal: Journal, o
     urgent: o.urgent ?? false,
     record(key: ActionKey) {
       const others = open();
-      const cancelOf = key.kind === "baseTx" ? key.cancelOf : undefined;
-      if (others.length > 0 && !(cancelOf && others.every((k) => k.kind === "baseTx" && k.hash === cancelOf))) throw new Error(`step ${step} has an open key ${keyId(others[0]!)}`);
+      // A cancel goes beside the step's open txs: of the open tx, a further one at its nonce, or one clearing a lower
+      // journaled nonce that blocks it (TxLane unblock).
+      const cancel = key.kind === "baseTx" && key.cancelOf !== undefined;
+      if (others.length > 0 && !(cancel && others.every((k) => k.kind === "baseTx"))) throw new Error(`step ${step} has an open key ${keyId(others[0]!)}`);
       append(journal, episode, episodeStep("intent", step), { ...intent, key });
       if (o.crashAfterRecord?.(key as K)) throw crash("record", key as K);
     },

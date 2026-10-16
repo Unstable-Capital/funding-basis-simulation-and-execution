@@ -5,7 +5,7 @@
  * Journal (kind "bridge-command", one open at a time): planned {direction, amountUsd} → sent {transfer} → its end
  * (arrived or failed). The transfer itself is journaled by the bridge (kind "bridge"). A run that finds a command
  * open resumes it instead of acting on its own request: its transfer (the one its `sent` step names, or, stopped
- * before that step, the bridge's first transfer of its direction and amount journaled after its plan) is followed to
+ * before that step, the bridge's first transfer of its direction and amount journaled after its plan: startedAfter) is followed to
  * its end, never sent again; with none started (a stop before the send) the command is closed as not sent, and the
  * new request goes ahead.
  */
@@ -18,7 +18,7 @@ import type { Venue } from "../cli/venue.ts";
 import { freePerpUsdc, tokenBalance } from "../capital/deposits.ts";
 import { usd } from "../format.ts";
 import type { HyperliquidAccount } from "../perp/venue.ts";
-import { Journal, type JournalEntry } from "../state/journal.ts";
+import { Journal } from "../state/journal.ts";
 import { floorCents, HL_WITHDRAW_FEE_USD, maxWithdrawalUsd, spotToPerpsUsd, withdrawalDebitUsd } from "./hypercore.ts";
 import { BRIDGE_KIND, errorLine, transferFromJournal, TransferInFlightError, waitForArrival, type Bridge, type Direction, type Transfer, type WaitOptions } from "./types.ts";
 
@@ -114,7 +114,7 @@ export async function resumeTransfer(s: Pick<TransferSteps, "journal" | "bridge"
   const prior = s.journal.open(BRIDGE_COMMAND_KIND).at(-1);
   if (!prior) return undefined;
   const planned = prior.steps.find((e) => e.step === "planned");
-  const sent = (prior.data.transfer as string | undefined) ?? (planned && startedFor(s.journal, planned));
+  const sent = (prior.data.transfer as string | undefined) ?? (planned && startedAfter(s.journal, planned.seq, { direction: planned.data.direction as Direction, amountUsd: Number(planned.data.amountUsd) }));
   if (sent) {
     log(`Resuming transfer command ${prior.id} (${prior.step}): following transfer ${sent}; nothing new is sent (run again for another transfer).`);
     if (prior.step !== "sent") s.journal.append(prior.id, BRIDGE_COMMAND_KIND, "sent", { transfer: sent });
@@ -127,16 +127,17 @@ export async function resumeTransfer(s: Pick<TransferSteps, "journal" | "bridge"
 }
 
 /**
- * The transfer a command stopped between its plan and its `sent` step had started, if any: the bridge's first transfer
- * journaled after the plan with the plan's direction and amount. Another (a start-up's, an episode's) is not this
- * command's to follow.
+ * The transfer an operation stopped between its plan (journal entry `after`) and the step naming its transfer had
+ * started, if any: the bridge's first transfer journaled after the plan with the plan's direction and amount (whole
+ * cents). Another one (a start-up's, an episode's, an earlier one) is not its to follow. By journal order, never by
+ * time: a clock stepped back cannot hide it.
  */
-function startedFor(journal: Journal, planned: JournalEntry): string | undefined {
-  const amount = parseUnits(Number(planned.data.amountUsd).toFixed(2), 6);
+export function startedAfter(journal: Journal, after: number, want: { direction: Direction; amountUsd: number }): string | undefined {
+  const amount = parseUnits(want.amountUsd.toFixed(2), 6);
   return journal
     .actions(BRIDGE_KIND)
     .map((a) => ({ seq: a.steps[0]!.seq, t: transferFromJournal(a) }))
-    .find(({ seq, t }) => seq > planned.seq && t.direction === planned.data.direction && t.amount === amount)?.t.id;
+    .find(({ seq, t }) => seq > after && t.direction === want.direction && t.amount === amount)?.t.id;
 }
 
 /**

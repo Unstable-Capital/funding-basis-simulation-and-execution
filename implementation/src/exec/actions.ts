@@ -16,11 +16,11 @@
  * the keyed API (perp/keyed.ts) with the measured rules of test/testnet/HL-RULES.md; bridge steps through the Bridge,
  * whose journal the transfer is adopted from.
  */
-import { formatPrice, formatSize } from "@nktkas/hyperliquid/utils";
+import { formatSize } from "@nktkas/hyperliquid/utils";
 import { formatUnits, parseUnits } from "viem";
 import { feeCapUsd } from "../bridge/config.ts";
 import type { BridgeNetwork, EvmChain } from "../bridge/addresses.ts";
-import { HL_WITHDRAW_FEE_USD } from "../bridge/hypercore.ts";
+import { HL_WITHDRAW_FEE_USD, HL_WITHDRAW_RESERVE_USD } from "../bridge/hypercore.ts";
 import { BRIDGE_KIND, transferFromJournal, transferOf, TransferInFlightError, type Bridge, type StandIn, type Transfer } from "../bridge/types.ts";
 import { errorLine } from "../chain/rpc.ts";
 import { TxPendingError, TxRefusedError, type TxLane, type TxPoint } from "../chain/txlane.ts";
@@ -48,19 +48,19 @@ import type { Logger } from "../log/logger.ts";
 import { ORACLE_PRICE_SCALE } from "../markets/morpho/math.ts";
 import type { Call, LendingMarket } from "../markets/types.ts";
 import { HlTransportError, type HlReply, type KeyedHyperliquid, type SignedSend } from "../perp/keyed.ts";
-import { MIN_ORDER_USD, removalFloor, TAKER_FEE } from "../perp/venue.ts";
-import { ADVERSE_MOVE } from "../rebalance/policy.ts";
-import type { Journal } from "../state/journal.ts";
+import { limitPriceFor, lotOf, MIN_ORDER_USD, removalFloor, TAKER_FEE, wholeLots } from "../perp/venue.ts";
+import { ADVERSE_MOVE, GROWTH_FILL_ALLOWANCE } from "../rebalance/policy.ts";
+import type { Journal, JournalEntry } from "../state/journal.ts";
 import { buyOracleCheck, sellOracleCheck } from "../strategy/long.ts";
 import { deriveTargets, perpDistance, type Targets } from "../strategy/targets.ts";
-import { bumpMinOut, DrillReject, fireFault, isKill, killProcess } from "./drill.ts";
+import { bumpMinOut, DrillError, DrillReject, fireFault, isKill, killProcess } from "./drill.ts";
 import { awaitHlOrder, lookHlOrder, settleSigned, type HlKeyDeps, type HlOrderKey, type HlSignedKey } from "./hl-keys.ts";
-import { baseLegs, fundingSlack, hlLegs, hlShows, pollHl, readHl, type BaseReading, type BaseReads, type HlReading, type PollDeps } from "./snapshot.ts";
+import { baseLegs, casMismatches, fundingSlack, hlLegs, hlShows, pollHl, readHl, type BaseReading, type BaseReads, type HlReading, type PollDeps } from "./snapshot.ts";
 
 /** The lending leg: TxLane for every transaction, the resize API for the long, borrow and repay calls, pinned reads. */
 export interface BaseSide {
   lane: TxLane;
-  lending: Pick<LendingMarket, "prepareBorrow" | "prepareRepay">;
+  lending: Pick<LendingMarket, "prepareBorrow" | "prepareRepay" | "prepareSupplyCollateral">;
   resizer: LongResizer;
   /** What prepareGrow / prepareShrink need: client, market, executor, user (the strategy wallet), swap settings. */
   resize: LongResizeContext;
@@ -106,42 +106,31 @@ const MIN_LONG_TRADE_USD = 1;
 const MIN_DEBT_MOVE_USD = 0.01;
 /** A margin change below a cent is skipped. */
 const MIN_MARGIN_MOVE_USD = 0.01;
-/** Debt grows with interest between the engine's read and the action's: up to 1 bp of it, plus $0.01, still matches. */
-const DEBT_DRIFT = 1e-4;
 /** Hyperliquid's clock is measured again after this long (KeyedHyperliquid.clockSkew). */
 const SKEW_TTL_MS = 10 * 60_000;
+/**
+ * The most our clock may run behind Hyperliquid's: past it, an `expiresAfter` of now + hlExpiresAfterMs would be
+ * close to passed by Hyperliquid's clock (every action refused "already expired", its nonce burned). Hyperliquid
+ * actions are then refused here, naming the clock.
+ */
+export const HL_CLOCK_BEHIND_MAX_MS = EXECUTION.hlExpiresAfterMs - 10_000;
 const HOURS_PER_YEAR = 365 * 24;
 
 type HlStepKind = "resizeShort" | "addMargin" | "removeMargin";
 type BaseStepKind = "resizeLong" | "borrow" | "repay";
 
-/** The settlement as the journal takes it (knownSettlementSchema is strict). */
-const known = (s: KnownSettlement): KnownSettlement =>
-  s.status === "applied" ? { status: "applied", note: s.note, ...(s.block !== undefined && { block: s.block }), ...(s.transferId !== undefined && { transferId: s.transferId }) } : { status: "none", note: s.note };
 const isKnown = (s: Settlement): s is KnownSettlement => s.status === "applied" || s.status === "none";
-
-/** Where `seen` (the venue now) differs from ctx.pre, field by field; only fields both carry are compared. */
-export function casMismatches(pre: LegState, seen: LegState, o: { lot?: number; collateralUnit?: number } = {}): string[] {
-  const off: string[] = [];
-  const both = <K extends keyof LegState>(k: K) => pre[k] !== undefined && seen[k] !== undefined;
-  const diff = (k: keyof LegState) => Math.abs((pre[k] as number) - (seen[k] as number));
-  if (both("collateral") && diff("collateral") > (o.collateralUnit ?? 0) / 2 + 1e-12) off.push(`collateral ${seen.collateral} (expected ${pre.collateral})`);
-  if (both("short") && diff("short") >= (o.lot ?? 1e-9) / 2) off.push(`short ${seen.short} (expected ${pre.short})`);
-  if (both("perpLeverage") && pre.perpLeverage !== seen.perpLeverage) off.push(`leverage ${seen.perpLeverage}x (expected ${pre.perpLeverage}x)`);
-  if (both("debt") && (seen.debt! < pre.debt! - 0.01 || seen.debt! > pre.debt! * (1 + DEBT_DRIFT) + 0.01)) off.push(`debt ${seen.debt} (expected ${pre.debt} plus interest)`);
-  for (const k of ["rawMargin", "wallet", "freeMargin"] as const) if (both(k) && diff(k) > 0.01) off.push(`${k} ${seen[k]} (expected ${pre[k]})`);
-  return off;
-}
 
 /**
  * A transfer's key outcome: applied once sent or later, and when it failed after its burn (CHECK MANUALLY); none when
  * it failed before. "After the burn" is `sourceTx`: an EVM send sets it only from a successful receipt, a withdrawal
- * only once its burn on HyperEVM is found (a refused or unrecorded withdrawal never left HyperCore).
+ * only once its burn on HyperEVM is found (a refused or unrecorded withdrawal never left HyperCore); a stand-in's
+ * `sourceMoved` (the testnet float's fork burn or class transfer, which have no transaction).
  */
 export function transferSettlement(t: Transfer): Settlement {
   if (t.status === "pending") return { status: "pending", note: `transfer ${t.id} still pending${t.note ? ` (${t.note})` : ""}` };
   if (t.status === "failed") {
-    if (t.sourceTx) return { status: "applied", note: `transfer ${t.id} failed after its burn: CHECK MANUALLY (${t.note ?? "no note"})`, transferId: t.id };
+    if (t.sourceTx || t.sourceMoved) return { status: "applied", note: `transfer ${t.id} failed after its burn: CHECK MANUALLY (${t.note ?? "no note"})`, transferId: t.id };
     return { status: "none", note: `transfer ${t.id} failed before its burn: nothing was bridged (${t.note ?? "no note"})` };
   }
   return { status: "applied", note: `transfer ${t.id} ${t.status}${t.note ? ` (${t.note})` : ""}`, transferId: t.id };
@@ -196,10 +185,10 @@ class JournaledActions implements Actions {
       const seen = await this.bridgeSource(target.direction);
       const stale = this.stale(ctx, seen);
       if (stale) return stale;
-      // Hyperliquid debits its fee on top of the amount: free USDC must cover both.
-      const fee = sourceFeeUsd(target.direction);
-      if (target.direction === "fromHyperCore" && seen.freeMargin !== undefined && seen.freeMargin < target.usd + fee) {
-        throw new ActionError("infeasible", `withdrawing ${target.usd} USDC from Hyperliquid needs ${target.usd + fee} free (its $${fee} fee on top); ${seen.freeMargin} is free`);
+      // Hyperliquid debits its fee (and HyperEVM's gas) on top of the amount: free USDC must cover the reserve too.
+      const need = target.usd + HL_WITHDRAW_RESERVE_USD;
+      if (target.direction === "fromHyperCore" && seen.freeMargin !== undefined && seen.freeMargin + 1e-6 < need) {
+        throw new ActionError("infeasible", `withdrawing ${target.usd} USDC from Hyperliquid needs ${need} free (its fee and HyperEVM's gas, up to $${HL_WITHDRAW_RESERVE_USD}, on top); ${seen.freeMargin} is free`);
       }
       const q = await this.quote(target);
       this.fire(ctx, "after:bridge.quote");
@@ -245,29 +234,39 @@ class JournaledActions implements Actions {
       if (stale) return stale;
       const want = parseUnits(target.collateral.toFixed(col.decimals), col.decimals);
       const delta = want - r.position.collateral;
-      const tradedUsd = Math.abs(Number(formatUnits(delta, col.decimals))) * r.oracle;
-      if (delta === 0n || tradedUsd < MIN_LONG_TRADE_USD) return this.baseDone(r);
-      let calls: Call[];
+      // Collateral in the wallet, which the policy counts with the long, is supplied first and only the rest traded; a
+      // shrink sells the wallet's share off Morpho too, so the long counted with it lands on the target.
+      const supply = delta > 0n ? (r.walletCollateral < delta ? r.walletCollateral : delta) : 0n;
+      const sell = delta - supply - (delta > 0n ? 0n : r.walletCollateral);
+      const trade = sell < -r.position.collateral ? -r.position.collateral : sell;
+      const usdOf = (x: bigint) => Math.abs(Number(formatUnits(x, col.decimals))) * r.oracle;
+      const trades = trade !== 0n && usdOf(trade) >= MIN_LONG_TRADE_USD;
+      if (!trades && usdOf(supply) < MIN_LONG_TRADE_USD) return this.baseDone(r);
+      let calls: Call[] = [];
       try {
-        if (delta > 0n) {
+        if (supply > 0n) calls = await b.lending.prepareSupplyCollateral(b.resize.user, supply);
+        if (trades && trade > 0n) {
           // At the oracle (Morpho's price, which the quote is checked against): Δq × price, the equity taken first.
-          const value = (delta * r.oraclePrice) / ORACLE_PRICE_SCALE;
+          const value = (trade * r.oraclePrice) / ORACLE_PRICE_SCALE;
           const asked = parseUnits(Math.max(0, target.equityUsd ?? 0).toFixed(loan.decimals), loan.decimals);
           const equity = asked < value ? asked : value;
           const debt = value - equity;
-          if (debt <= 0n) throw new ActionError("infeasible", `growing the long by ${formatUnits(delta, col.decimals)} ${col.symbol} needs a flash loan; ${formatUnits(equity, loan.decimals)} of equity covers it all`);
+          if (debt <= 0n) throw new ActionError("infeasible", `growing the long by ${formatUnits(trade, col.decimals)} ${col.symbol} needs a flash loan; ${formatUnits(equity, loan.decimals)} of equity covers it all`);
           const plan = await b.resizer.prepareGrow({ ...b.resize, debt, equity, check: buyOracleCheck(this.d.config, r.oraclePrice, debt + equity) });
           if (plan.issues.length) throw new ActionError("refused", `grow long refused: ${plan.issues.join("; ")}`);
-          calls = plan.calls;
-        } else {
-          const plan = await b.resizer.prepareShrink({ ...b.resize, position: { collateral: r.position.collateral, debt: r.position.debt }, collateral: -delta, check: sellOracleCheck(this.d.config, r.oraclePrice) });
-          calls = plan.calls;
+          calls = [...calls, ...plan.calls];
+        } else if (trades) {
+          const plan = await b.resizer.prepareShrink({ ...b.resize, position: { collateral: r.position.collateral, debt: r.position.debt }, collateral: -trade, check: sellOracleCheck(this.d.config, r.oraclePrice) });
+          calls = [...calls, ...plan.calls];
         }
       } catch (err) {
         if (err instanceof ActionError || isKill(err)) throw err;
         throw new ActionError("refused", `resize long not quoted: ${errorLine(err)}`, { cause: err });
       }
-      if (this.fire(ctx, `after:${K}.quote`) === "minOutBump") calls = [...calls.slice(0, -1), bumpMinOut(calls.at(-1)!)];
+      if (this.fire(ctx, `after:${K}.quote`) === "minOutBump") {
+        if (!trades) throw new DrillError("drill: minOutBump at after:resizeLong.quote, but this resize only supplies the wallet's collateral: no swap minimum");
+        calls = [...calls.slice(0, -1), bumpMinOut(calls.at(-1)!)];
+      }
       return await this.sendCalls(K, calls, ctx);
     } catch (err) {
       throw this.failure(err);
@@ -292,7 +291,7 @@ class JournaledActions implements Actions {
       if (K === "borrow") calls = await b.lending.prepareBorrow(user, delta);
       else {
         // To zero by shares (no dust left): Morpho pulls what is owed when it mines, the debt now plus the interest
-        // until then (an hour's at the IRM's rate, and a unit). The approval allows more (adapter.ts repayAllPull).
+        // until then (an hour's at the IRM's rate, and a unit). The approval allows more (adapter.ts withInterestBuffer).
         const all = want === 0n;
         const owed = all ? r.position.debt + BigInt(Math.ceil((Number(r.position.debt) * r.borrowApr) / HOURS_PER_YEAR)) + 1n : -delta;
         if (r.walletLoan < owed) throw new ActionError("infeasible", `repaying ${formatUnits(owed, loan.decimals)} ${loan.symbol} needs it in the wallet, which holds ${formatUnits(r.walletLoan, loan.decimals)}`);
@@ -312,7 +311,7 @@ class JournaledActions implements Actions {
     try {
       this.fire(ctx, `before:${K}.quote`);
       let r = await this.readHl();
-      const lot = 1 / 10 ** r.market.szDecimals;
+      const lot = lotOf(r.market.szDecimals);
       this.checkShortable(r);
       const stale = this.stale(ctx, hlLegs(r), { lot });
       if (stale) return stale;
@@ -340,15 +339,18 @@ class JournaledActions implements Actions {
         if (r.state.leverage.type !== "isolated" || r.state.leverage.value !== lev) r = await this.setLeverage(K, lev, r, ctx);
       }
       // Free USDC for the growth as the policy sizes it (isolated().unit): the notional at the mark ADVERSE_MOVE higher,
-      // over the setting. The fill's distance below the mark, which Hyperliquid also takes, sits inside that room.
-      const need = (lev: number) => (size * mark * (1 + ADVERSE_MOVE)) / lev;
+      // over the setting, and the fill's distance under the mark, which Hyperliquid also takes (HL-RULES test 6): the
+      // mid's under it, plus GROWTH_FILL_ALLOWANCE.
+      const need = (lev: number) => size * ((mark * (1 + ADVERSE_MOVE)) / lev + Math.max(0, mark - r.market.mid) + mark * GROWTH_FILL_ALLOWANCE);
       const free = () => hlLegs(r).freeMargin!;
-      if (free() < need(r.state.leverage.value) && r.state.position) {
+      // Short of the need by more than a micro-USDC (margin moves in whole ones: a float may land a hair under).
+      const lacks = (lev: number) => need(lev) - free() > 1e-6;
+      if (lacks(r.state.leverage.value) && r.state.position) {
         // Surplus margin first, down to the removal floor with headroom.
         const move = microUp(Math.min(this.removable(r), need(r.state.leverage.value) - free()));
         if (move >= MIN_MARGIN_MOVE_USD) r = await this.moveMarginWithin(K, -move, r, ctx);
       }
-      if (free() < need(r.state.leverage.value)) {
+      if (lacks(r.state.leverage.value)) {
         // Then the setting (raising keeps the margin), only as far as the grown short stays at or above the perp
         // trigger: a margin of N / lev − fee on the growth. Past that, Hyperliquid fills the whole lots free USDC
         // covers, a partial result whose remainder decision 5 hands to L2.
@@ -358,7 +360,7 @@ class JournaledActions implements Actions {
           return perpDistance(margin / ((held + size) * mark), t.maintenanceMargin) >= t.perp.trigger;
         };
         for (let lev = r.state.leverage.value + 1; lev <= r.market.maxLeverage && keeps(lev); lev++) {
-          if (need(lev) <= free()) {
+          if (!lacks(lev)) {
             r = await this.setLeverage(K, lev, r, ctx);
             break;
           }
@@ -376,7 +378,7 @@ class JournaledActions implements Actions {
       this.fire(ctx, `before:${guess}.quote`);
       const r = await this.readHl();
       this.checkShortable(r);
-      const stale = this.stale(ctx, hlLegs(r), { lot: 1 / 10 ** r.market.szDecimals });
+      const stale = this.stale(ctx, hlLegs(r), { lot: lotOf(r.market.szDecimals) });
       if (stale) return stale;
       const p = r.state.position;
       if (!p) throw new ActionError("infeasible", `no ${this.coin} position to move margin on`);
@@ -411,7 +413,7 @@ class JournaledActions implements Actions {
         // TxLane journals what it learns (and records a cancel past the deadline) itself.
         return this.need(this.d.base, "Base").lane.settle(key, ctx);
       case "hlOrder":
-        s = await lookHlOrder(key, this.hlDeps());
+        s = (await lookHlOrder(key, this.hlDeps())).settlement;
         break;
       case "hlMargin":
       case "hlLeverage":
@@ -419,9 +421,10 @@ class JournaledActions implements Actions {
         break;
       case "bridge": {
         const br = this.need(this.d.bridge, "the bridge");
-        const amount = parseUnits(key.usd.toFixed(6), 6);
-        const t = this.transfers().find((x) => x.direction === key.direction && x.amount === amount && x.startedAt >= open.since);
-        if (!t) s = { status: "none", note: `no ${key.direction} transfer of ${key.usd} USDC started since the intent (${open.since})` };
+        const intent = this.stepIntents(open.episode, open.step)[open.intent];
+        if (!intent) return { status: "unknown", note: `intent ${open.intent} of step ${stepKey(open.episode, open.step)} is not in the journal` };
+        const t = this.transferOfIntent(intent);
+        if (!t) s = { status: "none", note: `no ${key.direction} transfer of ${key.usd} USDC was journaled after the intent (${open.since})` };
         else {
           try {
             s = transferSettlement(await br.bridge.status(t.id));
@@ -432,7 +435,7 @@ class JournaledActions implements Actions {
         break;
       }
     }
-    if (isKnown(s)) ctx.settled(key, known(s));
+    if (isKnown(s)) ctx.settled(key, s);
     return s;
   }
 
@@ -482,13 +485,13 @@ class JournaledActions implements Actions {
     return { kind: "done", observed: baseLegs(r, this.d.market), prices: { oracle: r.oracle, block: r.block, ts: this.now() }, costUsd: 0 };
   }
 
-  /** TxLane's boundaries as the step's fault points; `sent` is the broadcast returning. A Base reject only before the intent. */
+  /** TxLane's boundaries as the step's fault points; `sent` is the broadcast returning. */
   private txPoint(ctx: ActionContext, K: BaseStepKind, p: TxPoint): void {
     const [side, phase] = p.split(":") as ["before" | "after", "intent" | "send" | "confirmed"];
-    this.fire(ctx, `${side}:${K}.${phase}`, p === "before:intent");
+    this.fire(ctx, `${side}:${K}.${phase}`);
     if (p === "after:send") {
-      this.fire(ctx, `before:${K}.sent`, false);
-      this.fire(ctx, `after:${K}.sent`, false);
+      this.fire(ctx, `before:${K}.sent`);
+      this.fire(ctx, `after:${K}.sent`);
     }
   }
 
@@ -514,16 +517,32 @@ class JournaledActions implements Actions {
     return { hl: this.need(this.d.hl, "Hyperliquid"), coin: this.coin, ...this.poll, skewMs: () => this.skewMs() };
   }
 
-  /** How far our clock runs ahead of Hyperliquid's, measured at most every SKEW_TTL_MS; unmeasurable: the last value, else 0. */
+  /**
+   * How far our clock runs ahead of Hyperliquid's (negative: behind), measured at most every SKEW_TTL_MS;
+   * unmeasurable: the last value, else 0. Ahead by more than hlClockSkewMs extends the settle horizons; behind by more
+   * than HL_CLOCK_BEHIND_MAX_MS refuses every Hyperliquid action (clockBehind).
+   */
   private async skewMs(): Promise<number> {
     if (this.skew && this.now() - this.skew.at < SKEW_TTL_MS) return this.skew.ms;
     try {
       this.skew = { at: this.now(), ms: await this.need(this.d.hl, "Hyperliquid").clockSkew() };
       if (this.skew.ms > EXECUTION.hlClockSkewMs) this.d.log?.warn("actions.clockSkew", { skewMs: this.skew.ms, allowedMs: EXECUTION.hlClockSkewMs });
+      if (this.skew.ms < -HL_CLOCK_BEHIND_MAX_MS) this.d.log?.error("actions.clockSkew", { skewMs: this.skew.ms, behindMaxMs: HL_CLOCK_BEHIND_MAX_MS });
     } catch (err) {
       this.d.log?.warn("actions.clockSkew", { error: errorLine(err) });
     }
     return this.skew?.ms ?? 0;
+  }
+
+  /**
+   * Refused (nothing signed) while our clock runs more than HL_CLOCK_BEHIND_MAX_MS behind Hyperliquid's: every
+   * `expiresAfter` would have passed, or nearly, by Hyperliquid's clock.
+   */
+  private async clockBehind(): Promise<void> {
+    const skew = await this.skewMs();
+    if (skew < -HL_CLOCK_BEHIND_MAX_MS) {
+      throw new ActionError("refused", `the local clock runs ${Math.round(-skew / 1000)} s behind Hyperliquid's (at most ${HL_CLOCK_BEHIND_MAX_MS / 1000} s): its expiresAfter would already have passed; fix the clock (NTP)`);
+    }
   }
 
   private async readHl(): Promise<HlReading> {
@@ -567,20 +586,21 @@ class JournaledActions implements Actions {
     if (usd < MIN_ORDER_USD) throw new ActionError("infeasible", `${what} (${usd.toFixed(2)} USD) is under Hyperliquid's $${MIN_ORDER_USD} minimum, which reduce-only orders meet too${more}`);
   }
 
-  /** What margin can come off the short: down to max(N / lev, 10% N) at the mark ADVERSE_MOVE higher, plus the loss getting there. */
+  /**
+   * What margin can come off the short: down to max(N / lev, 10% N), N at the higher of the mark ADVERSE_MOVE higher
+   * and the entry (HL-RULES row 3 has not told which Hyperliquid takes), plus the loss getting there.
+   */
   private removable(r: HlReading): number {
     const p = r.state.position;
     if (!p) return 0;
     const size = Math.abs(p.size);
     const moved = r.market.mark * (1 + ADVERSE_MOVE);
-    const floor = removalFloor(size * moved, r.state.leverage.value) + size * (moved - r.market.mark);
+    const floor = removalFloor(size * Math.max(moved, p.entryPrice), r.state.leverage.value) + size * (moved - r.market.mark);
     return Math.max(0, p.margin - floor);
   }
 
   private limitPrice(r: HlReading, side: "buy" | "sell", ctx: Pick<ActionContext, "slippageBps">): string {
-    const bps = ctx.slippageBps ?? this.d.config.execution.slippageBps;
-    // Whole basis points keep the product exact (see planPerpOrder).
-    return formatPrice((r.market.mid * (10_000 + (side === "sell" ? -bps : bps))) / 10_000, r.market.szDecimals);
+    return limitPriceFor(r.market.mid, side, ctx.slippageBps ?? this.d.config.execution.slippageBps, r.market.szDecimals);
   }
 
   /** One IOC order under this attempt's cloid, recorded first; a lost reply is followed by its cloid to its settle horizon. */
@@ -595,6 +615,7 @@ class JournaledActions implements Actions {
       throw new ActionError("transient", `Hyperliquid unreadable: ${errorLine(err)}`, { cause: err });
     }
     if (prior.status === "order") throw new ActionError("infeasible", `cloid ${cloid} (attempt ${ctx.attempt}) already names order ${prior.oid}: each attempt needs its own`);
+    await this.clockBehind();
     const size = formatSize(o.size, r.market.szDecimals);
     const limitPrice = this.limitPrice(r, o.side, ctx);
     const expiresAfter = this.now() + EXECUTION.hlExpiresAfterMs;
@@ -620,19 +641,19 @@ class JournaledActions implements Actions {
       throw new ActionError("refused", `${o.side} ${size} ${this.coin}: ${reply.error}`);
     } else {
       // The reply was lost: the order is found by its cloid, or never placed once its settle horizon has passed.
-      const s = await awaitHlOrder(key, this.hlDeps());
+      const { settlement: s, found, filled: got } = await awaitHlOrder(key, this.hlDeps());
       if (!isKnown(s)) throw new ActionError("unknown", s.note);
-      this.settle1(ctx, K, key, known(s));
+      this.settle1(ctx, K, key, s);
       if (s.status === "none") {
-        if (s.found) throw new ActionError("refused", s.note);
+        if (found) throw new ActionError("refused", s.note);
         throw new ActionError("transient", `${s.note}; the next attempt places it under a new cloid`);
       }
-      filled = s.filled ?? 0;
+      filled = got ?? 0;
     }
     this.fire(ctx, `before:${K}.confirmed`);
     const held = hlLegs(r).short!;
-    const lot = 1 / 10 ** r.market.szDecimals;
-    const expect = Math.max(0, roundTo(held + (o.side === "sell" ? filled : -filled), r.market.szDecimals));
+    const lot = lotOf(r.market.szDecimals);
+    const expect = Math.max(0, wholeLots(held + (o.side === "sell" ? filled : -filled), r.market.szDecimals));
     const after = await this.readBack(K, (x) => hlShows(x, { short: expect }));
     this.fire(ctx, `after:${K}.confirmed`);
     const costUsd = filled * avgPrice * TAKER_FEE;
@@ -689,6 +710,7 @@ class JournaledActions implements Actions {
     ctx: ActionContext,
   ): Promise<KnownSettlement> {
     this.fire(ctx, `before:${K}.intent`);
+    await this.clockBehind();
     let key: HlSignedKey | undefined;
     let reply: HlReply | undefined;
     try {
@@ -729,7 +751,10 @@ class JournaledActions implements Actions {
 
   // ── Bridge helpers ─────────────────────────────────────────────────────────────────────────────────────────────
 
-  /** The route's quote, and the whole fee (Hyperliquid's withdrawal fee included), which must pass the fee cap. */
+  /**
+   * The route's quote, whose fee (Circle's or the relayer's) must pass the fee cap, as the bridge's own check and the
+   * policy take it; the whole fee returned (and costed) adds Hyperliquid's withdrawal fee, which the cap does not cover.
+   */
   private async quote(target: { direction: Transfer["direction"]; usd: number }) {
     const br = this.need(this.d.bridge, "the bridge");
     let q;
@@ -738,28 +763,41 @@ class JournaledActions implements Actions {
     } catch (err) {
       throw new ActionError("refused", `bridge quote refused: ${errorLine(err)}`, { cause: err });
     }
-    const feeUsd = Number(formatUnits(q.fee, 6)) + sourceFeeUsd(target.direction);
+    const routeFee = Number(formatUnits(q.fee, 6));
     const cap = feeCapUsd(this.d.config.bridge, target.usd);
-    if (feeUsd > cap) throw new ActionError("refused", `bridging ${target.usd} USDC ${target.direction} costs ${feeUsd}, over its ${cap.toFixed(2)} cap`);
-    return { quote: q, feeUsd, etaSeconds: q.etaSeconds };
+    if (routeFee > cap) throw new ActionError("refused", `bridging ${target.usd} USDC ${target.direction} costs ${routeFee} on its route, over its ${cap.toFixed(2)} cap`);
+    return { quote: q, feeUsd: routeFee + sourceFeeUsd(target.direction), etaSeconds: q.etaSeconds };
   }
 
-  /** The bridge's transfers in the journal (open and ended), oldest first. */
-  private transfers(): Transfer[] {
+  /** A step's intents, in journal order (its OpenAction.intent indexes them). */
+  private stepIntents(episode: string, step: number): JournalEntry[] {
+    return this.d.journal.action(episode)?.steps.filter((e) => e.kind === EPISODE_KIND && e.step === episodeStep("intent", step)) ?? [];
+  }
+
+  /**
+   * The transfer a bridge intent started: the one its settlement named (`transferId`), else the bridge's first
+   * transfer of the key's direction and amount journaled after the intent. By journal order, as bridge/command.ts
+   * startedAfter: a clock stepped back between the two appends cannot hide it.
+   */
+  private transferOfIntent(intent: JournalEntry, transferId?: string): Transfer | undefined {
     const { route } = this.need(this.d.bridge, "the bridge");
-    return this.d.journal
-      .actions(BRIDGE_KIND)
-      .filter((a) => transferOf(a, route.chain, route.network))
-      .map(transferFromJournal);
+    const key = intent.data.key as Extract<ActionKey, { kind: "bridge" }>;
+    const amount = parseUnits(key.usd.toFixed(6), 6);
+    const ours = this.d.journal.actions(BRIDGE_KIND).filter((a) => transferOf(a, route.chain, route.network));
+    const a = transferId !== undefined ? ours.find((x) => x.id === transferId) : ours.find((x) => x.steps[0]!.seq > intent.seq && transferFromJournal(x).direction === key.direction && transferFromJournal(x).amount === amount);
+    return a && transferFromJournal(a);
   }
 
-  /** A transfer an earlier intent of this step started (at or after the step's first bridge intent), unless it failed before its burn. */
+  /** A transfer an earlier intent of this step started (see transferOfIntent), unless it failed before its burn. */
   private stepTransfer(ctx: ActionContext, target: { direction: Transfer["direction"] }): Transfer | undefined {
-    const first = this.d.journal
-      .action(ctx.episode)
-      ?.steps.find((e) => e.kind === EPISODE_KIND && e.step === episodeStep("intent", ctx.step) && (e.data.key as { kind?: string } | undefined)?.kind === "bridge");
-    if (!first) return undefined;
-    return this.transfers().find((t) => t.direction === target.direction && t.startedAt >= first.at && transferSettlement(t).status !== "none");
+    const settled = this.d.journal.action(ctx.episode)?.steps.filter((e) => e.step === episodeStep("settled", ctx.step)) ?? [];
+    return this.stepIntents(ctx.episode, ctx.step)
+      .flatMap((intent, i) => {
+        if ((intent.data.key as { kind?: string } | undefined)?.kind !== "bridge") return [];
+        const id = settled.find((e) => e.data.intent === i)?.data.transferId as string | undefined;
+        return this.transferOfIntent(intent, id) ?? [];
+      })
+      .find((t) => t.direction === target.direction && transferSettlement(t).status !== "none");
   }
 
   /** The source side of a transfer, for the compare-and-set: the wallet (to Hyperliquid) or free perps USDC (from it). */
@@ -791,8 +829,8 @@ class JournaledActions implements Actions {
     return x;
   }
 
-  private fire(ctx: Pick<ActionContext, "fault">, point: FaultPoint, rejectable?: boolean): "minOutBump" | undefined {
-    return fireFault(ctx, point, this.kill, rejectable);
+  private fire(ctx: Pick<ActionContext, "fault">, point: FaultPoint): "minOutBump" | undefined {
+    return fireFault(ctx, point, this.kill);
   }
 
   /** After the intent, before the external call: a drilled reject settles the recorded key none (nothing was sent). */
@@ -809,7 +847,7 @@ class JournaledActions implements Actions {
   /** Journal a key's outcome between the `sent` fault points. */
   private settle1(ctx: ActionContext, K: HlStepKind | "bridge", key: ActionKey, s: KnownSettlement): void {
     this.fire(ctx, `before:${K}.sent`);
-    ctx.settled(key, known(s));
+    ctx.settled(key, s);
     this.fire(ctx, `after:${K}.sent`);
   }
 
@@ -828,4 +866,3 @@ class JournaledActions implements Actions {
 
 const microDown = (usd: number) => Math.floor(usd * 1e6 + 1e-6) / 1e6;
 const microUp = (usd: number) => Math.ceil(usd * 1e6 - 1e-6) / 1e6;
-const roundTo = (x: number, decimals: number) => Math.round(x * 10 ** decimals) / 10 ** decimals;

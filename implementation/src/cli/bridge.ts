@@ -55,7 +55,7 @@ runCli(async () => {
   }
 
   // The executor contract is not this command's: neither deployed nor set up, on the fork or live.
-  await rehearseThenExecute(ctx, { execute: values.execute, rebind: values.rebind, executor: false }, async (v) => {
+  await rehearseThenExecute(ctx, { execute: values.execute, rebind: values.rebind, executor: false, lock: false }, async (v) => {
     // A rehearsal journals in a throwaway file, through the fake bridge: its transfer exists only on this fork.
     const r = await runTransfer(venueTransferSteps(ctx, v, v.live ? live! : await rehearsalTransfer(v)), request);
     ctx.log.info("bridge_command", { live: v.live, request, id: r.id, resumed: r.resumed, transfer: r.transfer?.id, status: r.transfer?.status });
