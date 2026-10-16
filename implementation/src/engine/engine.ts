@@ -62,8 +62,9 @@
  * applies (expect.ts stagedAfter); 4 read() passes minBlock and hlExpect; 5 groupRank (chain first, but an
  * emergency's free-margin step); 6 bridgeToQuote and preQuote before the staging step; 7 the invariants skip the
  * transfer, breaker, gas and back-off checks, an emergency (or a flat run while a leg is below emergency) runs urgent
- * and acts beside an episode of another config, planned on the reading with nothing staged; 8 noProgress() (a hedge
- * restore that keeps failing too, on a shorter back-off).
+ * and acts beside an episode of another config, planned on the reading with nothing staged, and a group that halts on
+ * a transfer marked CHECK MANUALLY restores the hedge (L2) before it stops (runGroup); 8 noProgress() (a hedge restore
+ * that keeps failing too, on a shorter back-off).
  */
 import { formatUnits } from "viem";
 import { HL_WITHDRAW_RESERVE_USD, maxWithdrawalUsd } from "../bridge/hypercore.ts";
@@ -516,11 +517,14 @@ class EpisodeEngine implements Engine {
     let ep = start;
     const quoted = new Set<number>();
     let expect: LegState | undefined;
+    /** The hedge restore L2 took as the group halted on a transfer marked CHECK MANUALLY (principle 7): it runs halted. */
+    let restoring = false;
     for (let n = 0; n < MAX_STEPS_PER_TICK; n++) {
       ep = this.log.load(ep.id);
       const emergency = ep.plan.kind === "emergency";
-      // L5 stops everything but an emergency (an emergency re-planned into a halted episode still runs).
-      if (ep.halted && !emergency) return this.finish("halted", ep.id, ep.halted.reason);
+      // L5 stops everything but an emergency (an emergency re-planned into a halted episode still runs) and the hedge
+      // restore of a group halted on a transfer.
+      if (ep.halted && !emergency && !restoring) return this.finish("halted", ep.id, ep.halted.reason);
       const snap = this.snap!;
       const order = this.remaining(ep);
       // A step whose key is open (its transfer in flight) waits for it; the rest of the group goes on.
@@ -594,10 +598,30 @@ class EpisodeEngine implements Engine {
       if (out.transferId) {
         const t = this.d.journal.action(out.transferId);
         const note = t ? transferFromJournal(t).note : undefined;
-        if (note?.includes(MANUAL)) return this.halt(ep.id, `transfer ${out.transferId}: ${note}`);
+        if (note?.includes(MANUAL)) {
+          // L5, the hedge kept (principle 7: no CHECK MANUALLY transfer stops the hedge restore). The group's Base steps
+          // ran and its Hyperliquid steps will not: restored now, on the venue that responds, not a tick later (a
+          // one-shot command stops at this halt).
+          const why = `transfer ${out.transferId}: ${note}`;
+          this.markHalted(ep.id, why);
+          const fresh = await this.reread(ep.id);
+          if (restoring || ep.plan.kind === "flat" || typeof fresh === "string" || !unhedged(fresh.policy, this.d.policy.maxNetDeltaRatio)) return this.finish("halted", ep.id, why);
+          const r = this.climb(this.log.load(ep.id), undefined, { level: "L2", reason: `unhedged as the group halts on ${why} (net delta ${this.netDeltaUsd(fresh).toFixed(2)} USD)`, failed: "other" });
+          if (r) return r;
+          restoring = true;
+          expect = undefined;
+          continue;
+        }
       }
       const fresh = await this.reread(ep.id);
       if (typeof fresh === "string") return this.halt(ep.id, "the venues cannot be read after the step");
+      // A venue that cannot be read after the step: its fields are its last good reading, from before the step. Nothing
+      // is checked or re-planned on them (principle 4): anything but an emergency halts (decision 5 rows 9 and 10), and
+      // an emergency acts on, without checking the step's post-state on a venue it cannot read.
+      if (fresh.down.base || fresh.down.hl) {
+        if (!emergency) return this.halt(ep.id, `${fresh.down.base ? `Base cannot be read (${fresh.down.base})` : `Hyperliquid cannot be read (${fresh.down.hl})`} after ${next.step.kind}: only an emergency acts`);
+        if (fresh.down[venueOf(next.step)]) expect = undefined;
+      }
       // Principle 3, matrix row 16: a new emergency on the fresh reading pre-empts the rest of the group.
       if (!emergency) {
         let em: EpisodePlan | undefined;
