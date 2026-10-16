@@ -8,6 +8,7 @@ import type { EngineSnapshot } from "../engine/types.ts";
 import { distances, rebalancePolicy } from "../rebalance/policy.ts";
 import { deriveTargets, type Targets } from "../strategy/targets.ts";
 import type { Journal } from "../state/journal.ts";
+import { pp as pct } from "./assertions.ts";
 import type { RunConfigs } from "./config.ts";
 import { checkPlan, expectTransfer, predictPlan, type ExpectedPlan } from "./expect.ts";
 import type { CapitalProfile } from "./profiles.ts";
@@ -16,7 +17,6 @@ import type { PhaseContext, StageSpec, TriggerMethod } from "./stages.ts";
 import { startRebalances } from "../engine/safe.ts";
 import { EpisodeLog } from "../engine/episode.ts";
 
-const pct = (x: number) => `${(x * 100).toFixed(2)}%`;
 const usd = (x: number) => `$${x.toFixed(2)}`;
 
 const describe = (e: ExpectedPlan) =>
@@ -40,6 +40,8 @@ export interface PreviewInput {
   /** The balances now (absent: not readable, e.g. no Hyperliquid key). */
   snap?: EngineSnapshot;
   targets: Targets;
+  /** The hedge coin's maximum leverage on Hyperliquid (an overlay's targets are derived with it). */
+  maxLeverage: number;
   btcMove1h?: number;
   journal?: Journal;
 }
@@ -55,6 +57,8 @@ export function previewLines(p: PreviewInput): string[] {
   out.push(`  acceptance: spend cap ${a.maxSpendUsd} USD, flatten reserve ${a.flattenReserveUsd} (stop and flatten at ${spendLimit(a).toFixed(2)}), image drop ${pct(a.imageDrop)}, stage deadline ${a.stageDeadlineSeconds} s, no stage after BTC moved ${pct(a.maxBtcMove1h)} in an hour`);
   out.push(`  targets (the defaults): lending ${pct(t.lending.trigger)} → ${pct(t.lending.target)} (emergency ${pct(t.lending.emergency)}), perp ${pct(t.perp.trigger)} → ${pct(t.perp.target)} (emergency ${pct(t.perp.emergency)}) · LTV ${pct(t.targetLtv)}, m_t ${pct(t.perpMarginRatio)}, leverage ${t.leverage.toFixed(2)}x, Base share ${pct(t.lendingShare)}, Hyperliquid ${t.perpLeverage}x`);
   for (const n of profile.notes) out.push(`  note: ${n}`);
+  for (const [id, why] of Object.entries(profile.waive ?? {})) out.push(`  waives ${id} where ${id}.room passes (recorded "waived", pending the plan's amendment): ${why}`);
+  for (const g of profile.gaps ?? []) out.push(`  NOT PROVEN at $${profile.name}: ${g}`);
   if (p.snap) {
     const s = p.snap.policy;
     const b = p.snap.balances;
@@ -74,7 +78,7 @@ export function previewLines(p: PreviewInput): string[] {
       // Triggers and goals computed from the reading only where it is the stage's starting state (idle or hedged).
       const open = p.snap !== undefined && p.snap.policy.collateral > 0 && p.snap.policy.short > 0;
       const fits = p.snap !== undefined && (s.from === "hedged") === open;
-      const ctx: PhaseContext | undefined = fits ? { method: p.method, profile, configs, snap: p.snap!, targets: t, policy: rebalancePolicy(c, t) } : undefined;
+      const ctx: PhaseContext | undefined = fits ? { method: p.method, profile, configs, snap: p.snap!, targets: t, policy: rebalancePolicy(c, t), maxLeverage: p.maxLeverage } : undefined;
       const trigger = ph.trigger ? (ctx ? ph.trigger(ctx).note : "(computed from the reading at the stage)") : "the defaults";
       const goal = ctx ? ph.goal(ctx).kind : goalKind(ph);
       out.push(`    ${j + 1}. ${ph.name}: goal ${goal} · ${trigger}${ph.setup ? ` · setup: lfa bridge --to ${ph.setup({ profile } as PhaseContext).bridge.to} --usd ${ph.setup({ profile } as PhaseContext).bridge.usd}` : ""}${ph.drill ? ` · drill ${ph.drill.spec}${ph.drill.required ? " (needs --drill)" : " (with --drill)"}` : ""}`);
@@ -87,7 +91,7 @@ export function previewLines(p: PreviewInput): string[] {
         if (trig?.skip) out.push(`       now: skipped (${trig.skip})`);
         else {
           const config = configs.with(trig?.overlay);
-          const targets = deriveTargets(config.rebalance, t.lltv, Math.round(1 / (2 * t.maintenanceMargin)));
+          const targets = deriveTargets(config.rebalance, t.lltv, p.maxLeverage);
           const policy = rebalancePolicy(config, targets);
           const goalNow = ph.goal(ctx);
           const plan = predictPlan(goalNow, p.snap!, { config, targets, policy, journal: p.journal! });
@@ -99,7 +103,7 @@ export function previewLines(p: PreviewInput): string[] {
       }
     }
   }
-  out.push(`Abort paths: a precondition that fails refuses the stage (nothing done); a plan that does not match stops the stage before it acts; a failed stage is recovered (the hedge restore and goal local under the defaults, flat when still unsafe) and the run stops (rerun with --from); the stage deadline (${a.stageDeadlineSeconds} s) disarms its reject-until drills and fails it; spend at ${spendLimit(a).toFixed(2)} stops the run and flattens (the ${a.flattenReserveUsd} reserve pays the flatten); a drilled kill restarts the child in-process with the same overlay.`);
+  out.push(`Abort paths: a precondition that fails refuses the stage (nothing done); a plan that does not match stops the stage before it acts; a stage whose trigger finds nothing to act on is skipped, never passed; a venue failure mid-stage (an engine build, a read, the setup) is retried, then recorded as the stage's failure; a failed stage is recovered (the hedge restore and goal local under the defaults, flat when still unsafe, the hedge restore alone when flat fails) and the run stops (rerun with --from); a reading that never saw both venues is not judged; the stage deadline (${a.stageDeadlineSeconds} s) disarms its reject-until drills and fails it; spend at ${spendLimit(a).toFixed(2)}, after any tick or stage, stops the run and flattens (the ${a.flattenReserveUsd} reserve pays the flatten) and caps it: no stage starts on it again (--new-run --acknowledge-spend); a drilled kill restarts the child in-process with the same overlay; live, a run that leaves a position open is watched (the engine's invariants) until Ctrl-C.`);
   out.push(`Spend estimate: ≈ ${usd(cost)} for the stages that run (cap ${usd(a.maxSpendUsd)}, stop at ${usd(spendLimit(a))})${cost >= spendLimit(a) ? ": OVER the stop — run fewer stages or raise the cap" : ""}`);
   return out;
 }

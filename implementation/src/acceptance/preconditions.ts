@@ -22,13 +22,11 @@ import { EPISODE_KIND, type AcceptanceConfig, type EngineSnapshot } from "../eng
 import type { Journal } from "../state/journal.ts";
 import type { StrategyState } from "../state/store.ts";
 import type { Targets } from "../strategy/targets.ts";
-import type { AssertionResult } from "./assertions.ts";
+import { pp as pct, result, type AssertionResult } from "./assertions.ts";
 import type { CapitalProfile } from "./profiles.ts";
 import { spendLimit, type Spend } from "./spend.ts";
 import type { StageSpec } from "./stages.ts";
 
-const result = (id: string, ok: boolean, detail: string): AssertionResult => ({ id, status: ok ? "pass" : "fail", detail });
-const pct = (x: number) => `${(x * 100).toFixed(2)}%`;
 
 export interface PreconditionInput {
   stage: StageSpec;
@@ -67,8 +65,9 @@ export function preconditions(p: PreconditionInput): AssertionResult[] {
     out.push(result("P.state", legs && hedged && safe, `${legs ? `both legs open (${s.collateral} collateral, ${s.short} short)` : "the position is not open"}${legs && !hedged ? ", not hedged" : ""}${legs && !safe ? ", a leg below its emergency distance" : ""}`));
   }
   if (p.state) {
-    const want = p.stage.from === "idle" ? "idle" : "hedged";
-    out.push(result("P.dataDir", p.state.stage === want, `the state file says "${p.state.stage}" (expected "${want}")`));
+    // `lfa deposits` marks a ready, unopened data directory "funded": no position either, as runStart accepts.
+    const want = p.stage.from === "idle" ? ["idle", "funded"] : ["hedged"];
+    out.push(result("P.dataDir", want.includes(p.state.stage), `the state file says "${p.state.stage}" (expected ${want.map((x) => `"${x}"`).join(" or ")})`));
   }
   const limit = spendLimit(p.acceptance);
   out.push(result("P.spend", p.spend.usd < limit, `spent ${p.spend.usd.toFixed(2)} USD so far (costed ${p.spend.costedUsd.toFixed(2)}, loss ${p.spend.lossUsd.toFixed(2)}) < maxSpendUsd ${p.acceptance.maxSpendUsd} − flattenReserveUsd ${p.acceptance.flattenReserveUsd} = ${limit.toFixed(2)}`));

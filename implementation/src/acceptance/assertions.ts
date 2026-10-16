@@ -5,15 +5,18 @@
  *
  * - A1, A2, A4: venue quantities (collateral, debt, short, margin, free USDC) at the oracle and the mark journaled for
  *   the final step of the stage's last episode (check/position.ts's A1, A2, A4 on the legs re-valued there: the margin
- *   moves with the mark by short × Δmark). d_L = target ± 0.6 pp; d_P = target −0.5 / +1.5 pp; lending share ± 3 pp,
- *   leverage ± 4%.
+ *   moves with the mark by short × Δmark). d_L = target ± 0.6 pp; d_P = target −0.5 / +1.5 pp (the plan's bounds,
+ *   judged as they are); lending share ± 3 pp, leverage ± 4%. A2.room, apart: d_P within what the last plan kept off
+ *   the margin by design (its transfers' route fees, ADVERSE_MOVE and the taker fee of its short's reductions), which
+ *   is not the plan's criterion: a profile may waive A2 where A2.room passes (profiles.ts `waive`, recorded "waived").
  * - A1L, A2L: at the prices read now, each leg at or above the stage's trigger (and so its emergency); ΔP recorded.
  * - A3: |Q·r − S| × mark ≤ max(maxNetDeltaRatio × N, $10 + 1 lot) at the live mark.
  * - A5: transfers as planned: each bridge step's one transfer, none outside them, the count and direction the plan
  *   check expected, the amount within 2% of the step's, each arrived with its fee within its quote, a withdrawal's
  *   Hyperliquid debit the amount plus at most $1.01 (check/position.ts A5 on what the venues show).
  * - A6: each resize's routes through allow-listed routers, its minimum out within maxOracleDeviationBps of its input's
- *   oracle value, `via` the service or the library; live, the executor's own history (check/position.ts A6).
+ *   oracle value, `via` the service or the library; live, the executor's own history (check/position.ts A6). Where the
+ *   venue records its swaps, a confirmed resizeLong with no synthetic quote fails it.
  * - A7: within each plan, every Base step settled before its first Hyperliquid action; the only exception is an
  *   emergency's free-margin step (its first).
  * - A8: the executor holds nothing, the wallet ≤ 1000 sats of collateral, ≤ $5 of USDC on each venue beside an open
@@ -41,14 +44,16 @@ import type { StageCheck, StageSpec } from "./stages.ts";
 
 export interface AssertionResult {
   id: string;
-  status: "pass" | "fail" | "n/a";
+  /** waived: failed, and the capital profile waives it where its `.room` passed (profiles.ts `waive`): not a failure of the stage. */
+  status: "pass" | "fail" | "n/a" | "waived";
   detail: string;
 }
 
-const result = (id: string, ok: boolean, detail: string): AssertionResult => ({ id, status: ok ? "pass" : "fail", detail });
-const na = (id: string, detail: string): AssertionResult => ({ id, status: "n/a", detail });
+export const result = (id: string, ok: boolean, detail: string): AssertionResult => ({ id, status: ok ? "pass" : "fail", detail });
+export const na = (id: string, detail: string): AssertionResult => ({ id, status: "n/a", detail });
 const fromCheck = (r: CheckResult, id: string = r.id): AssertionResult => ({ id, status: r.status, detail: r.detail });
-const pp = (x: number) => `${(x * 100).toFixed(2)}%`;
+/** A fraction as a percentage, two decimals. */
+export const pp = (x: number) => `${(x * 100).toFixed(2)}%`;
 
 type Legs = Omit<PolicyState, "inFlight"> & { lot: number };
 
@@ -58,27 +63,29 @@ export function legsAt(s: Legs, at: Pick<PriceStamp, "oracle" | "mark">): Legs {
 }
 
 /**
- * A1, A2 and A4 at the journaled prices `at`, against `targets`. `perpFeeUsd`: what the last phase's plan left off
- * the margin by design, which A2's lower bound allows on top of its 0.5 pp and nothing more: the route fees of its
- * transfers to Hyperliquid (a re-centre's transfer is sized without its fee, unlike a start's), and of its short's
- * reductions ADVERSE_MOVE and the taker fee (policy.ts perpSteps re-adds the released margin net of that room). At
- * $200 that is ≈ 0.15 pp after L3; at $18 ≈ 1 pp.
+ * A1, A2 and A4 at the journaled prices `at`, against `targets`, at the plan's bounds. `perpFeeUsd`: what the last
+ * phase's plan left off the margin by design (the route fees of its transfers to Hyperliquid: a re-centre's transfer is
+ * sized without its fee, unlike a start's; and of its short's reductions ADVERSE_MOVE and the taker fee: policy.ts
+ * perpSteps re-adds the released margin net of that room). It is judged apart, as A2.room: d_P within the plan's lower
+ * bound less that much. At $200 that is ≈ 0.15 pp after L3; at $18 ≈ 1 pp.
  */
 export function assertTargets(s: Legs, at: Pick<PriceStamp, "oracle" | "mark">, targets: Targets, o: { maxEquityUsd?: number; perpFeeUsd?: number } = {}): AssertionResult[] {
   const legs = legsAt(s, at);
   const where = ` (journaled oracle ${at.oracle.toFixed(2)}, mark ${at.mark})`;
   const a1 = fromCheck(checkLending({ legs, targets }));
   const a4 = fromCheck(checkShares({ legs, targets, ...(o.maxEquityUsd !== undefined && { maxEquityUsd: o.maxEquityUsd }) }));
-  let a2 = fromCheck(checkPerp({ legs, targets }));
+  const a2 = fromCheck(checkPerp({ legs, targets }));
   const fee = o.perpFeeUsd ?? 0;
-  if (fee > 0 && legs.short > 0) {
-    const room = fee / (legs.short * legs.mark) / (1 + targets.maintenanceMargin);
-    const d = distances({ ...legs, inFlight: false }, targets).perp;
-    const { below, above } = CHECK_TOLERANCE.perp;
-    const ok = d >= targets.perp.target - below - room - 1e-12 && d <= targets.perp.target + above + 1e-12;
-    a2 = result("A2", ok, `d_P ${pp(d)} at the mark ${legs.mark} (target ${pp(targets.perp.target)} −${pp(below)} − ${pp(room)} for the ${fee.toFixed(2)} USD its plan kept off the margin / +${pp(above)})`);
-  }
-  return [a1, a2, a4].map((r) => ({ ...r, detail: r.detail + where }));
+  const out = [a1, a2];
+  if (fee > 0 && legs.short > 0) out.push(roomResult("A2.room", distances({ ...legs, inFlight: false }, targets).perp, targets.perp.target - CHECK_TOLERANCE.perp.below, fee / (legs.short * legs.mark) / (1 + targets.maintenanceMargin), fee, `d_P at the mark ${legs.mark}`, targets.perp.target + CHECK_TOLERANCE.perp.above));
+  out.push(a4);
+  return out.map((r) => ({ ...r, detail: r.detail + where }));
+}
+
+/** `<id>.room`: `got` at least `bound` less `room` (what the plan kept off by design, `usd`), not the plan's criterion. */
+function roomResult(id: string, got: number, bound: number, room: number, usd: number, what: string, upper = Infinity): AssertionResult {
+  const ok = got >= bound - room - 1e-12 && got <= upper + 1e-12;
+  return result(id, ok, `${what} ${pp(got)} ≥ the plan's bound ${pp(bound)} − ${pp(room)} for the ${usd.toFixed(2)} USD its plan kept off the margin by design (route fees, ADVERSE_MOVE and the taker fee of its reductions): not the plan's criterion, the evidence for a waiver`);
 }
 
 /** ADVERSE_MOVE and the taker fee of the short's reductions in these episodes, at each step's journaled mark (USD). */
@@ -105,6 +112,9 @@ export function assertLive(s: Legs, targets: Targets, journaledMark?: number): A
 }
 
 export const assertHedge = (s: Legs, maxNetDeltaRatio: number): AssertionResult => fromCheck(checkHedge({ legs: s, maxNetDeltaRatio }));
+
+/** The steps of `kind` in the stage's episodes. */
+const stepsOf = (ev: Pick<StageEvidence, "episodes">, kind: string) => ev.episodes.flatMap((ep) => ep.steps.filter((s) => s.intents[0]?.target.kind === kind).map((s) => ({ ep, s })));
 
 /** The bridge steps the stage's episodes ran: their planned amount and the transfer each recorded. */
 function bridgeSteps(episodes: readonly EpisodeState[]) {
@@ -166,15 +176,30 @@ export function assertTransfers(ev: StageEvidence, checks: readonly TransferChec
   return result("A5", problems.length === 0, problems.length ? `${problems.join("; ")} · ${detail}` : detail);
 }
 
+/** A confirmed resizeLong that moved the long by less than this (USD at its oracle) supplied or did nothing: no swap. */
+const SUPPLY_ONLY_USD = 2;
+
 /**
  * A6 on the resizes the stage signed: each quote's router allow-listed (the executor calls only such), `via` one of
  * `via` (live: the service, or the in-process library when it is down; a fork's scripted router), and the least
  * output within maxOracleDeviationBps of the input's oracle value. With the executor's history (live, a fork), its
  * routers and approvals too.
  */
-export function assertSwaps(ev: StageEvidence, o: { allowList: readonly string[]; via: readonly string[]; maxOracleDeviationBps: number; collateralDecimals: number; loanDecimals: number; oracle: number; executor?: ExecutorCheck }): AssertionResult {
+export function assertSwaps(ev: StageEvidence, o: { allowList: readonly string[]; via: readonly string[]; maxOracleDeviationBps: number; collateralDecimals: number; loanDecimals: number; oracle: number; executor?: ExecutorCheck; recorded?: boolean }): AssertionResult {
   const problems: string[] = [];
   const lines: string[] = [];
+  // Each confirmed resize of the long that traded was quoted and signed through the recording resizer (one record per
+  // prepare: a retried step may have more): fewer records than such resizes is a resize no quote of which was seen. A
+  // resize that only supplied the wallet's collateral, or did nothing, swaps nothing: one that moved the long by more
+  // than SUPPLY_ONLY_USD at its oracle (A8 allows ≤ 1000 sats in the wallet, ≈ $1) traded.
+  // The long after the step: its done's observation, else (a done journaled after a restart observes nothing) the next step's reading.
+  const after = (ep: EpisodeState, index: number, observed?: number) => observed ?? ep.steps.find((x) => x.index > index && x.intents[0]?.pre.collateral !== undefined)?.intents[0]!.pre.collateral;
+  const resized = stepsOf(ev, "resizeLong").filter(({ ep, s }) => {
+    const pre = s.intents[0]!.pre.collateral;
+    const post = s.done && after(ep, s.index, s.done.observed.collateral);
+    return s.done !== undefined && pre !== undefined && post !== undefined && Math.abs(post - pre) * s.done.prices.oracle > SUPPLY_ONLY_USD;
+  }).length;
+  if (o.recorded && resized > ev.swaps.length) problems.push(`${resized} resizeLong confirmed, ${ev.swaps.length} quote(s) recorded: a resize confirmed without a synthetic quote`);
   const max = o.maxOracleDeviationBps / 10_000;
   const allowed = (r: string) => o.allowList.some((x) => x.toLowerCase() === r.toLowerCase());
   for (const r of ev.swaps) {
@@ -195,8 +220,8 @@ export function assertSwaps(ev: StageEvidence, o: { allowList: readonly string[]
   }
   const executor = o.executor ? checkSwaps({ executor: o.executor, maxOracleDeviationBps: o.maxOracleDeviationBps }) : undefined;
   if (executor?.status === "fail") problems.push(executor.detail);
-  if (lines.length === 0 && !executor) return na("A6", "no swap quoted in this stage");
-  const detail = [...lines, ...(executor ? [executor.detail] : [])].join("; ");
+  if (lines.length === 0 && !executor && problems.length === 0) return na("A6", resized > 0 && !o.recorded ? `${resized} resizeLong confirmed; this venue does not record its swaps (sim-world's actions hard-wire paperResizer): not judged` : "no swap quoted in this stage");
+  const detail = [...lines, ...(executor ? [executor.detail] : [])].join("; ") || "no quote";
   return result("A6", problems.length === 0, problems.length ? `${problems.join("; ")} · ${detail}` : detail);
 }
 
@@ -379,22 +404,21 @@ export interface StageCheckInput {
   phaseTargets: Targets[];
 }
 
-const stepsOf = (ev: StageEvidence, kind: string) => ev.episodes.flatMap((ep) => ep.steps.filter((s) => s.intents[0]?.target.kind === kind).map((s) => ({ ep, s })));
 const doneEntries = (ev: StageEvidence, episode: string) => ev.trail.filter((e) => e.episode === episode && e.phase === "done");
 
 /** The stage's own conditions (StageSpec.checks), each `<stage>.<check>`. */
 export function stageChecks(c: StageCheckInput): AssertionResult[] {
-  return c.stage.checks.map((k) => {
+  return c.stage.checks.flatMap((k) => {
     const id = `${c.stage.id}.${k}`;
     try {
       return CHECKS[k](c, id);
     } catch (err) {
-      return result(id, false, `could not be judged: ${(err as Error).message}`);
+      return [result(id, false, `could not be judged: ${(err as Error).message}`)];
     }
   });
 }
 
-const CHECKS: Record<StageCheck, (c: StageCheckInput, id: string) => AssertionResult> = {
+const CHECKS: Record<StageCheck, (c: StageCheckInput, id: string) => AssertionResult | AssertionResult[]> = {
   transferWithin120s(c, id) {
     const t = c.ev.transfers.find((x) => x.arrivedAt !== undefined);
     const planned = c.ev.phases[0]?.check?.transfer;
@@ -461,6 +485,7 @@ const CHECKS: Record<StageCheck, (c: StageCheckInput, id: string) => AssertionRe
     return result(id, refused && retried, `${refused ? "the bumped grow was refused in simulation (class refused)" : "the bumped grow was not refused"}; ${retried ? "the L0 retry grew the long" : "no later attempt grew it"}`);
   },
   netLongWithin30s(c, id) {
+    if (c.ev.episodes.length === 0) return na(id, "no episode: nothing to judge");
     const w = unhedgedWindows(c.ev.trail, { ratio: c.ev.before.policy.ratio, lot: c.ev.before.lot, maxNetDeltaRatio: c.maxNetDeltaRatio, mark: c.ev.before.policy.mark }).filter((x) => x.netLong);
     const longest = Math.max(0, ...w.map((x) => x.seconds));
     return result(id, longest <= 30, `longest net-long window ${longest.toFixed(0)} s (at most 30)`);
@@ -491,18 +516,19 @@ const CHECKS: Record<StageCheck, (c: StageCheckInput, id: string) => AssertionRe
     const lending = p.predicted!.cause === "lending";
     const got = lending ? d.lending : d.perp;
     const trigger = lending ? t.lending.trigger : t.perp.trigger;
+    // The plan's bound: the trigger less A1's or A2's tolerance below it.
+    const tol = lending ? CHECK_TOLERANCE.lending : CHECK_TOLERANCE.perp.below;
+    const label = `${lending ? "d_L" : "d_P"} at the journaled ${lending ? `oracle ${at.oracle.toFixed(2)}` : `mark ${at.mark}`}`;
+    const out = [result(id, got >= trigger - tol - 1e-9, `${label} ${pp(got)} (at least the trigger ${pp(trigger)} − ${pp(tol)})`)];
     // The perp's cut re-adds the margin it released less ADVERSE_MOVE of the reduced notional (policy.ts perpSteps keeps
-    // that room free against the mark rising first) and the reduction's taker fee: d_P lands that much under the
-    // trigger, which the bound allows on top of A2's 0.5 pp, and nothing more.
+    // that room free against the mark rising first) and the reduction's taker fee: judged apart, as `.room`.
     const cut = ep?.steps.find((x) => x.intents[0]?.target.kind === "resizeShort" && x.done);
     const reduced = cut ? Math.max(0, (cut.intents[0]!.pre.short ?? 0) - (cut.done!.observed.short ?? 0)) * at.mark : 0;
-    const kept = !lending && legs.short > 0 ? (reduced * (ADVERSE_MOVE + TAKER_FEE)) / (legs.short * at.mark) / (1 + t.maintenanceMargin) : 0;
-    const tol = (lending ? CHECK_TOLERANCE.lending : CHECK_TOLERANCE.perp.below) + kept;
-    return result(
-      id,
-      got >= trigger - tol - 1e-9,
-      `${lending ? "d_L" : "d_P"} ${pp(got)} at the journaled ${lending ? `oracle ${at.oracle.toFixed(2)}` : `mark ${at.mark}`} (at least the trigger ${pp(trigger)} − ${pp(tol)}${kept > 0 ? `: ${pp(kept)} of it the margin the cut of ${reduced.toFixed(2)} USD kept free (ADVERSE_MOVE and the taker fee)` : ""})`,
-    );
+    if (!lending && legs.short > 0 && reduced > 0) {
+      const kept = reduced * (ADVERSE_MOVE + TAKER_FEE);
+      out.push(roomResult(`${id}.room`, got, trigger - tol, kept / (legs.short * at.mark) / (1 + t.maintenanceMargin), kept, label));
+    }
+    return out;
   },
   emergencyWithin60s(c, id) {
     const ep = c.ev.episodes.find((x) => x.planKind === "emergency");
@@ -516,6 +542,7 @@ const CHECKS: Record<StageCheck, (c: StageCheckInput, id: string) => AssertionRe
   },
   hedgedAfterEveryGroup(c, id) {
     const ticks = c.ev.phases.flatMap((p) => p.ticks.filter((t) => t.status === "ran" || t.status === "ended"));
+    if (ticks.length === 0) return na(id, "no group ran: nothing to judge");
     const off = ticks.filter((t) => t.netDeltaUsd > t.toleranceUsd + 1e-9);
     return result(id, off.length === 0, off.length ? `unhedged after ${off.length} group(s): ${off.map((t) => `${t.netDeltaUsd.toFixed(2)} > ${t.toleranceUsd.toFixed(2)}`).join(", ")}` : `hedged after each of ${ticks.length} group(s)`);
   },
@@ -560,6 +587,19 @@ const CHECKS: Record<StageCheck, (c: StageCheckInput, id: string) => AssertionRe
     const ok = eps.length > 0 && eps.every((ep) => ep.end === "completed");
     return result(id, ok, ok ? `the relever completed once the fault disarmed (${eps.map((ep) => ep.id).join(", ")})` : `after the fault: ${eps.map((ep) => `${ep.id} ${ep.end ?? "open"}`).join(", ") || "no episode"}`);
   },
+  withdrawalArrived(c, id) {
+    const named = new Set(stepsOf(c.ev, "bridge").flatMap(({ s }) => s.settled.map((x) => ("transferId" in x ? x.transferId : undefined)).filter((x): x is string => x !== undefined)));
+    const t = c.ev.transfers.find((x) => x.transfer.direction === "fromHyperCore" && named.has(x.transfer.id));
+    if (!t) return result(id, false, "no withdrawal by a bridge step of the stage");
+    return result(id, t.transfer.status === "arrived", `withdrawal ${t.transfer.id} of ${formatUnits(t.transfer.amount, 6)} USDC Hyperliquid → the chain: ${t.transfer.status}${t.arrivedAt !== undefined ? ` in ${((t.arrivedAt - t.startedAt) / 1000).toFixed(0)} s` : ""}`);
+  },
+  repaidOnArrival(c, id) {
+    const t = c.ev.transfers.find((x) => x.transfer.direction === "fromHyperCore" && x.arrivedSeq !== undefined);
+    if (!t) return result(id, false, "no withdrawal arrived");
+    const repay = c.ev.trail.find((e) => e.phase === "done" && e.seq > t.arrivedSeq! && c.ev.trail.some((i) => i.phase === "intent" && i.episode === e.episode && i.index === e.index && (i.data as StepIntent).target.kind === "repay"));
+    const repaid = repay ? ((c.ev.trail.find((i) => i.phase === "intent" && i.episode === repay.episode && i.index === repay.index)!.data as StepIntent).pre.debt ?? 0) - ((repay.data as StepDone).observed.debt ?? 0) : 0;
+    return result(id, repay !== undefined && repaid > 0, repay ? `the arrival (seq ${t.arrivedSeq}) repaid ${repaid.toFixed(2)} USD of debt (seq ${repay.seq})` : `no repay confirmed after the arrival (seq ${t.arrivedSeq})`);
+  },
   closedClean(c, id) {
     const s = c.ev.after.policy;
     const hl = c.ev.after.balances.hyperliquid.withdrawable + c.ev.after.balances.hyperliquid.spotUsdc;
@@ -596,7 +636,7 @@ export function assertStage(o: {
   const perpFeeUsd = fees + kept;
   if (stage.endAt === "last" && at) out.push(...assertTargets(s, at, o.endTargets, { ...(o.endConfig.capital.maxEquityUsd !== undefined && { maxEquityUsd: o.endConfig.capital.maxEquityUsd }), perpFeeUsd }));
   else if (stage.endAt === "last") out.push(na("A1", "no step journaled prices"), na("A2", "no step journaled prices"), na("A4", "no step journaled prices"));
-  else out.push(...["A1", "A2", "A4"].map((id) => na(id, stage.endAt === "flat" ? "flat: no position" : "not judged at targets (a partial rewind)")));
+  else out.push(...["A1", "A2", "A4"].map((id) => na(id, stage.endAt === "flat" ? "flat: no position" : "not judged at the targets: this stage ends off them by design (a partial rewind, or a resize under Hyperliquid's minimum)")));
   if (stage.endAt !== "flat") out.push(...assertLive(s, o.endTargets, at?.mark));
   out.push(assertHedge(s, o.endConfig.monitor.maxNetDeltaRatio));
   out.push(assertTransfers(ev, o.transferChecks, o.expectedTransfers));
@@ -610,5 +650,17 @@ export function assertStage(o: {
   return out;
 }
 
-/** The stage passed: no assertion failed. */
+/** The stage passed: no assertion failed (a waived one is not a failure). */
 export const passed = (rs: readonly AssertionResult[]) => rs.every((r) => r.status !== "fail");
+
+/**
+ * Waive the failures `waive` lists (a capital profile's: id → why) where their `.room` result passed: each kept with
+ * its strict detail, status "waived" and the reason. Nothing else changes.
+ */
+export function applyWaivers(rs: readonly AssertionResult[], waive: Readonly<Record<string, string>> = {}): AssertionResult[] {
+  return rs.map((r) => {
+    const why = waive[r.id];
+    const room = rs.find((x) => x.id === `${r.id}.room`);
+    return r.status === "fail" && why && room?.status === "pass" ? { ...r, status: "waived", detail: `${r.detail} · WAIVED (${why}; ${room.id} passed)` } : r;
+  });
+}

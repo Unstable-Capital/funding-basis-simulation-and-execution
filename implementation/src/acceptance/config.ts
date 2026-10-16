@@ -13,7 +13,7 @@ import { join } from "node:path";
 import DEFAULT_CONFIG from "../../config/default.json" with { type: "json" };
 import { deepMerge, parseConfig } from "../config/load.ts";
 import type { Config } from "../config/schema.ts";
-import { configHash, type AcceptanceConfig } from "../engine/types.ts";
+import type { AcceptanceConfig } from "../engine/types.ts";
 
 const isObject = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
 
@@ -70,6 +70,3 @@ export function rebalanceOverlay(market: string, r: { lending?: SideOverlay; per
   return { markets: { [market]: { rebalance: { ...(r.lending && { lending: r.lending }), ...(r.perp && { perp: r.perp }), ...(r.relever !== undefined && { relever: r.relever }) } } } };
 }
 export type SideOverlay = { trigger: number; gap: number; emergency?: number };
-
-/** A short name for a config's hash, as the records print it. */
-export const shortHash = (c: Config) => configHash(c).slice(0, 12);

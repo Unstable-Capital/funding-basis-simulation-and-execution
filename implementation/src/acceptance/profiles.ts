@@ -1,6 +1,6 @@
 import type { AcceptanceStage } from "../engine/types.ts";
 import type { SideOverlay } from "./config.ts";
-import type { TriggerMethod } from "./stages.ts";
+import { dropWithdrawal, type StageSpec, type TriggerMethod } from "./stages.ts";
 export interface CapitalProfile {
     name: "200" | "18";
     equityUsd: number;
@@ -18,6 +18,9 @@ export interface CapitalProfile {
     order?: AcceptanceStage[];
     method?: TriggerMethod;
     costs?: Partial<Record<AcceptanceStage, number>>;
+    waive?: Readonly<Record<string, string>>;
+    gaps?: readonly string[];
+    variants?: Partial<Record<AcceptanceStage, (s: StageSpec) => StageSpec>>;
     notes: string[];
 }
 export const RECORD: CapitalProfile = new Proxy({} as any, {get(){ throw Error("Operational rehearsal presets are omitted from this edition"); }});
