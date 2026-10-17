@@ -65,6 +65,24 @@ export function runConfigs(raw: Record<string, unknown>): RunConfigs {
   };
 }
 
+/** engine.maxUnhedgedSeconds a fork rehearsal runs under, at least (see rehearsalConfigs). */
+export const REHEARSAL_MAX_UNHEDGED_SECONDS = 300;
+
+/**
+ * A fork rehearsal's configs (`lfa acceptance --rehearse`, and the rehearsal before every `--execute`): the run's, with
+ * engine.maxUnhedgedSeconds at least REHEARSAL_MAX_UNHEDGED_SECONDS rather than the live 60. On a fresh fork each real
+ * route's quote check and simulation fetch the pools' state from the archive RPC, a minute or two per swap (seconds
+ * live; L1's window was 112 s on the real-route twin), so a window that holds a swap would fail its check there, and
+ * the engine's L2→L5 escalation (an L0 retry past l2Since + maxUnhedgedSeconds halts) would stop what the live run
+ * completes in seconds. The setting is the engine's, not only the judging threshold: the rehearsal does not exercise
+ * the 60 s escalation (the scripted twin and the unit tests do). The live stages keep the run's own configs; the
+ * rehearsal's journal is thrown away, so its config hash matters to nothing live.
+ */
+export function rehearsalConfigs(c: RunConfigs): RunConfigs {
+  const seconds = Math.max(c.base.engine.maxUnhedgedSeconds, REHEARSAL_MAX_UNHEDGED_SECONDS);
+  return runConfigs(deepMerge(c.raw, { engine: { maxUnhedgedSeconds: seconds } }) as Record<string, unknown>);
+}
+
 /** The rebalance overlay of the traded market: a side's trigger and gap (its emergency re-derived unless given), or `relever`. */
 export function rebalanceOverlay(market: string, r: { lending?: SideOverlay; perp?: SideOverlay; relever?: number }): object {
   return { markets: { [market]: { rebalance: { ...(r.lending && { lending: r.lending }), ...(r.perp && { perp: r.perp }), ...(r.relever !== undefined && { relever: r.relever }) } } } };

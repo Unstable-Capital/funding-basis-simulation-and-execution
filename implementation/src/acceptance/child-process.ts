@@ -12,16 +12,71 @@
  *   loop on the same wiring, under the defaults with no drill, until SIGTERM.
  * `fork`: the scripted fork twin's venue descriptor (fork.ts), mode fork only; live without it.
  *
+ * How it stops (stopWiring): SIGTERM (its supervisor stopping it, or forwarding the operator's interrupt) or SIGINT
+ * ends a call after the tick in progress, a second one at once; SIGHUP is ignored (a child runs in a session of its
+ * own: a terminal's hangup is its supervisor's to handle); a supervisor that dies (the child re-parented) stops it
+ * likewise, and the CLI then starts the between-stage watcher once the journal is released (processes.ts
+ * watchIfOrphaned): the open overlay episode is the watcher's `lfa run`'s, which aborts it to local.
+ *
  * The CLI builds the venue (cli/acceptance.ts: live, or the fork twin's); the unit tests hand sim-world's.
  */
 import { readFileSync } from "node:fs";
 import type { Journal } from "../state/journal.ts";
-import { NO_FAULTS, type Faults, type Goal } from "../engine/types.ts";
+import type { Faults, Goal } from "../engine/types.ts";
 import { Daemon, type DaemonVenue } from "../daemon/daemon.ts";
 import type { Logger } from "../log/logger.ts";
 import type { Alerter } from "../monitor/alerts.ts";
 import { childFiles, decodeJson, drillFaults, encodeJson, fileSink, runChild, writeAtomic, type ChildCall, type ChildHost } from "./child.ts";
 import type { RunConfigs } from "./config.ts";
+
+/** How a child process is told to stop (see the module comment). */
+export interface StopWiring {
+  /** Aborted on SIGTERM or SIGINT, or once the supervisor is gone: the call stops after the tick in progress. */
+  readonly signal: AbortSignal;
+  /** The supervisor that started this process is gone (its parent changed): no one will start the watcher but the child. */
+  orphaned(): boolean;
+  dispose(): void;
+}
+
+/**
+ * The child's stop wiring on `events` (the process): SIGTERM and SIGINT abort `signal` (a second one exits 130 at once),
+ * SIGHUP is ignored, and with `watchParent` a parent pid other than the one at the start (looked at every `everyMs`,
+ * default 1 s) aborts it too. The daemon's stand-in does not watch its parent: a watcher meant to outlive it.
+ */
+export function stopWiring(o: { events: Pick<NodeJS.EventEmitter, "on" | "off">; ppid: () => number; exit: (code: number) => void; print: (line: string) => void; watchParent: boolean; everyMs?: number }): StopWiring {
+  const stop = new AbortController();
+  const parent = o.ppid();
+  const onStop = (signal: string) => {
+    if (stop.signal.aborted) return o.exit(130);
+    o.print(`${signal}: stopping after the tick in progress (again to quit at once)`);
+    stop.abort();
+  };
+  const onTerm = () => onStop("SIGTERM");
+  const onInt = () => onStop("SIGINT");
+  const onHup = () => o.print("SIGHUP ignored: this child runs in a session of its own (its supervisor handles a terminal's hangup)");
+  o.events.on("SIGTERM", onTerm);
+  o.events.on("SIGINT", onInt);
+  o.events.on("SIGHUP", onHup);
+  const orphaned = () => o.watchParent && o.ppid() !== parent;
+  const timer = o.watchParent
+    ? setInterval(() => {
+        if (stop.signal.aborted || !orphaned()) return;
+        o.print("the supervisor died: stopping after the tick in progress, then starting the between-stage watcher (`lfa run --emergency-only`)");
+        stop.abort();
+      }, o.everyMs ?? 1_000)
+    : undefined;
+  timer?.unref();
+  return {
+    signal: stop.signal,
+    orphaned,
+    dispose() {
+      if (timer) clearInterval(timer);
+      o.events.off("SIGTERM", onTerm);
+      o.events.off("SIGINT", onInt);
+      o.events.off("SIGHUP", onHup);
+    },
+  };
+}
 
 /** The environment variable naming a child's spec file (the supervisor writes it). */
 export const CHILD_SPEC = "LFA_ACCEPTANCE_CHILD";

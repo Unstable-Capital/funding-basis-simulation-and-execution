@@ -11,7 +11,9 @@
  *   with LFA_FAULTS and --drill stripped, stopped with SIGTERM once the journal shows it quiescent, before the
  *   supervisor does anything itself. Between stages `lfa run --emergency-only` watches the position (it outlives the
  *   invocation: a reviewer reads each stage's record before the next `--only`); each stage stops it first. A supervisor
- *   that dies leaves its child's episode under the overlay's hash: the next `lfa run` aborts it to `local`.
+ *   that dies leaves its child's episode under the overlay's hash: the child stops after its tick and starts the
+ *   watcher, whose `lfa run` aborts it to `local` once its keys settle; an interrupted one (Ctrl-C, SIGTERM, a
+ *   terminal's hangup) stops the child after its tick and starts the watcher itself before it exits.
  * - in-process (a fork rehearsal; sim-world in the unit tests): runChild in this process, a drilled kill a
  *   SimulatedKill that rebuilds everything in-process (`restarted`), as a new child would.
  *
@@ -45,8 +47,8 @@
  * local under the defaults, with the engine's invariants, an emergency and the hedge restore, first; flat when still
  * unsafe; the hedge restore alone when even flat fails), then the run stops; `--from` resumes.
  *
- * Spend is capped: at maxSpendUsd − flattenReserveUsd (checked by the child after every tick and by the supervisor
- * after every stage, whatever its status) the run stops and flattens, which the reserve pays for; the run is then
+ * Spend is capped: at maxSpendUsd − flattenReserveUsd (checked by the child after every tick, by the supervisor at
+ * every look while `lfa run` runs a daemon phase, and by the supervisor after every stage, whatever its status) the run stops and flattens, which the reserve pays for; the run is then
  * "capped" and no stage starts on it again. A run spans invocations: `--only Lk` continues the latest live run that is
  * not complete (its run.json keeps the run's starting equity and journal position, and what it has spent), so the cap
  * counts every stage of it, reruns included; a capped run, or one under another capital profile, is refused, and a new
@@ -96,8 +98,6 @@ import { recordDir, writeRecord } from "./record.ts";
 import { costed, equityOf, feeEstimate, spendLimit, spendOf, type Spend } from "./spend.ts";
 import type { PhaseContext, StagePhase, StageSpec, TriggerMethod } from "./stages.ts";
 
-export { downOf } from "./child.ts";
-
 /** The engine on the venue under one config, with what the commands print through. */
 export interface StageEngine {
   ev: CommandVenue;
@@ -136,8 +136,11 @@ export interface Supervisor {
   unwatch(): Promise<string>;
   /** Start `lfa run --emergency-only` to watch the position until the next stage (it outlives this invocation). */
   watch(): Promise<string>;
-  /** A `daemon` phase: `lfa run` (LFA_FAULTS and --drill stripped) until the journal shows it quiescent after `fromSeq`, then SIGTERM. */
-  daemon(o: { fromSeq: number; deadline: number }): Promise<ChildResult>;
+  /**
+   * A `daemon` phase: `lfa run` (LFA_FAULTS and --drill stripped) until the journal shows it quiescent after `fromSeq`,
+   * then SIGTERM; stopped likewise once `spend` (the run's cap, as a child checks it) is reached, its result `capped`.
+   */
+  daemon(o: { fromSeq: number; deadline: number; spend?: { fromSeq: number; limitUsd: number } }): Promise<ChildResult>;
 }
 
 /** Where a run acts: the live venues, a fork rehearsal of them, or (tests) sim-world. */
@@ -551,7 +554,7 @@ async function runStage(d: StageDeps): Promise<StageRecord> {
       d.print(`  ${phase.name} — ${trigger.note}${drill ? ` · drill ${drill}` : ""}`);
       if (phase.setup) {
         const { bridge } = phase.setup(c);
-        const s = await children.run({ label: `${label} setup`, ...(trigger.overlay && { overlay: trigger.overlay }), run: { setup: { to: bridge.to, usd: bridge.usd } }, fromSeq: run.fromSeq, deadline, spend }, { restarted: false });
+        const s = await children.run({ label: `${label} setup`, ...(trigger.overlay && { overlay: trigger.overlay }), run: { setup: { to: bridge.to, usd: bridge.usd } }, fromSeq: run.fromSeq, deadline, spend, configHash: run.configHash }, { restarted: false });
         if (s.exit !== "done" || s.outcome !== "idle") throw new Error(s.error ?? `the setup ${s.exit === "killed" ? "was killed" : `ended ${s.outcome}`}`);
         const t = s.transfer;
         run.setup = `lfa bridge --to ${bridge.to} --usd ${bridge.usd}: ${t?.transfer ? `transfer ${t.transfer.id} ${t.transfer.status}` : "nothing sent"}`;
@@ -588,6 +591,7 @@ async function runStage(d: StageDeps): Promise<StageRecord> {
       fromSeq: run.fromSeq,
       deadline,
       spend,
+      configHash: run.configHash,
     };
     if (phase.daemon && venue.supervisor) {
       d.supervision.push(`${label}: \`lfa run\` (the unmodified daemon, LFA_FAULTS and --drill stripped) until quiescent, then SIGTERM`);
@@ -595,7 +599,7 @@ async function runStage(d: StageDeps): Promise<StageRecord> {
     }
     let killed: string | undefined;
     for (let restarts = 0; ; restarts++) {
-      const r = phase.daemon && venue.supervisor ? await venue.supervisor.daemon({ fromSeq: run.fromSeq, deadline }) : await children.run(call, { restarted: restarts > 0 });
+      const r = phase.daemon && venue.supervisor ? await venue.supervisor.daemon({ fromSeq: run.fromSeq, deadline, spend }) : await children.run(call, { restarted: restarts > 0 });
       run.ticks.push(...r.ticks);
       d.swaps.push(...r.swaps);
       if (r.exit === "killed") {
@@ -784,7 +788,7 @@ async function verdictOf(venue: AcceptanceVenue, configs: RunConfigs, se: StageE
 
 /** A child under the defaults (no overlay, no drill) driving `goal` (`flatten`: flat from any state), as a recovery step. */
 async function driveStep(venue: AcceptanceVenue, configs: RunConfigs, children: Children, goal: Goal, o: { label: string; flatten?: boolean; restarted?: boolean }): Promise<RecoveryRecord["steps"][number]> {
-  const call: ChildCall = { label: o.label, run: { goal, ...(o.flatten && { flatten: true }) }, fromSeq: journalSeq(venue.journal), deadline: venue.now() + recoveryMs(venue, configs) };
+  const call: ChildCall = { label: o.label, run: { goal, ...(o.flatten && { flatten: true }) }, fromSeq: journalSeq(venue.journal), deadline: venue.now() + recoveryMs(venue, configs), configHash: configHash(configs.base) };
   let r: ChildResult;
   try {
     r = await children.run(call, { restarted: o.restarted ?? false });

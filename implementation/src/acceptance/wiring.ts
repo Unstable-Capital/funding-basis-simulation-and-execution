@@ -13,7 +13,8 @@ import { formatUnits, type Address } from "viem";
 import { bridgeAddresses, CCTP_CHAINS, type EvmChain } from "../bridge/addresses.ts";
 import { runTransfer, venueTransferSteps } from "../bridge/command.ts";
 import { createIris } from "../bridge/cctp.ts";
-import { errorLine } from "../bridge/types.ts";
+import { BRIDGE_KIND, errorLine, transferFromJournal, type Bridge } from "../bridge/types.ts";
+import { createPinnedReader } from "../chain/rpc.ts";
 import { tokenBalance } from "../capital/deposits.ts";
 import type { TransferCheck } from "../check/position.ts";
 import { readCheckInput, readExecutor } from "../check/read.ts";
@@ -24,7 +25,9 @@ import type { Config } from "../config/schema.ts";
 import type { ReadFresh } from "../engine/types.ts";
 import { createReadFresh, pinnedBaseReads } from "../exec/snapshot.ts";
 import { deriveTargets, type Targets } from "../strategy/targets.ts";
-import type { Venue } from "../cli/venue.ts";
+import { liveBridge, liveTrader, type Venue, type VenueChain } from "../cli/venue.ts";
+import type { KeyedHyperliquid } from "../perp/keyed.ts";
+import { loadStrategyWallet } from "../wallet/accounts.ts";
 import type { FaultPoint } from "../engine/types.ts";
 import { SimulatedKill } from "../exec/drill.ts";
 import { longResizer, prepareAuthorization, prepareRouters, verifyExecutor } from "../executor/executor.ts";
@@ -34,6 +37,7 @@ import type { Journal } from "../state/journal.ts";
 import { routersFor } from "../swap/aggregator.ts";
 import { result, type AssertionResult } from "./assertions.ts";
 import { hourMove } from "./btc.ts";
+import { retrying } from "./child.ts";
 import { recordingResizer, transfersSince } from "./evidence.ts";
 import type { AcceptanceVenue, StageEngine, Supervisor } from "./harness.ts";
 
@@ -72,13 +76,17 @@ function journaledChecks(journal: Journal, since: number, credited: boolean): Tr
  * directory's (journal-view.ts), the children its writers. `child`: this process is one of those children, so a
  * drilled kill is a SIGKILL of it (engineVenue's default) rather than a SimulatedKill the harness rebuilds from.
  */
-export async function venueHarness(ctx: Context, v: Venue, o: { journal: Journal; label: "live" | "rehearsal"; supervisor?: Supervisor; child?: boolean }): Promise<AcceptanceVenue> {
+export async function venueHarness(ctx: Context, v: Venue, o: { journal: Journal; label: "live" | "rehearsal"; supervisor?: Supervisor; child?: boolean; print?: (line: string) => void; clock?: { now(): number; sleep(ms: number): Promise<void> } }): Promise<AcceptanceVenue> {
   const { journal } = o;
   const coin = ctx.market.hedge.coin;
-  const chainId = await v.client.getChainId();
+  // Its start-up reads retried (ENGINE_TRIES, backing off): a child process builds this first, and Hyperliquid's info
+  // API sometimes takes over 10 s here.
+  const clock = o.clock ?? { now: Date.now, sleep: realSleep };
+  const tried = { ...(o.print && { print: o.print }) };
+  const chainId = await retrying(clock, "the chain's id", () => v.client.getChainId(), tried);
   const info = new InfoClient({ transport: new HttpTransport({ timeout: INFO_TIMEOUT_MS }) });
   const scripted = v.prices !== undefined;
-  const maxLeverage = (await (await v.perp()).readMarket(coin)).maxLeverage;
+  const maxLeverage = (await retrying(clock, `Hyperliquid's ${coin} market`, async () => (await v.perp()).readMarket(coin), tried)).maxLeverage;
   // In-process, a drilled kill ends the child, which the harness rebuilds with the same overlay; a child process dies.
   const kill = (point: FaultPoint): never => {
     throw new SimulatedKill(point);
@@ -170,15 +178,23 @@ export async function venueHarness(ctx: Context, v: Venue, o: { journal: Journal
   };
 }
 
+/** What venueReadings reads through: a Venue's reader, user, keyed Hyperliquid and bridge, or readVenue's (nothing that signs). */
+export interface ReadingVenue {
+  chain: Pick<VenueChain, "reader">;
+  user: Address;
+  perp(): Promise<KeyedHyperliquid>;
+  bridge(journal: Journal): Promise<Pick<Bridge, "inFlight" | "quote">>;
+}
+
 /**
  * The engine's two readings on venue `v`, with nothing built that acts: engineVenue's `readRaw` (createReadFresh over
  * pinnedBaseReads on the venue's own reader, its keyed Hyperliquid and its bridge) and `readFresh` (startReads around
  * it: the start's fee quote and credit wait), under `config` (default ctx.config), with the targets engineVenue derives.
- * `lfa acceptance --plan` and the capital profile's choice read the live balances through it. It composes the pieces
- * engineVenue composes, in the same order; cross-phase request (cli/engine-venue.ts): export this composition from
- * the wiring module, engineVenue built on it, and this becomes an import of it.
+ * `lfa acceptance --plan` and the capital profile's choice read the live balances through it (readVenue). It composes
+ * the pieces engineVenue composes, in the same order; cross-phase request (cli/engine-venue.ts): export this
+ * composition from the wiring module, engineVenue built on it, and this becomes an import of it.
  */
-export async function venueReadings(ctx: Pick<Context, "config" | "log">, v: Pick<Venue, "chain" | "user" | "perp" | "bridge">, o: { journal: Journal; config?: Config; now?: () => number; sleep?: (ms: number) => Promise<void> }): Promise<{ readRaw: ReadFresh; readFresh: ReadFresh; targets: Targets }> {
+export async function venueReadings(ctx: Pick<Context, "config" | "log">, v: ReadingVenue, o: { journal: Journal; config?: Config; now?: () => number; sleep?: (ms: number) => Promise<void> }): Promise<{ readRaw: ReadFresh; readFresh: ReadFresh; targets: Targets }> {
   const config = o.config ?? ctx.config;
   const market = config.markets[config.strategy.market]!;
   const now = o.now ?? Date.now;
@@ -189,6 +205,38 @@ export async function venueReadings(ctx: Pick<Context, "config" | "log">, v: Pic
   const readRaw = createReadFresh({ market, base: pinnedBaseReads({ reader: v.chain.reader, market, user: v.user }), hl, bridge, now, sleep });
   const readFresh = startReads(readRaw, { config, targets, bridge, journal: o.journal, now, sleep, log: ctx.log });
   return { readRaw, readFresh, targets };
+}
+
+/**
+ * The live venue's reads with nothing that signs on the chain (`lfa acceptance --plan`, the capital profile's choice):
+ * the chain's pinned reader over its healthy RPCs, the strategy wallet's address (STRATEGY_ADDRESS, or the key's), the
+ * keyed Hyperliquid trader (its signer checked: HL_ACCOUNT_ADDRESS and HL_SIGNER_PRIVATE_KEY; it only reads here), and
+ * the journal's transfers in flight; the bridge's fee quote (a start's reading) only with the strategy key (liveBridge),
+ * else refused, and the start's reading then falls back to the raw one. Undefined without the address or the Hyperliquid
+ * variables (`missing` says which).
+ */
+export function readVenue(ctx: Context): { venue: ReadingVenue; quotes: boolean } | { missing: string } {
+  const wallet = loadStrategyWallet(ctx.env);
+  const missing = [...(!wallet ? ["STRATEGY_ADDRESS (or STRATEGY_PRIVATE_KEY)"] : []), ...(!ctx.env.HL_ACCOUNT_ADDRESS ? ["HL_ACCOUNT_ADDRESS"] : []), ...(!ctx.env.HL_SIGNER_PRIVATE_KEY ? ["HL_SIGNER_PRIVATE_KEY"] : [])];
+  if (!wallet || missing.length > 0) return { missing: missing.join(", ") };
+  const reader = createPinnedReader(
+    ctx.chain.healthy.map((e) => e.url),
+    ctx.chainCfg.chainId,
+    { floor: ctx.chain.floor },
+  );
+  let trader: KeyedHyperliquid | undefined;
+  return {
+    quotes: wallet.signer !== undefined,
+    venue: {
+      chain: { reader },
+      user: wallet.address,
+      perp: async () => (trader ??= liveTrader(ctx)),
+      bridge: async (journal) =>
+        wallet.signer
+          ? liveBridge(ctx, journal)
+          : { inFlight: () => journal.open(BRIDGE_KIND).map(transferFromJournal), quote: () => Promise.reject(new Error("the bridge's fee is quoted with STRATEGY_PRIVATE_KEY only")) },
+    },
+  };
 }
 
 /**

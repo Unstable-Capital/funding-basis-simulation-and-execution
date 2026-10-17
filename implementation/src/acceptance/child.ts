@@ -114,6 +114,12 @@ export interface ChildCall {
   deadline: number;
   /** The spend cap, costed from the journal: stop once the spend since `fromSeq` reaches `limitUsd`. */
   spend?: { fromSeq: number; limitUsd: number };
+  /**
+   * The config hash the supervisor plan-checked for this call (the phase's; the defaults' for its own errands): a child
+   * whose config (the base with its overlay) hashes otherwise refuses before it builds anything that acts (a stale
+   * overlay file, say).
+   */
+  configHash?: string;
 }
 
 export interface ChildResult {
@@ -130,6 +136,8 @@ export interface ChildResult {
   configHash?: string;
   /** false: it never got going (its engine could not be built, or the process failed before running): nothing acted. */
   started?: false;
+  /** It refused to start (its config was not the plan-checked one, or the supervisor is stopping): starting it again would not help. */
+  refused?: true;
   /** The setup's transfer. */
   transfer?: { id: string; transfer?: Transfer };
   ticks: TickSample[];
@@ -160,6 +168,10 @@ export async function runChild(host: ChildHost, configs: RunConfigs, call: Child
   const config = configs.with(call.overlay);
   const hash = configHash(config);
   const done = (r: Omit<ChildResult, "exit" | "ticks" | "swaps" | "configHash">): ChildResult => ({ exit: "done", configHash: hash, ...r, ticks: o.sink.ticks, swaps: o.sink.swaps });
+  // Only under the config the supervisor plan-checked: checked before anything is built.
+  if (call.configHash !== undefined && hash !== call.configHash) {
+    return done({ outcome: "failed", started: false, refused: true, error: `refused: this child's config (the base with its overlay) hashes to ${hash.slice(0, 12)}, not the ${call.configHash.slice(0, 12)} its supervisor plan-checked (a stale overlay file?): nothing built, nothing acted` });
+  }
   let se: StageEngine;
   try {
     se = await retrying(host, o.restarted ? "the restarted child" : "the child's engine", () => host.engine(config, o.faults, { restarted: o.restarted, swaps: o.sink.swaps }), { deadline: call.deadline, ...(o.print && { print: o.print }) });
