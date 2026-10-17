@@ -39,7 +39,7 @@ import { Daemon } from "../daemon/daemon.ts";
 import { journalHolder } from "../daemon/lock.ts";
 import { EX_CONFIG, EX_TEMPFAIL, Refusal, refuseDaemonInputs } from "../daemon/refuse.ts";
 import { routeSignals } from "../daemon/signals.ts";
-import { capAlertText, capExcessUsd, exitCodeOf, failureKey, preflight, RestartAlerts, restartAlertsFile, restartNote } from "../daemon/startup.ts";
+import { capAlertText, capExcessUsd, exitCodeOf, failureKey, isAcceptanceWatcher, preflight, RestartAlerts, restartAlertsFile, restartNote } from "../daemon/startup.ts";
 import { EpisodeLog, NO_STAGED } from "../engine/episode.ts";
 import { NO_FAULTS, type Goal, type TickResult } from "../engine/types.ts";
 import { verifyExecutor } from "../executor/executor.ts";
@@ -130,21 +130,27 @@ async function main(): Promise<void> {
     };
 
     const open = new EpisodeLog(journal).openIds();
+    // The acceptance run's watcher, started and stopped around every child: its start and stop to the log only.
+    const watcher = isAcceptanceWatcher(process.env);
+    const notice = async (text: string, send: () => Promise<unknown>) => {
+      if (!watcher) return send();
+      console.log(`${new Date().toISOString()} ${text}`);
+      ctx.log.info("notice", { text });
+    };
     const onStart = async (ev: EngineVenue) => {
       known.started = true;
-      await restartAlerts()?.send(
-        "info",
-        "started",
-        `lfa run started (pid ${process.pid}): goal ${goal.kind}, wallet ${signer.address}, config ${ev.configHash.slice(0, 12)}, data directory ${ctx.dataDir}, alerts ${telegram ? "to Telegram" : "to the log and stdout only"}` +
-          (open.length > 0 ? `; resuming episode ${open.join(", ")}` : ""),
-      );
+      const text =
+        `lfa run started (pid ${process.pid}): goal ${goal.kind}, wallet ${signer.address}, config ${ev.configHash.slice(0, 12)}, data directory ${ctx.dataDir}, alerts ${telegram ? "to Telegram" : "to the log and stdout only"}${watcher ? " (the acceptance run's watcher: its start and stop to the log only)" : ""}` +
+        (open.length > 0 ? `; resuming episode ${open.join(", ")}` : "");
+      await notice(text, async () => restartAlerts()?.send("info", "started", text));
       await capAlert(ev);
     };
     const daemon = new Daemon({ goal, build, config: ctx.config, reload: () => loadConfig(ctx.dataDir).config, alerter, log: ctx.log, onTick, onStart });
     signals.attach(daemon);
 
     const r = await daemon.run();
-    await alerter.send("info", `lfa run stopped (${daemon.stopped ?? r.stopped}) after ${r.ticks} tick(s)${r.reloads > 0 ? `, ${r.reloads} config reload(s)` : ""}`);
+    const stopped = `lfa run stopped (${daemon.stopped ?? r.stopped}) after ${r.ticks} tick(s)${r.reloads > 0 ? `, ${r.reloads} config reload(s)` : ""}`;
+    await notice(stopped, () => alerter.send("info", stopped));
     restartAlerts()?.forget("started");
   } finally {
     journal.close();

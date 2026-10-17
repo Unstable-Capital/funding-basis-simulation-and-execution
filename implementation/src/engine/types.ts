@@ -724,8 +724,17 @@ export type EngineConfig = z.infer<typeof engineConfigSchema>;
 /** The `acceptance` config block (P8a). */
 export const acceptanceConfigSchema = z
   .strictObject({
+    /** One run's cap (a run spans `--only` invocations): no stage starts, and a stage stops, at it less the flatten reserve. */
     maxSpendUsd: z.number().positive(),
-    /** Kept out of maxSpendUsd for the flatten an aborted run ends with. */
+    /**
+     * What the operator authorised across runs (P8c: ≤ $30, reruns included): every live run's spend in the data
+     * directory's logs counts, and a run stops (as at its own cap) at what this leaves of it, less the flatten reserve.
+     */
+    maxTotalSpendUsd: z.number().positive().default(30),
+    /**
+     * Kept out of the cap for the flatten an aborted run ends with: at least this, or what closing the position at the
+     * time may cost at worst when more (acceptance/spend.ts flattenReserve).
+     */
     flattenReserveUsd: z.number().min(0),
     /** L5's image drop. */
     imageDrop: z.number().gt(0).lt(1),

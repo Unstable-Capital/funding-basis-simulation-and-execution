@@ -1,5 +1,5 @@
 import { AsyncLocalStorage } from "node:async_hooks";
-import { ApiRequestError, ExchangeClient, HttpTransport, InfoClient, ValidationError, type IRequestTransport } from "@nktkas/hyperliquid";
+import { ApiRequestError, ExchangeClient, HttpRequestError, HttpTransport, InfoClient, ValidationError, type IRequestTransport } from "@nktkas/hyperliquid";
 import { getWalletAddress } from "@nktkas/hyperliquid/signing";
 import { privateKeyToAccount } from "viem/accounts";
 import { isAddressEqual, type Address, type Hex } from "viem";
@@ -15,6 +15,38 @@ const transport = (network: HyperliquidNetwork) => new HttpTransport({ isTestnet
 
 type ClearinghouseState = Awaited<ReturnType<InfoClient["clearinghouseState"]>>;
 type SpotState = Awaited<ReturnType<InfoClient["spotClearinghouseState"]>>;
+
+/**
+ * Waits before each retry of a Hyperliquid info read (retryHlInfo): its info API times out (> 10 s) from this server a
+ * few times a day, for seconds to minutes.
+ */
+export const HL_INFO_RETRY_MS: readonly number[] = [2_000, 5_000, 10_000];
+
+/** A Hyperliquid info call's failure worth another try: a timeout, a network failure, HTTP 429 or a 5xx (the SDK's HttpRequestError). */
+export function transientHlInfo(err: unknown): boolean {
+  if (!(err instanceof HttpRequestError)) return false;
+  const status = err.response?.status;
+  return status === undefined || status === 429 || status >= 500;
+}
+
+/**
+ * `read`, a Hyperliquid info read and nothing else (nothing acts between its tries), tried again after each of
+ * `delaysMs` (default HL_INFO_RETRY_MS: 2, 5 and 10 s) while it fails transiently (transientHlInfo); any other failure,
+ * or the last, is thrown. So a command's start-up (contextTargets, rehearsalPerp) does not refuse on one timeout.
+ */
+export async function retryHlInfo<T>(what: string, read: () => Promise<T>, o: { delaysMs?: readonly number[]; sleep?: (ms: number) => Promise<void>; print?: (line: string) => void } = {}): Promise<T> {
+  const delays = o.delaysMs ?? HL_INFO_RETRY_MS;
+  const sleep = o.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
+  for (let i = 0; ; i++) {
+    try {
+      return await read();
+    } catch (err) {
+      if (!transientHlInfo(err) || i >= delays.length) throw err;
+      (o.print ?? ((line: string) => console.log(line)))(`(Hyperliquid's ${what}: ${errorLine(err)}; asked again in ${delays[i]! / 1000} s, ${delays.length - i} more tr${delays.length - i === 1 ? "y" : "ies"} at most)`);
+      await sleep(delays[i]!);
+    }
+  }
+}
 
 /** Hyperliquid (via `@nktkas/hyperliquid`): market and account reads. */
 export class HyperliquidVenue implements PerpVenue {

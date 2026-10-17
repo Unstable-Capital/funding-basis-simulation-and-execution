@@ -21,7 +21,7 @@ import { deployExecutor, prepareRouters, verifyExecutor } from "../executor/exec
 import { installPriceKit, type PriceKit } from "../fork/price.ts";
 import { usd } from "../format.ts";
 import { createLendingMarket, type Call, type LendingMarket } from "../markets/index.ts";
-import { HyperliquidTrader } from "../perp/hyperliquid.ts";
+import { HyperliquidTrader, retryHlInfo } from "../perp/hyperliquid.ts";
 import type { KeyedHyperliquid } from "../perp/keyed.ts";
 import { hlNonceManager } from "../perp/nonce.ts";
 import { PaperHyperliquid } from "../perp/paper.ts";
@@ -506,13 +506,14 @@ export function liveTrader(ctx: Context): HyperliquidTrader {
  * a rehearsal of a live run checks the real balance; a standard account's spot USDC stays in spot, to be moved to
  * perps as it would be live).
  */
-export async function rehearsalPerp(ctx: Context, user: Address, fundUsd?: number, fundPerpUsd?: number): Promise<KeyedHyperliquid> {
+export async function rehearsalPerp(ctx: Context, user: Address, fundUsd?: number, fundPerpUsd?: number, retry: Parameters<typeof retryHlInfo>[2] = {}): Promise<KeyedHyperliquid> {
   const { HL_ACCOUNT_ADDRESS: account, HL_SIGNER_PRIVATE_KEY: key } = ctx.env;
   if (ctx.config.mode === "testnet") {
     if (!account || !key) throw new Error('mode "testnet" needs HL_ACCOUNT_ADDRESS and HL_SIGNER_PRIVATE_KEY of an account holding test USDC');
     return HyperliquidTrader.fromKey("testnet", account, key);
   }
-  const market = await ctx.perp.readMarket(ctx.market.hedge.coin);
+  // Mainnet's info reads (the market, the account), each retried on a timeout (retryHlInfo): they only read.
+  const market = await retryHlInfo("market read", () => ctx.perp.readMarket(ctx.market.hedge.coin), retry);
   let usdc = 0;
   let spot = 0;
   if (fundPerpUsd !== undefined) usdc = fundPerpUsd;
@@ -522,7 +523,7 @@ export async function rehearsalPerp(ctx: Context, user: Address, fundUsd?: numbe
     usdc = requiredDeposits(fundUsd / (1 - t.targetLtv), t).perpUsdc * PAPER_HEADROOM;
   } else if (account) {
     // A unified account margins from its one balance, as the paper account's perps do.
-    const a = await ctx.perp.readAccount(account);
+    const a = await retryHlInfo("account read", () => ctx.perp.readAccount(account), retry);
     [usdc, spot] = a.abstraction === "unifiedAccount" ? [freePerpUsdc(a), 0] : [a.withdrawable, a.spotUsdc];
   }
   const funded = fundUsd !== undefined || fundPerpUsd !== undefined;

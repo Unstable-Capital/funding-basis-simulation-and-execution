@@ -24,12 +24,16 @@
  *   a fork of the live state first, in this process, on the wallet's real ETH (no gas given on the fork), the watcher
  *   still watching the live position meanwhile, and only if the rehearsal passes, live and supervised (P8a2): this
  *   process never takes the journal's writer lock nor acts; each phase's child is `lfa acceptance --child …` (below),
- *   L5's re-centre the unmodified `lfa run`, and between stages `lfa run --emergency-only` watches the position,
- *   outliving this invocation (the next stage stops it first). Ctrl-C, SIGTERM or a terminal's hangup stop the process
+ *   L5's re-centre the unmodified `lfa run`, and `lfa run --emergency-only` watches the position whenever no child
+ *   runs: between stages, outliving this invocation, and through this process's own reads within a stage (stopped
+ *   just before each child, started again just after it; W). Ctrl-C, SIGTERM or a terminal's hangup stop the process
  *   in progress after its tick and start the watcher before this one exits (a second one exits at once). Run it under
  *   tmux or screen all the same. Records under logs/acceptance-<ts>/Lk.json. A run spans invocations: `--only Lk`
  *   continues the latest live run not complete, so the spend cap counts every stage of it; a capped run, or one under
  *   another profile, is refused, and `--new-run` needs `--acknowledge-spend <usd>` of at least what that run spent.
+ *   Every live run's spend counts against acceptance.maxTotalSpendUsd (the authorisation across runs, default $30):
+ *   a run stops where it leaves less than the run's own cap, and none starts once nothing is left (both refused
+ *   before the rehearsal).
  * - `--from Lk` / `--only Lk`: the stages from Lk, or Lk alone (in the profile's order).
  * - `--drill`: arm the drills (L1, L7a and L7b are drills and need it; L3's and L4's run without it, recorded).
  * - `--trigger plan|minimal|price`: how a stage makes the engine act (src/acceptance/stages.ts): the plan's overlays
@@ -54,13 +58,13 @@ import { Journal } from "../state/journal.ts";
 import { deriveTargets } from "../strategy/targets.ts";
 import { prepareRouters, verifyExecutor } from "../executor/executor.ts";
 import { createAlerter } from "../monitor/alerts.ts";
-import { HyperliquidTrader } from "../perp/hyperliquid.ts";
+import { HyperliquidTrader, retryHlInfo } from "../perp/hyperliquid.ts";
 import { hourMove } from "../acceptance/btc.ts";
 import { retrying } from "../acceptance/child.ts";
 import { childArgs, childProcess, stopWiring } from "../acceptance/child-process.ts";
 import { rawConfig, rehearsalConfigs, runConfigs } from "../acceptance/config.ts";
 import { forkVenue, readForkVenueFile } from "../acceptance/fork.ts";
-import { latestRun, runAcceptance, runRefusal, type RunOptions, type RunResult } from "../acceptance/harness.ts";
+import { latestRun, runAcceptance, runRefusal, runsUsd, totalRefusal, type RunOptions, type RunResult } from "../acceptance/harness.ts";
 import { JournalView } from "../acceptance/journal-view.ts";
 import { previewLines } from "../acceptance/preview.ts";
 import { executeRefusal, nodeSpawner, processSupervisor, watchIfOrphaned, watcherFileOf } from "../acceptance/processes.ts";
@@ -106,7 +110,7 @@ runCli(async () => {
 
   const opened = await openContext();
   const coin = opened.market.hedge.coin;
-  const maxLeverage = (await opened.perp.readMarket(coin).catch(() => opened.perp.readMarket(coin))).maxLeverage;
+  const maxLeverage = (await retryHlInfo("market read", () => opened.perp.readMarket(coin))).maxLeverage;
   // The balances, read as the engine reads them (retried once): the capital profile is chosen from them.
   const viewer = new Journal(opened.path(opened.config.paths.journal), { readOnly: true });
   const snap0 = (await readOnly(opened, viewer, false)) ?? (await readOnly(opened, viewer, false));
@@ -127,8 +131,10 @@ runCli(async () => {
       const btc = ctx.config.mode === "live" ? await hourMove(new InfoClient({ transport: new HttpTransport({ timeout: INFO_TIMEOUT_MS }) }), coin) : undefined;
       // The first stage's plan from the engine's own reading under the run's config (the start's fee quoted).
       const snap = snap0 && ((await readOnly(ctx, viewer, true)) ?? snap0);
-      for (const line of previewLines({ configs, profile, method, stages, ...(snap && { snap }), targets, maxLeverage, ...(btc !== undefined && { btcMove1h: btc }), journal: viewer })) console.log(line);
-      const refusal = ctx.config.mode === "live" ? runRefusal(latestRun(ctx.path(ctx.config.paths.logs)), options) : undefined;
+      const logs = ctx.path(ctx.config.paths.logs);
+      const priorUsd = ctx.config.mode === "live" ? runsUsd(logs) : undefined;
+      for (const line of previewLines({ configs, profile, method, stages, ...(snap && { snap }), targets, maxLeverage, ...(btc !== undefined && { btcMove1h: btc }), journal: viewer, ...(priorUsd !== undefined && { priorUsd }) })) console.log(line);
+      const refusal = ctx.config.mode === "live" ? (runRefusal(latestRun(logs), options) ?? totalRefusal(configs.acceptance, priorUsd!)) : undefined;
       if (refusal) console.log(`--execute would be refused now: ${refusal}`);
     } finally {
       viewer.close();
@@ -167,7 +173,7 @@ runCli(async () => {
   // --execute: the run refused before anything if it may not go on; the signer (a read) and claimLive; then the
   // rehearsal on the real ETH balance and, only if it passed, the live run, supervised (this process never holds the
   // journal: its children and `lfa run` do).
-  const refusal = runRefusal(latestRun(ctx.path(ctx.config.paths.logs)), options);
+  const refusal = runRefusal(latestRun(ctx.path(ctx.config.paths.logs)), options) ?? totalRefusal(configs.acceptance, runsUsd(ctx.path(ctx.config.paths.logs)));
   if (refusal) throw new Error(`acceptance refused: ${refusal}`);
   const clock = { now: Date.now, sleep: realSleep };
   await retrying(clock, "the Hyperliquid signer", () => signerCheck(ctx), { print: (line) => console.log(line) });

@@ -9,7 +9,8 @@
  *   moves it;
  * - the short: the paper Hyperliquid kept in a file (daemon/paper-file.ts: every call saved before it returns, so a
  *   SIGKILLed child loses at most the call it was in, as Hyperliquid loses a request it never received);
- * - the bridge: the fake one at the real routes' fees on the process's journal, each debit and credit exactly once
+ * - the bridge: the fake one at the real routes' fees (Hyperliquid's withdrawal fee its $1, or its gas alone: the
+ *   descriptor's hlWithdrawFee) on the process's journal, each debit and credit exactly once
  *   across kills through the paper file's ledger (daemon/fork.ts demoBridge; a child reconciles what a killed one left).
  * The supervisor reads the paper file through a view that reloads it whenever it changed (it writes only the mark, when
  * it moves the price), and its bridge never moves anything: it only reads the journal's transfers.
@@ -17,7 +18,7 @@
 import { existsSync, readFileSync, statSync } from "node:fs";
 import type { Address } from "viem";
 import type { EvmChain } from "../bridge/addresses.ts";
-import type { FakeBridge } from "../bridge/fake.ts";
+import type { FakeBridge, FakeHlWithdrawFee } from "../bridge/fake.ts";
 import { viemChain } from "../chain/rpc.ts";
 import type { Context } from "../cli/context.ts";
 import type { Venue } from "../cli/venue.ts";
@@ -39,6 +40,11 @@ export interface ForkVenueFile {
   paper: string;
   /** The fake bridge's delivery delay, ms. */
   bridgeDelayMs: number;
+  /**
+   * How the fake bridge charges a withdrawal on Hyperliquid (bridge/fake.ts fakeBridgeFees): its $1 fee (default), or
+   * HyperEVM's gas alone, as the mainnet ledger showed on all but the account's first withdrawal.
+   */
+  hlWithdrawFee?: FakeHlWithdrawFee;
 }
 
 export const readForkVenueFile = (path: string) => JSON.parse(readFileSync(path, "utf8")) as ForkVenueFile;
@@ -113,6 +119,6 @@ export async function forkVenue(ctx: Pick<Context, "key" | "market" | "config" |
   }
   // Re-installed at the mock oracle's price (the kit's state is on the fork); funded once already by the twin's setup.
   const kit = await installPriceKit({ client: fork.client, test: fork.test, market: ctx.market, executor: d.executor, owner: user, paper: async () => paper, fundUsd: 0.01 });
-  const bridge = (journal: Journal): FakeBridge => demoBridge({ journal, chain: ctx.market.chain as EvmChain, file: file as PaperFile, balance, user, delayMs: d.bridgeDelayMs });
+  const bridge = (journal: Journal): FakeBridge => demoBridge({ journal, chain: ctx.market.chain as EvmChain, file: file as PaperFile, balance, user, delayMs: d.bridgeDelayMs, ...(d.hlWithdrawFee && { hlWithdrawFee: d.hlWithdrawFee }) });
   return { ...demoVenue({ ctx, fork, executor: d.executor, kit, paper, bridge }), prices: kit };
 }

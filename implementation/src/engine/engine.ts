@@ -182,7 +182,11 @@ type Unknown = { open: OpenAction; note: string };
  * for the long, its target): what a reading shows of that venue while it cannot be read (withConfirmed). `supplied`:
  * a resize of the long, which supplies the wallet's collateral.
  */
-type Confirmed = Pick<LegState, "collateral" | "debt" | "short" | "margin" | "rawMargin" | "perpLeverage"> & { supplied?: boolean };
+type Confirmed = Pick<LegState, "collateral" | "debt" | "short" | "margin" | "rawMargin" | "perpLeverage"> & {
+  supplied?: boolean;
+  /** The short the confirmed rawMargin was left with, when the step showed no margin: the margin is derived from them. */
+  marginShort?: number;
+};
 
 /** Plans whose steps act urgently (TxLane's urgent fee and deadline) and never wait on the no-progress guard's long back-off. */
 const urgentPlan = (k: EpisodePlan["kind"]) => k === "emergency" || k === "hedge";
@@ -458,7 +462,12 @@ class EpisodeEngine implements Engine {
       const c = this.confirmed[venue];
       if (!all && !snap.down[venue]) delete this.confirmed[venue];
       else if (c) {
-        const legs = defined({ collateral: c.collateral, debt: c.debt, short: c.short, margin: c.margin, perpLeverage: c.perpLeverage });
+        // A step that left rawMargin but no margin (a margin move that diverged, or one done without a read-back): the
+        // isolated margin it implies at the reading's mark, rawMargin − short × mark (as Hyperliquid's marginUsed is,
+        // and the journal's seed derives it), so that the perp distance and equity, and with them an emergency, follow
+        // the move rather than the margin before it.
+        const margin = c.margin ?? (c.rawMargin !== undefined && c.marginShort !== undefined && c.marginShort > 0 && !out.policy.cross ? c.rawMargin - c.marginShort * out.policy.mark : undefined);
+        const legs = defined({ collateral: c.collateral, debt: c.debt, short: c.short, margin, perpLeverage: c.perpLeverage });
         out = { ...out, policy: { ...out.policy, ...legs, ...(c.supplied && { walletCollateral: 0 }) }, ...(c.rawMargin !== undefined && { rawMargin: c.rawMargin }) };
       }
     }
@@ -475,7 +484,16 @@ class EpisodeEngine implements Engine {
     const long = step.kind === "resizeLong";
     const post = { ...(long && { collateral: step.collateral }), ...expect, ...observed };
     const legs = defined({ collateral: post.collateral, debt: post.debt, short: post.short, margin: post.margin, rawMargin: post.rawMargin, perpLeverage: post.perpLeverage });
-    this.confirmed[venue] = { ...this.confirmed[venue], ...legs, ...(long && { supplied: true }) };
+    const kept: Confirmed = { ...this.confirmed[venue] };
+    if (post.margin !== undefined) delete kept.marginShort;
+    else if (post.rawMargin !== undefined) {
+      // A rawMargin without its margin (a margin move that diverged, or done with no read-back): an earlier step's margin
+      // no longer holds; withConfirmed derives it from this rawMargin and the short it goes with (a margin move leaves
+      // the short as it was).
+      delete kept.margin;
+      kept.marginShort = post.short ?? kept.short ?? this.snap?.policy.short ?? 0;
+    }
+    this.confirmed[venue] = { ...kept, ...legs, ...(long && { supplied: true }) };
   }
 
   private goalContext(snap: EngineSnapshot): GoalContext {

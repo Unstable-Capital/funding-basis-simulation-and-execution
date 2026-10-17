@@ -6,10 +6,15 @@
  * config/local.json, state) goes in: config/default.json and package.json are the only files the bundles import
  * besides code.
  *
+ * Each artifact is written under a name of this build's own (dist/.<name>.<pid>.*) and renamed into place when done:
+ * a rename replaces the file atomically, so a binary another process runs (the fork suite's swap-service while
+ * another fork file rebuilds) is never written while it executes ("text file busy"), never missing, and never seen
+ * half-written; two builds at once each finish, the last rename winning. dist/ itself is never removed.
+ *
  *   npm run build   # dist/lfa, dist/swap-service, and their bundles dist/*.cjs
  */
 import { execFileSync, spawnSync } from "node:child_process";
-import { chmodSync, copyFileSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { chmodSync, copyFileSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { join, resolve } from "node:path";
 import { build } from "esbuild";
@@ -46,37 +51,52 @@ function commit() {
   }
 }
 
-rmSync(DIST, { recursive: true, force: true });
 mkdirSync(DIST, { recursive: true });
+// What a build that died part-way left (its own names, its pid gone).
+for (const f of readdirSync(DIST)) {
+  const pid = Number(/^\.[^.]+(?:\.[^.]+)*?\.(\d+)\.[a-z.-]+$/.exec(f)?.[1]);
+  if (!pid) continue;
+  try {
+    process.kill(pid, 0);
+  } catch (err) {
+    if (err.code === "ESRCH") rmSync(join(DIST, f), { force: true });
+  }
+}
 const version = commit();
+/** This build's own name for an artifact of `name` (renamed into place when done). */
+const own = (name, ext) => join(DIST, `.${name}.${process.pid}.${ext}`);
 
 for (const [name, entry] of Object.entries(BINARIES)) {
   const bundle = join(DIST, `${name}.cjs`);
-  await build({
-    entryPoints: [join(ROOT, entry)],
-    outfile: bundle,
-    bundle: true,
-    platform: "node",
-    format: "cjs",
-    target: "node24",
-    // A binary has no source tree: config/load.ts then takes the data directory from --data-dir, LFA_DATA_DIR or the
-    // default instead of the implementation directory.
-    define: { "import.meta.url": "undefined", LFA_BUILD: JSON.stringify(version) },
-    legalComments: "none",
-    logLevel: "warning",
-  });
-
-  const blob = join(DIST, `${name}.blob`);
-  const seaConfig = join(DIST, `${name}.sea-config.json`);
-  writeFileSync(seaConfig, JSON.stringify({ main: bundle, output: blob, disableExperimentalSEAWarning: true }));
-  step(["--experimental-sea-config", seaConfig]);
-
   const exe = join(DIST, name);
-  copyFileSync(process.execPath, exe);
-  chmodSync(exe, 0o755);
-  step([POSTJECT, exe, "NODE_SEA_BLOB", blob, "--sentinel-fuse", SENTINEL_FUSE]);
-  rmSync(blob);
-  rmSync(seaConfig);
+  const tmp = { bundle: own(name, "cjs"), blob: own(name, "blob"), seaConfig: own(name, "sea-config.json"), exe: own(name, "exe") };
+  try {
+    await build({
+      entryPoints: [join(ROOT, entry)],
+      outfile: tmp.bundle,
+      bundle: true,
+      platform: "node",
+      format: "cjs",
+      target: "node24",
+      // A binary has no source tree: config/load.ts then takes the data directory from --data-dir, LFA_DATA_DIR or the
+      // default instead of the implementation directory.
+      define: { "import.meta.url": "undefined", LFA_BUILD: JSON.stringify(version) },
+      legalComments: "none",
+      logLevel: "warning",
+    });
+
+    writeFileSync(tmp.seaConfig, JSON.stringify({ main: tmp.bundle, output: tmp.blob, disableExperimentalSEAWarning: true }));
+    step(["--experimental-sea-config", tmp.seaConfig]);
+
+    copyFileSync(process.execPath, tmp.exe);
+    chmodSync(tmp.exe, 0o755);
+    step([POSTJECT, tmp.exe, "NODE_SEA_BLOB", tmp.blob, "--sentinel-fuse", SENTINEL_FUSE]);
+    // Into place, each in one step (a rename within dist/ is atomic): a process running the old binary keeps its file.
+    renameSync(tmp.bundle, bundle);
+    renameSync(tmp.exe, exe);
+  } finally {
+    for (const f of Object.values(tmp)) rmSync(f, { force: true });
+  }
   const mb = (path) => `${(statSync(path).size / 1e6).toFixed(1)} MB`;
   console.log(`dist/${name}: ${mb(exe)} (bundle ${mb(bundle)}, Node ${process.version}, ${version})`);
 }

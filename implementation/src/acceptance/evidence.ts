@@ -213,6 +213,12 @@ export interface UnhedgedWindow {
  * The unhedged windows of a trail: both legs tracked from each intent's `pre` (a full fresh reading) and each done's
  * `observed` (its own leg), at each step's journaled prices; a window opens when the net delta passes the hedge
  * tolerance and closes at the step that brings it back (or at the trail's end).
+ *
+ * A drilled kill (its `fault` entry, journaled before the SIGKILL) stops the process between a step's effect and its
+ * `done` (L4: after the long's grow is confirmed): the legs moved at or before the kill, but the trail shows it only
+ * once the restarted process journals a leg (the killed step's `done` may show none: the next step's `pre` does). A
+ * window that opens at the first entry after a kill that shows a leg therefore opens at the kill, so that the restart's
+ * time counts in it (N1: L4's 30 s net-long bound measures the real window).
  */
 export function unhedgedWindows(trail: readonly TrailEntry[], o: { ratio: number; lot: number; maxNetDeltaRatio: number; mark: number }): UnhedgedWindow[] {
   let q: number | undefined;
@@ -220,21 +226,31 @@ export function unhedgedWindows(trail: readonly TrailEntry[], o: { ratio: number
   let mark = o.mark;
   const out: UnhedgedWindow[] = [];
   let open: { from: number; mark: number; notional: number; netLong: boolean } | undefined;
+  /** A drilled kill's time, until the next entry that carries legs. */
+  let killedAt: number | undefined;
   for (const e of trail) {
     let leg: LegState | undefined;
+    if (e.phase === "fault") {
+      if (e.data.kind === "kill") killedAt ??= e.at;
+      continue;
+    }
     if (e.phase === "intent") leg = (e.data as StepIntent).pre;
     else if (e.phase === "done") {
       const d = e.data as StepDone;
       leg = d.observed;
       mark = d.prices.mark;
     } else continue;
+    // The first entry after a kill that shows a leg (the killed step's `done` may show none: its read-back was lost).
+    const shows = leg.collateral !== undefined || leg.short !== undefined;
+    const killed = shows ? killedAt : undefined;
+    if (shows) killedAt = undefined;
     if (leg.collateral !== undefined) q = leg.collateral;
     if (leg.short !== undefined) s = leg.short;
     if (q === undefined || s === undefined) continue;
     const net = (q * o.ratio - s) * mark;
     const tolerance = hedgeToleranceUsd({ collateral: q, ratio: o.ratio, short: s, mark, lot: o.lot }, o.maxNetDeltaRatio);
     if (Math.abs(net) > tolerance) {
-      if (!open) open = { from: e.at, mark, notional: Math.abs(net), netLong: net > 0 };
+      if (!open) open = { from: killed ?? e.at, mark, notional: Math.abs(net), netLong: net > 0 };
       else open.notional = Math.max(open.notional, Math.abs(net));
     } else if (open) {
       out.push({ from: open.from, to: e.at, seconds: (e.at - open.from) / 1000, notionalUsd: open.notional, netLong: open.netLong, move: Math.abs(mark / open.mark - 1) });

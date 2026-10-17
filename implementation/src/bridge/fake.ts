@@ -23,6 +23,20 @@ export const FAKE_BRIDGE_FEES: Record<Direction, FakeFee> = {
   fromHyperCore: { fixed: 200_000n, sourceDebit: 1_000_000n },
 };
 
+/**
+ * Hyperliquid's withdrawal fee when it charges only HyperEVM's gas, USDC base units: $0.001631, the mainnet ledger's
+ * second withdrawal (2026-10-15; the first was $1.002189: the $1 is not charged on every withdrawal).
+ */
+export const HL_GAS_ONLY_WITHDRAW_FEE = 1_631n;
+
+/** How a fake withdrawal is charged on Hyperliquid: its $1 fee (the plan's), or HyperEVM's gas alone (bridge/hypercore.ts). */
+export type FakeHlWithdrawFee = "flat" | "gas";
+
+/** FAKE_BRIDGE_FEES with Hyperliquid's withdrawal fee as `hl` says (default "flat": its $1). */
+export function fakeBridgeFees(hl: FakeHlWithdrawFee = "flat"): Record<Direction, FakeFee> {
+  return hl === "flat" ? FAKE_BRIDGE_FEES : { ...FAKE_BRIDGE_FEES, fromHyperCore: { ...FAKE_BRIDGE_FEES.fromHyperCore, sourceDebit: HL_GAS_ONLY_WITHDRAW_FEE } };
+}
+
 export interface FakeBridgeOptions {
   journal: Journal;
   /** The EVM chain it stands in for. */

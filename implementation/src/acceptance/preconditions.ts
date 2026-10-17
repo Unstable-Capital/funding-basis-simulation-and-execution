@@ -4,7 +4,8 @@
  *   writer holds it; the stage's children take it); no key open, no episode, bridge command or transfer left open;
  * - the expected state, from the venue reads (no position, USDC on both venues; or both legs open, hedged, above
  *   their emergency distances) and from the data directory (the state file's stage, live);
- * - spend so far under maxSpendUsd − flattenReserveUsd;
+ * - spend so far under the run's limit (spend.ts spendLimit: its cap, or what the authorisation across runs leaves,
+ *   less the flatten reserve sized from the position);
  * - BTC moved less than acceptance.maxBtcMove1h (1.5%) in the last hour, before every stage.
  * L0 adds: the signer is the account's own key; Base USDC and ETH, and Hyperliquid's USDC, within the profile's
  * bounds; live CCTP fast quotes both ways within the fee caps; Hyperliquid's mark within 0.5% of the oracle (the
@@ -24,7 +25,7 @@ import type { StrategyState } from "../state/store.ts";
 import type { Targets } from "../strategy/targets.ts";
 import { pp as pct, result, type AssertionResult } from "./assertions.ts";
 import type { CapitalProfile } from "./profiles.ts";
-import { spendLimit, type Spend } from "./spend.ts";
+import { flattenReserve, limitDetail, spendLimit, type Spend } from "./spend.ts";
 import type { StageSpec } from "./stages.ts";
 
 
@@ -36,6 +37,8 @@ export interface PreconditionInput {
   config: Config;
   acceptance: AcceptanceConfig;
   spend: Spend;
+  /** What earlier live runs spent (the authorisation across runs: maxTotalSpendUsd); default none. */
+  priorUsd?: number;
   btcMove1h: number;
   /** Live: the data directory's state file (its stage must match). */
   state?: StrategyState;
@@ -74,8 +77,9 @@ export function preconditions(p: PreconditionInput): AssertionResult[] {
     const want = p.stage.from === "idle" ? ["idle", "funded"] : ["hedged"];
     out.push(result("P.dataDir", want.includes(p.state.stage), `the state file says "${p.state.stage}" (expected ${want.map((x) => `"${x}"`).join(" or ")})`));
   }
-  const limit = spendLimit(p.acceptance);
-  out.push(result("P.spend", p.spend.usd < limit, `spent ${p.spend.usd.toFixed(2)} USD so far (costed ${p.spend.costedUsd.toFixed(2)}, loss ${p.spend.lossUsd.toFixed(2)}) < maxSpendUsd ${p.acceptance.maxSpendUsd} − flattenReserveUsd ${p.acceptance.flattenReserveUsd} = ${limit.toFixed(2)}`));
+  const limits = { priorUsd: p.priorUsd ?? 0, reserveUsd: flattenReserve(p.acceptance, p.snap, p.config.execution.slippageBps) };
+  const limit = spendLimit(p.acceptance, limits);
+  out.push(result("P.spend", p.spend.usd < limit, `spent ${p.spend.usd.toFixed(2)} USD so far (costed ${p.spend.costedUsd.toFixed(2)}, loss ${p.spend.lossUsd.toFixed(2)}) ${p.spend.usd < limit ? "<" : "≥"} ${limitDetail(p.acceptance, limits)}`));
   out.push(
     Number.isFinite(p.btcMove1h)
       ? result("P.btc", p.btcMove1h < p.acceptance.maxBtcMove1h, `BTC moved ${pct(p.btcMove1h)} in the last hour (under ${pct(p.acceptance.maxBtcMove1h)})`)
