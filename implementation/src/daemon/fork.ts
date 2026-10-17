@@ -42,7 +42,7 @@ export interface DemoFork {
 }
 
 /** A new anvil fork of the market's chain (stopped with stop()), as a rehearsal starts one: from the archive RPC (rehearsalForkUrl). */
-export async function ownFork(ctx: Pick<Context, "env" | "chainCfg">, user: Address): Promise<DemoFork> {
+export async function ownFork(ctx: Pick<Context, "chainCfg" | "chain">, user: Address): Promise<DemoFork> {
   const r = await startRehearsal(await rehearsalForkUrl(ctx), user, viemChain(ctx.chainCfg.chainId));
   return { url: r.url, client: r.client, test: r.test, owned: true, stop: r.stop };
 }

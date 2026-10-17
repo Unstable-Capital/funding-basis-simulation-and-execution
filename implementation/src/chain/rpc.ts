@@ -1,5 +1,5 @@
 import { setTimeout as sleep } from "node:timers/promises";
-import { BaseError, ContractFunctionRevertedError, createPublicClient, ExecutionRevertedError, fallback, http, isHex, MethodNotFoundRpcError, numberToHex, type Chain, type PublicClient, type Transport } from "viem";
+import { BaseError, ContractFunctionRevertedError, createPublicClient, ExecutionRevertedError, fallback, http, HttpRequestError, isHex, LimitExceededRpcError, MethodNotFoundRpcError, numberToHex, TimeoutError, type Chain, type PublicClient, type Transport } from "viem";
 import { base, mainnet } from "viem/chains";
 
 export interface EndpointHealth {
@@ -300,43 +300,103 @@ export function createPinnedReader(urls: string[], chainId: number, o?: PinnedRe
  * then waits on them (the fork's own transactions never mine).
  */
 export const ARCHIVE_PROBE_BLOCKS = 50_000n;
-/** The configured first RPC is asked this many times before a fork falls back (a slow answer under load is no refusal). */
-const FIRST_RPC_TRIES = 3;
-const PROBE_TIMEOUT_MS = 20_000;
+/**
+ * The pauses before an endpoint's second and third probe when one failed for a passing reason (a timeout, HTTP 429 or
+ * 5xx, a node behind our last receipt): a brief overload of the private RPC does not send the fork elsewhere.
+ */
+export const ARCHIVE_RETRY_DELAYS_MS: readonly number[] = [2_000, 5_000];
+const PROBE_TIMEOUT_MS = 10_000;
 /** A balance and a storage slot of this address are what the probe reads (WETH on Base, an empty account elsewhere: any state will do). */
 const PROBE_ADDRESS = "0x4200000000000000000000000000000000000006" as const;
 
-/** Why `url` cannot back a fork of `chainId` (the wrong chain, or no state ARCHIVE_PROBE_BLOCKS back), or undefined when it can. */
-export async function archiveRefusal(url: string, chainId: number, o: { timeoutMs?: number } = {}): Promise<string | undefined> {
+export interface ArchiveProbeOptions {
+  /** Refused: an endpoint whose head is older than this (a node syncing or hours behind): the chain's maxHeadAgeSeconds. */
+  maxHeadAgeSeconds?: number;
+  /** Asked again: an endpoint whose head is below this block (our last receipt's, the chain's ReadFloor). */
+  minBlock?: bigint;
+  /** Pauses between an endpoint's tries after a passing failure (default ARCHIVE_RETRY_DELAYS_MS: three tries). */
+  retryDelaysMs?: readonly number[];
+  /** Per request (default 10 s). */
+  timeoutMs?: number;
+}
+
+/** Why a probe failed, and whether that may pass (asked again) or is a refusal (the wrong chain, no old state, a stale head). */
+export interface ArchiveRefusal {
+  why: string;
+  transient: boolean;
+}
+
+/** A failure that says nothing about the state the endpoint serves: a timeout, a rate limit, a 5xx, no connection. */
+function passing(err: unknown): boolean {
+  const hit =
+    err instanceof BaseError &&
+    err.walk((e) => e instanceof TimeoutError || e instanceof LimitExceededRpcError || (e instanceof HttpRequestError && (e.status === undefined || e.status === 429 || e.status >= 500))) !== null;
+  return hit || /\b429\b|rate.?limit|too many requests|timed? ?out|took too long/i.test(err instanceof Error ? err.message : String(err));
+}
+
+/**
+ * Why `url` cannot back a fork of `chainId` now, or undefined when it can: its head (asked again when it fails to
+ * answer, or is behind `minBlock`), its chain (refused), its head's age (refused past `maxHeadAgeSeconds`), and a
+ * balance and a storage slot ARCHIVE_PROBE_BLOCKS behind its head (refused unless the failure is a passing one).
+ */
+export async function archiveRefusal(url: string, chainId: number, o: ArchiveProbeOptions = {}): Promise<ArchiveRefusal | undefined> {
   const client = createPublicClient({ transport: http(url, { timeout: o.timeoutMs ?? PROBE_TIMEOUT_MS, retryCount: 0 }) });
+  let id: number;
+  let head: { number: bigint | null; timestamp: bigint };
   try {
-    const [id, head] = await Promise.all([client.getChainId(), client.getBlockNumber({ cacheTime: 0 })]);
-    if (id !== chainId) return `chain ${id}, not ${chainId}`;
-    const blockNumber = head > ARCHIVE_PROBE_BLOCKS ? head - ARCHIVE_PROBE_BLOCKS : 0n;
+    [id, head] = await Promise.all([client.getChainId(), client.getBlock({ blockTag: "latest" })]);
+  } catch (err) {
+    return { why: errorLine(err), transient: true };
+  }
+  if (id !== chainId) return { why: `chain ${id}, not ${chainId}`, transient: false };
+  const number = head.number ?? 0n;
+  const age = Math.round(Date.now() / 1000 - Number(head.timestamp));
+  if (o.maxHeadAgeSeconds !== undefined && age > o.maxHeadAgeSeconds) return { why: `head ${number} is ${age} s old (over ${o.maxHeadAgeSeconds} s: syncing or behind)`, transient: false };
+  if (o.minBlock !== undefined && number < o.minBlock) return { why: `head ${number} is behind block ${o.minBlock}, our last receipt's`, transient: true };
+  const blockNumber = number > ARCHIVE_PROBE_BLOCKS ? number - ARCHIVE_PROBE_BLOCKS : 0n;
+  try {
     // What anvil asks for every account and slot a fork touches, at the old block.
     await Promise.all([client.getBalance({ address: PROBE_ADDRESS, blockNumber }), client.getStorageAt({ address: PROBE_ADDRESS, slot: "0x0", blockNumber })]);
     return undefined;
   } catch (err) {
-    return errorLine(err);
+    return { why: errorLine(err), transient: passing(err) };
   }
 }
 
 /**
- * The RPC an anvil fork forks from: the configured first one (BASE_RPC_URLS[0] / ETH_RPC_URLS[0], the archive node the
- * operator chose), asked FIRST_RPC_TRIES times; another configured one only when the first fails its probe, and only
- * one that serves state ARCHIVE_PROBE_BLOCKS back (archiveRefusal). Never simply the first healthy endpoint: a
- * rehearsal forked from one that refuses old state stalls minutes in. Throws naming each refusal (hosts only: the URLs
- * hold keys).
+ * The RPC an anvil fork forks from: the first of `urls` (in their order: the operator's priority, the archive node
+ * first) that serves state ARCHIVE_PROBE_BLOCKS back on `chainId` with a fresh head (archiveRefusal). All are probed
+ * side by side; one whose probe fails for a passing reason (a timeout, HTTP 429) is asked again after each of
+ * `retryDelaysMs` before the next in order is taken; a refusal (the wrong chain, no old state, a stale head) is final.
+ * Never simply the first that answers: a rehearsal forked from one that refuses old state stalls minutes in. Throws
+ * naming each refusal (hosts only: the URLs hold keys).
  */
-export async function archiveRpc(urls: readonly string[], chainId: number, o: { timeoutMs?: number } = {}): Promise<string> {
-  const refused: string[] = [];
-  for (const [i, url] of urls.entries()) {
-    let why: string | undefined;
-    for (let n = 0; n < (i === 0 ? FIRST_RPC_TRIES : 1); n++) {
-      why = await archiveRefusal(url, chainId, o);
-      if (why === undefined) return url;
+export async function archiveRpc(urls: readonly string[], chainId: number, o: ArchiveProbeOptions = {}): Promise<string> {
+  const delays = o.retryDelaysMs ?? ARCHIVE_RETRY_DELAYS_MS;
+  const chosen = new AbortController();
+  const probe = async (url: string): Promise<string | undefined> => {
+    for (let n = 0; ; n++) {
+      const r = await archiveRefusal(url, chainId, o);
+      if (!r) return undefined;
+      if (!r.transient || n >= delays.length || chosen.signal.aborted) return r.why;
+      try {
+        await sleep(delays[n]!, undefined, { signal: chosen.signal });
+      } catch {
+        return r.why;
+      }
     }
-    refused.push(`${redactUrl(url)}: ${why}`);
+  };
+  const probes = urls.map(probe);
+  const refused: string[] = [];
+  try {
+    for (const [i, url] of urls.entries()) {
+      const why = await probes[i]!;
+      if (why === undefined) return url;
+      refused.push(`${redactUrl(url)}: ${why}`);
+    }
+  } finally {
+    // The others stop at their next pause.
+    chosen.abort();
   }
   throw new Error(`no configured RPC for chain ${chainId} serves state ${ARCHIVE_PROBE_BLOCKS} blocks back, which a fork needs:\n  ${refused.join("\n  ")}`);
 }

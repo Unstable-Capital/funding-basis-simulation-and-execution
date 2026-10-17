@@ -31,7 +31,7 @@ import { EpisodeLog } from "../engine/episode.ts";
 import { isKill } from "../exec/drill.ts";
 import { configHash, EPISODE_KIND, type Engine, type EpisodePlan, type Goal, type TickResult } from "../engine/types.ts";
 import type { Logger } from "../log/logger.ts";
-import { dedupeAlerts, type Alerter } from "../monitor/alerts.ts";
+import { ALERT_REPEAT_MS, dedupeAlerts, type Alerter } from "../monitor/alerts.ts";
 import type { KeyedHyperliquid } from "../perp/keyed.ts";
 import type { Journal } from "../state/journal.ts";
 import { CLOCK_CHECK_MS, checkSkew, type SkewVerdict } from "./clock.ts";
@@ -118,8 +118,11 @@ export class Daemon<V extends DaemonVenue> {
   /** The running clock check, when one is under way (at most one). */
   private clockRun?: Promise<void>;
   private lastSeq = 0;
-  /** The failing tick's condition (its error without numbers: withoutNumbers), while ticks fail. */
-  private tickError?: string;
+  /**
+   * While ticks fail: the condition last told (the error without its numbers: withoutNumbers), when it was told, since
+   * when ticks have failed, and whether that was told as critical (past engine.maxUnhedgedSeconds).
+   */
+  private failing?: { key: string; toldAt: number; since: number; critical: boolean };
   /** What `build` gives the engine: the daemon's alerter, deduplicated. */
   private readonly engineAlerter: Alerter;
 
@@ -196,13 +199,19 @@ export class Daemon<V extends DaemonVenue> {
     }
   }
 
-  /** One engine tick; a throw is alerted (once per distinct error) and the loop goes on: the invariants need it. */
+  /**
+   * One engine tick; a throw is alerted and the loop goes on: the invariants need it. While ticks fail no emergency or
+   * hedge restore runs, so the failure is told as a lasting condition: once per condition (the same error whose numbers
+   * change, a StaleReadError's block, is the same condition), again every ALERT_REPEAT_MS while it lasts, and critical
+   * once ticks have failed for engine.maxUnhedgedSeconds.
+   */
   private async tick(v: V): Promise<TickResult | undefined> {
     try {
       const r = await v.engine.tick(this.goal);
-      if (this.tickError) {
-        this.tickError = undefined;
-        await this.alert("info", "the engine ticks again");
+      if (this.failing) {
+        const lasted = Math.round((this.now() - this.failing.since) / 1000);
+        this.failing = undefined;
+        await this.alert("info", `the engine ticks again (ticks failed for ${lasted} s)`);
       }
       return r;
     } catch (err) {
@@ -210,10 +219,22 @@ export class Daemon<V extends DaemonVenue> {
       if (isKill(err)) throw err;
       const line = errorLine(err);
       this.o.log.error("daemon.tick", { error: line });
-      // Once per condition: the same error whose numbers change (a StaleReadError's block, a balance) is not told again.
+      const now = this.now();
       const key = withoutNumbers(line);
-      if (key !== this.tickError) await this.alert("warn", `a tick failed: ${line}`);
-      this.tickError = key;
+      const f = this.failing;
+      const since = f?.since ?? now;
+      const limit = v.config.engine.maxUnhedgedSeconds;
+      const critical = now - since >= limit * 1000;
+      if (!f || f.key !== key || critical !== f.critical || now - f.toldAt >= ALERT_REPEAT_MS) {
+        const lasted = Math.round((now - since) / 1000);
+        const text = critical
+          ? `ticks have failed for ${lasted} s (over engine.maxUnhedgedSeconds, ${limit} s): no emergency or hedge restore runs until one succeeds: ${line}`
+          : f?.key === key
+            ? `ticks have failed for ${lasted} s: ${line}`
+            : `a tick failed: ${line}`;
+        await this.alert(critical ? "critical" : "warn", text);
+        this.failing = { key, toldAt: now, since, critical };
+      }
       return undefined;
     }
   }

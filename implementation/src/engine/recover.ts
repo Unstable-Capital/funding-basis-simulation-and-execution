@@ -121,8 +121,10 @@ export function hedgeSteps(s: PolicyState, t: Targets, failed: "growth" | "reduc
 
 /**
  * The isolated margin a reduce-only buy-back of the short to `target` releases to free USDC: the same share of the
- * margin, after the taker fee (policy.ts perpSteps). The engine adds at most what is free when the addMargin runs, so
- * a mark that moved before the order leaves nothing planned that is not there.
+ * margin, after the taker fee. The policy's rule after a reduction (policy.ts perpSteps, which plans it less an
+ * ADVERSE_MOVE cushion): ladder.test.ts holds the two to one formula until perpSteps calls this one (5c-A's
+ * cross-phase request). The engine adds at most what is free when the addMargin runs, so a mark that moved before the
+ * order leaves nothing planned that is not there.
  */
 export function releasedBy(s: Pick<PolicyState, "short" | "margin" | "mark">, target: number): number {
   if (!(s.short > 0 && target < s.short)) return 0;
