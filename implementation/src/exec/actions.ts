@@ -695,7 +695,7 @@ class JournaledActions implements Actions {
     if (reply?.status === "filled") {
       filled = reply.size;
       avgPrice = reply.avgPrice;
-      this.settle1(ctx, K, key, { status: "applied", note: `order ${reply.oid} (${cloid}) filled ${filled} of ${size} at ${avgPrice}` });
+      this.settle1(ctx, K, key, { status: "applied", note: `order ${reply.oid} (${cloid}) filled ${filled} of ${size} at ${avgPrice}`, filled });
     } else if (reply?.status === "refused") {
       this.settle1(ctx, K, key, { status: "none", note: `order ${cloid} refused: ${reply.error}` });
       throw new ActionError("refused", `${o.side} ${size} ${this.coin}: ${reply.error}`);

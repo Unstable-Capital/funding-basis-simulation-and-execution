@@ -21,7 +21,7 @@ import { erc20Abi, formatUnits, isAddressEqual, parseUnits, type Address, type H
 import { errorLine, type PinnedReader } from "../chain/rpc.ts";
 import type { Bridge } from "../bridge/types.ts";
 import type { Config, MarketConfig } from "../config/schema.ts";
-import { ActionError, EPISODE_KIND, EXECUTION, parseEpisodeStep, type EngineSnapshot, type FreshOptions, type JournalSeed, type LegState, type PriceStamp, type ReadFresh, type Staged } from "../engine/types.ts";
+import { ActionError, appliedPost, EPISODE_KIND, EXECUTION, parseEpisodeStep, type EngineSnapshot, type FreshOptions, type JournalSeed, type LegState, type PriceStamp, type ReadFresh, type Staged } from "../engine/types.ts";
 import { positionOf, readMarketParams, readMorphoAt } from "../markets/morpho/adapter.ts";
 import { ORACLE_PRICE_SCALE, positionMetrics, ratio, SECONDS_PER_YEAR } from "../markets/morpho/math.ts";
 import type { PositionSnapshot } from "../markets/types.ts";
@@ -221,10 +221,12 @@ export function journaledBlock(journal: Journal, chain: ChainScope): number | un
 }
 
 /**
- * What the journal's episodes on `chain` last knew of the legs (FreshOptions.seed): each step's pre-state, an applied
- * key's expected post-state and each read-back, in journal order, and the latest prices a step journaled. A process
- * that cannot read a venue it has not read yet shows it so (createReadFresh), not as nothing: our own steps are the
- * only ones that move the legs but for a liquidation, ADL or funding.
+ * What the journal's episodes on `chain` last knew of the legs (FreshOptions.seed): each step's pre-state, what an
+ * applied key left (appliedPost: an order by what filled) and each read-back (a done step's, a partial result's), in
+ * journal order, and the latest prices a step journaled. A diverged attempt's reading is not one: it is the reading
+ * that did not show its applied key yet (the engine keeps what the key left, as here). A process that cannot read a
+ * venue it has not read yet shows it so (createReadFresh), not as nothing: our own steps are the only ones that move
+ * the legs but for a liquidation, ADL or funding.
  */
 export function journaledLegs(journal: Journal, chain: ChainScope): JournalSeed | undefined {
   const known: { seq: number; legs: LegState; prices?: PriceStamp }[] = [];
@@ -240,8 +242,8 @@ export function journaledLegs(journal: Journal, chain: ChainScope): JournalSeed 
         known.push({ seq: e.seq, legs: e.data.pre as LegState });
       } else if (name.phase === "settled" && e.data.status === "applied") {
         const intent = intents.get(name.index)?.[e.data.intent as number];
-        if (intent) known.push({ seq: e.seq, legs: intent.expectedPost as LegState });
-      } else if ((name.phase === "done" || name.phase === "failed") && e.data.observed) {
+        if (intent) known.push({ seq: e.seq, legs: appliedPost(intent as Parameters<typeof appliedPost>[0], e.data as { filled?: number }) });
+      } else if ((name.phase === "done" || (name.phase === "failed" && e.data.class !== "diverged")) && e.data.observed) {
         known.push({ seq: e.seq, legs: e.data.observed as LegState, ...(name.phase === "done" && { prices: e.data.prices as PriceStamp }) });
       }
     }

@@ -1,12 +1,13 @@
 /**
  * Settling Hyperliquid keys (decision 5, keys table; R0b's measurements in test/testnet/HL-RULES.md):
  *
- * - **hlOrder**: `orderStatus(cloid)`. A record with something filled is applied; one with nothing filled (refused,
- *   unmatched) is none. `unknownOid` is pending until the settle horizon (HL may show an order accepted just before its
- *   expiry that late), none after it: the order can no longer land, and the next attempt gets a new cloid. On resume
- *   (settleOrder), an order whose signed payload is journaled has its nonce fenced by a noop first: accepted or too low,
- *   it never landed and never will (none at once, no waiting out the horizon); duplicate, it was processed and
- *   orderStatus tells its fill. It is never re-sent after a restart: its limit price and compare-and-set are stale.
+ * - **hlOrder**: `orderStatus(cloid)`. A record with something filled is applied, with what filled (`filled`: what it
+ *   left is known without a reading); one with nothing filled (refused, unmatched) is none. `unknownOid` is pending
+ *   until the settle horizon (HL may show an order accepted just before its expiry that late), none after it: the order
+ *   can no longer land, and the next attempt gets a new cloid. On resume (settleOrder), an order whose signed payload
+ *   is journaled has its nonce fenced by a noop first: accepted or too low, it never landed and never will (none at
+ *   once, no waiting out the horizon); duplicate, it was processed and orderStatus tells its fill. It is never re-sent
+ *   after a restart: its limit price and compare-and-set are stale.
  * - **hlMargin / hlLeverage**: before `expiresAfter`, the identical journaled payload is re-submitted: ok means it
  *   executed now; `duplicate nonce` means it was processed before (executed, refused or expired), so the effect is
  *   confirmed from state. Past `expiresAfter` (or when the re-submission is lost), a noop fences the nonce: accepted or
@@ -62,7 +63,7 @@ export async function lookHlOrder(key: HlOrderKey, d: HlKeyDeps): Promise<OrderL
     return { settlement: { status: "unknown", note } };
   }
   if (st.status === "order") {
-    if (st.filled > 0) return { settlement: { status: "applied", note: `order ${st.oid} (${key.cloid}) filled ${st.filled} of ${st.origSize} (${st.venueStatus})` }, filled: st.filled, found: true };
+    if (st.filled > 0) return { settlement: { status: "applied", note: `order ${st.oid} (${key.cloid}) filled ${st.filled} of ${st.origSize} (${st.venueStatus})`, filled: st.filled }, filled: st.filled, found: true };
     return { settlement: { status: "none", note: `order ${st.oid} (${key.cloid}) filled nothing (${st.venueStatus})` }, filled: 0, found: true };
   }
   let until: number;

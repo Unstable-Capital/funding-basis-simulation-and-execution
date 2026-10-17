@@ -35,7 +35,8 @@
  *   opens both legs on its arrival, so no leg waits unhedged for a transfer.
  *   A venue that cannot be read after a step (read READS_AFTER_STEP times first when a step there is still to run;
  *   Hyperliquid's info API past its timeout after our step there, or a reading that contradicts our step) shows as our
- *   last step there left it (withConfirmed), never as its pre-step reading: a new emergency on that reading pre-empts
+ *   last step there left it (withConfirmed; an attempt that failed partway, a partial fill or a diverged move, as its
+ *   read-back or its applied keys left it), never as its pre-step reading: a new emergency on that reading pre-empts
  *   the group at once; the steps left on the venue that responds run once none is left on the other (the short
  *   following the long, a flat's buy-back), and a group with nothing left completes; a step still to run on the venue
  *   that cannot be read halts the group, the hedge restored first (haltHedged), but an emergency's group: it is never
@@ -98,6 +99,7 @@ import { hedgeSteps, nextRung, resolveCommands, rungIndex, type Rung } from "./r
 import { belowEmergency, breaker, exposure, handoverOf, imageDone, inWindow, isSafe, onLots, orderOpen, sameStreak, unhedged, venueOf, waitsForKeys } from "./safe.ts";
 import {
   ActionError,
+  appliedPost,
   configHash,
   EXECUTION,
   goalSchema,
@@ -464,8 +466,9 @@ class EpisodeEngine implements Engine {
   }
 
   /**
-   * Keep what a step done left on its venue (`confirmed`): its read-back (`observed`), else what its keys lead to
-   * (`expect`); a resize of the long at its target (the receipt confirms its swap), the wallet's collateral supplied.
+   * Keep what a step done (or an attempt that failed partway: runStep) left on its venue (`confirmed`): its read-back
+   * (`observed`), else what its keys lead to (`expect`); a resize of the long at its target (the receipt confirms its
+   * swap), the wallet's collateral supplied.
    */
   private confirm(step: Step, observed: LegState, expect: LegState): void {
     const venue = venueOf(step);
@@ -932,12 +935,22 @@ class EpisodeEngine implements Engine {
       ep = this.log.load(ep.id);
       // A burn not mined when bridgeOnce stopped following it: its key is pending (the keys table), not unknown.
       if (cls === "unknown" && step.kind === "bridge" && ep.open.some((o) => o.step === index && o.key.kind === "bridge")) return { kind: "pending" };
-      // Principle 4: what Hyperliquid must show of a key that applied before the next reading counts.
+      // Principle 4: an attempt that failed partway on Hyperliquid (a partial fill, a diverged move) left it as its
+      // read-back showed (a partial result), else as its last applied key left it (appliedPost: an order by what its
+      // settlement says filled). That is kept as a done step's legs are: what Hyperliquid must show before the next
+      // reading counts (hlExpect), and how a reading that cannot read it shows it (withConfirmed), never as its
+      // reading from before the attempt (a hedge restore would follow the short as it was before the fill).
       if (STEP_VENUE[step.kind] === "hl" && (cls === "partial" || cls === "diverged")) {
         const applied = this.lastApplied(ep, index);
-        if (cls === "partial" && observed && Object.keys(observed).length > 0) this.hlExpect = hlFields(observed);
-        else if (applied?.key.kind === "hlOrder") return { kind: "failed", rung: { level: "L5", reason: `${step.kind}: an order filled in part and Hyperliquid does not show the fill yet: its remainder cannot be sized` } };
-        else if (applied) this.hlExpect = hlFields(applied.expectedPost);
+        const shown = cls === "partial" && observed && Object.keys(observed).length > 0 ? observed : undefined;
+        const order = applied?.intent.key.kind === "hlOrder";
+        // An order applied without its fill journaled (resolved by hand) may have filled any part of its size.
+        const left = shown ?? (applied && !(order && applied.filled === undefined) ? applied.post : undefined);
+        if (left) {
+          this.confirm(step, left, {});
+          this.hlExpect = hlFields(left);
+        }
+        if (!shown && order) return { kind: "failed", rung: { level: "L5", reason: `${step.kind}: an order filled in part and Hyperliquid does not show the fill yet: its remainder cannot be sized` } };
       }
       const hedged = !unhedged(this.snap!.policy, this.d.policy.maxNetDeltaRatio);
       let rung = nextRung({ cls, error, step, preShort: pre.short ?? 0, goal: ep.goal.kind, plan: ep.plan.kind, retries, remainders, maxRetries: this.d.engine.maxRetries, staging: staging(ep, index, step), hedged });
@@ -1299,24 +1312,32 @@ class EpisodeEngine implements Engine {
     return Math.max(-1, ...s.intents.map((x) => x.attempt), ...s.failed.map((x) => x.attempt), ...s.faults.map((x) => x.attempt)) + 1;
   }
 
-  /** The step's last key applied (a cancel aside), whose expectedPost the venue must show next. */
-  private lastApplied(ep: EpisodeState, index: number): StepIntent | undefined {
+  /**
+   * The step's last key applied (a cancel aside), and what it left (appliedPost: its expectedPost, an order's by what
+   * filled, `filled` as its settlement journaled it), which the venue must show next.
+   */
+  private lastApplied(ep: EpisodeState, index: number): { intent: StepIntent; post: LegState; filled?: number } | undefined {
     const s = ep.steps.find((x) => x.index === index);
-    const applied = (s?.settled ?? []).map((x) => (x.status === "applied" ? s!.intents[x.intent]! : undefined)).filter((i) => i && !(i.key.kind === "baseTx" && i.key.cancelOf));
+    const applied = (s?.settled ?? []).flatMap((x) => {
+      const i = x.status === "applied" ? s!.intents[x.intent]! : undefined;
+      if (!i || (i.key.kind === "baseTx" && i.key.cancelOf)) return [];
+      const filled = x.status === "applied" ? x.filled : undefined;
+      return [{ intent: i, post: appliedPost(i, { filled }), ...(filled !== undefined && { filled }) }];
+    });
     return applied.at(-1);
   }
 
   /**
-   * What the venues must show once step `index` is done: its last applied key's expectedPost; when that key's result
-   * was partial (an order filled short, and its remainder needed nothing more: a remainder under Hyperliquid's $10
-   * minimum, hedged), the same fields as that partial result observed them.
+   * What the venues must show once step `index` is done: what its last applied key left (lastApplied); when that key's
+   * result was partial (an order filled short, and its remainder needed nothing more: a remainder under Hyperliquid's
+   * $10 minimum, hedged), the same fields as that partial result observed them.
    */
   private stepExpect(ep: EpisodeState, index: number): LegState {
     const applied = this.lastApplied(ep, index);
     if (!applied) return {};
-    const partial = ep.steps.find((x) => x.index === index)!.failed.findLast((f) => f.class === "partial" && f.attempt === applied.attempt && f.observed);
-    if (!partial) return applied.expectedPost;
-    return defined(Object.fromEntries(Object.keys(applied.expectedPost).map((k) => [k, partial.observed![k as keyof LegState]])) as LegState);
+    const partial = ep.steps.find((x) => x.index === index)!.failed.findLast((f) => f.class === "partial" && f.attempt === applied.intent.attempt && f.observed);
+    if (!partial) return applied.post;
+    return defined(Object.fromEntries(Object.keys(applied.post).map((k) => [k, partial.observed![k as keyof LegState]])) as LegState);
   }
 
   private async reread(id: string): Promise<EngineSnapshot | string> {

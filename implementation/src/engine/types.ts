@@ -192,8 +192,12 @@ export const cloidFor = (episode: string, step: number, attempt: number): Hex =>
 
 /** A known outcome, journaled as `step:<i>:settled`. */
 export const knownSettlementSchema = z.discriminatedUnion("status", [
-  /** Mined successfully (`block`: the receipt's, for pinned reads), filled, applied, or the transfer sent (`transferId`). */
-  z.strictObject({ status: z.literal("applied"), note: z.string(), block: count.optional(), transferId: z.string().optional() }),
+  /**
+   * Mined successfully (`block`: the receipt's, for pinned reads), filled, applied, or the transfer sent (`transferId`).
+   * An order's `filled`: what of its size filled (an IOC cut short fills less), so what it left is known without a
+   * reading of Hyperliquid (appliedPost); absent (resolved by hand, or journaled before it was kept), its size.
+   */
+  z.strictObject({ status: z.literal("applied"), note: z.string(), block: count.optional(), transferId: z.string().optional(), filled: z.number().nonnegative().optional() }),
   /**
    * Never happened (cancelled, reverted, refused, expired unplaced, no transfer): the step may run again with a new key.
    * `block`: where the chain showed it (the block whose nonce count or receipt settled it; `lfa resolve --none` of a
@@ -367,6 +371,19 @@ export type StepFailed = EpisodeData<"failed">;
 export type StepFault = EpisodeData<"fault">;
 export type Recovery = EpisodeData<"recovery">;
 export type Halted = EpisodeData<"halted">;
+
+/**
+ * What an applied key left on its venue: its expectedPost, but an order's short moved by what filled (its settlement's
+ * `filled`: an IOC cut short fills less than its size). The engine keeps it as our last step there left it, and the
+ * journal's seed (exec/snapshot.ts journaledLegs) takes it, for a step done or an attempt that failed partway alike.
+ */
+export function appliedPost(intent: Pick<StepIntent, "key" | "pre" | "expectedPost">, s: { filled?: number }): LegState {
+  const k = intent.key;
+  if (k.kind !== "hlOrder" || s.filled === undefined) return intent.expectedPost;
+  const pre = intent.pre.short ?? 0;
+  // 12 significant digits drop the float noise of the sum and keep every digit a Hyperliquid size can have.
+  return { ...intent.expectedPost, short: Number((k.side === "sell" ? pre + s.filled : Math.max(0, pre - s.filled)).toPrecision(12)) };
+}
 
 /** The journal step name of a phase: `step:<i>:<phase>` for a step's phases, the phase itself otherwise. */
 export function episodeStep(phase: StepPhase, index: number): string;
