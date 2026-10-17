@@ -46,8 +46,10 @@
  * - A rehearsal journals in its own throwaway journal (rehearsalJournal): a fork keeps chain id 8453, so its nonces and
  *   signed transactions must never count against (or sit in) the live wallet's journal.
  * - Faults are loadFaults(process.env, process.argv, the journal's episode entries): armed only with LFA_FAULTS and
- *   --drill, and a restarted run does not re-arm a firing its journal holds. A one-shot command with --execute arms
- *   them for its live run only (engineCommand passes NO_FAULTS to the rehearsal).
+ *   --drill, and a restarted run does not re-arm a firing its journal holds; with LFA_FAULTS_SINCE (the journal seq
+ *   the drill run began after, set by the acceptance parent at each stage's start) only the later entries replay, so
+ *   an earlier drill's firings and recoveries never consume or disarm this one's. A one-shot command with --execute
+ *   arms them for its live run only (engineCommand passes NO_FAULTS to the rehearsal).
  *
  * The start goal keeps P6's two reads around its transfer (readFresh is wrapped: startReads). On a reading with no
  * position: once the start's transfer arrived, the reading waits (for at most creditWaitMs after the arrival) until
@@ -88,7 +90,7 @@ import { loadFaults } from "../exec/faults.ts";
 import { createReadFresh, pinnedBaseReads, preOf, type BaseReads } from "../exec/snapshot.ts";
 import { longResizer } from "../executor/executor.ts";
 import type { Logger } from "../log/logger.ts";
-import { createAlerter, type Alerter } from "../monitor/alerts.ts";
+import { createAlerter, telegramFromEnv, type Alerter } from "../monitor/alerts.ts";
 import type { KeyedHyperliquid } from "../perp/keyed.ts";
 import { rebalancePolicy, type Policy } from "../rebalance/policy.ts";
 import { Journal } from "../state/journal.ts";
@@ -300,8 +302,7 @@ export async function engineVenue(ctx: Context, v: Venue, o: EngineVenueOptions)
   const targets = deriveTargets(market.rebalance, market.lltv, (await hl.readMarket(market.hedge.coin)).maxLeverage);
   const readRaw = createReadFresh({ market, base: reads, hl, bridge, now, sleep });
   const faults = o.faults ?? loadFaults(process.env, process.argv, episodeEntries(journal));
-  const telegram = ctx.env.TELEGRAM_BOT_TOKEN && ctx.env.TELEGRAM_CHAT_ID ? { token: ctx.env.TELEGRAM_BOT_TOKEN, chatId: ctx.env.TELEGRAM_CHAT_ID } : undefined;
-  const alerter = o.alerter ?? createAlerter(ctx.log, v.live ? telegram : undefined);
+  const alerter = o.alerter ?? createAlerter(ctx.log, v.live ? telegramFromEnv(ctx.env) : undefined);
   const c = composeEngine({ config, targets, journal, readFresh: readRaw, actions, bridge, alerter, log, faults, now, sleep, ...(o.creditWaitMs !== undefined && { creditWaitMs: o.creditWaitMs }) });
   const mode = v.live ? "live" : v.chain.route.network === "testnet-float" ? "testnet" : "fork";
   return { venue: v, mode, config, configHash: c.configHash, market, targets, policy: c.policy, journal, nonces, lane, hl, bridge, reads, actions, readRaw, readFresh: c.readFresh, faults, engine: c.engine, hooks: c.hooks };

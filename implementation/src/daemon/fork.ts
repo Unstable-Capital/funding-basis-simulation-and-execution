@@ -13,11 +13,11 @@ import { createPublicClient, createTestClient, createWalletClient, formatUnits, 
 import { privateKeyToAccount } from "viem/accounts";
 import type { EvmChain } from "../bridge/addresses.ts";
 import { FAKE_BRIDGE_FEES, FakeBridge, forkUsdc } from "../bridge/fake.ts";
-import { startRehearsal } from "../chain/rehearsal.ts";
+import { prepareFork, startRehearsal } from "../chain/rehearsal.ts";
 import { PinnedReader, viemChain } from "../chain/rpc.ts";
 import { sendCalls } from "../chain/send.ts";
 import type { Context } from "../cli/context.ts";
-import { forkFees, venueSwap, type Venue } from "../cli/venue.ts";
+import { forkFees, rehearsalForkUrl, venueSwap, type Venue } from "../cli/venue.ts";
 import type { PriceKit } from "../fork/price.ts";
 import { createLendingMarket } from "../markets/index.ts";
 import type { PaperHyperliquid } from "../perp/paper.ts";
@@ -41,9 +41,9 @@ export interface DemoFork {
   stop(): void;
 }
 
-/** A new anvil fork of the market's chain (stopped with stop()), as a rehearsal starts one. */
-export async function ownFork(ctx: Pick<Context, "chain" | "chainCfg">, user: Address): Promise<DemoFork> {
-  const r = await startRehearsal(ctx.chain.healthy[0]!.url, user, viemChain(ctx.chainCfg.chainId));
+/** A new anvil fork of the market's chain (stopped with stop()), as a rehearsal starts one: from the archive RPC (rehearsalForkUrl). */
+export async function ownFork(ctx: Pick<Context, "env" | "chainCfg">, user: Address): Promise<DemoFork> {
+  const r = await startRehearsal(await rehearsalForkUrl(ctx), user, viemChain(ctx.chainCfg.chainId));
   return { url: r.url, client: r.client, test: r.test, owned: true, stop: r.stop };
 }
 
@@ -54,10 +54,8 @@ export async function attachFork(url: string, user: Address, chain: Chain): Prom
   const test = createTestClient({ chain, mode: "anvil", transport });
   const id = await client.getChainId();
   if (id !== chain.id) throw new Error(`the fork at ${url} is chain ${id}, not the market's ${chain.id}`);
-  // As startRehearsal: blocks one block time apart from the fork head, and the wallet impersonated (the price kit sends
-  // its setRouter as the executor's owner without a key).
-  await test.setBlockTimestampInterval({ interval: Math.round((chain.blockTime ?? 12_000) / 1000) });
-  await test.impersonateAccount({ address: user });
+  // As startRehearsal sets its own (chain/rehearsal.ts prepareFork).
+  await prepareFork(test, user, chain);
   return { url, client, test, owned: false, stop: () => {} };
 }
 

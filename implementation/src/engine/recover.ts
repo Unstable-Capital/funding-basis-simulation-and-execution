@@ -4,7 +4,8 @@
  *
  *   L0 retry · L1 re-plan · L2 hedge restore · L3 local · L4 flat · L5 halt
  */
-import type { PolicyState, Step } from "../rebalance/policy.ts";
+import { TAKER_FEE } from "../perp/venue.ts";
+import { MIN_MARGIN_MOVE_USD, type PolicyState, type Step } from "../rebalance/policy.ts";
 import { lendingDistance, type Targets } from "../strategy/targets.ts";
 import { exposure, onLots } from "./safe.ts";
 import { EXECUTION, keyRef, type EpisodePlan, type FailureClass, type Goal, type OpenAction, type RecoveryLevel } from "./types.ts";
@@ -85,14 +86,18 @@ export function nextRung(f: Failure): Rung {
  * - after a failed short growth (or a remainder out of retries): shrink the long to the short;
  * - after a failed short reduction: grow the long back to the short if the lending distance stays at or above its
  *   trigger, else L5;
- * - a gap with another cause (liquidation, ADL, a Morpho partial liquidation, a crash): net long → grow the short
- *   (ensureShort moves surplus margin out first), or shrink the long when Hyperliquid cannot act; net short →
- *   reduce-only buy-back, or grow the long when Hyperliquid cannot act (and d_L stays at or above its trigger).
+ * - a gap with another cause (liquidation, ADL, a Morpho partial liquidation, a crash, a group whose bridge was
+ *   refused after its Base steps ran): net long → grow the short (ensureShort moves surplus margin out first), or
+ *   shrink the long when Hyperliquid cannot act; net short → reduce-only buy-back, then the margin it releases (and
+ *   any other free USDC) back on the position, as the policy does after every reduction (policy.ts perpSteps), so
+ *   neither a rewind (goal local: decision 5, "released margin is re-added") nor a run leaves it idle; or grow the long
+ *   when Hyperliquid cannot act (and d_L stays at or above its trigger).
  * Neither leg is ever taken below the other: each target is the other leg's size.
  */
 export function hedgeSteps(s: PolicyState, t: Targets, failed: "growth" | "reduction" | "other", hlUp: boolean, baseUp: boolean): { steps: Step[] } | { halt: string } {
   const longAtShort: Step = { kind: "resizeLong", collateral: s.short / s.ratio };
-  const shortAtLong: Step = { kind: "resizeShort", size: onLots(exposure(s), s.lot ?? 0) };
+  const target = onLots(exposure(s), s.lot ?? 0);
+  const shortAtLong: Step = { kind: "resizeShort", size: target };
   const growBack = (): { steps: Step[] } | { halt: string } => {
     if (!baseUp) return { halt: "the hedge is off, Hyperliquid cannot fix it and Base is down" };
     const q = s.short / s.ratio;
@@ -105,9 +110,23 @@ export function hedgeSteps(s: PolicyState, t: Targets, failed: "growth" | "reduc
   if (failed === "growth") return baseUp ? { steps: [longAtShort] } : { halt: "the short could not grow and Base is down" };
   if (failed === "reduction") return growBack();
   const netLong = exposure(s) > s.short;
-  if (hlUp) return { steps: [shortAtLong] };
+  if (hlUp) {
+    if (netLong || !(target > 0)) return { steps: [shortAtLong] };
+    const readd = s.freeMargin + releasedBy(s, target);
+    return { steps: readd >= MIN_MARGIN_MOVE_USD ? [shortAtLong, { kind: "addMargin", usd: readd }] : [shortAtLong] };
+  }
   if (netLong) return baseUp ? { steps: [longAtShort] } : { halt: "the hedge is off and neither venue can act" };
   return growBack();
+}
+
+/**
+ * The isolated margin a reduce-only buy-back of the short to `target` releases to free USDC: the same share of the
+ * margin, after the taker fee (policy.ts perpSteps). The engine adds at most what is free when the addMargin runs, so
+ * a mark that moved before the order leaves nothing planned that is not there.
+ */
+export function releasedBy(s: Pick<PolicyState, "short" | "margin" | "mark">, target: number): number {
+  if (!(s.short > 0 && target < s.short)) return 0;
+  return Math.max(0, (s.margin - (s.short - target) * s.mark * TAKER_FEE) * (1 - target / s.short));
 }
 
 /** The exact `lfa resolve` commands for the open keys (L5's `resolve`). */

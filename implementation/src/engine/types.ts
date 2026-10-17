@@ -276,7 +276,8 @@ export type ParseFaults = (spec: string) => FaultSpec[];
 
 /**
  * loadFaults (exec/faults.ts), the only production constructor of Faults: NO_FAULTS unless faultsArmed(env, argv),
- * else LFA_FAULTS's specs. `journaled`: the drill's episode entries so far (P8a scopes them to the stage run). Each
+ * else LFA_FAULTS's specs. `journaled`: the journal's episode entries, of which only those after LFA_FAULTS_SINCE
+ * replay when it is set (the journal seq the drill run began after: the acceptance parent's at each stage start). Each
  * `fault` entry consumes a firing and a `recovery` at or past a `reject until`'s rung disarms it, so a restarted child
  * re-arms nothing that already fired. Sim-world builds its faults through a test-only helper, never through this.
  */
@@ -793,8 +794,15 @@ export const LFA_COMMANDS = {
   check: { lock: "none", flags: [] },
   /** Fork only: start → −5% → +5% → close. */
   demo: { lock: "writer", flags: [] },
-  /** The parent supervisor; `--child --stage --overlay` is the writer it spawns per stage. */
-  acceptance: { lock: "supervisor", flags: ["--plan", "--rehearse", "--execute", "--from", "--only", "--drill", "--child", "--stage", "--overlay"] },
+  /**
+   * The parent supervisor (src/cli/acceptance.ts): `--plan|--rehearse|--execute`, `--from|--only Lk`, `--drill`,
+   * `--capital 18|200`, `--trigger plan|minimal|price`, `--new-run` with `--acknowledge-spend <usd>`, `--rebind`;
+   * `--child --stage --overlay` is the writer P8a2 spawns per stage. There is no flag that skips the rehearsal.
+   */
+  acceptance: {
+    lock: "supervisor",
+    flags: ["--plan", "--rehearse", "--execute", "--from", "--only", "--drill", "--capital", "--trigger", "--new-run", "--acknowledge-spend", "--rebind", "--child", "--stage", "--overlay"],
+  },
 } as const satisfies Record<string, LfaCommandSpec>;
 export type LfaCommand = keyof typeof LFA_COMMANDS;
 

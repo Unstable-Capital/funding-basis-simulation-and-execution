@@ -26,12 +26,6 @@ import pkg from "../../package.json" with { type: "json" };
 declare const LFA_BUILD: string | undefined;
 const build = typeof LFA_BUILD === "string" ? LFA_BUILD : "source";
 
-/** A command whose module is not in this build yet: says so and exits 2. */
-const notBuilt = (command: string, module: string) => async () => {
-  console.error(`lfa ${command}: not built yet (${module} is not in this build)`);
-  process.exitCode = 2;
-};
-
 const COMMANDS: Record<string, { about: string; load: () => Promise<unknown> }> = {
   status: { about: "read-only status: config, RPC endpoints, both legs, state", load: () => import("./status.ts") },
   deposits: { about: "check the USDC on both sides and plan the position (state idle ↔ funded)", load: () => import("./deposits.ts") },
@@ -48,7 +42,10 @@ const COMMANDS: Record<string, { about: string; load: () => Promise<unknown> }> 
   monitor: { about: "watch both legs and alert (read-only; --once)", load: () => import("./monitor.ts") },
   rehearse: { about: "the whole lifecycle on the engine on a local fork, nothing sent (--equity)", load: () => import("./rehearse.ts") },
   demo: { about: "fork only: start → −5% → +5% → close on the fork price kit, rebalanced by the daemon's loop (--fork-url resumes)", load: () => import("./demo.ts") },
-  acceptance: { about: "the live acceptance stages L0–L8, a supervisor of `lfa acceptance --child` writers (--plan|--rehearse|--execute)", load: notBuilt("acceptance", "P8a1's src/cli/acceptance.ts") },
+  acceptance: {
+    about: "the live acceptance stages L0–L8 (supervisor): --plan (read-only, default), --rehearse, --execute; --from|--only Lk, --drill, --capital 18|200, --trigger plan|minimal|price, --new-run --acknowledge-spend <usd>",
+    load: () => import("./acceptance.ts"),
+  },
 };
 
 const usage = () =>

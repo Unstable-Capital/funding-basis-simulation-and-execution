@@ -6,6 +6,9 @@
   "engines": {
     "node": ">=22.9"
   },
+  "imports": {
+    "#test-tmp": "./test/helpers/tmp.ts"
+  },
   "scripts": {
     "status": "tsx src/cli/status.ts",
     "deposits": "tsx src/cli/deposits.ts",
@@ -26,15 +29,18 @@
     "swap-service": "tsx src/cli/swap-service.ts",
     "build": "node scripts/build.mjs",
     "build:contracts": "cd contracts && forge build && cd .. && node scripts/export-artifact.mjs",
-    "test": "node --import tsx --test 'test/*.test.ts' 'test/unit/**/*.test.ts'",
-    "test:live": "node --import tsx --test 'test/live/*.test.ts'",
-    "test:matrix": "node --import tsx --test 'test/matrix/*.test.ts'",
-    "test:fork": "node --import tsx --test --test-concurrency=1 'test/fork/*.test.ts'",
-    "test:testnet": "node --import tsx --test --test-concurrency=1 'test/testnet/*.test.ts'",
-    "test:mainnet": "node --import tsx --test --test-concurrency=1 'test/mainnet/*.test.ts'",
-    "test:acceptance:fork": "node --import tsx --test --test-concurrency=1 'test/fork/acceptance.*.fork.test.ts'",
-    "test:acceptance:live": "node --import tsx --test --test-concurrency=1 'test/mainnet/acceptance.mainnet.test.ts'",
-    "test:binary": "npm run build && node --import tsx --test --test-concurrency=1 'test/binary/*.test.ts'",
+    "test": "node --import tsx --import '#test-tmp' --test 'test/*.test.ts' 'test/unit/**/*.test.ts'",
+    "test:live": "node --import tsx --import '#test-tmp' --test 'test/live/*.test.ts'",
+    "test:matrix": "node --import tsx --import '#test-tmp' --test 'test/matrix/*.test.ts'",
+    "test:fork": "node --import tsx --import '#test-tmp' --test --test-concurrency=6 'test/fork/*.test.ts'",
+    "test:fork:engine": "node --import tsx --import '#test-tmp' --test --test-concurrency=6 'test/fork/engine.*.fork.test.ts'",
+    "test:fork:commands": "node --import tsx --import '#test-tmp' --test --test-concurrency=6 'test/fork/{bridge-command,close,daemon,deploy,open,rehearsal-nonce,rehearse,start-rewind,startup}.fork.test.ts'",
+    "test:fork:venues": "node --import tsx --import '#test-tmp' --test --test-concurrency=6 'test/fork/{bridge,deposits,executor,executor.base,executor.resize,long,monitor,morpho,price,snapshot,txlane}.fork.test.ts'",
+    "test:testnet": "node --import tsx --import '#test-tmp' --test --test-concurrency=1 'test/testnet/*.test.ts'",
+    "test:mainnet": "node --import tsx --import '#test-tmp' --test --test-concurrency=1 'test/mainnet/*.test.ts'",
+    "test:acceptance:fork": "node --import tsx --import '#test-tmp' --test --test-concurrency=1 'test/fork/acceptance.*.fork.test.ts'",
+    "test:acceptance:live": "node --import tsx --import '#test-tmp' --test --test-concurrency=1 'test/mainnet/acceptance.mainnet.test.ts'",
+    "test:binary": "npm run build && node --import tsx --import '#test-tmp' --test --test-concurrency=1 'test/binary/*.test.ts'",
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {

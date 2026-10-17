@@ -36,6 +36,7 @@ import type { KeyedHyperliquid } from "../perp/keyed.ts";
 import type { Journal } from "../state/journal.ts";
 import { CLOCK_CHECK_MS, checkSkew, type SkewVerdict } from "./clock.ts";
 import { daemonGoal, EX_TEMPFAIL, Refusal } from "./refuse.ts";
+import { withoutNumbers } from "./startup.ts";
 
 /** What the daemon ticks: engineVenue's result (cli/engine-venue.ts), or a test's composition of the same parts. */
 export interface DaemonVenue {
@@ -117,6 +118,7 @@ export class Daemon<V extends DaemonVenue> {
   /** The running clock check, when one is under way (at most one). */
   private clockRun?: Promise<void>;
   private lastSeq = 0;
+  /** The failing tick's condition (its error without numbers: withoutNumbers), while ticks fail. */
   private tickError?: string;
   /** What `build` gives the engine: the daemon's alerter, deduplicated. */
   private readonly engineAlerter: Alerter;
@@ -208,8 +210,10 @@ export class Daemon<V extends DaemonVenue> {
       if (isKill(err)) throw err;
       const line = errorLine(err);
       this.o.log.error("daemon.tick", { error: line });
-      if (line !== this.tickError) await this.alert("warn", `a tick failed: ${line}`);
-      this.tickError = line;
+      // Once per condition: the same error whose numbers change (a StaleReadError's block, a balance) is not told again.
+      const key = withoutNumbers(line);
+      if (key !== this.tickError) await this.alert("warn", `a tick failed: ${line}`);
+      this.tickError = key;
       return undefined;
     }
   }

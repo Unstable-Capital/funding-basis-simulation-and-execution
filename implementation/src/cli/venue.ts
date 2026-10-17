@@ -13,9 +13,10 @@ import { freePerpUsdc } from "../capital/deposits.ts";
 import { requiredDeposits } from "../capital/plan.ts";
 import type { NonceAllocator } from "../chain/nonce.ts";
 import { startRehearsal } from "../chain/rehearsal.ts";
-import { createPinnedReader, PinnedReader, readYourWrites, viemChain, type ReadFloor } from "../chain/rpc.ts";
+import { archiveRpc, createPinnedReader, PinnedReader, readYourWrites, viemChain, type ReadFloor } from "../chain/rpc.ts";
 import { sendCalls, type TxFees } from "../chain/send.ts";
 import { bindWallet } from "../config/data-dir.ts";
+import { rpcUrls } from "../config/load.ts";
 import type { Config } from "../config/schema.ts";
 import { deployExecutor, prepareRouters, verifyExecutor } from "../executor/executor.ts";
 import { installPriceKit, type PriceKit } from "../fork/price.ts";
@@ -218,6 +219,13 @@ export async function rehearseThenExecute(
   }
 }
 
+/**
+ * The RPC a rehearsal (or the demo) forks: chain/rpc.ts archiveRpc over the chain's configured RPCs, the first asked
+ * three times, else another that serves state ARCHIVE_PROBE_BLOCKS back. Never simply the first healthy endpoint: one
+ * that serves only recent state refuses the fork's reads at its fork block minutes in, and the rehearsal stalls.
+ */
+export const rehearsalForkUrl = (ctx: Pick<Context, "env" | "chainCfg">, o?: { timeoutMs?: number }): Promise<string> => archiveRpc(rpcUrls(ctx.env, ctx.chainCfg), ctx.chainCfg.chainId, o);
+
 /** rehearseThenExecute once its checks passed: as `user` (the strategy wallet, or the test account), `signer` live. */
 async function rehearseThenExecuteAs(
   ctx: Context,
@@ -279,7 +287,7 @@ async function rehearseThenExecuteAs(
   });
 
   console.log(`— Rehearsal on a local fork of ${ctx.market.chain} —`);
-  const r = await startRehearsal(ctx.chain.healthy[0]!.url, user, viemChain(ctx.chainCfg.chainId));
+  const r = await startRehearsal(await rehearsalForkUrl(ctx), user, viemChain(ctx.chainCfg.chainId));
   try {
     // The engine signs the rehearsal's transactions with the strategy key itself: at nonces far above the live ones.
     if (opts.signsLive) {

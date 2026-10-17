@@ -288,3 +288,55 @@ export function createPinnedReader(urls: string[], chainId: number, o?: PinnedRe
     o,
   );
 }
+
+// ---------------------------------------------------------------------------------------------------------------
+// Which RPC an anvil fork forks from (a rehearsal, the demo, the fork tests)
+// ---------------------------------------------------------------------------------------------------------------
+
+/**
+ * How far behind the head an archive probe reads state: ~28 h of Base blocks (2 s), ~7 days of Ethereum's (12 s). A
+ * fork reads every slot it touches at its fork block, which a run of tens of minutes leaves far behind the head: an
+ * endpoint that serves only recent state (publicnode's ~128 blocks) refuses those reads a few minutes in, and anvil
+ * then waits on them (the fork's own transactions never mine).
+ */
+export const ARCHIVE_PROBE_BLOCKS = 50_000n;
+/** The configured first RPC is asked this many times before a fork falls back (a slow answer under load is no refusal). */
+const FIRST_RPC_TRIES = 3;
+const PROBE_TIMEOUT_MS = 20_000;
+/** A balance and a storage slot of this address are what the probe reads (WETH on Base, an empty account elsewhere: any state will do). */
+const PROBE_ADDRESS = "0x4200000000000000000000000000000000000006" as const;
+
+/** Why `url` cannot back a fork of `chainId` (the wrong chain, or no state ARCHIVE_PROBE_BLOCKS back), or undefined when it can. */
+export async function archiveRefusal(url: string, chainId: number, o: { timeoutMs?: number } = {}): Promise<string | undefined> {
+  const client = createPublicClient({ transport: http(url, { timeout: o.timeoutMs ?? PROBE_TIMEOUT_MS, retryCount: 0 }) });
+  try {
+    const [id, head] = await Promise.all([client.getChainId(), client.getBlockNumber({ cacheTime: 0 })]);
+    if (id !== chainId) return `chain ${id}, not ${chainId}`;
+    const blockNumber = head > ARCHIVE_PROBE_BLOCKS ? head - ARCHIVE_PROBE_BLOCKS : 0n;
+    // What anvil asks for every account and slot a fork touches, at the old block.
+    await Promise.all([client.getBalance({ address: PROBE_ADDRESS, blockNumber }), client.getStorageAt({ address: PROBE_ADDRESS, slot: "0x0", blockNumber })]);
+    return undefined;
+  } catch (err) {
+    return errorLine(err);
+  }
+}
+
+/**
+ * The RPC an anvil fork forks from: the configured first one (BASE_RPC_URLS[0] / ETH_RPC_URLS[0], the archive node the
+ * operator chose), asked FIRST_RPC_TRIES times; another configured one only when the first fails its probe, and only
+ * one that serves state ARCHIVE_PROBE_BLOCKS back (archiveRefusal). Never simply the first healthy endpoint: a
+ * rehearsal forked from one that refuses old state stalls minutes in. Throws naming each refusal (hosts only: the URLs
+ * hold keys).
+ */
+export async function archiveRpc(urls: readonly string[], chainId: number, o: { timeoutMs?: number } = {}): Promise<string> {
+  const refused: string[] = [];
+  for (const [i, url] of urls.entries()) {
+    let why: string | undefined;
+    for (let n = 0; n < (i === 0 ? FIRST_RPC_TRIES : 1); n++) {
+      why = await archiveRefusal(url, chainId, o);
+      if (why === undefined) return url;
+    }
+    refused.push(`${redactUrl(url)}: ${why}`);
+  }
+  throw new Error(`no configured RPC for chain ${chainId} serves state ${ARCHIVE_PROBE_BLOCKS} blocks back, which a fork needs:\n  ${refused.join("\n  ")}`);
+}
