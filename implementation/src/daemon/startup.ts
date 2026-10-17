@@ -14,20 +14,21 @@
  *   daemon's "started" alert goes through it too, so a start that keeps failing after it cannot flood Telegram; a
  *   clean stop forgets it, so the start after an operator's restart is told.
  */
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { errorLine, redactUrls } from "../chain/rpc.ts";
 import { boundElsewhere } from "../config/data-dir.ts";
 import { rpcUrls, selectMarket } from "../config/load.ts";
 import type { Config, Env } from "../config/schema.ts";
 import { ALERT_REPEAT_MS, type Alerter, type Severity } from "../monitor/alerts.ts";
-import { countedWallet, equity, type PolicyState } from "../rebalance/policy.ts";
+import { countedState, equity, type PolicyState } from "../rebalance/policy.ts";
 import { usd } from "../format.ts";
 import { STARTUP_KIND } from "../startup/plan.ts";
 import { Journal } from "../state/journal.ts";
 import { loadStrategyWallet } from "../wallet/accounts.ts";
 import { refuseWhileHeld } from "./lock.ts";
 import { EX_CONFIG, EX_TEMPFAIL, Refusal } from "./refuse.ts";
+import { writeAtomic } from "../state/atomic.ts";
 
 /** Before any network read (see the module comment); returns the strategy wallet and the journal's path. */
 export function preflight(o: { dir: string; config: Config; env: Env; processEnv?: NodeJS.ProcessEnv }): { wallet: string; journalPath: string } {
@@ -135,10 +136,7 @@ export class RestartAlerts {
   /** A failed write only loses the throttle: the alert still goes out (better twice than never). */
   private write(s: Sent): void {
     try {
-      mkdirSync(dirname(this.file), { recursive: true });
-      const tmp = `${this.file}.${process.pid}.tmp`;
-      writeFileSync(tmp, `${JSON.stringify(s)}\n`);
-      renameSync(tmp, this.file);
+      writeAtomic(this.file, `${JSON.stringify(s)}\n`);
     } catch {
       // see above
     }
@@ -155,10 +153,7 @@ export const restartAlertsFile = (dir: string, config?: Pick<Config, "paths">) =
  * the next re-centre. lfa run alerts on it at start (a cross-phase request asks the policy to cap it too).
  */
 export function capExcessUsd(s: PolicyState, maxEquityUsd: number | undefined): number {
-  if (maxEquityUsd === undefined) return 0;
-  const w = s.walletCollateral ?? 0;
-  const r = w > 0 && s.collateral > 0 ? { ...s, collateral: s.collateral + w } : s;
-  return equity({ ...r, wallet: countedWallet(r, maxEquityUsd) }) - maxEquityUsd;
+  return maxEquityUsd === undefined ? 0 : equity(countedState(s, maxEquityUsd)) - maxEquityUsd;
 }
 
 /**

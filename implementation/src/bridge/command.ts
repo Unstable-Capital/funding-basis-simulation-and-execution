@@ -9,9 +9,6 @@
  * its end, never sent again; with none started (a stop before the send) the command is closed as not sent, and the
  * new request goes ahead.
  */
-import { mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
 import { formatUnits, parseUnits } from "viem";
 import type { Context } from "../cli/context.ts";
 import type { Venue } from "../cli/venue.ts";
@@ -221,23 +218,4 @@ export function venueTransferSteps(ctx: Pick<Context, "config" | "market">, v: P
     // The rehearsal's fake bridge delivers within seconds.
     wait: v.live ? {} : { pollMs: 250 },
   };
-}
-
-/** The prefix of a bridge rehearsal's throwaway journal directory, in the temp directory. */
-export const REHEARSAL_BRIDGE_PREFIX = "lfa-bridge-";
-
-/**
- * `fn` on a rehearsal's journal and bridge: a throwaway journal file, and the Venue's fake bridge (its transfer exists
- * only on the fork). The journal is closed and its directory removed afterwards, whatever `fn` does (K6: as
- * cli/engine-venue.ts rehearsalJournal's dispose; a production rehearsal left one in /tmp every time).
- */
-export async function withRehearsalTransfer<T>(v: Pick<Venue, "bridge">, fn: (run: { journal: Journal; bridge: Bridge }) => Promise<T>): Promise<T> {
-  const dir = mkdtempSync(join(tmpdir(), REHEARSAL_BRIDGE_PREFIX));
-  const journal = new Journal(join(dir, "journal.ndjson"));
-  try {
-    return await fn({ journal, bridge: await v.bridge(journal) });
-  } finally {
-    journal.close();
-    rmSync(dir, { recursive: true, force: true });
-  }
 }

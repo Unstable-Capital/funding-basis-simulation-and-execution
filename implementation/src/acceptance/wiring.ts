@@ -59,6 +59,32 @@ export async function swapServiceProbe(url: string, timeoutMs = 5_000): Promise<
   }
 }
 
+/**
+ * L0's executor probe: `missing` verifies the executor is the strategy wallet's and returns what a resize still needs of
+ * it (a router quotes may name not allowed, Morpho's authorization): any, or a failure to verify, fails L0.
+ */
+export async function executorProbe(executor: string, chainId: number, missing: () => Promise<string[]>): Promise<AssertionResult> {
+  try {
+    const m = await missing();
+    return result("L0.executor", m.length === 0, m.length ? `the executor ${executor} is the strategy wallet's, but needs: ${m.join("; ")}` : `the executor ${executor} is the strategy wallet's, allows every router of routersFor(${chainId}), and Morpho authorizes it`);
+  } catch (err) {
+    return result("L0.executor", false, `the executor ${executor}: ${errorLine(err)}`);
+  }
+}
+
+/** L0's Iris probe: Circle's attestation service answers a fee query (`fees`), else L0 fails. */
+export async function irisProbe(iris: string, fees: () => Promise<unknown>): Promise<AssertionResult> {
+  try {
+    await fees();
+    return result("L0.iris", true, `Circle's Iris answers (${iris})`);
+  } catch (err) {
+    return result("L0.iris", false, `Circle's Iris: ${errorLine(err)}`);
+  }
+}
+
+/** How many times the live extras ask the executor's balances before saying they could not be read. */
+const HOLDINGS_TRIES = 3;
+
 /** The stage's transfers as the journal has them (a rehearsal's fake bridge credits exactly the amount less its fee, and debits Hyperliquid's fee on top). */
 function journaledChecks(journal: Journal, since: number, credited: boolean): TransferCheck[] {
   return transfersSince(journal, 0)
@@ -119,32 +145,31 @@ export async function venueHarness(ctx: Context, v: Venue, o: { journal: Journal
     // A rehearsal's paper mark and its fork's oracle stand still but for the harness's own moves: nothing moved them.
     btcMove1h: async () => (v.live ? hourMove(info, coin) : 0),
     async probes() {
-      const out: AssertionResult[] = [];
-      try {
-        await verifyExecutor(v.client, v.executor, v.user);
-        // What a resize needs of it beyond its owner and Morpho: every router quotes may name allowed, Morpho's authorization.
-        const [routers, authorization] = await Promise.all([prepareRouters(v.client, v.executor), prepareAuthorization(v.client, v.user, v.executor)]);
-        const missing = [...routers, ...authorization].map((c) => c.description);
-        out.push(result("L0.executor", missing.length === 0, missing.length ? `the executor ${v.executor} is the strategy wallet's, but needs: ${missing.join("; ")}` : `the executor ${v.executor} is the strategy wallet's, allows every router of routersFor(${chainId}), and Morpho authorizes it`));
-      } catch (err) {
-        out.push(result("L0.executor", false, `the executor ${v.executor}: ${errorLine(err)}`));
-      }
-      out.push(await swapServiceProbe(ctx.config.execution.swapServiceUrl));
-      try {
-        const chain = ctx.market.chain as EvmChain;
-        const a = bridgeAddresses("mainnet", chain);
-        await createIris(a.iris).fees(CCTP_CHAINS.mainnet[chain].domain, a.hyperEvm.domain, { forward: true, hyperCoreDeposit: true });
-        out.push(result("L0.iris", true, `Circle's Iris answers (${a.iris})`));
-      } catch (err) {
-        out.push(result("L0.iris", false, `Circle's Iris: ${errorLine(err)}`));
-      }
-      return out;
+      const chain = ctx.market.chain as EvmChain;
+      const a = bridgeAddresses("mainnet", chain);
+      return [
+        await executorProbe(v.executor, chainId, async () => {
+          await verifyExecutor(v.client, v.executor, v.user);
+          // What a resize needs of it beyond its owner and Morpho: every router quotes may name allowed, Morpho's authorization.
+          const [routers, authorization] = await Promise.all([prepareRouters(v.client, v.executor), prepareAuthorization(v.client, v.user, v.executor)]);
+          return [...routers, ...authorization].map((c) => c.description);
+        }),
+        await swapServiceProbe(ctx.config.execution.swapServiceUrl),
+        await irisProbe(a.iris, () => createIris(a.iris).fees(CCTP_CHAINS.mainnet[chain].domain, a.hyperEvm.domain, { forward: true, hyperCoreDeposit: true })),
+      ];
     },
     async extras(_se, since) {
       const executor = v.executor as Address;
-      const holdings = await Promise.all([tokenBalance(v.client, ctx.market.depositAsset, executor), tokenBalance(v.client, ctx.market.collateral, executor)])
-        .then(([executorUsdc, executorCollateral]) => ({ executorUsdc, executorCollateral }))
-        .catch(() => undefined);
+      // The executor's balances (A8, L8's "executor empty"), asked HOLDINGS_TRIES times: live, one that cannot be read
+      // is said (R.extras), never passed as "executor not read".
+      let holdings: { executorUsdc: number; executorCollateral: number } | undefined;
+      for (let i = 0; i < HOLDINGS_TRIES && !holdings; i++) {
+        if (i > 0) await clock.sleep(2_000 * i);
+        holdings = await Promise.all([tokenBalance(v.client, ctx.market.depositAsset, executor), tokenBalance(v.client, ctx.market.collateral, executor)])
+          .then(([executorUsdc, executorCollateral]) => ({ executorUsdc, executorCollateral }))
+          .catch(() => undefined);
+      }
+      const unheld = v.live && !holdings ? `the executor's balances (${HOLDINGS_TRIES} tries)` : undefined;
       // The executor's history from the stage's first block (on a fork, its routers since its deployment need the
       // upstream's archive, which a public RPC can refuse: then A6 judges the synthetic quotes alone).
       // Live, its routers from its deployment (state's executorBlock, else found by bisecting getCode).
@@ -158,11 +183,11 @@ export async function venueHarness(ctx: Context, v: Venue, o: { journal: Journal
             config: ctx.config, market: ctx.market, client: v.client, lending: v.lending, perp: ctx.perp, user: v.user, hlAccount, journal,
             executor, ...(v.executorBlock !== undefined && { executorBlock: v.executorBlock }), since: new Date(since.at), fromBlock: BigInt(since.block), hlInfo: info,
           });
-          return { transferChecks: input.transfers, ...(input.executor && { executor: input.executor }), ...(holdings && { holdings }) };
+          return { transferChecks: input.transfers, ...(input.executor && { executor: input.executor }), ...(holdings && { holdings }), ...(unheld && { unread: unheld }) };
         } catch (err) {
           // The transfers then as journaled, the executor's history read on its own: the stage says what was not verified.
           const h = await history();
-          return { transferChecks: journaledChecks(journal, since.at, false), ...(h && { executor: h }), ...(holdings && { holdings }), unread: `the transfers on their destinations and Hyperliquid's ledger${h ? "" : ", and the executor's history"}: ${errorLine(err)}` };
+          return { transferChecks: journaledChecks(journal, since.at, false), ...(h && { executor: h }), ...(holdings && { holdings }), unread: `the transfers on their destinations and Hyperliquid's ledger${h ? "" : ", and the executor's history"}${unheld ? `, and ${unheld}` : ""}: ${errorLine(err)}` };
         }
       }
       const h = await history();

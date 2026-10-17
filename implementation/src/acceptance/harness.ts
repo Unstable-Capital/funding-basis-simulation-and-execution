@@ -18,7 +18,10 @@
  *   SimulatedKill that rebuilds everything in-process (`restarted`), as a new child would.
  *
  * For each stage:
- * 1. (Supervised) Stop the between-stage watcher (SIGTERM, then wait for it to exit).
+ * 1. (Supervised) Stop the between-stage watcher (SIGTERM, then wait for it to exit). Then what an earlier stage left
+ *    for goal run to plan first (an arrival of ours, or a hand-over to local: a stage interrupted after its transfer
+ *    arrived, or whose open episode the watcher aborted) is settled by a child under the defaults, outside the stage's
+ *    evidence (settlePending): the stage's plan check would see the engine plan it instead of the stage's plan.
  * 2. Preconditions (preconditions.ts): the journal's writer lock (supervised: free; in-process: this run's), no key
  *    open, the expected state from the venue reads and the data directory, spend under maxSpendUsd −
  *    flattenReserveUsd, BTC moved < 1.5% in the hour.
@@ -66,8 +69,9 @@ import type { Context } from "../cli/context.ts";
 import { driveDefaults } from "../cli/engine-venue.ts";
 import { deepMerge, parseConfig } from "../config/load.ts";
 import type { Config } from "../config/schema.ts";
+import { pendingArrival } from "../engine/arrivals.ts";
 import { EpisodeLog, NO_STAGED } from "../engine/episode.ts";
-import { isSafe, startRebalances } from "../engine/safe.ts";
+import { handoverOf, isSafe, startRebalances } from "../engine/safe.ts";
 import { configHash, NO_FAULTS, type EngineSnapshot, type Faults, type Goal, type ReadFresh } from "../engine/types.ts";
 import { isKill } from "../exec/drill.ts";
 import { rebalancePolicy } from "../rebalance/policy.ts";
@@ -83,13 +87,14 @@ import {
   journalSeq,
   latencies,
   quotesOf,
+  stageWindows,
   trailSince,
   transfersSince,
-  unhedgedWindows,
   type PhaseRun,
   type StageEvidence,
   type SwapRecord,
   type TransferRun,
+  type UnhedgedWindow,
 } from "./evidence.ts";
 import { checkPlan, expectTransfer, predictPlan } from "./expect.ts";
 import { preconditions, preflightChecks, quoteFee } from "./preconditions.ts";
@@ -225,7 +230,7 @@ export interface StageRecord {
   transfers: { id: string; direction: Direction; amountUsd: number; feeUsd: number; hlFeeUsd: number; status: string; seconds?: number }[];
   fees: { estimateUsd: number; stage: Spend; cumulative: Spend };
   prices: { journaled?: EngineSnapshot["prices"]; before?: EngineSnapshot["prices"]; after?: EngineSnapshot["prices"]; deltaP?: number };
-  unhedged: ReturnType<typeof unhedgedWindows>;
+  unhedged: UnhedgedWindow[];
   swaps: { kind: string; at: string; quotes: { aggregator: string; via: string; router: string; minAmountOut: string }[] }[];
   /** Supervised: the watcher stopped before the stage and restarted after it, the daemon spawned. */
   supervision?: string[];
@@ -444,9 +449,14 @@ async function runStage(d: StageDeps): Promise<StageRecord> {
     d.supervision.push(note);
     d.print(`  ${note}`);
   }
+  const readBase = () => d.base.ev.readRaw({ staged: NO_STAGED });
+  const settled = await settlePending(d, readBase, startedAt + configs.acceptance.stageDeadlineSeconds * 1000);
+  if (settled) {
+    d.supervision.push(settled);
+    d.print(`  ${settled}`);
+  }
   const fromSeq = journalSeq(venue.journal);
   const swapsFrom = d.swaps.length;
-  const readBase = () => d.base.ev.readRaw({ staged: NO_STAGED });
   const done = (r: StageRecord): StageRecord => ({ ...r, endedAt: new Date(venue.now()).toISOString(), seconds: (venue.now() - startedAt) / 1000 });
   let before: EngineSnapshot;
   try {
@@ -665,7 +675,8 @@ async function runStage(d: StageDeps): Promise<StageRecord> {
   } catch (err) {
     unjudged.push(`the stage's after-read: ${errorLine(err)}`);
   }
-  const ev: StageEvidence = { phases, episodes: episodesSince(venue.journal, fromSeq, toSeq), trail, transfers, swaps: d.swaps.slice(swapsFrom), before, after, ...(finalPrices(trail) && { finalPrices: finalPrices(trail)! }) };
+  const fp = finalPrices(trail);
+  const ev: StageEvidence = { phases, episodes: episodesSince(venue.journal, fromSeq, toSeq), trail, transfers, swaps: d.swaps.slice(swapsFrom), before, after, ...(fp && { finalPrices: fp }) };
   let extras: VenueExtras;
   try {
     extras = await retrying(venue, "the venues' transfer and executor reads", () => venue.extras(d.base, { at: startedAt, block: before.prices.block }), { print: d.print, tries: 3 });
@@ -693,6 +704,7 @@ async function runStage(d: StageDeps): Promise<StageRecord> {
         endTargets,
         endConfig,
         transferChecks: extras.transferChecks,
+        transfersRead: extras.unread === undefined,
         expectedTransfers: expectedTransfers(stage.phases, phases),
         swaps: { allowList: venue.swapRoutes.allowList, via: venue.swapRoutes.via, recorded: venue.swapRoutes.recorded, maxOracleDeviationBps: configs.base.execution.maxOracleDeviationBps, collateralDecimals: market.collateral.decimals, loanDecimals: market.loan.decimals, oracle: (ev.finalPrices ?? after.prices).oracle, ...(extras.executor && { executor: extras.executor }) },
         ...(extras.holdings && { holdings: extras.holdings }),
@@ -727,7 +739,7 @@ async function runStage(d: StageDeps): Promise<StageRecord> {
     })),
     fees: { estimateUsd, stage: stageSpend, cumulative },
     prices: { ...(ev.finalPrices && { journaled: ev.finalPrices }), before: before.prices, after: after.prices, ...(ev.finalPrices && { deltaP: after.prices.mark / ev.finalPrices.mark - 1 }) },
-    unhedged: unhedgedWindows(trail, { ratio: before.policy.ratio, lot: before.lot, maxNetDeltaRatio: configs.base.monitor.maxNetDeltaRatio, mark: before.policy.mark }),
+    unhedged: stageWindows(ev, configs.base.monitor.maxNetDeltaRatio),
     swaps: ev.swaps.map((s) => ({ kind: s.kind, at: new Date(s.at).toISOString(), quotes: quotesOf(s).map((q) => ({ aggregator: q.aggregator, via: q.via, router: q.router, minAmountOut: String(q.minAmountOut) })) })),
     ...(capped && { capped }),
   });
@@ -736,6 +748,42 @@ async function runStage(d: StageDeps): Promise<StageRecord> {
   // stopped is flattened by runAcceptance; a skipped one did nothing.
   if (status === "fail" && !capped) record.recovery = await recover(venue, configs, children, d.print, record.reason ?? "failed", { partway: (failure !== undefined || skipped !== undefined) && acted, restarted: rebuild });
   return record;
+}
+
+/**
+ * What an earlier stage left for goal run to plan before anything else: an arrival of ours not planned yet
+ * (arrivals.ts pendingArrival: its stage stopped after the tick its transfer arrived in, and the watcher acts on
+ * emergencies only), or a hand-over to local (an episode under a stage's overlay that the watcher's `lfa run` aborted
+ * once its keys settled). The stage's plan check would see the engine plan it instead of the stage's own plan (A10),
+ * so a child settles it first under the defaults (goal run until that episode ends), when the plan check predicts
+ * exactly it, before a stage that starts from the open position; its episode and spend count for the run, not for the
+ * stage's evidence. Returns what it did, for the record.
+ */
+async function settlePending(d: StageDeps, read: () => Promise<EngineSnapshot>, deadline: number): Promise<string | undefined> {
+  const { venue, configs } = d;
+  // Never before a read-only stage (L0), nor on a stage that starts from no position (goal start plans no arrival; a
+  // hand-over left there shows in its plan check, which then stops it before it acts).
+  if (d.stage.readOnly || d.stage.from !== "hedged") return undefined;
+  const arrival = pendingArrival(venue.journal);
+  const handover = handoverOf(new EpisodeLog(venue.journal).newestFirst());
+  if (!arrival && !handover) return undefined;
+  const what = handover ? `a hand-over to goal ${handover.goal.kind}` : `transfer ${arrival!.id}'s arrival (${arrival!.usd.toFixed(2)} USDC ${arrival!.direction})`;
+  let snap: EngineSnapshot;
+  try {
+    snap = await readClean(venue, read);
+  } catch (err) {
+    return `${what} is pending, not settled: the venues could not be read (${errorLine(err)})`;
+  }
+  if (downOf(snap)) return `${what} is pending, not settled: a venue could not be read (${downOf(snap)})`;
+  const targets = d.base.ev.targets;
+  const plan = predictPlan({ kind: "run" }, snap, { config: configs.base, targets, policy: rebalancePolicy(configs.base, targets), journal: venue.journal });
+  const settles = handover ? plan.kind !== "emergency" && plan.kind !== "hedge" : plan.kind === "arrival";
+  if (!settles) return `${what} is pending; goal run plans ${plan.kind} first, not it: left to the stage's plan check`;
+  const call: ChildCall = { label: "settle", run: { goal: { kind: "run" }, until: "episode" }, fromSeq: journalSeq(venue.journal), deadline, spend: spendCall(configs, d.anchor.startSeq), configHash: configHash(configs.base) };
+  const r = await d.children.run(call, { restarted: false }).catch((err: unknown) => ({ exit: "done" as const, outcome: "failed" as const, error: errorLine(err), ticks: [], swaps: [] }));
+  d.swaps.push(...r.swaps);
+  const left = pendingArrival(venue.journal) ?? handoverOf(new EpisodeLog(venue.journal).newestFirst());
+  return `${what} was pending (an earlier stage stopped before goal run planned it): settled first under the defaults (${plan.kind}: ${plan.reason}), ${r.exit === "killed" ? "killed" : `ended ${r.outcome}${r.error ? ` (${r.error})` : ""}`}${left ? "; still pending: the stage's plan check decides" : ""}`;
 }
 
 /** The highest block of the stage's arrived withdrawals' mints (Base), where the venue can read it. */

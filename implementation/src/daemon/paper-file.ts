@@ -21,11 +21,11 @@
  * window, orders and processed actions), its faults and clock left out (a demo arms none). A cross-phase request asks
  * perp/paper.ts for its own toJSON / fromJSON; until then test/unit/daemon-paper.test.ts guards the round trip.
  */
-import { closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, renameSync, writeSync } from "node:fs";
-import { dirname } from "node:path";
+import { existsSync, readFileSync } from "node:fs";
 import type { Address } from "viem";
 import { PaperHyperliquid } from "../perp/paper.ts";
 import type { PerpMarket } from "../perp/venue.ts";
+import { writeAtomic } from "../state/atomic.ts";
 
 const VERSION = 1;
 /** Not state: the fault switches (closures over the instance) and their arming, and the clock (a function). */
@@ -119,16 +119,7 @@ export async function openPaperFile(path: string, fresh: () => Promise<{ account
   const save = () => {
     const text = JSON.stringify({ version: VERSION, account: saved.account, market: saved.market, fields: paperState(target), ledger } satisfies Saved, replacer);
     if (text === written) return;
-    mkdirSync(dirname(path), { recursive: true });
-    const tmp = `${path}.${process.pid}.tmp`;
-    const fd = openSync(tmp, "w");
-    try {
-      writeSync(fd, text);
-      fsyncSync(fd);
-    } finally {
-      closeSync(fd);
-    }
-    renameSync(tmp, path);
+    writeAtomic(path, text, { fsync: true });
     written = text;
   };
 

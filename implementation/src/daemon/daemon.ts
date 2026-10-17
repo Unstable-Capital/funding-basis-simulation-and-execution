@@ -37,6 +37,7 @@ import type { Journal } from "../state/journal.ts";
 import { CLOCK_CHECK_MS, checkSkew, type SkewVerdict } from "./clock.ts";
 import { daemonGoal, EX_TEMPFAIL, Refusal } from "./refuse.ts";
 import { withoutNumbers } from "./startup.ts";
+import { sleep } from "../time.ts";
 
 /** What the daemon ticks: engineVenue's result (cli/engine-venue.ts), or a test's composition of the same parts. */
 export interface DaemonVenue {
@@ -129,7 +130,7 @@ export class Daemon<V extends DaemonVenue> {
   constructor(private readonly o: DaemonOptions<V>) {
     this.goal = daemonGoal(o.goal);
     this.now = o.now ?? Date.now;
-    this.sleep = o.sleep ?? ((ms) => new Promise<void>((r) => setTimeout(r, ms)));
+    this.sleep = o.sleep ?? sleep;
     this.engineAlerter = dedupeAlerts(o.alerter, { now: this.now, log: o.log });
   }
 

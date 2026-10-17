@@ -48,6 +48,7 @@ import {
 import { feeCap, type BridgeConfig, type BridgeEnv } from "./config.ts";
 import { checkOwnKey, findWithdrawalBurn, SELF_MINT_HOOK, sendWithdrawal, withdrawalInLedger } from "./hypercore.ts";
 import { BRIDGE_KIND, errorLine, isStandIn, journaledTransfers, resumeAll, transferFromJournal, TransferInFlightError, transferOf, type Bridge, type BridgeQuote, type Direction, type Transfer } from "./types.ts";
+import { sleep } from "../time.ts";
 
 export interface HyperCoreBridgeDeps {
   network: BridgeNetwork;
@@ -445,7 +446,7 @@ export class HyperCoreBridge implements Bridge {
         if (value) return value;
         break;
       }
-      await (this.d.sleep ?? ((ms: number) => new Promise((r) => setTimeout(r, ms))))(FOREIGN_RECHECKS.everyMs);
+      await (this.d.sleep ?? sleep)(FOREIGN_RECHECKS.everyMs);
     }
     await wallet?.sendRawTransaction({ serializedTransaction: tx.raw }).catch(() => undefined);
     return "pending";

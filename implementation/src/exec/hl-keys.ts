@@ -45,13 +45,21 @@ export interface OrderLook {
   found?: boolean;
 }
 
-/** One look at an order key. */
+/**
+ * When following an HL key whose venue cannot be read gives up (its outcome unknown): its settle horizon, and a read
+ * after it. Until then a look that fails in transport is pending (asked again), never unknown.
+ */
+export const hlGiveUpAt = (expiresAfter: number) => hlSettleAt(expiresAfter) + EXECUTION.hlReadAfterWriteMs;
+
+/** One look at an order key. Hyperliquid unreachable: pending until its give-up horizon (hlGiveUpAt), then unknown. */
 export async function lookHlOrder(key: HlOrderKey, d: HlKeyDeps): Promise<OrderLook> {
   let st;
   try {
     st = await d.hl.orderStatus(key.cloid);
   } catch (err) {
-    return { settlement: { status: "unknown", note: `Hyperliquid unreachable for order ${key.cloid}: ${errorLine(err)}` } };
+    const note = `Hyperliquid unreachable for order ${key.cloid}: ${errorLine(err)}`;
+    if (d.now() < hlGiveUpAt(key.expiresAfter)) return { settlement: { status: "pending", note: `${note}; asked again until ${new Date(hlGiveUpAt(key.expiresAfter)).toISOString()}` } };
+    return { settlement: { status: "unknown", note } };
   }
   if (st.status === "order") {
     if (st.filled > 0) return { settlement: { status: "applied", note: `order ${st.oid} (${key.cloid}) filled ${st.filled} of ${st.origSize} (${st.venueStatus})` }, filled: st.filled, found: true };
@@ -91,7 +99,7 @@ export async function settleOrder(key: HlOrderKey, d: HlKeyDeps): Promise<Settle
  * Hyperliquid cannot be read, keep trying until hlSettleAt + hlReadAfterWriteMs, then give up: unknown.
  */
 export async function awaitHlOrder(key: HlOrderKey, d: HlKeyDeps): Promise<OrderLook> {
-  const giveUp = hlSettleAt(key.expiresAfter) + EXECUTION.hlReadAfterWriteMs;
+  const giveUp = hlGiveUpAt(key.expiresAfter);
   for (;;) {
     const look = await lookHlOrder(key, d);
     const { status } = look.settlement;
@@ -104,9 +112,11 @@ export async function awaitHlOrder(key: HlOrderKey, d: HlKeyDeps): Promise<Order
 /** The move was processed (executed, or refused or expired): which, from state. Applied must show within hlReadAfterWriteMs. */
 async function confirm(key: HlSignedKey, d: HlKeyDeps, why: string): Promise<Settlement> {
   const until = d.now() + EXECUTION.hlReadAfterWriteMs;
+  let unreadable = false;
   for (;;) {
     let verdict: "applied" | "none" | "other";
     let seen: string;
+    unreadable = false;
     try {
       const r = await readHl(d.hl, d.coin, d.now);
       if (key.kind === "hlMargin") {
@@ -128,12 +138,15 @@ async function confirm(key: HlSignedKey, d: HlKeyDeps, why: string): Promise<Set
       }
     } catch (err) {
       verdict = "other";
+      unreadable = true;
       seen = `unreadable (${errorLine(err)})`;
     }
     if (verdict === "applied") return { status: "applied", note: `${why}; ${seen}` };
     // An unmoved state may still be a landed action not visible yet: wait it out, then it was refused or expired.
     if (d.now() >= until) {
       if (verdict === "none") return { status: "none", note: `${why}, refused or expired: ${seen}` };
+      // Never read (Hyperliquid's info API failing): asked again until its give-up horizon, not ambiguous.
+      if (unreadable && d.now() < hlGiveUpAt(key.signed.expiresAfter)) return { status: "pending", note: `${why}, but Hyperliquid cannot be read: ${seen}; asked again` };
       return { status: "unknown", note: `${why}, but the state is ambiguous: ${seen}` };
     }
     await d.sleep(d.pollMs ?? 1_000);

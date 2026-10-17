@@ -55,8 +55,9 @@ import type { Journal, JournalEntry } from "../state/journal.ts";
 import { buyOracleCheck, sellOracleCheck } from "../strategy/long.ts";
 import { deriveTargets, perpDistance, type Targets } from "../strategy/targets.ts";
 import { bumpMinOut, DrillError, DrillReject, fireFault, isKill, killProcess } from "./drill.ts";
-import { awaitHlOrder, settleOrder, settleSigned, type HlKeyDeps, type HlOrderKey, type HlSignedKey } from "./hl-keys.ts";
+import { awaitHlOrder, hlGiveUpAt, settleOrder, settleSigned, type HlKeyDeps, type HlOrderKey, type HlSignedKey } from "./hl-keys.ts";
 import { baseLegs, casMismatches, fundingSlack, hlLegs, hlShows, journaledBlock, pollHl, readHl, type BaseReading, type BaseReads, type HlReading, type PollDeps } from "./snapshot.ts";
+import { sleep } from "../time.ts";
 
 /** The lending leg: TxLane for every transaction, the resize API for the long, borrow and repay calls, pinned reads. */
 export interface BaseSide {
@@ -175,7 +176,7 @@ class JournaledActions implements Actions {
 
   constructor(private readonly d: ActionsDeps) {
     this.now = d.now ?? Date.now;
-    this.sleep = d.sleep ?? ((ms) => new Promise((r) => setTimeout(r, ms)));
+    this.sleep = d.sleep ?? sleep;
     this.kill = d.kill ?? killProcess;
     this.coin = d.market.hedge.coin;
     this.baseFloor = journaledBlock(d.journal, { mode: d.config.mode, chainId: d.config.chains[d.market.chain]!.chainId }) ?? 0;
@@ -826,7 +827,7 @@ class JournaledActions implements Actions {
 
   /** A signed move whose reply was lost: re-submit, then fence, until known (or give up: unknown, the key open). */
   private async followSigned(key: HlSignedKey): Promise<Settlement> {
-    const giveUp = key.signed.expiresAfter + EXECUTION.hlReadAfterWriteMs * 2 + EXECUTION.hlClockSkewMs;
+    const giveUp = hlGiveUpAt(key.signed.expiresAfter);
     for (;;) {
       const s = await settleSigned(key, this.hlDeps());
       if (isKnown(s) || s.status === "unknown" || this.now() >= giveUp) return s;

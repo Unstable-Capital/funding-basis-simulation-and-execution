@@ -1,6 +1,7 @@
 import { setTimeout as sleep } from "node:timers/promises";
 import { BaseError, ContractFunctionRevertedError, createPublicClient, ExecutionRevertedError, fallback, http, HttpRequestError, isHex, LimitExceededRpcError, MethodNotFoundRpcError, numberToHex, TimeoutError, type Chain, type PublicClient, type Transport } from "viem";
 import { base, mainnet } from "viem/chains";
+import { sleep as realSleep } from "../time.ts";
 
 export interface EndpointHealth {
   url: string;
@@ -244,7 +245,7 @@ export class PinnedReader {
   ) {
     if (endpoints.length === 0) throw new Error("pinned reads need at least one RPC endpoint");
     this.now = o.now ?? Date.now;
-    this.sleep = o.sleep ?? ((ms) => new Promise((r) => setTimeout(r, ms)));
+    this.sleep = o.sleep ?? realSleep;
   }
 
   /** Run `read` on the first endpoint at or past `minBlock` (and the floor, while fresh) that answers, pinned at its head. */

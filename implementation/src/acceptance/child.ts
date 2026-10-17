@@ -21,7 +21,7 @@
  * setup's transfer. A child process appends its ticks and swaps to files as they come (a SIGKILL loses none) and writes
  * the result at its end: childFiles, readChildResult.
  */
-import { appendFileSync, existsSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, readFileSync } from "node:fs";
 import type { TransferRequest } from "../bridge/command.ts";
 import type { Transfer } from "../bridge/types.ts";
 import { errorLine } from "../chain/rpc.ts";
@@ -266,12 +266,8 @@ export const encodeJson = (v: unknown) => JSON.stringify(v, (_k, x: unknown) => 
 export const decodeJson = <T>(text: string): T =>
   JSON.parse(text, (_k, x: unknown) => (x && typeof x === "object" && !Array.isArray(x) && typeof (x as { $bigint?: unknown }).$bigint === "string" && Object.keys(x).length === 1 ? BigInt((x as { $bigint: string }).$bigint) : x)) as T;
 
-/** Write `value` to `path` atomically (a temp file renamed): a reader never sees half of it. */
-export function writeAtomic(path: string, text: string): void {
-  const tmp = `${path}.${process.pid}.tmp`;
-  writeFileSync(tmp, text);
-  renameSync(tmp, path);
-}
+/** Write `text` to `path` atomically (state/atomic.ts): a reader never sees half of it. */
+export { writeAtomic } from "../state/atomic.ts";
 
 /** A sink whose ticks and swaps are also appended to the child's files as they come (a SIGKILL loses none). */
 export function fileSink(f: Pick<ChildFiles, "ticks" | "swaps">): ChildSink {

@@ -25,7 +25,7 @@
  * Either way it refuses a data directory a live strategy uses (refuseLiveDataDir): one a strategy wallet is bound to,
  * whose state file records an executor, or whose journal holds anything.
  */
-import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, renameSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join } from "node:path";
 import { createWalletClient, formatUnits, getContractAddress, http, parseEther, parseUnits, type Address } from "viem";
@@ -48,6 +48,7 @@ import { Journal } from "../state/journal.ts";
 import { Daemon, lastSeq } from "./daemon.ts";
 import { attachFork, demoBridge, demoSigner, demoVenue, forkUsdcBalance, ownFork, reconcileBridge, walletBalance, type DemoFork } from "./fork.ts";
 import { openPaperFile } from "./paper-file.ts";
+import { writeAtomic } from "../state/atomic.ts";
 
 export const DEMO_PHASES = ["setup", "start", "drop", "after-drop", "rise", "after-rise", "close", "done"] as const;
 export type DemoPhase = (typeof DEMO_PHASES)[number];
@@ -141,10 +142,7 @@ export function readDemoState(path: string): DemoState | undefined {
 }
 
 function writeDemoState(path: string, s: DemoState): void {
-  mkdirSync(dirname(path), { recursive: true });
-  const tmp = `${path}.${process.pid}.tmp`;
-  writeFileSync(tmp, `${JSON.stringify(s, null, 2)}\n`);
-  renameSync(tmp, path);
+  writeAtomic(path, `${JSON.stringify(s, null, 2)}\n`);
 }
 
 /** The scenario (see the module comment). Resolves once it is done; a phase that cannot finish throws. */

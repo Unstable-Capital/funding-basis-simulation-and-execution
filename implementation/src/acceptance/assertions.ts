@@ -31,7 +31,7 @@ import { formatUnits } from "viem";
 import { HL_WITHDRAW_RESERVE_USD } from "../bridge/hypercore.ts";
 import { checkHedge, checkLending, checkPerp, checkShares, checkSwaps, checkTransfers, CHECK_TOLERANCE, type CheckResult, type ExecutorCheck, type TransferCheck } from "../check/position.ts";
 import type { Config } from "../config/schema.ts";
-import type { EpisodeState } from "../engine/episode.ts";
+import { endingFault, type EpisodeState } from "../engine/episode.ts";
 import { RECOVERY_LEVELS, type AcceptanceConfig, type EngineConfig, type EpisodePlan, type PriceStamp, type StepDone, type StepIntent } from "../engine/types.ts";
 import { parseFaults } from "../exec/faults.ts";
 import { ADVERSE_MOVE, distances, type PolicyState } from "../rebalance/policy.ts";
@@ -39,7 +39,7 @@ import { TAKER_FEE } from "../perp/venue.ts";
 import type { Targets } from "../strategy/targets.ts";
 import { REHEARSAL_MAX_UNHEDGED_SECONDS } from "./config.ts";
 import { samePlanShape } from "./expect.ts";
-import { firings, quotesOf, unhedgedWindows, type StageEvidence, type TrailEntry } from "./evidence.ts";
+import { firings, quotesOf, stageWindows, type StageEvidence, type TrailEntry } from "./evidence.ts";
 import type { Spend } from "./spend.ts";
 import type { StageCheck, StageSpec } from "./stages.ts";
 
@@ -129,9 +129,11 @@ function bridgeSteps(episodes: readonly EpisodeState[]) {
 /**
  * A5. `expected`: per phase, the plan check's transfer expectation (a direction: one transfer that way; none; either)
  * and the transfers its later episodes may add (an image's or a start's arrival has none; a re-centre to the chain
- * plans none more): the count asserted is the sum where every phase's is known.
+ * plans none more): the count asserted is the sum where every phase's is known. `read`: the checks are the venues'
+ * reads (false: their reads failed and the checks are as journaled, which R.extras fails on its own: a fact not shown
+ * is then not A5's failure too).
  */
-export function assertTransfers(ev: StageEvidence, checks: readonly TransferCheck[], expected: { count?: number; directions: string[] }): AssertionResult {
+export function assertTransfers(ev: StageEvidence, checks: readonly TransferCheck[], expected: { count?: number; directions: string[] }, read = true): AssertionResult {
   const steps = bridgeSteps(ev.episodes);
   const problems: string[] = [];
   const named = new Map<string, string>();
@@ -165,10 +167,17 @@ export function assertTransfers(ev: StageEvidence, checks: readonly TransferChec
     const capped = amount < s.target.usd && staged > 0 && Math.abs(amount - staged) <= 0.02;
     if (Math.abs(amount - s.target.usd) > 0.02 * s.target.usd + 0.01 && s.target.usd > 0 && !capped) problems.push(`transfer ${t.transfer.id}: ${amount.toFixed(2)} USD against its step's ${s.target.usd.toFixed(2)} (± 2%)`);
   }
-  // Arrived, the fee within its quote, a withdrawal's debit: what the venues show (check/position.ts A5).
+  // Arrived, the fee within its quote, a withdrawal's debit: what the venues show (check/position.ts A5). A fact of an
+  // arrived transfer the venues did not show (a credit not found, a mint to no one, a debit not in the ledger) is no
+  // pass here, as `check` reports it: A5 is what the run of record proves of each transfer.
   const mine = checks.filter((c) => moved.some((t) => t.transfer.id === c.transfer.id));
   const venue = mine.length > 0 ? checkTransfers({ transfers: mine }) : undefined;
   if (venue?.status === "fail") problems.push(venue.detail);
+  const unverified = mine.flatMap((c) => [
+    ...(c.transfer.status === "arrived" && c.receivedUsd === undefined ? [`${c.transfer.id}: what its destination received`] : []),
+    ...(c.transfer.direction === "fromHyperCore" && c.transfer.status !== "failed" && !c.hlDebit ? [`${c.transfer.id}: Hyperliquid's debit`] : []),
+  ]);
+  if (read && unverified.length > 0) problems.push(`not shown by the venues: ${unverified.join("; ")}`);
   for (const t of moved) {
     if (t.transfer.direction === "fromHyperCore" && t.sourceDebitUsd > HL_WITHDRAW_RESERVE_USD + 1e-9) problems.push(`transfer ${t.transfer.id}: Hyperliquid debited ${t.sourceDebitUsd} on top of the amount (at most ${HL_WITHDRAW_RESERVE_USD})`);
   }
@@ -326,8 +335,8 @@ export function assertClean(ev: StageEvidence, o: { collateralDecimals: number; 
 }
 
 /** A9: the stage's loss within its fees and the price risk of its unhedged windows; the run's within maxSpendUsd. */
-export function assertLoss(ev: StageEvidence, o: { stage: Spend; cumulative: Spend; estimateUsd: number; maxSpendUsd: number; ratio: number; maxNetDeltaRatio: number }): AssertionResult {
-  const windows = unhedgedWindows(ev.trail, { ratio: o.ratio, lot: ev.before.lot, maxNetDeltaRatio: o.maxNetDeltaRatio, mark: ev.before.policy.mark });
+export function assertLoss(ev: StageEvidence, o: { stage: Spend; cumulative: Spend; estimateUsd: number; maxSpendUsd: number; maxNetDeltaRatio: number }): AssertionResult {
+  const windows = stageWindows(ev, o.maxNetDeltaRatio);
   const risk = windows.reduce((a, w) => a + w.notionalUsd * w.move, 0);
   const allowed = 1.5 * o.estimateUsd + risk + 0.5;
   const ok = o.stage.lossUsd <= allowed + 1e-9 && o.cumulative.lossUsd <= o.maxSpendUsd + 1e-9;
@@ -338,7 +347,13 @@ export function assertLoss(ev: StageEvidence, o: { stage: Spend; cumulative: Spe
   );
 }
 
-/** A10: every phase's plan check passed before it acted, and the first episode it began was planned as predicted. */
+/**
+ * A10: every phase's plan check passed before it acted, the first episode it began was planned as predicted, and it
+ * began no other but what a transfer its episodes sent brings, begun after it arrived (FOLLOW_UPS per transfer: its
+ * arrival, and the re-centre that finishes a relever once its margin landed, policy.ts): an unplanned second re-centre
+ * that bridges nothing is caught by no other assertion (A9's estimate grows with what was traded, A5 counts transfers
+ * only).
+ */
 export function assertPlans(ev: StageEvidence): AssertionResult {
   const problems: string[] = [];
   const lines: string[] = [];
@@ -357,9 +372,32 @@ export function assertPlans(ev: StageEvidence): AssertionResult {
     if (planned && !samePlanShape(planned, p.predicted)) {
       problems.push(`${p.name}: the engine planned ${planned.kind}${planned.cause ? `/${planned.cause}` : ""} (${planned.steps.map((s) => s.kind).join(", ")}), not the plan checked (${p.check.steps.join(", ")})`);
     }
+    const extra = beyondPlan(ev, p.episodes);
+    if (extra.length > 0) problems.push(`${p.name}: ${extra.length} episode(s) beyond its plan (not the arrival of a transfer it sent): ${extra.map((ep) => `${ep.id} ${ep.planKind}${ep.plan.cause ? `/${ep.plan.cause}` : ""}`).join(", ")}`);
     lines.push(`${p.name}: ${p.predicted.kind}${p.predicted.cause ? `/${p.predicted.cause}` : ""} [${p.check.steps.join(", ")}] · ${p.check.transfer.reason}`);
   }
   return result("A10", problems.length === 0, [...problems, ...lines].join(" · "));
+}
+
+/**
+ * Episodes a transfer's arrival may bring: its arrival (planArrival) and, for a relever whose long could grow only as
+ * far as its short could follow, the re-centre that finishes it once the margin has landed (policy.ts recentre).
+ */
+const FOLLOW_UPS = 2;
+
+/** A phase's episodes after its first that no transfer its episodes sent brought (FOLLOW_UPS per transfer, each begun after it arrived). */
+function beyondPlan(ev: StageEvidence, ids: readonly string[]): EpisodeState[] {
+  const eps = ev.episodes.filter((ep) => ids.includes(ep.id));
+  const sent = new Set(bridgeSteps(eps).flatMap((s) => s.transferIds));
+  const arrivals = ev.transfers.filter((t) => sent.has(t.transfer.id) && t.arrivedSeq !== undefined).flatMap((t) => Array<number>(FOLLOW_UPS).fill(t.arrivedSeq!));
+  const began = (ep: EpisodeState) => ev.trail.find((e) => e.episode === ep.id && e.phase === "planned")?.seq ?? Infinity;
+  const extra: EpisodeState[] = [];
+  for (const ep of eps.slice(1)) {
+    const at = arrivals.findIndex((a) => a < began(ep));
+    if (at >= 0) arrivals.splice(at, 1);
+    else extra.push(ep);
+  }
+  return extra;
 }
 
 /** An episode's plan as first planned (its `planned` entry). */
@@ -391,12 +429,12 @@ export function assertFaults(ev: StageEvidence, maxRetries: number): AssertionRe
     }
   }
   for (const ep of ev.episodes) {
-    const last = ep.lastFailure;
-    const drilled = last !== undefined && ep.steps.find((s) => s.index === last.step)?.faults.some((f) => f.attempt === last.attempt);
+    // The engine's own rule (episode.ts endingFault): the failure whose rung started the rewind, else the last one.
+    const drilled = endingFault(ep) !== undefined;
     if (ep.end === "aborted" && ep.endedBy !== "operator") {
       problems.push(`${ep.id} ended aborted${drilled ? " though a drill caused it (not aborted:drill: the breakers would count it)" : ", not by a drill"}: ${ep.recoveries.at(-1)?.reason ?? ""}`);
     }
-    if (ep.end === "aborted:drill" && !drilled) problems.push(`${ep.id} ended aborted:drill, but its last failure hit no armed fault`);
+    if (ep.end === "aborted:drill" && !drilled) problems.push(`${ep.id} ended aborted:drill, but the failure that ended it hit no armed fault`);
   }
   if (lines.length === 0 && problems.length === 0) return na("A11", "no drill armed, none fired");
   return result("A11", problems.length === 0, [...problems, ...lines].join("; "));
@@ -417,7 +455,9 @@ export type TimingMode = "live" | "fork";
 export const FORK_TIME_BOUND_SECONDS = REHEARSAL_MAX_UNHEDGED_SECONDS;
 /** A bound of `liveSeconds` in `mode`, and how the detail names it. */
 export function timeBound(mode: TimingMode | undefined, liveSeconds: number): { seconds: number; says: string } {
-  if (mode !== "fork") return { seconds: liveSeconds, says: `at most ${liveSeconds} s` };
+  // A bound the fork's does not widen (a rehearsal judged under rehearsalConfigs, whose maxUnhedgedSeconds is already
+  // the fork's) is said plainly: never "300 s live".
+  if (mode !== "fork" || liveSeconds >= FORK_TIME_BOUND_SECONDS) return { seconds: liveSeconds, says: `at most ${liveSeconds} s` };
   const seconds = Math.max(liveSeconds, FORK_TIME_BOUND_SECONDS);
   return { seconds, says: `at most ${seconds} s on a fork, ${liveSeconds} s live` };
 }
@@ -439,6 +479,8 @@ export interface StageCheckInput {
 }
 
 const doneEntries = (ev: StageEvidence, episode: string) => ev.trail.filter((e) => e.episode === episode && e.phase === "done");
+/** The step kind of a trail entry's step (its intent's target; one target per step, whatever its attempts). */
+const stepKind = (trail: readonly TrailEntry[], e: Pick<TrailEntry, "episode" | "index">) => (trail.find((i) => i.phase === "intent" && i.episode === e.episode && i.index === e.index)?.data as StepIntent | undefined)?.target.kind;
 
 /** The stage's own conditions (StageSpec.checks), each `<stage>.<check>`. */
 export function stageChecks(c: StageCheckInput): AssertionResult[] {
@@ -478,7 +520,7 @@ const CHECKS: Record<StageCheck, (c: StageCheckInput, id: string) => AssertionRe
     return result(id, l4 && flat, `${l4 ? "L4 took the start to flat" : "no L4"}; ${flat ? "idle: no collateral, debt or short" : `left ${s.collateral} collateral, ${s.debt} debt, ${s.short} short`}`);
   },
   unhedgedWithinLimit(c, id) {
-    const w = unhedgedWindows(c.ev.trail, { ratio: c.ev.before.policy.ratio, lot: c.ev.before.lot, maxNetDeltaRatio: c.maxNetDeltaRatio, mark: c.ev.before.policy.mark });
+    const w = stageWindows(c.ev, c.maxNetDeltaRatio);
     const longest = Math.max(0, ...w.map((x) => x.seconds));
     const b = timeBound(c.timing, c.engine.maxUnhedgedSeconds);
     return result(id, longest <= b.seconds, `longest unhedged window ${longest.toFixed(0)} s (${b.says}: engine.maxUnhedgedSeconds ${c.engine.maxUnhedgedSeconds}) over ${w.length} window(s)`);
@@ -492,7 +534,7 @@ const CHECKS: Record<StageCheck, (c: StageCheckInput, id: string) => AssertionRe
   arrivalThenOpen(c, id) {
     const t = c.ev.transfers.find((x) => x.arrivedSeq !== undefined && c.ev.episodes.some((ep) => ep.steps.some((s) => s.done?.transferId === x.transfer.id)));
     if (!t) return result(id, false, "no transfer of the start arrived");
-    const long = c.ev.trail.find((e) => e.phase === "settled" && e.data.status === "applied" && e.seq > t.arrivedSeq! && c.ev.trail.some((i) => i.phase === "intent" && i.episode === e.episode && i.index === e.index && (i.data as StepIntent).target.kind === "resizeLong"));
+    const long = c.ev.trail.find((e) => e.phase === "settled" && e.data.status === "applied" && e.seq > t.arrivedSeq! && stepKind(c.ev.trail, e) === "resizeLong");
     const short = c.ev.trail.find((e) => e.phase === "intent" && (e.data as StepIntent).target.kind === "resizeShort" && e.seq > t.arrivedSeq!);
     const ok = long !== undefined && short !== undefined && long.seq < short.seq;
     return result(id, ok, ok ? `arrival (seq ${t.arrivedSeq}) → the long's receipt (seq ${long!.seq}) → the short (seq ${short!.seq})` : "the arrival, the long's receipt and the short not in that order");
@@ -521,7 +563,7 @@ const CHECKS: Record<StageCheck, (c: StageCheckInput, id: string) => AssertionRe
   },
   netLongWithin30s(c, id) {
     if (c.ev.episodes.length === 0) return na(id, "no episode: nothing to judge");
-    const w = unhedgedWindows(c.ev.trail, { ratio: c.ev.before.policy.ratio, lot: c.ev.before.lot, maxNetDeltaRatio: c.maxNetDeltaRatio, mark: c.ev.before.policy.mark }).filter((x) => x.netLong);
+    const w = stageWindows(c.ev, c.maxNetDeltaRatio).filter((x) => x.netLong);
     const longest = Math.max(0, ...w.map((x) => x.seconds));
     const b = timeBound(c.timing, 30);
     return result(id, longest <= b.seconds, `longest net-long window ${longest.toFixed(0)} s (${b.says})`);
@@ -570,7 +612,7 @@ const CHECKS: Record<StageCheck, (c: StageCheckInput, id: string) => AssertionRe
     const ep = c.ev.episodes.find((x) => x.planKind === "emergency");
     if (!ep) return result(id, false, "no emergency episode");
     const planned = c.ev.trail.find((e) => e.episode === ep.id && e.phase === "planned")!.at;
-    const legs = doneEntries(c.ev, ep.id).filter((e) => c.ev.trail.some((i) => i.phase === "intent" && i.episode === ep.id && i.index === e.index && ["resizeLong", "resizeShort"].includes((i.data as StepIntent).target.kind)));
+    const legs = doneEntries(c.ev, ep.id).filter((e) => ["resizeLong", "resizeShort"].includes(stepKind(c.ev.trail, e) ?? ""));
     const last = legs.at(-1)?.at;
     if (last === undefined) return result(id, false, "neither leg resized");
     const s = (last - planned) / 1000;
@@ -587,7 +629,7 @@ const CHECKS: Record<StageCheck, (c: StageCheckInput, id: string) => AssertionRe
     const ep = c.ev.episodes.find((x) => x.planKind === "emergency" && x.plan.cause === "perp");
     if (!ep) return result(id, false, "no perp emergency episode");
     const es = c.ev.trail.filter((e) => e.episode === ep.id);
-    const baseReceipt = es.find((e) => e.phase === "settled" && es.some((i) => i.phase === "intent" && i.index === e.index && BASE_KINDS.has((i.data as StepIntent).target.kind)));
+    const baseReceipt = es.find((e) => e.phase === "settled" && BASE_KINDS.has(stepKind(es, e) ?? ""));
     const hlBefore = es.filter((e) => e.phase === "intent" && HL_KINDS.has((e.data as StepIntent).target.kind) && (!baseReceipt || e.seq < baseReceipt.seq));
     const ok = hlBefore.length === 1 && (hlBefore[0]!.data as StepIntent).target.kind === "addMargin" && hlBefore[0]!.index === 0;
     return result(id, ok, `Hyperliquid actions before the first Base receipt: ${hlBefore.map((e) => (e.data as StepIntent).target.kind).join(", ") || "none"} (expected only the free-margin addMargin, step 0)`);
@@ -619,8 +661,8 @@ const CHECKS: Record<StageCheck, (c: StageCheckInput, id: string) => AssertionRe
     if (!ep) return result(id, false, "no L2 recovery");
     const l2 = ep.recoveries.find((r) => r.level === "L2")!;
     const shrink = l2.steps?.find((s) => s.kind === "resizeLong");
-    const failedShort = c.ev.trail.find((e) => e.episode === ep.id && e.phase === "failed" && c.ev.trail.some((i) => i.phase === "intent" && i.episode === ep.id && i.index === e.index && (i.data as StepIntent).target.kind === "resizeShort"));
-    const shrunk = c.ev.trail.filter((e) => e.episode === ep.id && e.phase === "done").find((e) => e.seq > (failedShort?.seq ?? 0) && c.ev.trail.some((i) => i.phase === "intent" && i.episode === ep.id && i.index === e.index && (i.data as StepIntent).target.kind === "resizeLong"));
+    const failedShort = c.ev.trail.find((e) => e.episode === ep.id && e.phase === "failed" && stepKind(c.ev.trail, e) === "resizeShort");
+    const shrunk = c.ev.trail.filter((e) => e.episode === ep.id && e.phase === "done").find((e) => e.seq > (failedShort?.seq ?? 0) && stepKind(c.ev.trail, e) === "resizeLong");
     const s = failedShort && shrunk ? (shrunk.at - failedShort.at) / 1000 : Infinity;
     const b = timeBound(c.timing, c.engine.maxUnhedgedSeconds);
     return result(id, shrink !== undefined && s <= b.seconds, `L2 ${shrink ? `shrank the long back to ${shrink.collateral}` : "planned no resizeLong"} ${Number.isFinite(s) ? `${s.toFixed(0)} s after the short first failed` : "(not done)"} (${b.says})`);
@@ -640,7 +682,7 @@ const CHECKS: Record<StageCheck, (c: StageCheckInput, id: string) => AssertionRe
   repaidOnArrival(c, id) {
     const t = c.ev.transfers.find((x) => x.transfer.direction === "fromHyperCore" && x.arrivedSeq !== undefined);
     if (!t) return result(id, false, "no withdrawal arrived");
-    const repay = c.ev.trail.find((e) => e.phase === "done" && e.seq > t.arrivedSeq! && c.ev.trail.some((i) => i.phase === "intent" && i.episode === e.episode && i.index === e.index && (i.data as StepIntent).target.kind === "repay"));
+    const repay = c.ev.trail.find((e) => e.phase === "done" && e.seq > t.arrivedSeq! && stepKind(c.ev.trail, e) === "repay");
     const repaid = repay ? ((c.ev.trail.find((i) => i.phase === "intent" && i.episode === repay.episode && i.index === repay.index)!.data as StepIntent).pre.debt ?? 0) - ((repay.data as StepDone).observed.debt ?? 0) : 0;
     return result(id, repay !== undefined && repaid > 0, repay ? `the arrival (seq ${t.arrivedSeq}) repaid ${repaid.toFixed(2)} USD of debt (seq ${repay.seq})` : `no repay confirmed after the arrival (seq ${t.arrivedSeq})`);
   },
@@ -661,6 +703,8 @@ export function assertStage(o: {
   endTargets: Targets;
   endConfig: Config;
   transferChecks: readonly TransferCheck[];
+  /** The transfer checks are the venues' reads (false: as journaled, their reads failed: R.extras). */
+  transfersRead?: boolean;
   expectedTransfers: { count?: number; directions: string[] };
   swaps: Parameters<typeof assertSwaps>[1];
   holdings?: { executorUsdc: number; executorCollateral: number };
@@ -683,11 +727,11 @@ export function assertStage(o: {
   else out.push(...["A1", "A2", "A4"].map((id) => na(id, stage.endAt === "flat" ? "flat: no position" : "not judged at the targets: this stage ends off them by design (a partial rewind, or a resize under Hyperliquid's minimum)")));
   if (stage.endAt !== "flat") out.push(...assertLive(s, o.endTargets, at?.mark));
   out.push(assertHedge(s, o.endConfig.monitor.maxNetDeltaRatio));
-  out.push(assertTransfers(ev, o.transferChecks, o.expectedTransfers));
+  out.push(assertTransfers(ev, o.transferChecks, o.expectedTransfers, o.transfersRead ?? true));
   out.push(assertSwaps(ev, o.swaps));
   out.push(assertOrder(ev.trail, ev.episodes));
   out.push(assertClean(ev, { collateralDecimals: o.swaps.collateralDecimals, ...(o.holdings && { holdings: o.holdings }) }));
-  out.push(assertLoss(ev, { stage: o.spend.stage, cumulative: o.spend.cumulative, estimateUsd: o.spend.estimateUsd, maxSpendUsd: o.check.acceptance.maxSpendUsd, ratio: ev.before.policy.ratio, maxNetDeltaRatio: o.endConfig.monitor.maxNetDeltaRatio }));
+  out.push(assertLoss(ev, { stage: o.spend.stage, cumulative: o.spend.cumulative, estimateUsd: o.spend.estimateUsd, maxSpendUsd: o.check.acceptance.maxSpendUsd, maxNetDeltaRatio: o.endConfig.monitor.maxNetDeltaRatio }));
   out.push(assertPlans(ev));
   out.push(assertFaults(ev, o.check.engine.maxRetries));
   out.push(...stageChecks({ ...o.check, stage, ev, cumulative: o.spend.cumulative, ...(o.holdings && { holdings: o.holdings }) }));

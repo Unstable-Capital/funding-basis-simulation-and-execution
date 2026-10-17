@@ -10,9 +10,10 @@ import { MIN_MARGIN_MOVE_USD, planArrival, planRebalance, type Policy, type Step
 import { planStartup } from "../startup/plan.ts";
 import type { Targets } from "../strategy/targets.ts";
 import { hedgeSteps } from "./recover.ts";
-import { exposure, netDelta, onLots } from "./safe.ts";
+import { exposure, imageDone, netDelta, onLots, startRebalances } from "./safe.ts";
 import type { Direction } from "../bridge/types.ts";
-import type { EngineSnapshot, EpisodePlan, ImageSpec, Staged } from "./types.ts";
+import type { EpisodeState } from "./episode.ts";
+import type { EngineSnapshot, EpisodePlan, Goal, ImageSpec, Staged } from "./types.ts";
 
 export interface GoalContext {
   config: Config;
@@ -28,6 +29,38 @@ const coin = (c: GoalContext) => c.config.markets[c.config.strategy.market]!.hed
 export function planRun(c: GoalContext, arrival?: { direction: Direction; usd: number }): EpisodePlan {
   return arrival ? planArrival(c.snap.policy, c.policy, arrival.direction, arrival.usd) : planRebalance(c.snap.policy, c.policy);
 }
+
+/**
+ * The goal's own plan (what tick() plans once no invariant pre-empts it: engine.ts newEpisode; the plan check predicts
+ * it the same way, acceptance/expect.ts), or undefined when it cannot be re-planned (image). `arrival`: a transfer of
+ * ours that arrived since the last episode was planned (arrivals.ts pendingArrival), which goal run (and a done image)
+ * plans first when it plans steps. `replan`: L1's, from a fresh reading inside the episode: run re-plans without the
+ * arrival, start with the balances as they are, image not at all. `newestFirst`: the episodes, newest first.
+ */
+export function planGoal(goal: Goal, c: GoalContext, staged: Staged, newestFirst: () => Iterable<EpisodeState>, o: { replan?: boolean; arrival?: { direction: Direction; usd: number }; imageDone?: boolean } = {}): EpisodePlan | undefined {
+  const arrivalOr = (fallback: () => EpisodePlan) => {
+    const p = o.arrival && planRun(c, o.arrival);
+    return p && p.steps.length > 0 ? p : fallback();
+  };
+  switch (goal.kind) {
+    case "run":
+      return o.replan ? planRun(c) : arrivalOr(() => planRun(c));
+    case "emergency-only":
+      return none(o.replan ? "emergency-only: the emergency is over" : "emergency-only: no emergency");
+    case "start":
+      return planStart(c, !o.replan && startRebalances(newestFirst()));
+    case "local":
+      return planLocal(c, staged);
+    case "flat":
+      return planFlat(c, goal.consolidate);
+    case "image":
+      if (o.replan) return undefined;
+      return (o.imageDone ?? imageDone(newestFirst(), goal)) ? arrivalOr(() => none("image: done")) : planImage(c, goal.image);
+  }
+}
+
+/** Whether `goal` plans a transfer's arrival next (planGoal's `arrival`): run, and an image once done (`done`). */
+export const plansArrival = (goal: Goal, done: () => boolean) => goal.kind === "run" || (goal.kind === "image" && done());
 
 /** The policy's emergency plan, when a leg is below its emergency distance (it acts with a transfer in flight too). */
 export function planEmergency(c: GoalContext): EpisodePlan | undefined {

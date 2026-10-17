@@ -622,11 +622,24 @@ export interface EngineSnapshot {
    */
   down: { base?: string; hl?: string };
 }
+/** What the journal last knew of the legs and the prices (exec/snapshot.ts journaledLegs): FreshOptions.seed. */
+export interface JournalSeed {
+  legs: LegState;
+  prices?: PriceStamp;
+}
 export interface FreshOptions {
   /** Base reads at or after this block (our last receipt's), falling back across RPCs. */
   minBlock?: number;
-  /** HL is polled until it shows this (our last action) for up to EXECUTION.hlReadAfterWriteMs, else ActionError("unknown"). */
+  /**
+   * HL is polled until it shows this (our last action) for up to EXECUTION.hlReadAfterWriteMs: a reading that still
+   * contradicts it is ActionError("unknown"); polls that only failed show Hyperliquid down (its last good reading).
+   */
   hlExpect?: LegState;
+  /**
+   * The journal's last knowledge of the legs: how a venue this process has never read is shown while the other venue
+   * answers (down, as for a last good reading), instead of no reading at all.
+   */
+  seed?: JournalSeed;
   staged: Staged;
   /**
    * The goal the reading is for (the open episode's, else the tick's). A wiring may read more for one goal than for
@@ -751,6 +764,11 @@ export interface TickResult {
   /** Keys still open after this tick. */
   open: OpenAction[];
   reason: string;
+  /**
+   * Halted only because a venue could not be read, nothing journaled (no L5 marked): a later tick reads again and may
+   * go on (a one-shot drive waits for it: cli/engine-venue.ts driveGoal).
+   */
+  unread?: true;
 }
 
 export interface Engine {

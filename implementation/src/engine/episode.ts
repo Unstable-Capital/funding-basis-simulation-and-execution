@@ -105,8 +105,24 @@ export interface EpisodeState extends Episode {
    * the recovery entry and its replanned. Resume plans that goal before anything runs (never the abandoned plan).
    */
   unplanned?: "L3" | "L4";
-  /** The last failed attempt, in journal order: whether a drill caused the failure that ended the episode. */
+  /** The last failed attempt, in journal order. */
   lastFailure?: { step: number; attempt: number };
+  /**
+   * The failed attempt whose rung started the episode's first rewind (L2, L3, L4): the last failure of the recovery's
+   * step (else the last failure) when it was journaled. Whether a drill ended it (endingFault).
+   */
+  rewindCause?: { step: number; attempt: number };
+}
+
+/**
+ * The armed fault point of the failure that ended `ep`, if a drill caused it: the failure that started its rewind
+ * (rewindCause), else (a halt, or no rewind) its last failed attempt. An attempt after the drill's rewind began (a
+ * refusal retried at L0, a remainder) does not make a drill's rewind a real failure; a real failure that halted it does.
+ * The engine's abort (aborted vs aborted:drill) and A11 (acceptance/assertions.ts) read this one rule.
+ */
+export function endingFault(ep: Pick<EpisodeState, "halted" | "rewindCause" | "lastFailure" | "steps">): EpisodeData<"fault">["point"] | undefined {
+  const f = (!ep.halted && ep.rewindCause) || ep.lastFailure;
+  return f && ep.steps.find((s) => s.index === f.step)?.faults.findLast((x) => x.attempt === f.attempt)?.point;
 }
 
 function fail(id: string, why: string): never {
@@ -215,6 +231,11 @@ export function fold(entries: readonly EpisodeEntry[]): EpisodeState {
       case "recovery":
         ep.recoveries.push(e.data);
         if (e.data.level === "L1") ep.l1 += 1;
+        if ((e.data.level === "L2" || e.data.level === "L3" || e.data.level === "L4") && ep.rewindCause === undefined) {
+          const failed = e.data.step !== undefined ? steps.get(e.data.step)?.failed.at(-1) : undefined;
+          const cause = failed && e.data.step !== undefined ? { step: e.data.step, attempt: failed.attempt } : ep.lastFailure;
+          if (cause) ep.rewindCause = cause;
+        }
         if (e.data.level === "L2" && ep.l2Since === undefined) ep.l2Since = (e.data.step !== undefined ? steps.get(e.data.step)?.first : undefined) ?? at;
         if (e.data.goal) {
           ep.goal = e.data.goal;

@@ -28,6 +28,7 @@ import { EpisodeLog } from "../engine/episode.ts";
 import { EPISODE_KIND, hlSettleAt, keyRef, type ActionKey, type KnownSettlement, type OpenAction } from "../engine/types.ts";
 import { transferOfIntent, transferSettlement } from "../exec/actions.ts";
 import type { Journal } from "../state/journal.ts";
+import { sleep } from "../time.ts";
 
 /** One open key as `lfa resolve` lists it. */
 export interface OpenKeyLine {
@@ -117,7 +118,7 @@ async function checked(journal: Journal, o: OpenAction, status: KnownSettlement[
       if (!c.base) throw new Error("settling a Base tx needs the chain (its nonce and receipts are checked)");
       const sender = await recoverTransactionAddress({ serializedTransaction: k.raw as TransactionSerialized });
       const nonces = new NonceAllocator({ client: c.base.client, account: sender, journal, bridge: { chain: c.base.chain, network: "mainnet" } });
-      const seen = await lookupNonce({ reader: c.base.reader, nonces, sleep: c.sleep ?? ((ms) => new Promise((r) => setTimeout(r, ms))) }, k);
+      const seen = await lookupNonce({ reader: c.base.reader, nonces, sleep: c.sleep ?? sleep }, k);
       if (!seen) {
         if (status === "applied") throw new Error(`${k.hash} has no receipt on chain: it did not apply (yet), and its nonce ${k.nonce} is still unused; settle it once the nonce is used (the engine cancels past the deadline)`);
         throw new Error(

@@ -18,6 +18,7 @@ import type { Call } from "../markets/types.ts";
 import type { JournaledTx, NonceAllocator } from "./nonce.ts";
 import { errorLine, PinnedReader, type ReadFloor } from "./rpc.ts";
 import type { TxFees } from "./send.ts";
+import { sleep } from "../time.ts";
 
 /** A Base transaction's key (decision 5): its nonce, the signed bytes, their hash and the deadline. */
 export type BaseTxKey = Extract<ActionKey, { kind: "baseTx" }>;
@@ -151,7 +152,7 @@ export class TxLane {
 
   constructor(private readonly d: TxLaneDeps) {
     this.now = d.now ?? Date.now;
-    this.sleep = d.sleep ?? ((ms) => new Promise((r) => setTimeout(r, ms)));
+    this.sleep = d.sleep ?? sleep;
     this.reader = d.reader ?? new PinnedReader([{ name: "rpc", client: d.client }], { waitMs: 0, now: this.now, sleep: this.sleep });
     const signer = d.wallet.account;
     if (signer.type !== "local") throw new Error(`txlane: the signer must be a local (private-key) account, not ${signer.type}`);

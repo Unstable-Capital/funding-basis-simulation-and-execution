@@ -87,7 +87,9 @@ export function rebalanceSummary(r: RebalanceResult, once: boolean): string {
           ? `${leg} past its trigger, ${NO_STEP}`
           : "nothing to rebalance"
         : last.status === "halted"
-          ? "halted (L5): `lfa resolve` lists what to settle"
+          ? last.unread
+            ? "a venue cannot be read (nothing journaled): run it again once it answers"
+            : "halted (L5): `lfa resolve` lists what to settle"
           : "the daemon (or the next `lfa rebalance`) continues it";
     return `Rebalance, one tick: ${last.status}${last.episode ? ` (episode ${last.episode})` : ""}: ${last.reason}; ${next}.`;
   }

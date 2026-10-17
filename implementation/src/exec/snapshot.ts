@@ -4,29 +4,34 @@
  * - Base is read at or after `minBlock` (our last receipt's) through PinnedReader, every call of a reading pinned at
  *   one block, falling back across RPCs; a read that cannot reach `minBlock` is never used (StaleReadError).
  * - Hyperliquid is polled until it shows `hlExpect` (our last action) for up to EXECUTION.hlReadAfterWriteMs, a failed
- *   read retried like an unchanged one, else the outcome is unknown (ActionError "unknown").
+ *   read retried like an unchanged one. A reading that still contradicts it makes the outcome unknown (ActionError
+ *   "unknown"); polls that only failed (HL's info API past its timeout) are an unreadable venue, not an unknown outcome.
  * - A venue that cannot be read gives its last good reading, named in `down`, so the other venue can act in its own
- *   emergency; with no good reading yet, readFresh throws.
+ *   emergency. A venue this process has never read, while the other one answers, is shown as the journal last saw it
+ *   (FreshOptions.seed: a restarted process, a stage's child, the watcher), priced at the other venue's price, else as
+ *   hedged with the other leg (seededHl, seededBase): only the other venue's own emergency acts on it, as with a last
+ *   good reading. With neither venue ever read, readFresh throws.
  * - Staged USDC (borrowed for a bridge, released for a withdrawal) comes out of the policy's `wallet` and `freeMargin`;
  *   the actions compare their ctx.pre with raw readings, which preOf builds from a snapshot.
  *
  * Hourly funding settles into the isolated rawUsd at :00 UTC (HL-RULES "Funding"), so a rawMargin compared across an
  * hour boundary is allowed one funding payment per boundary (fundingSlack).
  */
-import { erc20Abi, formatUnits, isAddressEqual, type Address, type Hex } from "viem";
+import { erc20Abi, formatUnits, isAddressEqual, parseUnits, type Address, type Hex } from "viem";
 import { errorLine, type PinnedReader } from "../chain/rpc.ts";
 import type { Bridge } from "../bridge/types.ts";
 import type { Config, MarketConfig } from "../config/schema.ts";
-import { ActionError, EPISODE_KIND, EXECUTION, type EngineSnapshot, type FreshOptions, type LegState, type PriceStamp, type ReadFresh, type Staged } from "../engine/types.ts";
+import { ActionError, EPISODE_KIND, EXECUTION, parseEpisodeStep, type EngineSnapshot, type FreshOptions, type JournalSeed, type LegState, type PriceStamp, type ReadFresh, type Staged } from "../engine/types.ts";
 import { positionOf, readMarketParams, readMorphoAt } from "../markets/morpho/adapter.ts";
-import { ORACLE_PRICE_SCALE, ratio, SECONDS_PER_YEAR } from "../markets/morpho/math.ts";
+import { ORACLE_PRICE_SCALE, positionMetrics, ratio, SECONDS_PER_YEAR } from "../markets/morpho/math.ts";
 import type { PositionSnapshot } from "../markets/types.ts";
 import type { StartBalances } from "../startup/plan.ts";
 import type { HlState, KeyedHyperliquid } from "../perp/keyed.ts";
 import { lotOf, type HyperliquidAccount, type PerpMarket } from "../perp/venue.ts";
 import { perpUsable } from "../strategy/short.ts";
 import { hedgeRatio } from "../strategy/hedge.ts";
-import type { Journal } from "../state/journal.ts";
+import type { Journal, JournalAction } from "../state/journal.ts";
+import { sleep } from "../time.ts";
 
 /** The lending leg and the wallet beside it, all read at one block. */
 export interface BaseReading {
@@ -215,6 +220,95 @@ export function journaledBlock(journal: Journal, chain: ChainScope): number | un
   return out;
 }
 
+/**
+ * What the journal's episodes on `chain` last knew of the legs (FreshOptions.seed): each step's pre-state, an applied
+ * key's expected post-state and each read-back, in journal order, and the latest prices a step journaled. A process
+ * that cannot read a venue it has not read yet shows it so (createReadFresh), not as nothing: our own steps are the
+ * only ones that move the legs but for a liquidation, ADL or funding.
+ */
+export function journaledLegs(journal: Journal, chain: ChainScope): JournalSeed | undefined {
+  const known: { seq: number; legs: LegState; prices?: PriceStamp }[] = [];
+  for (const a of journal.actions(EPISODE_KIND)) {
+    const on = episodeChain(a.steps[0]?.data.config);
+    if (on?.mode !== chain.mode || on.chainId !== chain.chainId) continue;
+    const intents = new Map<number, Record<string, unknown>[]>();
+    for (const e of a.steps) {
+      const name = parseEpisodeStep(e.step);
+      if (name?.index === undefined) continue;
+      if (name.phase === "intent") {
+        intents.set(name.index, [...(intents.get(name.index) ?? []), e.data]);
+        known.push({ seq: e.seq, legs: e.data.pre as LegState });
+      } else if (name.phase === "settled" && e.data.status === "applied") {
+        const intent = intents.get(name.index)?.[e.data.intent as number];
+        if (intent) known.push({ seq: e.seq, legs: intent.expectedPost as LegState });
+      } else if ((name.phase === "done" || name.phase === "failed") && e.data.observed) {
+        known.push({ seq: e.seq, legs: e.data.observed as LegState, ...(name.phase === "done" && { prices: e.data.prices as PriceStamp }) });
+      }
+    }
+  }
+  if (known.length === 0) return undefined;
+  let legs: LegState = {};
+  let prices: PriceStamp | undefined;
+  for (const k of known.sort((x, y) => x.seq - y.seq)) {
+    legs = { ...legs, ...Object.fromEntries(Object.entries(k.legs).filter(([, v]) => v !== undefined)) };
+    prices = k.prices ?? prices;
+  }
+  return { legs, ...(prices && { prices }) };
+}
+
+/** A seeded Hyperliquid's lot: the finest Hyperliquid has (a smaller lot only narrows the hedge's tolerance). */
+const SEED_SZ_DECIMALS = 8;
+
+/**
+ * Hyperliquid as a process that never read it shows it (see the module comment): the journal's legs, else a short
+ * hedging the long (`exposure`) with a 1× margin (no emergency of its own), at `mark`. Its rawMargin is the journal's,
+ * so its margin is at this mark.
+ */
+export function seededHl(coin: string, legs: LegState | undefined, mark: number, exposure: number, at: number): HlReading {
+  const short = legs?.short ?? exposure;
+  const rawMargin = legs?.rawMargin ?? (legs?.margin !== undefined ? legs.margin + short * mark : 2 * short * mark);
+  const margin = rawMargin - short * mark;
+  const free = legs?.freeMargin ?? 0;
+  const leverage = { type: "isolated" as const, value: legs?.perpLeverage ?? 1 };
+  return {
+    state: {
+      account: { abstraction: "default", perpEquity: margin + free, withdrawable: free, spotUsdc: 0, positions: short > 0 ? [{ coin, size: -short, entryPrice: mark, liquidationPrice: null, marginUsed: margin, leverage }] : [] },
+      position: short > 0 ? { size: -short, entryPrice: mark, rawMargin, margin, liquidationPrice: null } : null,
+      leverage,
+    },
+    market: { coin, asset: -1, mid: mark, mark, fundingRateHourly: 0, maxLeverage: leverage.value, szDecimals: SEED_SZ_DECIMALS },
+    at,
+  };
+}
+
+/**
+ * Base as a process that never read it shows it (see the module comment): the journal's legs, else a long hedged by
+ * the short (`short` / ratio) with no debt (no emergency of its own), at Hyperliquid's mark × the hedge ratio (a
+ * contract ratio as the journal's last prices imply it). No gas, no ETH, block 0: nothing reads them while it is down.
+ */
+export function seededBase(market: MarketConfig, seed: JournalSeed | undefined, mark: number, short: number): BaseReading {
+  const r = market.hedge.ratio.type === "fixed" ? market.hedge.ratio.value : seed?.prices ? seed.prices.oracle / seed.prices.mark : 1;
+  const oracle = mark * r;
+  const units = (x: number, decimals: number) => parseUnits(Math.max(0, x).toFixed(decimals), decimals);
+  const collateral = units(seed?.legs.collateral ?? short / r, market.collateral.decimals);
+  const debt = units(seed?.legs.debt ?? 0, market.loan.decimals);
+  const oraclePrice = (BigInt(Math.round(oracle * 1e6)) * 10n ** 30n * 10n ** BigInt(market.loan.decimals)) / 10n ** BigInt(market.collateral.decimals);
+  return {
+    block: seed?.prices?.block ?? 0,
+    baseFeeGwei: 0,
+    position: { collateral, debt, borrowShares: 0n, ...positionMetrics(collateral, debt, oraclePrice, parseUnits(String(market.lltv), 18)) },
+    oraclePrice,
+    oracle,
+    borrowApr: 0,
+    ratio: r,
+    walletUsdc: seed?.legs.wallet ?? 0,
+    walletLoan: 0n,
+    otherStables: [],
+    walletCollateral: 0n,
+    walletEth: 0,
+  };
+}
+
 /** Debt grows with interest between the engine's read and the action's: up to 1 bp of it, plus $0.01, still matches. */
 const DEBT_DRIFT = 1e-4;
 
@@ -310,10 +404,12 @@ export interface ReadFreshDeps {
 
 /** readFresh (engine/types.ts ReadFresh) over both venues and the bridge journal; it keeps each venue's last good reading. */
 export function createReadFresh(d: ReadFreshDeps): ReadFresh {
-  const poll: PollDeps = { now: d.now ?? Date.now, sleep: d.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms))), pollMs: d.pollMs };
+  const poll: PollDeps = { now: d.now ?? Date.now, sleep: d.sleep ?? sleep, pollMs: d.pollMs };
   const coin = d.market.hedge.coin;
   let lastBase: BaseReading | undefined;
   let lastHl: HlReading | undefined;
+  /** Why a venue's last reading is a seed (seededHl, seededBase), until the venue is read. */
+  const seeded: { base?: string; hl?: string } = {};
   let apiWallet: boolean | undefined;
 
   /** Hyperliquid read, and its signer checked once (an API wallet cannot move USDC: the start plan reads it). */
@@ -334,15 +430,24 @@ export function createReadFresh(d: ReadFreshDeps): ReadFresh {
     // The expectation was formed after our previous reading: funding settled since may have moved rawMargin.
     const since = lastHl?.at;
     const expect = o.hlExpect;
+    /** What a reading that answered showed against the expectation (undefined: no reading answered). */
+    let contradicted: string[] | undefined;
     const { reading, off } = await pollHl(
       d.hl,
       coin,
       async (r) => {
         await signer();
-        return hlShows(r, expect, { rawSlack: since === undefined ? 0 : fundingPayment(r) * hoursCrossed(since, r.at) });
+        const seen = hlShows(r, expect, { rawSlack: since === undefined ? 0 : fundingPayment(r) * hoursCrossed(since, r.at) });
+        contradicted = seen.length > 0 ? seen : undefined;
+        return seen;
       },
       poll,
     );
+    if (off.length > 0 && contradicted === undefined) {
+      // Every poll failed (HL's info API past its timeout): Hyperliquid cannot be read, which is no unknown outcome.
+      down.hl = `not read within ${EXECUTION.hlReadAfterWriteMs / 1000} s of our last action there: ${off.at(-1)}`;
+      return lastHl;
+    }
     if (off.length > 0) {
       throw new ActionError("unknown", `Hyperliquid does not show our last action after ${EXECUTION.hlReadAfterWriteMs / 1000} s: ${off.join(", ")}`, reading ? { observed: hlLegs(reading) } : {});
     }
@@ -351,7 +456,7 @@ export function createReadFresh(d: ReadFreshDeps): ReadFresh {
 
   return async (o: FreshOptions): Promise<EngineSnapshot> => {
     const down: EngineSnapshot["down"] = {};
-    const [base, hl] = await Promise.all([
+    let [base, hl] = await Promise.all([
       d.base.read({ minBlock: o.minBlock }).then(
         (r) => (lastBase = r),
         (err: unknown) => {
@@ -361,8 +466,24 @@ export function createReadFresh(d: ReadFreshDeps): ReadFresh {
       ),
       readHyperliquid(o, down),
     ]);
-    if (!base) throw new Error(`Base cannot be read and there is no earlier reading: ${down.base}`);
-    if (!hl) throw new Error(`Hyperliquid cannot be read and there is no earlier reading: ${down.hl}`);
+    if (!base && !hl) throw new Error(`neither venue can be read and there is no earlier reading: Base ${down.base}; Hyperliquid ${down.hl}`);
+    // A venue never read by this process, the other one answering: as the journal last saw it (seededHl, seededBase).
+    const seed = o.seed;
+    const seen = seed ? `as the journal last saw it (${seed.prices ? new Date(seed.prices.ts).toISOString() : "its last step"})` : "assumed hedged with the other leg (nothing journaled)";
+    if (!hl) {
+      const b = baseLegs(base!, d.market);
+      const exposure = (b.collateral! + Number(formatUnits(base!.walletCollateral, d.market.collateral.decimals))) * base!.ratio;
+      hl = lastHl = seededHl(coin, seed?.legs, base!.oracle / base!.ratio, exposure, poll.now());
+      seeded.hl = `never read by this process: shown ${seen}, at the oracle`;
+    }
+    if (!base) {
+      base = lastBase = seededBase(d.market, seed, hl.market.mark, hlLegs(hl).short!);
+      seeded.base = `never read by this process: shown ${seen}, at Hyperliquid's mark`;
+    }
+    for (const v of ["base", "hl"] as const) {
+      if (!down[v]) delete seeded[v];
+      else if (seeded[v]) down[v] = `${down[v]}; ${seeded[v]}`;
+    }
     const b = baseLegs(base, d.market);
     const h = hlLegs(hl);
     const p = hl.state.position;
@@ -405,3 +526,20 @@ export function createReadFresh(d: ReadFreshDeps): ReadFresh {
     };
   };
 }
+
+/** Where a transfer's credit shows: the wallet's USDC on the chain, or free USDC on Hyperliquid. */
+export const creditSide = (direction: "toHyperCore" | "fromHyperCore") => (direction === "toHyperCore" ? ("freeMargin" as const) : ("wallet" as const));
+
+/**
+ * Whether a transfer's credit of `netUsd` (amount − fee) shows on its destination in `snap`: the balance up by half of
+ * it from `before` (a credit lands whole, so half tells it from anything else; undefined: nothing to compare with).
+ * K4's credit wait (engine.ts creditWait) and the start's (cli/engine-venue.ts credited).
+ */
+export function creditShows(direction: "toHyperCore" | "fromHyperCore", netUsd: number, before: number | undefined, snap: EngineSnapshot) {
+  const side = creditSide(direction);
+  const shows = preOf(snap)[side] ?? 0;
+  return { side, where: side === "wallet" ? "the wallet" : "Hyperliquid", before, shows, shown: before === undefined || shows >= before + netUsd / 2 };
+}
+
+/** When a transfer arrived (its journal's `arrived` entry; else its last). */
+export const arrivedAt = (a: Pick<JournalAction, "steps">) => Date.parse(a.steps.find((e) => e.step === "arrived")?.at ?? a.steps.at(-1)!.at);

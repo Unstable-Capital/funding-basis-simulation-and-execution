@@ -1,6 +1,7 @@
 import { quote as quoteInProcess, quoteViaService, type AggregatorName, type QuoteRequest, type QuoteResult, type Route } from "aggregator-service";
 import { isAddressEqual, type Address } from "viem";
 import type { Config } from "../config/schema.ts";
+import { sleep } from "../time.ts";
 
 /**
  * The router (call target = spender) of every aggregator aggregator-service may return, per chain; the executor
@@ -154,7 +155,7 @@ export async function quoteSwap(
       if (!rateLimited(err) || n >= RATE_LIMIT_RETRY_MS.length) throw err;
       // Said on stderr (a rehearsal's and the fork suite's count of rate limits: K8's measurement).
       console.warn(`swap quote rate-limited (${reason(err).slice(0, 160)}): asked again in ${RATE_LIMIT_RETRY_MS[n]! / 1000} s`);
-      await (o.sleep ?? ((ms: number) => new Promise<void>((done) => setTimeout(done, ms))))(RATE_LIMIT_RETRY_MS[n]!);
+      await (o.sleep ?? sleep)(RATE_LIMIT_RETRY_MS[n]!);
     }
   }
 }

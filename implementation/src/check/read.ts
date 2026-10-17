@@ -72,8 +72,13 @@ export async function readCheckInput(r: CheckReads): Promise<CheckInput> {
   };
 }
 
-/** The mode's transfers in the journal (since `r.since`), each with what its destination and Hyperliquid's ledger show. */
-async function readTransfers(r: CheckReads): Promise<TransferCheck[]> {
+/**
+ * The mode's transfers in the journal (since `r.since`), each with what its destination and Hyperliquid's ledger show.
+ * A read that fails (the ledger, a mint's receipt) throws: what was not read is never taken for what was (the
+ * acceptance extras then record it unread, R.extras); a fact the venues do not show (no credit, a mint to someone else)
+ * is left out, which check A5 reports and acceptance's A5 fails.
+ */
+export async function readTransfers(r: Pick<CheckReads, "config" | "market" | "client" | "hlAccount" | "journal" | "since" | "hlInfo">): Promise<TransferCheck[]> {
   const network = bridgeRouteFor(r.config.mode);
   const transfers = r.journal
     .actions(BRIDGE_KIND)
@@ -82,7 +87,7 @@ async function readTransfers(r: CheckReads): Promise<TransferCheck[]> {
   if (transfers.length === 0) return [];
   const real = !isStandIn(network);
   const start = Math.min(...transfers.map((t) => Date.parse(t.startedAt))) - 60_000;
-  const ledger = real && r.hlInfo ? await r.hlInfo.userNonFundingLedgerUpdates({ user: r.hlAccount, startTime: start }).catch(() => undefined) : undefined;
+  const ledger = real && r.hlInfo ? await r.hlInfo.userNonFundingLedgerUpdates({ user: r.hlAccount, startTime: start }) : undefined;
   const out: TransferCheck[] = [];
   for (const t of transfers) {
     const c: TransferCheck = { transfer: t };
@@ -99,11 +104,10 @@ async function readTransfers(r: CheckReads): Promise<TransferCheck[]> {
   return out;
 }
 
-/** The USDC a withdrawal's mint transaction delivered to the wallet, if its receipt can be read. */
-async function mintedTo(r: CheckReads, t: Transfer): Promise<number | undefined> {
+/** The USDC a withdrawal's mint transaction delivered to the wallet (none: no Transfer of it to the recipient); its receipt read or the error thrown. */
+async function mintedTo(r: Pick<CheckReads, "client" | "market">, t: Transfer): Promise<number | undefined> {
   if (!t.destinationTx) return undefined;
-  const receipt = await r.client.getTransactionReceipt({ hash: t.destinationTx }).catch(() => undefined);
-  if (!receipt) return undefined;
+  const receipt = await r.client.getTransactionReceipt({ hash: t.destinationTx });
   const logs = parseEventLogs({ abi: erc20Abi, eventName: "Transfer", logs: receipt.logs }).filter(
     (l) => isAddressEqual(l.address, r.market.depositAsset.address) && isAddressEqual(l.args.to, t.recipient),
   );
@@ -112,12 +116,13 @@ async function mintedTo(r: CheckReads, t: Transfer): Promise<number | undefined>
 
 /**
  * A deposit's credit on Hyperliquid: the first ledger entry after it started moving USDC into perps (a "send" to
- * destinationDex "" from Circle's forwarder, as CCTP fast landed on mainnet; or a "deposit") of between the amount
- * less its fee and the amount.
+ * destinationDex "" from Circle's forwarder, as CCTP fast landed on mainnet; or a "deposit") of between half the
+ * amount and the amount: checkTransfers judges its fee against the quote (a credit short by more than the quoted fee is
+ * found, and fails there, rather than skipped as unread).
  */
-function creditOf(ledger: Awaited<ReturnType<InfoClient["userNonFundingLedgerUpdates"]>> | undefined, t: Transfer): number | undefined {
+export function creditOf(ledger: Awaited<ReturnType<InfoClient["userNonFundingLedgerUpdates"]>> | undefined, t: Transfer): number | undefined {
   if (!ledger) return undefined;
-  const least = Number(t.amount - t.fee) / 1e6 - 1e-6;
+  const least = Number(t.amount) / 2e6;
   const most = Number(t.amount) / 1e6 + 1e-6;
   for (const u of ledger) {
     if (u.time < Date.parse(t.startedAt)) continue;

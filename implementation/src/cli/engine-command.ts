@@ -314,7 +314,8 @@ export async function abandonOpen(ev: { engine: Engine; journal: Journal; venue:
     await report.afterTick(r);
     const after = log.load(id);
     if (after.end || after.open.length === 0) continue;
-    if (r.status === "halted") throw new Error(`flatten: episode ${id} is halted with keys whose outcome is not known (${r.reason}); settle them first: ${resolveCommands(after.open).join(" | ")}`);
+    // Halted only because the venues cannot be read (nothing journaled): read again, as for a key still settling.
+    if (r.status === "halted" && !r.unread) throw new Error(`flatten: episode ${id} is halted with keys whose outcome is not known (${r.reason}); settle them first: ${resolveCommands(after.open).join(" | ")}`);
     if (now() >= deadline) throw new Error(`flatten: episode ${id} still has ${after.open.length} key(s) settling; run flatten again, or settle them: ${resolveCommands(after.open).join(" | ")}`);
     await sleep(o.pollMs ?? defaults.pollMs);
   }

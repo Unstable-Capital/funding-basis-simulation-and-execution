@@ -18,12 +18,13 @@ import { feeCapUsd } from "../bridge/config.ts";
 import { HL_WITHDRAW_RESERVE_USD, maxWithdrawalUsd } from "../bridge/hypercore.ts";
 import type { Direction } from "../bridge/types.ts";
 import type { Config } from "../config/schema.ts";
+import { pendingArrival } from "../engine/arrivals.ts";
 import { EpisodeLog, NO_STAGED } from "../engine/episode.ts";
-import { planEmergency, planFlat, planHedge, planImage, planLocal, planStart, none, type GoalContext } from "../engine/goals.ts";
-import { startRebalances, unhedged } from "../engine/safe.ts";
+import { none, planEmergency, planFlat, planGoal, planHedge, plansArrival, type GoalContext } from "../engine/goals.ts";
+import { handoverOf, imageDone, unhedged } from "../engine/safe.ts";
 import type { EngineSnapshot, EpisodePlan, Goal } from "../engine/types.ts";
 import { withStaged } from "../exec/snapshot.ts";
-import { countedWallet, equity, MIN_IDLE_USD, planRebalance, type Policy, type PolicyState, type Step } from "../rebalance/policy.ts";
+import { countedWallet, equity, MIN_IDLE_USD, type Policy, type PolicyState, type Step } from "../rebalance/policy.ts";
 import type { Journal } from "../state/journal.ts";
 import { planStartup } from "../startup/plan.ts";
 import type { Targets } from "../strategy/targets.ts";
@@ -195,33 +196,27 @@ export interface PredictDeps {
 }
 
 /**
- * The plan the engine makes for `goal` on this reading as a new episode (engine.ts newEpisode): an emergency first
- * (planned with nothing staged; under goal flat with both venues up, the flat), then the hedge (L2, or the flat), then
- * the goal's own plan. A transfer's arrival is not predicted: a stage starts with none in flight.
+ * The plan the engine makes for `goal` on this reading as a new episode (engine.ts newEpisode): a hand-over an abort
+ * named (goal local after a config change) replaces any goal but emergency-only; an emergency first (planned with
+ * nothing staged; under goal flat with both venues up, the flat), then the hedge (L2, or the flat), then the goal's own
+ * plan (goals.ts planGoal), a pending arrival of ours first under goal run (arrivals.ts pendingArrival: a stage
+ * interrupted after its transfer arrived leaves one; the harness settles it before the next stage).
  */
 export function predictPlan(goal: Goal, snap: EngineSnapshot, d: PredictDeps): EpisodePlan {
   const c: GoalContext = { config: d.config, targets: d.targets, policy: d.policy, snap: withStaged(snap, NO_STAGED) };
+  const log = new EpisodeLog(d.journal);
+  const handover = goal.kind === "emergency-only" ? undefined : handoverOf(log.newestFirst());
+  const active = handover?.goal ?? goal;
   const bothUp = !snap.down.base && !snap.down.hl;
-  const flat = goal.kind === "flat" && bothUp;
+  const flat = active.kind === "flat" && bothUp;
   const emergency = planEmergency(c);
-  if (emergency) return flat ? planFlat(c, goal.consolidate) : emergency;
+  if (emergency) return flat ? planFlat(c, active.consolidate) : emergency;
   if (unhedged(snap.policy, d.policy.maxNetDeltaRatio)) {
-    if (flat) return planFlat(c, goal.consolidate);
+    if (flat) return planFlat(c, active.consolidate);
     const h = planHedge(c);
     return "halt" in h ? none(`halt: ${h.halt}`) : h;
   }
-  switch (goal.kind) {
-    case "run":
-      return planRebalance(c.snap.policy, d.policy);
-    case "start":
-      return planStart(c, startRebalances(new EpisodeLog(d.journal).newestFirst()));
-    case "image":
-      return planImage(c, goal.image);
-    case "flat":
-      return planFlat(c, goal.consolidate);
-    case "local":
-      return planLocal(c, NO_STAGED);
-    case "emergency-only":
-      return none("emergency-only: no emergency");
-  }
+  const done = active.kind === "image" && imageDone(log.newestFirst(), active);
+  const arrival = plansArrival(active, () => done) ? pendingArrival(d.journal) : undefined;
+  return planGoal(active, c, handover?.staged ?? NO_STAGED, () => log.newestFirst(), { ...(arrival && { arrival }), imageDone: done }) ?? none(`${active.kind}: nothing to plan`);
 }

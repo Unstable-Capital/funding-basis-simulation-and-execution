@@ -189,6 +189,14 @@ export function finalPrices(trail: readonly TrailEntry[]): PriceStamp | undefine
   return (done.at(-1)?.data as StepDone | undefined)?.prices;
 }
 
+/**
+ * The stage's unhedged windows (unhedgedWindows), measured one way wherever they are judged or recorded: the hedge
+ * ratio, the lot and the mark of the reading before the stage, at `maxNetDeltaRatio` (the monitor's, which no overlay
+ * changes).
+ */
+export const stageWindows = (ev: Pick<StageEvidence, "trail" | "before">, maxNetDeltaRatio: number): UnhedgedWindow[] =>
+  unhedgedWindows(ev.trail, { ratio: ev.before.policy.ratio, lot: ev.before.lot, maxNetDeltaRatio, mark: ev.before.policy.mark });
+
 /** A window in which the hedge was off: |Q·r − S| × mark over its tolerance. */
 export interface UnhedgedWindow {
   from: number;

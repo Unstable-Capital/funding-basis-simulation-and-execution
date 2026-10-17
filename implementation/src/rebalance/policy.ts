@@ -295,10 +295,14 @@ export function planRebalance(reading: PolicyState, p: Policy): Plan {
  * itself. The simulation's reading as it is.
  */
 function counted(s: PolicyState, p: Policy): PolicyState {
-  if (p.rules === "simulation") return s;
+  return p.rules === "simulation" ? s : countedState(s, p.maxEquityUsd);
+}
+
+/** The live reading as the plans count it (counted()): the wallet's collateral with the long, its stablecoins up to `maxEquityUsd`. */
+export function countedState(s: PolicyState, maxEquityUsd: number | undefined): PolicyState {
   const w = s.walletCollateral ?? 0;
   const r = w > 0 && s.collateral > 0 ? { ...s, collateral: s.collateral + w } : s;
-  return { ...r, wallet: countedWallet(r, p.maxEquityUsd) };
+  return { ...r, wallet: countedWallet(r, maxEquityUsd) };
 }
 
 /**
@@ -339,16 +343,15 @@ function emergency(s0: PolicyState, p: Policy, d: { lending: number; perp: numbe
   const s = idle.s;
   const ltvTrigger = ltvFor(t.lending.trigger, t.lltv);
   const marginTrigger = perpMarginFor(t.perp.trigger, t.maintenanceMargin);
+  // Live, each cut net of its own trades' costs; the simulation's identity costs ({ sale: 1, perUnit: 0 }) give its
+  // formulas exactly (bit for bit).
   const costs = emergencyCosts(p);
-  // The lending equity a sale leaves to the debt (live: net of its costs), and the cut at the market price and at the
-  // oracle (the larger of the two). The simulation's, as simulated.
-  const equityL = live ? s.collateral * px * costs.sale - s.debt : lendingEquity(s);
-  let qLending = live ? equityL / ((costs.sale - ltvTrigger) * px) : equityL / (1 - ltvTrigger) / px;
-  const denom = (live ? px * costs.sale : px) - ltvTrigger * s.oracle;
+  // The lending equity a sale leaves to the debt, and the cut at the market price and at the oracle (the larger cut).
+  const equityL = s.collateral * px * costs.sale - s.debt;
+  let qLending = equityL / (costs.sale - ltvTrigger) / px;
+  const denom = px * costs.sale - ltvTrigger * s.oracle;
   if (denom > 0 && equityL / denom < qLending) qLending = equityL / denom;
-  const qPerp = live
-    ? (perpEquity(s) - s.short * s.mark * costs.perUnit) / ((marginTrigger - costs.perUnit) * s.mark) / s.ratio
-    : perpEquity(s) / (marginTrigger * s.mark) / s.ratio;
+  const qPerp = (perpEquity(s) - s.short * s.mark * costs.perUnit) / ((marginTrigger - costs.perUnit) * s.mark) / s.ratio;
   const cause = lending && perp && live ? "both" : lending ? "lending" : "perp";
   const cut = cause === "both" ? Math.min(qLending, qPerp) : cause === "lending" ? qLending : qPerp;
   // A leg with no equity left closes both legs (the simulation would size them below zero).
@@ -442,7 +445,7 @@ function recentre(s0: PolicyState, p: Policy, d: { lending: number; perp: number
   // Live: a target notional under the legs (the targets' leverage lowered, or equity lost) shrinks both legs first,
   // the long before the short (K3): the withdrawal then leaves the smaller short at its target margin, where beside
   // the short as it is it would leave the perp under its trigger (which the engine refuses: unfit()).
-  const down = live ? notional / px : s.collateral;
+  const down = notional / px;
   const first = live && down < s.collateral && resizes(s, p, down);
   const perp = perpSteps(s, p, first ? down * s.ratio : keep(s, p), { withdraw: perpEquity(s) - t.perpMarginRatio * notional });
   // Live: Hyperliquid debits its fee (and HyperEVM's gas) on top of the amount: what is left free covers both.

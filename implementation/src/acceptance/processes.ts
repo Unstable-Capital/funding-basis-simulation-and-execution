@@ -14,7 +14,8 @@
  *   say) is started again, a bounded number of times with backoff, restarts and recovery's children included.
  * - **The daemon** of a `daemon` phase (L5's re-centre at the default triggers): `lfa run`, LFA_FAULTS, LFA_FAULTS_SINCE
  *   and LFA_OVERLAY stripped from its environment and no --drill (lfa run refuses them), until the journal shows it
- *   quiescent (an episode begun since the phase, all ended, nothing in flight, for two daemon intervals), or the run's
+ *   quiescent (an episode begun since the phase, all ended, nothing in flight, no arrival of ours waiting for goal run
+ *   to plan it within EXECUTION.creditWaitMs: arrivals.ts arrivalPending, for two daemon intervals), or the run's
  *   spend cap is reached (checked on the journal at every look, as a child checks it after every tick), then SIGTERM;
  *   the supervisor acts on nothing before it has exited.
  * - **The watcher** between stages, `lfa run --emergency-only` (the engine's invariants: an emergency, the hedge
@@ -46,6 +47,7 @@ import { dirname, join, resolve } from "node:path";
 import { BRIDGE_KIND } from "../bridge/types.ts";
 import { ROOT } from "../config/data-dir.ts";
 import { journalHolder } from "../daemon/lock.ts";
+import { arrivalPending } from "../engine/arrivals.ts";
 import { EpisodeLog } from "../engine/episode.ts";
 import { EPISODE_KIND } from "../engine/types.ts";
 import type { Journal } from "../state/journal.ts";
@@ -410,6 +412,11 @@ export function processSupervisor(o: SupervisorOptions): ProcessSupervisor {
    * the unwatch then removed).
    */
   let unwatching: Promise<string> | undefined;
+  /**
+   * The recorded watcher an unwatch() sent SIGTERM to that had not exited within stopWaitMs (its tick still running): it
+   * stops once that tick ends (its restart loop is gone at once), so it is not watching, whatever its record says.
+   */
+  let signalled: { pid: number; startTime?: string } | undefined;
   const interrupted = (what: string): ChildResult => ({ exit: "done", outcome: "failed", error: `interrupted: ${what} not started (the supervisor is stopping)`, started: false, refused: true, ticks: [], swaps: [] });
 
   /** `p`, or false after `ms` (real time), its timer cleared either way (a dangling one would hold the process open). */
@@ -503,6 +510,41 @@ export function processSupervisor(o: SupervisorOptions): ProcessSupervisor {
     },
   };
 
+  /** unwatch()'s work: stop the recorded watcher (SIGTERM to its group) and wait for it to exit; what it did. */
+  const stopRecorded = async (): Promise<string> => {
+    engaged = true;
+    doubt = undefined;
+    const w = readWatcher();
+    if (!w) return "no between-stage watcher recorded";
+    /** The record removed only while it still names this watcher (another may have been recorded meanwhile: an interrupt's, an orphaned child's). */
+    const forget = () => {
+      const now = readWatcher();
+      if (now && now.pid === w.pid && now.startTime === w.startTime && now.startedAt === w.startedAt) rmSync(watcherFile, { force: true });
+    };
+    const id = watcherIdentity(o.spawner, w, holder());
+    if (id === "gone") {
+      forget();
+      return `the between-stage watcher (pid ${w.pid}) had already exited: ${tail(w.log, 3)}`;
+    }
+    if (id === "reused") {
+      forget();
+      return `the recorded watcher pid ${w.pid} is another process now (its start time is not the watcher's: a reused pid): left alone, forgotten`;
+    }
+    if (id === undefined) {
+      doubt = `the recorded watcher pid ${w.pid} lives but cannot be identified (no start time to compare, and it does not hold the journal's lock): stop it by hand (\`kill -TERM -${w.pid}\`), or remove ${watcherFile} once it is known not to be the watcher; no stage starts meanwhile`;
+      return doubt;
+    }
+    // Ours, whether or not it holds the lock yet (one still starting would take it between two of the stage's children).
+    o.spawner.signal(w.pid, "SIGTERM", { group: true });
+    if (!(await gone(w.pid, stopWaitMs))) {
+      signalled = { pid: w.pid, ...(w.startTime !== undefined && { startTime: w.startTime }) };
+      doubt = `the between-stage watcher (pid ${w.pid}) did not exit within ${stopWaitMs / 1000} s of SIGTERM: no stage starts beside it`;
+      return doubt;
+    }
+    forget();
+    return `stopped the between-stage watcher (${w.command}, pid ${w.pid}) with SIGTERM`;
+  };
+
   /** Start the watcher and wait (up to startWaitMs) until it holds the journal. */
   const watchNow = async (by: string): Promise<string> => {
     const { proc, what, log } = startWatcher(watcherSpec, by);
@@ -538,45 +580,13 @@ export function processSupervisor(o: SupervisorOptions): ProcessSupervisor {
       return w && watcherIdentity(o.spawner, w, h) === "ours" && (h === w.pid || o.spawner.group(h) === w.pid) ? undefined : h;
     },
 
-    unwatch() {
-      const run = async (): Promise<string> => {
-        engaged = true;
-        doubt = undefined;
-        const w = readWatcher();
-        if (!w) return "no between-stage watcher recorded";
-        /** The record removed only while it still names this watcher (another may have been recorded meanwhile: an interrupt's, an orphaned child's). */
-        const forget = () => {
-          const now = readWatcher();
-          if (now && now.pid === w.pid && now.startTime === w.startTime && now.startedAt === w.startedAt) rmSync(watcherFile, { force: true });
-        };
-        const id = watcherIdentity(o.spawner, w, holder());
-        if (id === "gone") {
-          forget();
-          return `the between-stage watcher (pid ${w.pid}) had already exited: ${tail(w.log, 3)}`;
-        }
-        if (id === "reused") {
-          forget();
-          return `the recorded watcher pid ${w.pid} is another process now (its start time is not the watcher's: a reused pid): left alone, forgotten`;
-        }
-        if (id === undefined) {
-          doubt = `the recorded watcher pid ${w.pid} lives but cannot be identified (no start time to compare, and it does not hold the journal's lock): stop it by hand (\`kill -TERM -${w.pid}\`), or remove ${watcherFile} once it is known not to be the watcher; no stage starts meanwhile`;
-          return doubt;
-        }
-        // Ours, whether or not it holds the lock yet (one still starting would take it between two of the stage's children).
-        o.spawner.signal(w.pid, "SIGTERM", { group: true });
-        if (!(await gone(w.pid, stopWaitMs))) {
-          doubt = `the between-stage watcher (pid ${w.pid}) did not exit within ${stopWaitMs / 1000} s of SIGTERM: no stage starts beside it`;
-          return doubt;
-        }
-        forget();
-        return `stopped the between-stage watcher (${w.command}, pid ${w.pid}) with SIGTERM`;
-      };
-      const p = run();
-      unwatching = p;
-      void p.finally(() => {
+    async unwatch() {
+      const p = (unwatching = stopRecorded());
+      try {
+        return await p;
+      } finally {
         if (unwatching === p) unwatching = undefined;
-      }).catch(() => {});
-      return p;
+      }
     },
 
     async watch() {
@@ -594,11 +604,16 @@ export function processSupervisor(o: SupervisorOptions): ProcessSupervisor {
       const what = procs.length ? `the process in progress (pid ${procs.map((p) => p.proc.pid).join(", ")}) stopped after its tick` : "no process was in progress";
       if (!ended) return `${procs.length} process(es) still running ${stopWaitMs / 1000} s after SIGTERM: each, once it sees this supervisor gone, stops after its tick and starts the watcher itself`;
       // A stage's unwatch() in progress (the old watcher asked to stop, not yet gone) decides first: the watcher it is
-      // stopping is not watching. It waits at most stopWaitMs itself; a watcher that did not stop stays recorded (and
-      // is then reported as watching, which it is).
+      // stopping is not watching. It waits at most stopWaitMs itself.
       if (unwatching) await unwatching.catch(() => undefined);
       const w = readWatcher();
-      if (w && watcherIdentity(o.spawner, w, holder()) === "ours") return `${what}; the watcher (pid ${w.pid}) keeps watching`;
+      if (w && watcherIdentity(o.spawner, w, holder()) === "ours") {
+        // One an unwatch() told to stop is not watching: it exits once its tick ends (its restart loop already went).
+        if (!(signalled && signalled.pid === w.pid && signalled.startTime === w.startTime)) return `${what}; the watcher (pid ${w.pid}) keeps watching`;
+        if (!(await gone(w.pid, stopWaitMs))) {
+          return `${what}; THE POSITION IS NOT WATCHED once its tick ends: the watcher (pid ${w.pid}) was told to stop (SIGTERM) and has not exited within ${(2 * stopWaitMs) / 1000} s; it exits when its tick ends, and nothing watches after it: start \`lfa run --emergency-only\` (or lfa.service) by hand once it is gone`;
+        }
+      }
       return `${what}; ${await watchNow("the supervisor's interrupt")}`;
     },
 
@@ -644,7 +659,10 @@ export function processSupervisor(o: SupervisorOptions): ProcessSupervisor {
           }
           if (heldAt === undefined && holder() === p.pid) heldAt = o.now();
           const began = o.journal.actions(EPISODE_KIND).filter((a) => a.steps[0]!.seq > d.fromSeq);
-          const quiet = began.length > 0 && new EpisodeLog(o.journal).openIds().length === 0 && o.journal.open(BRIDGE_KIND).length === 0;
+          // Not quiet while a transfer of ours that arrived waits for goal run's arrival (K4: the ticks that wait for its
+          // credit journal nothing, up to EXECUTION.creditWaitMs after it arrived): stopping lfa run then would leave
+          // the arrival unplanned.
+          const quiet = began.length > 0 && new EpisodeLog(o.journal).openIds().length === 0 && o.journal.open(BRIDGE_KIND).length === 0 && !arrivalPending(o.journal, o.now());
           if (quiet) quietSince ??= o.now();
           else quietSince = undefined;
           if (quietSince !== undefined && o.now() - quietSince >= 2 * o.intervalMs) {

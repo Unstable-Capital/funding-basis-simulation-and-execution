@@ -71,6 +71,7 @@ import { createEngine } from "../engine/engine.ts";
 import { EpisodeLog, type EpisodeState } from "../engine/episode.ts";
 import { startRebalances } from "../engine/safe.ts";
 import {
+  ActionError,
   configHash,
   EPISODE_KIND,
   episodeEntrySchema,
@@ -88,7 +89,7 @@ import {
 } from "../engine/types.ts";
 import { BRIDGE_FOLLOW_MS, createActions } from "../exec/actions.ts";
 import { loadFaults } from "../exec/faults.ts";
-import { createReadFresh, pinnedBaseReads, preOf, type BaseReads } from "../exec/snapshot.ts";
+import { arrivedAt, createReadFresh, creditShows, creditSide, pinnedBaseReads, type BaseReads } from "../exec/snapshot.ts";
 import { longResizer } from "../executor/executor.ts";
 import type { Logger } from "../log/logger.ts";
 import { createAlerter, telegramFromEnv, type Alerter } from "../monitor/alerts.ts";
@@ -97,6 +98,7 @@ import { rebalancePolicy, type Policy } from "../rebalance/policy.ts";
 import { Journal } from "../state/journal.ts";
 import { planStartup } from "../startup/plan.ts";
 import { deriveTargets, type Targets } from "../strategy/targets.ts";
+import { sleep } from "../time.ts";
 import type { Context } from "./context.ts";
 import type { FakeSettings, Venue } from "./venue.ts";
 
@@ -104,17 +106,17 @@ import type { FakeSettings, Venue } from "./venue.ts";
 export const BRIDGE_WAIT_MAX_MS = 60_000;
 /** How long a quoted start-up fee is reused for the same direction (a daemon idling flat reads every interval). */
 const FEE_QUOTE_TTL_MS = 5 * 60_000;
-/** How long a reading waits for a start's arrived transfer to show on its destination (P6's credit wait), polling every CREDIT_POLL_MS; goal run's arrivals wait as long (engine.ts creditWait). */
-export const CREDIT_WAIT_MS = EXECUTION.creditWaitMs;
+/** How often a reading asks again while a start's arrived transfer does not show on its destination (P6's credit wait, EXECUTION.creditWaitMs). */
 const CREDIT_POLL_MS = 2_000;
 /** How long Hyperliquid's ETH mark prices gas before it is read again. */
 const ETH_PRICE_TTL_MS = 10 * 60_000;
 /** A rehearsal directory older than this is one a killed run left behind: the next rehearsal removes it. */
 const STALE_REHEARSAL_MS = 6 * 3_600_000;
-const REHEARSAL_PREFIX = "lfa-rehearsal-";
+/** The prefix of a rehearsal's throwaway journal directory (rehearsalJournal), in the temp directory. */
+export const REHEARSAL_PREFIX = "lfa-rehearsal-";
 
 /** Real time's pause (the default `sleep` everywhere here). */
-export const realSleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
+export const realSleep = sleep;
 /** How a one-shot command waits for its goal: polled every 1 s on a fork, 5 s live; given up after 10 min on a fork, 45 live (a CCTP standard transfer takes 15–19). */
 export const driveDefaults = (live: boolean) => ({ pollMs: live ? 5_000 : 1_000, timeoutMs: (live ? 45 : 10) * 60_000 });
 
@@ -139,8 +141,6 @@ export interface EngineVenueOptions {
   resizer?: LongResizer;
   /** Where TxLane, the actions and the engine log (default ctx.log). */
   log?: Logger;
-  /** How long after a start's transfer arrived a reading waits for it to show (default CREDIT_WAIT_MS). */
-  creditWaitMs?: number;
   /** A drill's kill (default SIGKILL); a test throws instead. */
   kill?: (point: FaultPoint) => never;
   now?: () => number;
@@ -194,6 +194,19 @@ export function rehearsalJournal(): { journal: Journal; dispose(): void } {
       rmSync(dir, { recursive: true, force: true });
     },
   };
+}
+
+/**
+ * `fn` on a rehearsal's throwaway journal (rehearsalJournal: earlier runs' leftovers swept), closed and removed
+ * afterwards whatever `fn` does: a command's rehearsal that is no engine command (`lfa bridge`, K6).
+ */
+export async function withRehearsalJournal<T>(fn: (journal: Journal) => Promise<T>): Promise<T> {
+  const r = rehearsalJournal();
+  try {
+    return await fn(r.journal);
+  } finally {
+    r.dispose();
+  }
 }
 
 /**
@@ -304,7 +317,7 @@ export async function engineVenue(ctx: Context, v: Venue, o: EngineVenueOptions)
   const readRaw = createReadFresh({ market, base: reads, hl, bridge, now, sleep });
   const faults = o.faults ?? loadFaults(process.env, process.argv, episodeEntries(journal));
   const alerter = o.alerter ?? createAlerter(ctx.log, v.live ? telegramFromEnv(ctx.env) : undefined);
-  const c = composeEngine({ config, targets, journal, readFresh: readRaw, actions, bridge, alerter, log, faults, now, sleep, ...(o.creditWaitMs !== undefined && { creditWaitMs: o.creditWaitMs }) });
+  const c = composeEngine({ config, targets, journal, readFresh: readRaw, actions, bridge, alerter, log, faults, now, sleep });
   const mode = v.live ? "live" : v.chain.route.network === "testnet-float" ? "testnet" : "fork";
   return { venue: v, mode, config, configHash: c.configHash, market, targets, policy: c.policy, journal, nonces, lane, hl, bridge, reads, actions, readRaw, readFresh: c.readFresh, faults, engine: c.engine, hooks: c.hooks };
 }
@@ -401,26 +414,27 @@ async function credited(s: EngineSnapshot, again: () => Promise<EngineSnapshot>,
   const a = id === undefined ? undefined : d.journal.action(id);
   if (!step || !a || a.kind !== BRIDGE_KIND) return s;
   const t = transferFromJournal(a);
-  const side = t.direction === "toHyperCore" ? "freeMargin" : "wallet";
-  const before = step.intents[0]!.pre[side];
+  // The start sends its transfer alone: the destination as its bridge step read it before sending is the baseline.
+  const before = step.intents[0]!.pre[creditSide(t.direction)];
   if (t.status !== "arrived" || before === undefined) return s;
-  const want = before + Number(formatUnits(t.amount - t.fee, 6)) / 2;
-  const where = side === "wallet" ? "the wallet" : "Hyperliquid";
-  const arrivedAt = Date.parse(a.steps.find((e) => e.step === "arrived")?.at ?? a.steps.at(-1)!.at);
-  const deadline = arrivedAt + (d.creditWaitMs ?? CREDIT_WAIT_MS);
+  const usd = Number(formatUnits(t.amount - t.fee, 6));
+  const deadline = arrivedAt(a) + (d.creditWaitMs ?? EXECUTION.creditWaitMs);
   for (let first = true; ; first = false) {
+    const c = creditShows(t.direction, usd, before, s);
     // Opened meanwhile, or shown: nothing to wait for.
-    if (s.policy.collateral > 0 || s.policy.short > 0 || (preOf(s)[side] ?? 0) >= want) return s;
+    if (s.policy.collateral > 0 || s.policy.short > 0 || c.shown) return s;
     if (d.now() >= deadline) {
       if (first) {
-        d.log.warn("engine-venue.credit", { transfer: t.id, where, shows: preOf(s)[side] ?? 0, before, note: "past its wait: the reading is taken as it is" });
+        d.log.warn("engine-venue.credit", { transfer: t.id, where: c.where, shows: c.shows, before, note: "past its wait: the reading is taken as it is" });
         return s;
       }
-      throw new Error(
-        `transfer ${t.id} arrived, but ${where} still shows ${(preOf(s)[side] ?? 0).toFixed(2)} USDC (${before.toFixed(2)} before it): find where it went before running the start again (past this wait it opens with the balances as they show, and sends no other transfer)`,
+      // An outcome unknown (the engine halts the tick, L5, rather than read again as for a venue that did not answer).
+      throw new ActionError(
+        "unknown",
+        `transfer ${t.id} arrived, but ${c.where} still shows ${c.shows.toFixed(2)} USDC (${before.toFixed(2)} before it): find where it went before running the start again (past this wait it opens with the balances as they show, and sends no other transfer)`,
       );
     }
-    if (first) console.log(`  waiting for transfer ${t.id} to show on ${where} (${(preOf(s)[side] ?? 0).toFixed(2)} USDC now)…`);
+    if (first) console.log(`  waiting for transfer ${t.id} to show on ${c.where} (${c.shows.toFixed(2)} USDC now)…`);
     await d.sleep(CREDIT_POLL_MS);
     s = await again();
   }
@@ -444,7 +458,9 @@ export interface DriveResult {
   /**
    * idle: the goal has nothing left to do and nothing is in flight · aborted: an episode ended aborted (a rewind took
    * over: the goal was not reached) · halted: L5 (an unknown outcome, a breaker, a venue down): the open keys and the
-   * exact `lfa resolve` commands are in the journal · timeout: still waiting when the time ran out.
+   * exact `lfa resolve` commands are in the journal; a venue that cannot be read with nothing journaled (TickResult
+   * unread) is read again every pollMs until the deadline, and is the outcome only if it lasts that long · timeout:
+   * still waiting when the time ran out.
    */
   outcome: "idle" | "aborted" | "halted" | "timeout";
   last: TickResult;
@@ -468,12 +484,13 @@ export async function driveGoal(ev: { engine: Engine; bridge: Pick<Bridge, "inFl
     const r = await ev.engine.tick(goal);
     results.push(r);
     await o.onTick?.(r);
-    if (r.status === "halted") return done("halted");
+    // Halted only because a venue could not be read, nothing journaled (TickResult.unread): read again until the deadline.
+    if (r.status === "halted" && !r.unread) return done("halted");
     if (r.status === "ended" && r.end !== "completed") return done("aborted");
     if (r.status === "idle" && (ev.bridge.inFlight().length === 0 || (goal.kind === "flat" && !goal.consolidate))) return done("idle");
     if (r.status === "waiting" && goal.kind === "flat" && !goal.consolidate && /^flat: nothing open/.test(r.reason)) return done("idle");
     if (r.status === "ran" || r.status === "ended") continue;
-    if (now() >= deadline) return done("timeout");
+    if (now() >= deadline) return done(r.status === "halted" ? "halted" : "timeout");
     await sleep(pollMs);
   }
 }

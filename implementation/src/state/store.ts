@@ -1,6 +1,6 @@
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
-import { dirname } from "node:path";
+import { existsSync, readFileSync } from "node:fs";
 import { toJson } from "../log/logger.ts";
+import { writeAtomic } from "./atomic.ts";
 
 const STATE_VERSION = 1;
 
@@ -44,10 +44,7 @@ export class StateStore {
 
   save(state: StrategyState): StrategyState {
     const next = { ...state, version: STATE_VERSION, updatedAt: new Date().toISOString() };
-    mkdirSync(dirname(this.path), { recursive: true });
-    const tmp = `${this.path}.${process.pid}.tmp`;
-    writeFileSync(tmp, `${toJson(next)}\n`);
-    renameSync(tmp, this.path);
+    writeAtomic(this.path, `${toJson(next)}\n`);
     return next;
   }
 }
