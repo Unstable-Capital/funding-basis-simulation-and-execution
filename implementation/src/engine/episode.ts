@@ -43,7 +43,12 @@ export function keyId(k: ActionKey): string {
 /** Three significant digits: a plan made again from a slightly moved state still has the same fingerprint. */
 const sig3 = (x: number) => (x === 0 ? "0" : Number(x.toPrecision(3)).toString());
 
-/** A plan's identity for the no-progress guard (principle 8): kind, cause, and each step with its amount to 3 significant digits. */
+/**
+ * A plan's identity for the no-progress guard (principle 8): kind, cause, and each step with its amount to 3
+ * significant digits. A hedge plan's addMargin has none: it re-adds the margin a buy-back releases, a share of the
+ * short's margin with its unrealized PnL, which moves with every mark; the engine adds what is free when it runs. With
+ * the amount in, a hedge restore that keeps failing would never back off (HEDGE_BACKOFF_MS) while the price moves.
+ */
 export function fingerprint(plan: EpisodePlan): string {
   const steps = plan.steps.map((s) => {
     switch (s.kind) {
@@ -53,6 +58,8 @@ export function fingerprint(plan: EpisodePlan): string {
         return `resizeShort:${sig3(s.size)}`;
       case "bridge":
         return `bridge:${s.direction}:${sig3(s.usd)}`;
+      case "addMargin":
+        return plan.kind === "hedge" ? "addMargin" : `addMargin:${sig3(s.usd)}`;
       default:
         return `${s.kind}:${sig3(s.usd)}`;
     }

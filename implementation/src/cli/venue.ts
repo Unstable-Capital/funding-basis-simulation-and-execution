@@ -13,7 +13,7 @@ import { freePerpUsdc } from "../capital/deposits.ts";
 import { requiredDeposits } from "../capital/plan.ts";
 import type { NonceAllocator } from "../chain/nonce.ts";
 import { startRehearsal } from "../chain/rehearsal.ts";
-import { createPinnedReader, PinnedReader, readYourWrites, viemChain, type ReadFloor } from "../chain/rpc.ts";
+import { archiveRpc, createPinnedReader, PinnedReader, readYourWrites, redactUrl, redactUrls, viemChain, type ReadFloor } from "../chain/rpc.ts";
 import { sendCalls, type TxFees } from "../chain/send.ts";
 import { bindWallet } from "../config/data-dir.ts";
 import type { Config } from "../config/schema.ts";
@@ -197,7 +197,7 @@ export function lockJournal(ctx: Pick<Context, "path" | "config">): Journal {
  */
 export async function rehearseThenExecute(
   ctx: Context,
-  opts: { execute: boolean; rebind?: boolean; fundUsd?: number; fundPerpUsd?: number; scripted?: boolean; executor?: boolean; lock?: boolean },
+  opts: { execute: boolean; rebind?: boolean; fundUsd?: number; fundPerpUsd?: number; scripted?: boolean; executor?: boolean; lock?: boolean; archiveRequired?: boolean },
   body: (v: Venue) => Promise<void>,
 ): Promise<void> {
   const wallet = loadStrategyWallet(ctx.env);
@@ -218,6 +218,26 @@ export async function rehearseThenExecute(
   }
 }
 
+/**
+ * The RPC a rehearsal (or the demo, or a fork test) forks: chain/rpc.ts archiveRpc over the endpoints that passed the
+ * context's health check (`ctx.chain.healthy`, in configured order: the right chain, a fresh head), refusing one whose
+ * head has gone stale since or is behind our last receipt (the chain's read floor): the first that serves state
+ * ARCHIVE_PROBE_BLOCKS back. Never simply the first healthy endpoint: one that serves only recent state refuses the
+ * fork's reads at its fork block minutes in, and a long rehearsal stalls. `archiveRequired: false` (close and flatten,
+ * whose rehearsal is over in a minute or two, well inside a pruned node's window of recent state) takes the first
+ * healthy endpoint, with a warning, when none does: an archive outage never blocks a manual exit.
+ */
+export async function rehearsalForkUrl(ctx: Pick<Context, "chainCfg" | "chain">, o: { archiveRequired?: boolean } = {}): Promise<string> {
+  const healthy = ctx.chain.healthy.map((e) => e.url);
+  try {
+    return await archiveRpc(healthy, ctx.chainCfg.chainId, { maxHeadAgeSeconds: ctx.chainCfg.maxHeadAgeSeconds, ...(ctx.chain.floor && { minBlock: ctx.chain.floor.block }) });
+  } catch (err) {
+    if (o.archiveRequired !== false || healthy.length === 0) throw err;
+    console.warn(`${redactUrls((err as Error).message)}\nThe rehearsal forks from ${redactUrl(healthy[0]!)} (the first healthy RPC) instead: a close or flatten is over long before its window of recent state.`);
+    return healthy[0]!;
+  }
+}
+
 /** rehearseThenExecute once its checks passed: as `user` (the strategy wallet, or the test account), `signer` live. */
 async function rehearseThenExecuteAs(
   ctx: Context,
@@ -226,6 +246,7 @@ async function rehearseThenExecuteAs(
     fundPerpUsd?: number;
     scripted?: boolean;
     executor?: boolean;
+    archiveRequired?: boolean;
     user: Address;
     signer?: PrivateKeyAccount;
     forkSigner: LocalAccount;
@@ -279,7 +300,9 @@ async function rehearseThenExecuteAs(
   });
 
   console.log(`— Rehearsal on a local fork of ${ctx.market.chain} —`);
-  const r = await startRehearsal(ctx.chain.healthy[0]!.url, user, viemChain(ctx.chainCfg.chainId));
+  const forkUrl = await rehearsalForkUrl(ctx, { archiveRequired: opts.archiveRequired ?? true });
+  console.log(`(forked from ${redactUrl(forkUrl)})`);
+  const r = await startRehearsal(forkUrl, user, viemChain(ctx.chainCfg.chainId));
   try {
     // The engine signs the rehearsal's transactions with the strategy key itself: at nonces far above the live ones.
     if (opts.signsLive) {

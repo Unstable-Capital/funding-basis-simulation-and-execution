@@ -22,6 +22,7 @@ import { rpcUrls, selectMarket } from "../config/load.ts";
 import type { Config, Env } from "../config/schema.ts";
 import { ALERT_REPEAT_MS, type Alerter, type Severity } from "../monitor/alerts.ts";
 import { countedWallet, equity, type PolicyState } from "../rebalance/policy.ts";
+import { usd } from "../format.ts";
 import { STARTUP_KIND } from "../startup/plan.ts";
 import { Journal } from "../state/journal.ts";
 import { loadStrategyWallet } from "../wallet/accounts.ts";
@@ -67,11 +68,17 @@ export function restartNote(code: number): string {
   return "systemd restarts it in 30 s";
 }
 
+/**
+ * An error's text with its numbers and hex strings as `#`, at most 200 characters: the condition it reports, the same
+ * while only a value in it changes (a block number, a balance, a hash). failureKey's, and the daemon's for a failing tick.
+ */
+export const withoutNumbers = (text: string): string => text.replace(/0x[0-9a-fA-F]+|\d+(\.\d+)?/g, "#").slice(0, 200);
+
 /** The condition a failure is alerted once for: a Refusal's key, else the exit code and the message without its numbers. */
 export function failureKey(err: unknown, code = exitCodeOf(err)): string {
   if (err instanceof Refusal && err.key) return err.key;
   const message = err instanceof Error ? err.message : String(err);
-  return `exit ${code}: ${message.replace(/0x[0-9a-fA-F]+|\d+(\.\d+)?/g, "#").slice(0, 200)}`;
+  return `exit ${code}: ${withoutNumbers(message)}`;
 }
 
 /** A condition told again sooner than ALERT_REPEAT_MS only once something else was told since, and this long after it. */
@@ -152,4 +159,16 @@ export function capExcessUsd(s: PolicyState, maxEquityUsd: number | undefined): 
   const w = s.walletCollateral ?? 0;
   const r = w > 0 && s.collateral > 0 ? { ...s, collateral: s.collateral + w } : s;
   return equity({ ...r, wallet: countedWallet(r, maxEquityUsd) }) - maxEquityUsd;
+}
+
+/**
+ * The cap alert's text (lfa run at start, capExcessUsd over $1). Its remedy stops the unit first: `lfa bridge
+ * --execute` is a writer, refused while `lfa run` holds the journal.
+ */
+export function capAlertText(maxEquityUsd: number, over: number, freeMarginUsd: number): string {
+  return (
+    `goal run counts ${usd(maxEquityUsd + over)} of equity, past capital.maxEquityUsd (${usd(maxEquityUsd)}): Hyperliquid's ${usd(freeMarginUsd)} of free perps USDC is counted whole ` +
+    "(the cap holds only the Base wallet's idle), so the next re-centre levers it. Stop the daemon (`systemctl --user stop lfa`: `lfa bridge` is refused while it holds the journal), " +
+    "move the excess to the Base wallet (`lfa bridge --to base --usd <excess> --execute`), then start it again (`systemctl --user start lfa`); or raise the cap."
+  );
 }

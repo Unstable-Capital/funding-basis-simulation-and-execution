@@ -62,7 +62,10 @@ export interface EngineCommandOptions {
   /** A rehearsal's funding (--fund, --fund-hyperliquid). */
   fundUsd?: number;
   fundPerpUsd?: number;
-  /** The command reaches flat (close, flatten): it runs beside a P6 start-up left open (engineJournal), and ends it. */
+  /**
+   * The command reaches flat (close, flatten): it runs beside a P6 start-up left open (engineJournal), and ends it; its
+   * rehearsal forks the first healthy RPC when none serves archive state (rehearsalForkUrl's `archiveRequired: false`).
+   */
   flat?: boolean;
   /** With --execute, once the live journal is open and before the rehearsal (start: follow a transfer left in flight). */
   prepare?: (live: Journal) => Promise<void>;
@@ -90,7 +93,8 @@ export async function engineCommand(ctx: Context, o: EngineCommandOptions, run: 
   }
   try {
     if (live) await o.prepare?.(live);
-    await rehearseThenExecute(ctx, { execute: o.execute, rebind: o.rebind ?? false, fundUsd: o.fundUsd, fundPerpUsd: o.fundPerpUsd, lock: false }, async (v) => {
+    // A flat reduces exposure: its rehearsal may fork a pruned endpoint when no archive answers (rehearsalForkUrl).
+    await rehearseThenExecute(ctx, { execute: o.execute, rebind: o.rebind ?? false, fundUsd: o.fundUsd, fundPerpUsd: o.fundPerpUsd, lock: false, archiveRequired: !o.flat }, async (v) => {
       await withEngine(ctx, v, v.live ? live : undefined, run, runOptions(o.execute, v, await o.config?.(v)));
     });
   } finally {

@@ -39,11 +39,10 @@ import { Daemon } from "../daemon/daemon.ts";
 import { journalHolder } from "../daemon/lock.ts";
 import { EX_CONFIG, EX_TEMPFAIL, Refusal, refuseDaemonInputs } from "../daemon/refuse.ts";
 import { routeSignals } from "../daemon/signals.ts";
-import { capExcessUsd, exitCodeOf, failureKey, preflight, RestartAlerts, restartAlertsFile, restartNote } from "../daemon/startup.ts";
+import { capAlertText, capExcessUsd, exitCodeOf, failureKey, preflight, RestartAlerts, restartAlertsFile, restartNote } from "../daemon/startup.ts";
 import { EpisodeLog, NO_STAGED } from "../engine/episode.ts";
 import { NO_FAULTS, type Goal, type TickResult } from "../engine/types.ts";
 import { verifyExecutor } from "../executor/executor.ts";
-import { usd } from "../format.ts";
 import { createLogger } from "../log/logger.ts";
 import { createAlerter, telegramFromEnv, type Alerter } from "../monitor/alerts.ts";
 import type { Journal } from "../state/journal.ts";
@@ -159,12 +158,7 @@ async function capAlert(ev: EngineVenue): Promise<void> {
   try {
     const p = (await ev.readRaw({ staged: NO_STAGED })).policy;
     const over = capExcessUsd(p, cap);
-    if (over > 1)
-      await restartAlerts()?.send(
-        "critical",
-        "cap",
-        `goal run counts ${usd(cap + over)} of equity, past capital.maxEquityUsd (${usd(cap)}): Hyperliquid's ${usd(p.freeMargin)} of free perps USDC is counted whole (the cap holds only the Base wallet's idle), so the next re-centre levers it. Move the excess to the Base wallet (\`lfa bridge --to base\`), or raise the cap.`,
-      );
+    if (over > 1) await restartAlerts()?.send("critical", "cap", capAlertText(cap, over, p.freeMargin));
   } catch (err) {
     console.log(`(the cap check at start could not read the position: ${errorLine(err)})`);
   }

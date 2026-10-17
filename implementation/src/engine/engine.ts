@@ -880,7 +880,8 @@ class EpisodeEngine implements Engine {
       }
       const hedged = !unhedged(this.snap!.policy, this.d.policy.maxNetDeltaRatio);
       let rung = nextRung({ cls, error, step, preShort: pre.short ?? 0, goal: ep.goal.kind, plan: ep.plan.kind, retries, remainders, maxRetries: this.d.engine.maxRetries, staging: staging(ep, index, step), hedged });
-      if (rung.level === "L0" && deadline !== undefined && this.d.now() + rung.delayMs > deadline) rung = { level: "L5", reason: `the hedge is not restored within engine.maxUnhedgedSeconds (${this.d.engine.maxUnhedgedSeconds} s): ${error}` };
+      // L2's time limit is on the hedge: a step after the restore (its released margin re-added) is past it.
+      if (rung.level === "L0" && deadline !== undefined && !hedged && this.d.now() + rung.delayMs > deadline) rung = { level: "L5", reason: `the hedge is not restored within engine.maxUnhedgedSeconds (${this.d.engine.maxUnhedgedSeconds} s): ${error}` };
       if (rung.level !== "L0") return { kind: "failed", rung };
       if (cls === "partial") remainders++;
       else retries++;

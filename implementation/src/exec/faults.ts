@@ -125,14 +125,29 @@ export class ArmedFaults implements Faults {
 }
 
 /**
+ * LFA_FAULTS_SINCE: the journal seq the drill run began after (the acceptance parent sets it at each stage's start to
+ * the journal's last seq, for every child of the stage, restarted ones included), or undefined when unset. Anything
+ * but a non-negative integer is refused: a typo must not widen the replay to an older drill's entries.
+ */
+export function faultsSince(env: NodeJS.ProcessEnv): number | undefined {
+  const raw = env.LFA_FAULTS_SINCE;
+  if (raw === undefined || raw === "") return undefined;
+  if (!/^\d+$/.test(raw.trim())) throw new Error(`LFA_FAULTS_SINCE: "${raw}" is not a journal seq number (a non-negative integer)`);
+  return Number(raw.trim());
+}
+
+/**
  * The only production constructor of Faults: NO_FAULTS unless both LFA_FAULTS and --drill are set. The journaled
  * episode entries of the drill replay in order: each `fault` consumes a firing (a restarted child never fires it
- * again) and each `recovery` disarms the `reject until` faults at or below its rung.
+ * again) and each `recovery` disarms the `reject until` faults at or below its rung. With LFA_FAULTS_SINCE set, only
+ * the entries after that seq replay (faultsSince): an earlier drill's firings and recoveries, journaled before this
+ * drill run began, neither consume a later `×n` nor disarm a later `reject until`. Unset, every entry given replays.
  */
 export const loadFaults = ((env: NodeJS.ProcessEnv, argv: readonly string[], journaled: readonly EpisodeEntry[]): Faults => {
   if (!faultsArmed(env, argv)) return NO_FAULTS;
   const faults = new ArmedFaults(parseFaults(env.LFA_FAULTS!));
-  for (const e of journaled) {
+  const since = faultsSince(env);
+  for (const e of since === undefined ? journaled : journaled.filter((x) => x.seq > since)) {
     if (e.phase === "fault") faults.fired(e.data.point, e.data.kind);
     else if (e.phase === "recovery") faults.reached(e.data.level);
   }
