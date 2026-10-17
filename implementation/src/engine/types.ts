@@ -651,6 +651,12 @@ export const EXECUTION = {
   hlExpiresAfterMs: 30_000,
   /** How long HL may take to show our last action before its outcome counts as unknown. */
   hlReadAfterWriteMs: 15_000,
+  /**
+   * How long after a transfer of ours arrived a plan on it waits for its credit to show on the destination (HyperCore,
+   * or a lagging RPC, can show it later than the bridge sees it): the start's credit wait (cli/engine-venue.ts) and goal
+   * run's arrivals (K4). Past it, the balances are taken as they show.
+   */
+  creditWaitMs: 5 * 60_000,
   /** How far HL's clock, which judges expiresAfter, may run behind ours. */
   hlClockSkewMs: 2_000,
   /** L4's reduce-only buy-back, one attempt per slippage. */
@@ -792,8 +798,11 @@ export const LFA_COMMANDS = {
   bridge: { lock: "writer", flags: ["--to", "--usd", "--all", "--execute"] },
   deploy: { lock: "writer", flags: ["--execute"] },
   check: { lock: "none", flags: [] },
-  /** Fork only: start → −5% → +5% → close. */
-  demo: { lock: "writer", flags: [] },
+  /**
+   * Fork only: start → −5% → +5% → close. It journals in its own journal (state/demo/, or a throwaway one: daemon/demo.ts),
+   * never the data directory's, and refuses a live data directory: it takes no lock there, so it reads as none.
+   */
+  demo: { lock: "none", flags: ["--fund", "--fund-hyperliquid", "--move", "--fork-url", "--bridge-delay"] },
   /**
    * The parent supervisor (src/cli/acceptance.ts): `--plan|--rehearse|--execute`, `--from|--only Lk`, `--drill`,
    * `--capital 18|200`, `--trigger plan|minimal|price`, `--new-run` with `--acknowledge-spend <usd>`, `--rebind`;

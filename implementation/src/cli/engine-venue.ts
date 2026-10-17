@@ -74,6 +74,7 @@ import {
   configHash,
   EPISODE_KIND,
   episodeEntrySchema,
+  EXECUTION,
   type Actions,
   type Engine,
   type EngineSnapshot,
@@ -103,8 +104,8 @@ import type { FakeSettings, Venue } from "./venue.ts";
 export const BRIDGE_WAIT_MAX_MS = 60_000;
 /** How long a quoted start-up fee is reused for the same direction (a daemon idling flat reads every interval). */
 const FEE_QUOTE_TTL_MS = 5 * 60_000;
-/** How long a reading waits for a start's arrived transfer to show on its destination (P6's credit wait), polling every CREDIT_POLL_MS. */
-export const CREDIT_WAIT_MS = 5 * 60_000;
+/** How long a reading waits for a start's arrived transfer to show on its destination (P6's credit wait), polling every CREDIT_POLL_MS; goal run's arrivals wait as long (engine.ts creditWait). */
+export const CREDIT_WAIT_MS = EXECUTION.creditWaitMs;
 const CREDIT_POLL_MS = 2_000;
 /** How long Hyperliquid's ETH mark prices gas before it is read again. */
 const ETH_PRICE_TTL_MS = 10 * 60_000;

@@ -73,7 +73,7 @@ import { isKill } from "../exec/drill.ts";
 import { rebalancePolicy } from "../rebalance/policy.ts";
 import type { Journal } from "../state/journal.ts";
 import type { Targets } from "../strategy/targets.ts";
-import { applyWaivers, assertStage, passed, result, type AssertionResult, type StageCheckInput } from "./assertions.ts";
+import { applyWaivers, assertStage, passed, result, type AssertionResult, type StageCheckInput, type TimingMode } from "./assertions.ts";
 import { downOf, drillFaults, FAULTS_SINCE, readClean, retrying, runChild, spendCall, type ChildCall, type ChildResult } from "./child.ts";
 import type { RunConfigs } from "./config.ts";
 import {
@@ -147,6 +147,11 @@ export interface Supervisor {
 export interface AcceptanceVenue {
   readonly label: "live" | "rehearsal" | "sim";
   readonly live: boolean;
+  /**
+   * The time bounds its stages are judged by (assertions.ts TimingMode, K9); default: "fork" for a rehearsal, "live"
+   * otherwise (the live venues, and sim-world at live speed).
+   */
+  readonly timing?: TimingMode;
   /** The data directory's journal (a rehearsal's own): in-process, this process its one writer; supervised, a read-only view of what the children write. */
   readonly journal: Journal;
   /** What runStart and runFlat take of the CLI's context. */
@@ -674,7 +679,9 @@ async function runStage(d: StageDeps): Promise<StageRecord> {
   // A partial rewind's end (L7a) is judged under the defaults: its overlay is dropped once local completes.
   const endTargets = stage.endAt === "none" ? targets : (phaseTargets.at(-1) ?? targets);
   const market = configs.base.markets[configs.base.strategy.market]!;
-  const check: StageCheckInput = { stage, ev, targets, engine: configs.base.engine, acceptance: configs.acceptance, maxNetDeltaRatio: configs.base.monitor.maxNetDeltaRatio, phaseTargets, cumulative, ...(extras.holdings && { holdings: extras.holdings }) };
+  // A rehearsal on a fork is judged by the fork's time bounds (K9: anvil fetches remote state for every block), the
+  // live venues and sim-world (live speed) by the plan's.
+  const check: StageCheckInput = { timing: venue.timing ?? (venue.label === "rehearsal" ? "fork" : "live"), stage, ev, targets, engine: configs.base.engine, acceptance: configs.acceptance, maxNetDeltaRatio: configs.base.monitor.maxNetDeltaRatio, phaseTargets, cumulative, ...(extras.holdings && { holdings: extras.holdings }) };
   let assertions: AssertionResult[];
   if (!judged) {
     assertions = [result("R.reads", false, `could not be judged: ${unjudged.join("; ")}: no leg read from an earlier reading is judged; read the venues (npm run status), then judge this record by hand or rerun`)];

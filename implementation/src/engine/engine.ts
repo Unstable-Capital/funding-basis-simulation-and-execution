@@ -337,19 +337,56 @@ class EpisodeEngine implements Engine {
     }
   }
 
-  /** A transfer of ours that arrived after the last episode was planned: what `run` plans next (planArrival). */
-  private pendingArrival(): { direction: "toHyperCore" | "fromHyperCore"; usd: number } | undefined {
+  /**
+   * A transfer of ours that arrived after the last episode was planned: what `run` plans next (planArrival). With its
+   * id, when it arrived, and the destination's balance its bridge step read before sending it (`pre`: the credit wait).
+   */
+  private pendingArrival(): { id: string; direction: "toHyperCore" | "fromHyperCore"; usd: number; arrivedAt: number; pre?: number } | undefined {
     const planned = Math.max(0, ...this.d.journal.actions(EPISODE_KIND).map((a) => a.steps[0]!.seq));
     const ours = this.transferIntents();
-    let found: { seq: number; direction: "toHyperCore" | "fromHyperCore"; usd: number } | undefined;
+    let found: { seq: number; id: string; direction: "toHyperCore" | "fromHyperCore"; usd: number; arrivedAt: number } | undefined;
     for (const a of this.d.journal.actions(BRIDGE_KIND)) {
       if (a.step !== "arrived" || !ours.has(a.id)) continue;
-      const seq = a.steps.at(-1)!.seq;
-      if (seq <= planned || (found && found.seq > seq)) continue;
+      const last = a.steps.at(-1)!;
+      if (last.seq <= planned || (found && found.seq > last.seq)) continue;
       const t = transferFromJournal(a);
-      found = { seq, direction: t.direction, usd: Number(formatUnits(t.amount - t.fee, 6)) };
+      found = { seq: last.seq, id: a.id, direction: t.direction, usd: Number(formatUnits(t.amount - t.fee, 6)), arrivedAt: Date.parse(last.at) };
     }
-    return found && { direction: found.direction, usd: found.usd };
+    if (!found) return undefined;
+    const { seq: _seq, ...arrival } = found;
+    const pre = this.bridgePre(ours.get(found.id)!)?.[found.direction === "toHyperCore" ? "freeMargin" : "wallet"];
+    return { ...arrival, ...(pre !== undefined && { pre }) };
+  }
+
+  /** The leg state the intent of a transfer's bridge step journaled (its pre-state). */
+  private bridgePre(o: OpenAction): LegState | undefined {
+    const a = this.d.journal.action(o.episode);
+    const intents = a?.steps.filter((e) => {
+      const name = parseEpisodeStep(e.step);
+      return name?.index === o.step && name.phase === "intent";
+    });
+    return intents?.[o.intent]?.data.pre as LegState | undefined;
+  }
+
+  /**
+   * K4: goal run plans a transfer's arrival on a reading that shows it. Until the credit shows on its destination (the
+   * balance up by half of it from what the bridge step read before sending: a credit lands whole), for at most
+   * EXECUTION.creditWaitMs after it arrived, the tick waits (an emergency and the hedge restore still act: they are
+   * planned before the goal). Past that it is said once, and the arrival is planned on the balances as they show, as
+   * the start's credit wait does (cli/engine-venue.ts startReads).
+   */
+  private creditWait(snap: EngineSnapshot): string | undefined {
+    const a = this.pendingArrival();
+    if (!a || a.pre === undefined) return undefined;
+    const side = a.direction === "toHyperCore" ? "freeMargin" : "wallet";
+    const where = side === "wallet" ? "the wallet" : "Hyperliquid";
+    const shows = preOf(snap)[side] ?? 0;
+    if (shows >= a.pre + a.usd / 2) return undefined;
+    if (this.d.now() >= a.arrivedAt + EXECUTION.creditWaitMs) {
+      this.once(`credit-${a.id}`, "warn", `transfer ${a.id} arrived, but ${where} still shows ${shows.toFixed(2)} USDC (${a.pre.toFixed(2)} before it was sent) after ${EXECUTION.creditWaitMs / 60_000} min: its arrival is planned on the balances as they show; find where it went`);
+      return undefined;
+    }
+    return `waiting for transfer ${a.id}'s ${a.usd.toFixed(2)} USDC to show on ${where} (${shows.toFixed(2)} USDC now, ${a.pre.toFixed(2)} before it was sent) before planning its arrival`;
   }
 
   // ── 2. reading ──────────────────────────────────────────────────────────────────────────────────────────────────
@@ -502,6 +539,11 @@ class EpisodeEngine implements Engine {
     }
     const halt = this.venueHalt(snap);
     if (halt) return this.haltWithout(halt);
+    // K4: an arrival the goal would plan next waits until its credit shows (bounded): no plan from a stale balance.
+    if (active.kind === "run" || (active.kind === "image" && imageDone(this.log.newestFirst(), active))) {
+      const credit = this.creditWait(snap);
+      if (credit) return this.finish("waiting", undefined, credit);
+    }
     let plan: EpisodePlan;
     try {
       plan = this.planFor(active, c, staged)!;

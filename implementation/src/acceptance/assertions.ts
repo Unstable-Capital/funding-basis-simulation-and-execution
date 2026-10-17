@@ -37,6 +37,7 @@ import { parseFaults } from "../exec/faults.ts";
 import { ADVERSE_MOVE, distances, type PolicyState } from "../rebalance/policy.ts";
 import { TAKER_FEE } from "../perp/venue.ts";
 import type { Targets } from "../strategy/targets.ts";
+import { REHEARSAL_MAX_UNHEDGED_SECONDS } from "./config.ts";
 import { samePlanShape } from "./expect.ts";
 import { firings, quotesOf, unhedgedWindows, type StageEvidence, type TrailEntry } from "./evidence.ts";
 import type { Spend } from "./spend.ts";
@@ -403,7 +404,27 @@ export function assertFaults(ev: StageEvidence, maxRetries: number): AssertionRe
 
 // ── Stage checks ─────────────────────────────────────────────────────────────────────────────────────────────────
 
+/**
+ * The time bounds of the stage checks (K9). "live" (the live venues; sim-world, whose simulated clock runs at live
+ * speed): the plan's, for Base's 2 s blocks: an emergency's legs within 60 s of its plan, L4's net long within 30 s, an
+ * unhedged window within engine.maxUnhedgedSeconds (60). "fork" (a rehearsal: `lfa acceptance --rehearse`, the
+ * rehearsal before every `--execute`, the fork twins): anvil fetches remote state for every block and each real
+ * route's swap, so the same steps take minutes (L6's emergency 134–151 s on the real-route twin, even run alone; L1's
+ * window 112 s): every one of those bounds is FORK_TIME_BOUND_SECONDS (the rehearsal's engine.maxUnhedgedSeconds too:
+ * config.ts rehearsalConfigs). The measured time is always in the check's detail, with the bound it was judged by.
+ */
+export type TimingMode = "live" | "fork";
+export const FORK_TIME_BOUND_SECONDS = REHEARSAL_MAX_UNHEDGED_SECONDS;
+/** A bound of `liveSeconds` in `mode`, and how the detail names it. */
+export function timeBound(mode: TimingMode | undefined, liveSeconds: number): { seconds: number; says: string } {
+  if (mode !== "fork") return { seconds: liveSeconds, says: `at most ${liveSeconds} s` };
+  const seconds = Math.max(liveSeconds, FORK_TIME_BOUND_SECONDS);
+  return { seconds, says: `at most ${seconds} s on a fork, ${liveSeconds} s live` };
+}
+
 export interface StageCheckInput {
+  /** Which time bounds judge the stage (see TimingMode; default "live"). */
+  timing?: TimingMode;
   stage: StageSpec;
   ev: StageEvidence;
   /** The base config's targets (the defaults). */
@@ -459,7 +480,8 @@ const CHECKS: Record<StageCheck, (c: StageCheckInput, id: string) => AssertionRe
   unhedgedWithinLimit(c, id) {
     const w = unhedgedWindows(c.ev.trail, { ratio: c.ev.before.policy.ratio, lot: c.ev.before.lot, maxNetDeltaRatio: c.maxNetDeltaRatio, mark: c.ev.before.policy.mark });
     const longest = Math.max(0, ...w.map((x) => x.seconds));
-    return result(id, longest <= c.engine.maxUnhedgedSeconds, `longest unhedged window ${longest.toFixed(0)} s (at most engine.maxUnhedgedSeconds ${c.engine.maxUnhedgedSeconds}) over ${w.length} window(s)`);
+    const b = timeBound(c.timing, c.engine.maxUnhedgedSeconds);
+    return result(id, longest <= b.seconds, `longest unhedged window ${longest.toFixed(0)} s (${b.says}: engine.maxUnhedgedSeconds ${c.engine.maxUnhedgedSeconds}) over ${w.length} window(s)`);
   },
   splitAfterStart(c, id) {
     const b = c.ev.after.balances;
@@ -501,7 +523,8 @@ const CHECKS: Record<StageCheck, (c: StageCheckInput, id: string) => AssertionRe
     if (c.ev.episodes.length === 0) return na(id, "no episode: nothing to judge");
     const w = unhedgedWindows(c.ev.trail, { ratio: c.ev.before.policy.ratio, lot: c.ev.before.lot, maxNetDeltaRatio: c.maxNetDeltaRatio, mark: c.ev.before.policy.mark }).filter((x) => x.netLong);
     const longest = Math.max(0, ...w.map((x) => x.seconds));
-    return result(id, longest <= 30, `longest net-long window ${longest.toFixed(0)} s (at most 30)`);
+    const b = timeBound(c.timing, 30);
+    return result(id, longest <= b.seconds, `longest net-long window ${longest.toFixed(0)} s (${b.says})`);
   },
   imageState(c, id) {
     const p = c.ev.phases[0];
@@ -551,7 +574,8 @@ const CHECKS: Record<StageCheck, (c: StageCheckInput, id: string) => AssertionRe
     const last = legs.at(-1)?.at;
     if (last === undefined) return result(id, false, "neither leg resized");
     const s = (last - planned) / 1000;
-    return result(id, s <= 60, `${s.toFixed(0)} s from the plan to both legs (at most 60)`);
+    const b = timeBound(c.timing, 60);
+    return result(id, s <= b.seconds, `${s.toFixed(0)} s from the plan to both legs (${b.says})`);
   },
   hedgedAfterEveryGroup(c, id) {
     const ticks = c.ev.phases.flatMap((p) => p.ticks.filter((t) => t.status === "ran" || t.status === "ended"));
@@ -598,7 +622,8 @@ const CHECKS: Record<StageCheck, (c: StageCheckInput, id: string) => AssertionRe
     const failedShort = c.ev.trail.find((e) => e.episode === ep.id && e.phase === "failed" && c.ev.trail.some((i) => i.phase === "intent" && i.episode === ep.id && i.index === e.index && (i.data as StepIntent).target.kind === "resizeShort"));
     const shrunk = c.ev.trail.filter((e) => e.episode === ep.id && e.phase === "done").find((e) => e.seq > (failedShort?.seq ?? 0) && c.ev.trail.some((i) => i.phase === "intent" && i.episode === ep.id && i.index === e.index && (i.data as StepIntent).target.kind === "resizeLong"));
     const s = failedShort && shrunk ? (shrunk.at - failedShort.at) / 1000 : Infinity;
-    return result(id, shrink !== undefined && s <= c.engine.maxUnhedgedSeconds, `L2 ${shrink ? `shrank the long back to ${shrink.collateral}` : "planned no resizeLong"} ${Number.isFinite(s) ? `${s.toFixed(0)} s after the short first failed` : "(not done)"} (at most ${c.engine.maxUnhedgedSeconds} s)`);
+    const b = timeBound(c.timing, c.engine.maxUnhedgedSeconds);
+    return result(id, shrink !== undefined && s <= b.seconds, `L2 ${shrink ? `shrank the long back to ${shrink.collateral}` : "planned no resizeLong"} ${Number.isFinite(s) ? `${s.toFixed(0)} s after the short first failed` : "(not done)"} (${b.says})`);
   },
   nextTickCompletes(c, id) {
     const p = c.ev.phases[1];

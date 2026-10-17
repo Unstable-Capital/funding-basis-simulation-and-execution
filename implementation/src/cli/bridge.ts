@@ -14,7 +14,7 @@
  *   npm run bridge -- --to base --all --execute
  */
 import { parseArgs } from "node:util";
-import { parseTransferRequest, rehearsalTransfer, resumeTransfer, runTransfer, venueTransferSteps } from "../bridge/command.ts";
+import { parseTransferRequest, resumeTransfer, runTransfer, venueTransferSteps, withRehearsalTransfer } from "../bridge/command.ts";
 import type { Bridge } from "../bridge/types.ts";
 import { EPISODE_KIND } from "../engine/types.ts";
 import { STARTUP_KIND } from "../startup/plan.ts";
@@ -56,8 +56,8 @@ runCli(async () => {
 
   // The executor contract is not this command's: neither deployed nor set up, on the fork or live.
   await rehearseThenExecute(ctx, { execute: values.execute, rebind: values.rebind, executor: false, lock: false }, async (v) => {
-    // A rehearsal journals in a throwaway file, through the fake bridge: its transfer exists only on this fork.
-    const r = await runTransfer(venueTransferSteps(ctx, v, v.live ? live! : await rehearsalTransfer(v)), request);
+    // A rehearsal journals in a throwaway file (removed afterwards), through the fake bridge: its transfer exists only on this fork.
+    const r = v.live ? await runTransfer(venueTransferSteps(ctx, v, live!), request) : await withRehearsalTransfer(v, (run) => runTransfer(venueTransferSteps(ctx, v, run), request));
     ctx.log.info("bridge_command", { live: v.live, request, id: r.id, resumed: r.resumed, transfer: r.transfer?.id, status: r.transfer?.status });
   });
 });

@@ -123,14 +123,44 @@ const reason = (err: unknown) => {
 };
 
 /**
+ * When neither the service nor the library has a usable route because an aggregator rate-limited the quote (HTTP 429:
+ * KyberSwap's public API under several quoters at once, the parallel fork suite), it is asked again after these pauses
+ * (K8). Every answer passes the same selection (selectRoute): nothing is accepted that would not be on a first try.
+ */
+export const RATE_LIMIT_RETRY_MS = [1_000, 3_000, 8_000] as const;
+
+/** A quote that found no route because an aggregator answered HTTP 429 (or said it was rate-limited). */
+export const rateLimited = (err: unknown) => /\bHTTP 429\b|too many requests|rate[- ]?limit/i.test((err as Error)?.message ?? String(err));
+
+/**
  * Quote a swap for the executor through the local aggregator-service, or in-process with the same library when the
  * service is down, slow, failing or has no usable route, so a swap (an emergency included) never depends on a second
  * process. `local` is the in-process quoter (replaced in tests). With `s.scripted` (a fork only) that quoter answers
- * instead, and no aggregator is asked.
+ * instead, and no aggregator is asked. No route because of a rate limit: asked again after RATE_LIMIT_RETRY_MS
+ * (`o.sleep`: a test's pause), at most 12 s in all; any other failure is final.
  */
-export async function quoteSwap(s: SwapSettings, r: SwapRequest, local: (req: QuoteRequest) => Promise<QuoteResult> = quoteInProcess): Promise<SwapQuote> {
+export async function quoteSwap(
+  s: SwapSettings,
+  r: SwapRequest,
+  local: (req: QuoteRequest) => Promise<QuoteResult> = quoteInProcess,
+  o: { sleep?: (ms: number) => Promise<void> } = {},
+): Promise<SwapQuote> {
   const req = quoteRequest(s, r);
   if (s.scripted) return checkScripted(req, s.scripted.router, await s.scripted.quote(req));
+  for (let n = 0; ; n++) {
+    try {
+      return await quoteOnce(s, req, local);
+    } catch (err) {
+      if (!rateLimited(err) || n >= RATE_LIMIT_RETRY_MS.length) throw err;
+      // Said on stderr (a rehearsal's and the fork suite's count of rate limits: K8's measurement).
+      console.warn(`swap quote rate-limited (${reason(err).slice(0, 160)}): asked again in ${RATE_LIMIT_RETRY_MS[n]! / 1000} s`);
+      await (o.sleep ?? ((ms: number) => new Promise<void>((done) => setTimeout(done, ms))))(RATE_LIMIT_RETRY_MS[n]!);
+    }
+  }
+}
+
+/** One quote: the service's route, else the library's (see quoteSwap). */
+async function quoteOnce(s: SwapSettings, req: QuoteRequest, local: (req: QuoteRequest) => Promise<QuoteResult>): Promise<SwapQuote> {
   try {
     return { ...selectRoute(req, await quoteViaService(s.serviceUrl, req, SERVICE_TIMEOUT_MS)), via: "service" };
   } catch (err) {

@@ -35,7 +35,7 @@ import { MOCK_ROUTER } from "../fork/price.ts";
 import { PaperHyperliquid } from "../perp/paper.ts";
 import type { Journal } from "../state/journal.ts";
 import { routersFor } from "../swap/aggregator.ts";
-import { result, type AssertionResult } from "./assertions.ts";
+import { result, type AssertionResult, type TimingMode } from "./assertions.ts";
 import { hourMove } from "./btc.ts";
 import { retrying } from "./child.ts";
 import { recordingResizer, transfersSince } from "./evidence.ts";
@@ -74,9 +74,10 @@ function journaledChecks(journal: Journal, since: number, credited: boolean): Tr
  * The AcceptanceVenue on `v`, journaling in `journal`: in-process, the data directory's (live) or a rehearsal's own
  * throwaway one, this process its writer; supervised (P8a2: `supervisor` given), a read-only view of the data
  * directory's (journal-view.ts), the children its writers. `child`: this process is one of those children, so a
- * drilled kill is a SIGKILL of it (engineVenue's default) rather than a SimulatedKill the harness rebuilds from.
+ * drilled kill is a SIGKILL of it (engineVenue's default) rather than a SimulatedKill the harness rebuilds from. `timing`:
+ * the time bounds its stages are judged by (default: the label's; K9).
  */
-export async function venueHarness(ctx: Context, v: Venue, o: { journal: Journal; label: "live" | "rehearsal"; supervisor?: Supervisor; child?: boolean; print?: (line: string) => void; clock?: { now(): number; sleep(ms: number): Promise<void> } }): Promise<AcceptanceVenue> {
+export async function venueHarness(ctx: Context, v: Venue, o: { journal: Journal; label: "live" | "rehearsal"; timing?: TimingMode; supervisor?: Supervisor; child?: boolean; print?: (line: string) => void; clock?: { now(): number; sleep(ms: number): Promise<void> } }): Promise<AcceptanceVenue> {
   const { journal } = o;
   const coin = ctx.market.hedge.coin;
   // Its start-up reads retried (ENGINE_TRIES, backing off): a child process builds this first, and Hyperliquid's info
@@ -94,6 +95,7 @@ export async function venueHarness(ctx: Context, v: Venue, o: { journal: Journal
   return {
     label: o.label,
     live: v.live,
+    ...(o.timing && { timing: o.timing }),
     journal,
     command: ctx,
     maxLeverage,

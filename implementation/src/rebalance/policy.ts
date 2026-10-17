@@ -178,6 +178,29 @@ export const ADVERSE_MOVE = 0.005;
 export const GROWTH_FILL_ALLOWANCE = 0.001;
 
 /**
+ * Live: what a sale of collateral may cost beyond its market price (mark × ratio): the aggregator's fee, price impact
+ * and the pools' distance from the mark (the fork's real routes: within 30 bps; the plan budgets ≈ 6 bps). An emergency
+ * cut is sized for it (see emergencyCosts).
+ */
+export const SWAP_COST_ALLOWANCE = 0.003;
+
+/**
+ * Live: what an emergency's own trades cost, so that it lands at or above its trigger once they are paid (a cut sized
+ * on the reading alone lands a hair under it: the fork's L6 at d_L 27.7% for 28%, the +7% perp emergency at 7.97% for
+ * 8%). The simulation's cut is sized on the reading (`sale` 1, `perUnit` 0).
+ *
+ * - `sale`: the share of a sale's value at the market price that repays debt. The executor's shrink repays the
+ *   quote's minimum out (executor.ts shrinkTerms: the quote less execution.slippageBps; the rest of the proceeds
+ *   lands in the wallet), after the route's own cost (SWAP_COST_ALLOWANCE).
+ * - `perUnit`: what reducing the short costs per USD of notional at the mark: Hyperliquid's taker fee, and the
+ *   buy-back's fill above the mark (as far as a growth's under it: GROWTH_FILL_ALLOWANCE).
+ */
+export function emergencyCosts(p: Pick<Policy, "rules" | "slippageBps">): { sale: number; perUnit: number } {
+  if (p.rules === "simulation") return { sale: 1, perUnit: 0 };
+  return { sale: (1 - p.slippageBps / 10_000) * (1 - SWAP_COST_ALLOWANCE), perUnit: TAKER_FEE + GROWTH_FILL_ALLOWANCE };
+}
+
+/**
  * The live policy. Gas is paid in ETH, not added to the debt, and swap costs are known only once quoted, so the plan
  * counts neither; a transfer must beat the bridge's fee cap, plus Hyperliquid's withdrawal fee on the way out.
  */
@@ -297,7 +320,13 @@ function repayIdle(s: PolicyState): { s: PolicyState; steps: Step[] } {
 /**
  * Lines 301–319: shrink both legs so the endangered leg is back at its trigger using only its own equity. Lending:
  * the long's equity at the trigger LTV, and also at the oracle (it can sit below the market). Perp: the perp equity
- * at the trigger margin.
+ * at the trigger margin. Live, each cut is sized for its own trades (emergencyCosts), so it lands at or above its
+ * trigger once they are paid:
+ *
+ * - lending: selling Q − q at the market price px repays (Q − q) × px × sale, so D − (Q − q) × px × sale = LTV_t × q ×
+ *   price, i.e. q = (Q × px × sale − D) / (px × sale − LTV_t × price), at the market price and at the oracle;
+ * - perp: reducing the short from S to x pays (S − x) × mark × perUnit off its equity E, so E − (S − x) × mark ×
+ *   perUnit = m_t × x × mark, i.e. x = (E − S × mark × perUnit) / (mark × (m_t − perUnit)).
  */
 function emergency(s0: PolicyState, p: Policy, d: { lending: number; perp: number }): Plan {
   const t = p.targets;
@@ -309,11 +338,17 @@ function emergency(s0: PolicyState, p: Policy, d: { lending: number; perp: numbe
   const idle = live && lending ? repayIdle(s0) : { s: s0, steps: [] };
   const s = idle.s;
   const ltvTrigger = ltvFor(t.lending.trigger, t.lltv);
-  const equityL = lendingEquity(s);
-  let qLending = equityL / (1 - ltvTrigger) / px;
-  const denom = px - ltvTrigger * s.oracle;
+  const marginTrigger = perpMarginFor(t.perp.trigger, t.maintenanceMargin);
+  const costs = emergencyCosts(p);
+  // The lending equity a sale leaves to the debt (live: net of its costs), and the cut at the market price and at the
+  // oracle (the larger of the two). The simulation's, as simulated.
+  const equityL = live ? s.collateral * px * costs.sale - s.debt : lendingEquity(s);
+  let qLending = live ? equityL / ((costs.sale - ltvTrigger) * px) : equityL / (1 - ltvTrigger) / px;
+  const denom = (live ? px * costs.sale : px) - ltvTrigger * s.oracle;
   if (denom > 0 && equityL / denom < qLending) qLending = equityL / denom;
-  const qPerp = perpEquity(s) / (perpMarginFor(t.perp.trigger, t.maintenanceMargin) * s.mark) / s.ratio;
+  const qPerp = live
+    ? (perpEquity(s) - s.short * s.mark * costs.perUnit) / ((marginTrigger - costs.perUnit) * s.mark) / s.ratio
+    : perpEquity(s) / (marginTrigger * s.mark) / s.ratio;
   const cause = lending && perp && live ? "both" : lending ? "lending" : "perp";
   const cut = cause === "both" ? Math.min(qLending, qPerp) : cause === "lending" ? qLending : qPerp;
   // A leg with no equity left closes both legs (the simulation would size them below zero).
@@ -404,7 +439,12 @@ function recentre(s0: PolicyState, p: Policy, d: { lending: number; perp: number
     const rest = perp.missing > 0 ? (send ? "; the short grows the rest of the way on arrival" : `; Hyperliquid lacks ${usd(perp.missing)} to grow the short the rest of the way`) : "";
     return plan("recentre", cause, [...idle.steps, ...chain, ...perp.steps], `${why}, the chain holds the excess${send ? "" : " (too little to bridge)"}${rest}`);
   }
-  const perp = perpSteps(s, p, keep(s, p), { withdraw: perpEquity(s) - t.perpMarginRatio * notional });
+  // Live: a target notional under the legs (the targets' leverage lowered, or equity lost) shrinks both legs first,
+  // the long before the short (K3): the withdrawal then leaves the smaller short at its target margin, where beside
+  // the short as it is it would leave the perp under its trigger (which the engine refuses: unfit()).
+  const down = live ? notional / px : s.collateral;
+  const first = live && down < s.collateral && resizes(s, p, down);
+  const perp = perpSteps(s, p, first ? down * s.ratio : keep(s, p), { withdraw: perpEquity(s) - t.perpMarginRatio * notional });
   // Live: Hyperliquid debits its fee (and HyperEVM's gas) on top of the amount: what is left free covers both.
   const x = live ? perp.withdrawn - HL_WITHDRAW_RESERVE_USD : perp.withdrawn;
   if (!transferable(p, x, "fromHyperCore")) {
@@ -413,7 +453,8 @@ function recentre(s0: PolicyState, p: Policy, d: { lending: number; perp: number
     const steps = live ? resize(s, p, capLong(notional / px, s, p)) : [];
     return plan("recentre", cause, [...idle.steps, ...steps], `${why}, Hyperliquid holds the excess: ${usd(Math.max(0, x))} is too little to bridge`);
   }
-  return plan("recentre", cause, [...idle.steps, ...perp.steps, { kind: "bridge", direction: "fromHyperCore", usd: x }], `${why}, Hyperliquid holds the excess; on arrival repay, then resize both legs`);
+  const shrink: Step[] = first ? [{ kind: "resizeLong", collateral: down }] : [];
+  return plan("recentre", cause, [...idle.steps, ...shrink, ...perp.steps, { kind: "bridge", direction: "fromHyperCore", usd: x }], `${why}, Hyperliquid holds the excess${first ? " (both legs shrink first: the target notional is under them)" : ""}; on arrival repay, then resize both legs`);
 }
 
 /**
@@ -525,7 +566,12 @@ function isolated(s: PolicyState, p: Policy, grow = false) {
     const above = margin - floor(size);
     return above >= MIN_MARGIN_MOVE_USD ? above : 0;
   };
-  return { lev, floor, surplus, unit: moved / lev + s.mark * GROWTH_FILL_ALLOWANCE };
+  /**
+   * The margin a withdrawal must leave on a short of `size` for the perp to stay at or above its trigger with the mark
+   * ADVERSE_MOVE higher (K3: the engine refuses a staging removal that leaves it under its trigger at the mark now).
+   */
+  const atTrigger = (size: number) => perpMarginFor(p.targets.perp.trigger, p.targets.maintenanceMargin) * size * moved + size * (moved - s.mark);
+  return { lev, floor, surplus, atTrigger, unit: moved / lev + s.mark * GROWTH_FILL_ALLOWANCE };
 }
 
 /**
@@ -580,7 +626,8 @@ function perpSteps(s: PolicyState, p: Policy, size: number, o: { withdraw?: numb
   if (free - withdraw >= MIN_MARGIN_MOVE_USD && short > 0) {
     steps.push({ kind: "addMargin", usd: free - withdraw });
   } else if (withdraw > free) {
-    const remove = Math.min(withdraw - free, Math.max(0, margin - hl.floor(short)));
+    // Down to the removal floor, and never under the perp's trigger (K3): a withdrawal never breaks the perp trigger.
+    const remove = Math.min(withdraw - free, Math.max(0, margin - Math.max(hl.floor(short), hl.atTrigger(short))));
     if (remove >= MIN_MARGIN_MOVE_USD) steps.push({ kind: "removeMargin", usd: remove });
     withdrawn = free + (remove >= MIN_MARGIN_MOVE_USD ? remove : 0);
   }
