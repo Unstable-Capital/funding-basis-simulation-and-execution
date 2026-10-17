@@ -4,7 +4,7 @@ __pycache__/
 *.pyc
 .env
 .DS_Store
-node_modules/
+node_modules
 simulation/data/
 simulation/output/
 implementation/state/
