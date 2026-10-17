@@ -163,7 +163,9 @@ export interface PhaseRun {
   /** idle / aborted / halted / timeout as driveGoal ended; failed: a command error; skipped: nothing to do (recorded why). */
   outcome: "idle" | "aborted" | "halted" | "timeout" | "failed" | "skipped" | "mismatch";
   error?: string;
-  /** In-process restarts after a drilled kill, with the same overlay (P8a2: a new child). */
+  /** Restarts after a drilled kill, with the same overlay: a new child (in-process, everything rebuilt; supervised, a new process). */
+  /** Its resizes were quoted and signed by a process that records no quote (`lfa run`, a supervised daemon phase): why. */
+  unrecorded?: string;
   restarts: { at: number; reason: string; configHash: string }[];
   before: EngineSnapshot;
   after?: EngineSnapshot;

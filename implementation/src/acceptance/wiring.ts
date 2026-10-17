@@ -1,26 +1,33 @@
 /**
  * The harness on a real Venue (cli/venue.ts): the live one (liveVenue) or a fork rehearsal of it
- * (rehearseThenExecute). Each "child" is P6b's engineVenue on that venue under the stage's config and faults, on the
- * one journal of the run, its kill a SimulatedKill the harness restarts from (P8a2 makes it a child process and a
- * SIGKILL); its resizes are recorded for A6 through recordingResizer around the commands' printing resizer. The
- * operator's transfer is bridge/command.ts runTransfer on the engine's bridge (one nonce allocator). A rehearsal of a
- * hedged live state mirrors the live short onto its paper Hyperliquid first (rehearsalPerp copies balances only).
- * The harness's own Hyperliquid info reads (BTC's hour, the ledger) wait up to INFO_TIMEOUT_MS: this server sometimes
- * waits over 10 s for an answer.
+ * (rehearseThenExecute), or the scripted fork twin's (fork.ts). Each engine is P6b's engineVenue on that venue under the
+ * stage's config and faults, on the one journal of the run; its resizes are recorded for A6 through recordingResizer
+ * around the commands' printing resizer. In-process a drilled kill is a SimulatedKill the harness restarts from; in a
+ * child process (P8a2, `child`) it is the SIGKILL engineVenue gives it. The operator's transfer is bridge/command.ts
+ * runTransfer on the engine's bridge (one nonce allocator). A rehearsal of a hedged live state mirrors the live short
+ * onto its paper Hyperliquid first (rehearsalPerp copies balances only). The harness's own Hyperliquid info reads
+ * (BTC's hour, the ledger) wait up to INFO_TIMEOUT_MS: this server sometimes waits over 10 s for an answer.
  */
 import { HttpTransport, InfoClient } from "@nktkas/hyperliquid";
 import { formatUnits, type Address } from "viem";
 import { bridgeAddresses, CCTP_CHAINS, type EvmChain } from "../bridge/addresses.ts";
 import { runTransfer, venueTransferSteps } from "../bridge/command.ts";
 import { createIris } from "../bridge/cctp.ts";
-import { errorLine } from "../bridge/types.ts";
+import { BRIDGE_KIND, errorLine, transferFromJournal, type Bridge } from "../bridge/types.ts";
+import { createPinnedReader } from "../chain/rpc.ts";
 import { tokenBalance } from "../capital/deposits.ts";
 import type { TransferCheck } from "../check/position.ts";
 import { readCheckInput, readExecutor } from "../check/read.ts";
 import type { Context } from "../cli/context.ts";
 import { commandAlerter, journalReporter, reportingResizer } from "../cli/engine-report.ts";
-import { driveDefaults, engineVenue, realSleep } from "../cli/engine-venue.ts";
-import type { Venue } from "../cli/venue.ts";
+import { driveDefaults, engineVenue, realSleep, startReads } from "../cli/engine-venue.ts";
+import type { Config } from "../config/schema.ts";
+import type { ReadFresh } from "../engine/types.ts";
+import { createReadFresh, pinnedBaseReads } from "../exec/snapshot.ts";
+import { deriveTargets, type Targets } from "../strategy/targets.ts";
+import { liveBridge, liveTrader, type Venue, type VenueChain } from "../cli/venue.ts";
+import type { KeyedHyperliquid } from "../perp/keyed.ts";
+import { loadStrategyWallet } from "../wallet/accounts.ts";
 import type { FaultPoint } from "../engine/types.ts";
 import { SimulatedKill } from "../exec/drill.ts";
 import { longResizer, prepareAuthorization, prepareRouters, verifyExecutor } from "../executor/executor.ts";
@@ -28,13 +35,29 @@ import { MOCK_ROUTER } from "../fork/price.ts";
 import { PaperHyperliquid } from "../perp/paper.ts";
 import type { Journal } from "../state/journal.ts";
 import { routersFor } from "../swap/aggregator.ts";
-import { na, result, type AssertionResult } from "./assertions.ts";
+import { result, type AssertionResult } from "./assertions.ts";
 import { hourMove } from "./btc.ts";
+import { retrying } from "./child.ts";
 import { recordingResizer, transfersSince } from "./evidence.ts";
-import type { AcceptanceVenue, StageEngine } from "./harness.ts";
+import type { AcceptanceVenue, StageEngine, Supervisor } from "./harness.ts";
 
 /** The harness's own Hyperliquid info reads: up to 30 s (the client's default is 10 s, which this server sometimes exceeds). */
 export const INFO_TIMEOUT_MS = 30_000;
+
+/**
+ * L0's swap-service probe: its /health must answer OK. SERVICE-PLAN P8c's L0 lists it as a pass condition, so one that
+ * does not answer (or answers an error) fails L0: start the swap-service binary first. (A resize would still quote
+ * through the in-process library, which A6 accepts and records, but the run of record proves the service.)
+ */
+export async function swapServiceProbe(url: string, timeoutMs = 5_000): Promise<AssertionResult> {
+  const health = new URL("/health", url);
+  try {
+    const res = await fetch(health, { signal: AbortSignal.timeout(timeoutMs) });
+    return result("L0.swapService", res.ok, `swap-service ${health.origin}/health: HTTP ${res.status}${res.ok ? "" : ": start the swap-service binary (P8c's L0 needs it)"}`);
+  } catch (err) {
+    return result("L0.swapService", false, `swap-service ${health.origin}/health: ${errorLine(err)}: start the swap-service binary (P8c's L0 needs it)`);
+  }
+}
 
 /** The stage's transfers as the journal has them (a rehearsal's fake bridge credits exactly the amount less its fee, and debits Hyperliquid's fee on top). */
 function journaledChecks(journal: Journal, since: number, credited: boolean): TransferCheck[] {
@@ -47,15 +70,24 @@ function journaledChecks(journal: Journal, since: number, credited: boolean): Tr
     }));
 }
 
-/** The AcceptanceVenue on `v`, journaling in `journal` (live: the data directory's; a rehearsal: its own throwaway one). */
-export async function venueHarness(ctx: Context, v: Venue, o: { journal: Journal; label: "live" | "rehearsal" }): Promise<AcceptanceVenue> {
+/**
+ * The AcceptanceVenue on `v`, journaling in `journal`: in-process, the data directory's (live) or a rehearsal's own
+ * throwaway one, this process its writer; supervised (P8a2: `supervisor` given), a read-only view of the data
+ * directory's (journal-view.ts), the children its writers. `child`: this process is one of those children, so a
+ * drilled kill is a SIGKILL of it (engineVenue's default) rather than a SimulatedKill the harness rebuilds from.
+ */
+export async function venueHarness(ctx: Context, v: Venue, o: { journal: Journal; label: "live" | "rehearsal"; supervisor?: Supervisor; child?: boolean; print?: (line: string) => void; clock?: { now(): number; sleep(ms: number): Promise<void> } }): Promise<AcceptanceVenue> {
   const { journal } = o;
   const coin = ctx.market.hedge.coin;
-  const chainId = await v.client.getChainId();
+  // Its start-up reads retried (ENGINE_TRIES, backing off): a child process builds this first, and Hyperliquid's info
+  // API sometimes takes over 10 s here.
+  const clock = o.clock ?? { now: Date.now, sleep: realSleep };
+  const tried = { ...(o.print && { print: o.print }) };
+  const chainId = await retrying(clock, "the chain's id", () => v.client.getChainId(), tried);
   const info = new InfoClient({ transport: new HttpTransport({ timeout: INFO_TIMEOUT_MS }) });
   const scripted = v.prices !== undefined;
-  const maxLeverage = (await (await v.perp()).readMarket(coin)).maxLeverage;
-  // In-process, a drilled kill ends the child, which the harness rebuilds with the same overlay (P8a2: SIGKILL).
+  const maxLeverage = (await retrying(clock, `Hyperliquid's ${coin} market`, async () => (await v.perp()).readMarket(coin), tried)).maxLeverage;
+  // In-process, a drilled kill ends the child, which the harness rebuilds with the same overlay; a child process dies.
   const kill = (point: FaultPoint): never => {
     throw new SimulatedKill(point);
   };
@@ -65,12 +97,13 @@ export async function venueHarness(ctx: Context, v: Venue, o: { journal: Journal
     journal,
     command: ctx,
     maxLeverage,
+    ...(o.supervisor && { supervisor: o.supervisor }),
     async engine(config, faults, x): Promise<StageEngine> {
       const ev = await engineVenue(ctx, v, {
         journal,
         config,
         faults,
-        kill,
+        ...(!o.child && { kill }),
         resizer: recordingResizer(reportingResizer(longResizer, ctx), x.swaps),
         alerter: commandAlerter(ctx.log),
       });
@@ -94,12 +127,7 @@ export async function venueHarness(ctx: Context, v: Venue, o: { journal: Journal
       } catch (err) {
         out.push(result("L0.executor", false, `the executor ${v.executor}: ${errorLine(err)}`));
       }
-      try {
-        const res = await fetch(new URL("/health", ctx.config.execution.swapServiceUrl), { signal: AbortSignal.timeout(5_000) });
-        out.push(res.ok ? result("L0.swapService", true, `swap-service /health: HTTP ${res.status}`) : na("L0.swapService", `swap-service /health: HTTP ${res.status}: the in-process library quotes instead (A6 accepts and records it)`));
-      } catch (err) {
-        out.push(na("L0.swapService", `swap-service /health: ${errorLine(err)}: the in-process library quotes instead (A6 accepts and records it)`));
-      }
+      out.push(await swapServiceProbe(ctx.config.execution.swapServiceUrl));
       try {
         const chain = ctx.market.chain as EvmChain;
         const a = bridgeAddresses("mainnet", chain);
@@ -147,6 +175,67 @@ export async function venueHarness(ctx: Context, v: Venue, o: { journal: Journal
     sleep: realSleep,
     pollMs: driveDefaults(v.live).pollMs,
     logsDir: ctx.path(ctx.config.paths.logs),
+  };
+}
+
+/** What venueReadings reads through: a Venue's reader, user, keyed Hyperliquid and bridge, or readVenue's (nothing that signs). */
+export interface ReadingVenue {
+  chain: Pick<VenueChain, "reader">;
+  user: Address;
+  perp(): Promise<KeyedHyperliquid>;
+  bridge(journal: Journal): Promise<Pick<Bridge, "inFlight" | "quote">>;
+}
+
+/**
+ * The engine's two readings on venue `v`, with nothing built that acts: engineVenue's `readRaw` (createReadFresh over
+ * pinnedBaseReads on the venue's own reader, its keyed Hyperliquid and its bridge) and `readFresh` (startReads around
+ * it: the start's fee quote and credit wait), under `config` (default ctx.config), with the targets engineVenue derives.
+ * `lfa acceptance --plan` and the capital profile's choice read the live balances through it (readVenue). It composes
+ * the pieces engineVenue composes, in the same order; cross-phase request (cli/engine-venue.ts): export this
+ * composition from the wiring module, engineVenue built on it, and this becomes an import of it.
+ */
+export async function venueReadings(ctx: Pick<Context, "config" | "log">, v: ReadingVenue, o: { journal: Journal; config?: Config; now?: () => number; sleep?: (ms: number) => Promise<void> }): Promise<{ readRaw: ReadFresh; readFresh: ReadFresh; targets: Targets }> {
+  const config = o.config ?? ctx.config;
+  const market = config.markets[config.strategy.market]!;
+  const now = o.now ?? Date.now;
+  const sleep = o.sleep ?? realSleep;
+  const hl = await v.perp();
+  const bridge = await v.bridge(o.journal);
+  const targets = deriveTargets(market.rebalance, market.lltv, (await hl.readMarket(market.hedge.coin)).maxLeverage);
+  const readRaw = createReadFresh({ market, base: pinnedBaseReads({ reader: v.chain.reader, market, user: v.user }), hl, bridge, now, sleep });
+  const readFresh = startReads(readRaw, { config, targets, bridge, journal: o.journal, now, sleep, log: ctx.log });
+  return { readRaw, readFresh, targets };
+}
+
+/**
+ * The live venue's reads with nothing that signs on the chain (`lfa acceptance --plan`, the capital profile's choice):
+ * the chain's pinned reader over its healthy RPCs, the strategy wallet's address (STRATEGY_ADDRESS, or the key's), the
+ * keyed Hyperliquid trader (its signer checked: HL_ACCOUNT_ADDRESS and HL_SIGNER_PRIVATE_KEY; it only reads here), and
+ * the journal's transfers in flight; the bridge's fee quote (a start's reading) only with the strategy key (liveBridge),
+ * else refused, and the start's reading then falls back to the raw one. Undefined without the address or the Hyperliquid
+ * variables (`missing` says which).
+ */
+export function readVenue(ctx: Context): { venue: ReadingVenue; quotes: boolean } | { missing: string } {
+  const wallet = loadStrategyWallet(ctx.env);
+  const missing = [...(!wallet ? ["STRATEGY_ADDRESS (or STRATEGY_PRIVATE_KEY)"] : []), ...(!ctx.env.HL_ACCOUNT_ADDRESS ? ["HL_ACCOUNT_ADDRESS"] : []), ...(!ctx.env.HL_SIGNER_PRIVATE_KEY ? ["HL_SIGNER_PRIVATE_KEY"] : [])];
+  if (!wallet || missing.length > 0) return { missing: missing.join(", ") };
+  const reader = createPinnedReader(
+    ctx.chain.healthy.map((e) => e.url),
+    ctx.chainCfg.chainId,
+    { floor: ctx.chain.floor },
+  );
+  let trader: KeyedHyperliquid | undefined;
+  return {
+    quotes: wallet.signer !== undefined,
+    venue: {
+      chain: { reader },
+      user: wallet.address,
+      perp: async () => (trader ??= liveTrader(ctx)),
+      bridge: async (journal) =>
+        wallet.signer
+          ? liveBridge(ctx, journal)
+          : { inFlight: () => journal.open(BRIDGE_KIND).map(transferFromJournal), quote: () => Promise.reject(new Error("the bridge's fee is quoted with STRATEGY_PRIVATE_KEY only")) },
+    },
   };
 }
 

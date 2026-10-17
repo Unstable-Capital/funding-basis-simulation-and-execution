@@ -194,11 +194,16 @@ export function assertSwaps(ev: StageEvidence, o: { allowList: readonly string[]
   // than SUPPLY_ONLY_USD at its oracle (A8 allows ≤ 1000 sats in the wallet, ≈ $1) traded.
   // The long after the step: its done's observation, else (a done journaled after a restart observes nothing) the next step's reading.
   const after = (ep: EpisodeState, index: number, observed?: number) => observed ?? ep.steps.find((x) => x.index > index && x.intents[0]?.pre.collateral !== undefined)?.intents[0]!.pre.collateral;
-  const resized = stepsOf(ev, "resizeLong").filter(({ ep, s }) => {
+  const traded = stepsOf(ev, "resizeLong").filter(({ ep, s }) => {
     const pre = s.intents[0]!.pre.collateral;
     const post = s.done && after(ep, s.index, s.done.observed.collateral);
     return s.done !== undefined && pre !== undefined && post !== undefined && Math.abs(post - pre) * s.done.prices.oracle > SUPPLY_ONLY_USD;
-  }).length;
+  });
+  // A supervised daemon phase's resizes (L5's `lfa run`) were quoted in a process that records none: the executor's
+  // history judges them where it can be read.
+  const daemonEpisodes = new Set(ev.phases.filter((p) => p.unrecorded).flatMap((p) => p.episodes));
+  const byDaemon = traded.filter(({ ep }) => daemonEpisodes.has(ep.id)).length;
+  const resized = traded.length - byDaemon;
   if (o.recorded && resized > ev.swaps.length) problems.push(`${resized} resizeLong confirmed, ${ev.swaps.length} quote(s) recorded: a resize confirmed without a synthetic quote`);
   const max = o.maxOracleDeviationBps / 10_000;
   const allowed = (r: string) => o.allowList.some((x) => x.toLowerCase() === r.toLowerCase());
@@ -220,7 +225,15 @@ export function assertSwaps(ev: StageEvidence, o: { allowList: readonly string[]
   }
   const executor = o.executor ? checkSwaps({ executor: o.executor, maxOracleDeviationBps: o.maxOracleDeviationBps }) : undefined;
   if (executor?.status === "fail") problems.push(executor.detail);
-  if (lines.length === 0 && !executor && problems.length === 0) return na("A6", resized > 0 && !o.recorded ? `${resized} resizeLong confirmed; this venue does not record its swaps (sim-world's actions hard-wire paperResizer): not judged` : "no swap quoted in this stage");
+  // On a venue that records its swaps, lfa run's resizes pass only where the executor's history judged them: read, and
+  // holding a priced call for each (its routers and its minimum against the oracle); never on nothing seen.
+  if (byDaemon > 0 && o.recorded) {
+    const priced = o.executor ? o.executor.calls.filter((c) => !c.unpriced).length : 0;
+    if (!o.executor) problems.push(`${byDaemon} resize(s) by lfa run (it records no quote) not judged: the executor's history could not be read`);
+    else if (priced < byDaemon) problems.push(`${byDaemon} resize(s) by lfa run (it records no quote), ${priced} priced executor call(s) in the stage's blocks: a resize the executor's history did not judge`);
+    else lines.push(`${byDaemon} resize(s) by lfa run (it records no quote): judged on the executor's history (${priced} priced call(s))`);
+  }
+  if (lines.length === 0 && !executor && problems.length === 0) return na("A6", traded.length > 0 && !o.recorded ? `${traded.length} resizeLong confirmed; this venue does not record its swaps (sim-world's actions hard-wire paperResizer): not judged` : "no swap quoted in this stage");
   const detail = [...lines, ...(executor ? [executor.detail] : [])].join("; ") || "no quote";
   return result("A6", problems.length === 0, problems.length ? `${problems.join("; ")} · ${detail}` : detail);
 }
@@ -563,8 +576,14 @@ const CHECKS: Record<StageCheck, (c: StageCheckInput, id: string) => AssertionRe
     const shrank = ep.steps.some((s) => s.intents[0]?.target.kind === "resizeLong" && s.done);
     const sent = c.ev.transfers.some((t) => !(t.transfer.status === "failed" && !t.transfer.sourceTx && !t.transfer.sourceMoved));
     const staged = ep.staged.chainUsd + ep.staged.hlUsd;
-    const ok = shrank && borrowed > 0 && Math.abs(repaid - borrowed) <= 0.02 * borrowed + 0.02 && !sent && staged < 0.01;
-    return result(id, ok, `${shrank ? "shrank" : "did not shrink"}; borrowed ${borrowed.toFixed(2)}, local repaid ${repaid.toFixed(2)} (± 2%); ${sent ? "a transfer moved" : "no transfer"}; staged left ${staged.toFixed(2)}`);
+    // The staged borrow repaid in full; local may repay more, the wallet's idle USDC when the stage began (policy.ts
+    // repayIdle), never less, and never more than that idle USDC (both within 2% of the borrow and 2 cents).
+    const idle = c.ev.before.policy.wallet;
+    const slack = 0.02 * borrowed + 0.02;
+    const more = repaid - borrowed;
+    const ok = shrank && borrowed > 0 && more >= -slack && more <= idle + slack && !sent && staged < 0.01;
+    const extra = more > 0.005 ? `; ${more.toFixed(2)} more${more > idle + slack ? `, past the wallet's idle ${idle.toFixed(2)}` : ` (the wallet held ${idle.toFixed(2)} idle)`}` : "";
+    return result(id, ok, `${shrank ? "shrank" : "did not shrink"}; borrowed ${borrowed.toFixed(2)}, local repaid ${repaid.toFixed(2)} (the staged borrow, and at most the wallet's idle USDC more, within 2%${extra}); ${sent ? "a transfer moved" : "no transfer"}; staged left ${staged.toFixed(2)}`);
   },
   bridgeAttempts(c, id) {
     const want = 1 + c.engine.maxRetries;

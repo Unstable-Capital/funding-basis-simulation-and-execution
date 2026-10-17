@@ -42,6 +42,8 @@ export interface StagePhase {
     expect: (c: Pick<PhaseContext, "method">) => ExpectedPlan;
     outcome: "idle" | "aborted";
     optional?: boolean;
+    until?: "episode";
+    daemon?: boolean;
 }
 export type StageCheck = "transferWithin120s" | "longConfirmed" | "shortAttempts" | "flatAfterRewind" | "unhedgedWithinLimit" | "splitAfterStart" | "arrivalThenOpen" | "leverageSetting" | "restartFollowedTransfer" | "bumpedGrowRefused" | "netLongWithin30s" | "imageState" | "emergencyAtTrigger" | "emergencyWithin60s" | "hedgedAfterEveryGroup" | "freeMarginFirst" | "localUnstaged" | "bridgeAttempts" | "l2ShrankLong" | "nextTickCompletes" | "closedClean" | "withdrawalArrived" | "repaidOnArrival";
 export interface StageSpec {
