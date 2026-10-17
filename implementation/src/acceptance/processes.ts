@@ -26,8 +26,8 @@
  * entry, a cross-phase request to cli/lfa.ts); from source, this Node with tsx on src/cli/<command>.ts.
  */
 import { spawn } from "node:child_process";
-import { createWriteStream, existsSync, mkdirSync, readFileSync, rmSync } from "node:fs";
-import { join, resolve } from "node:path";
+import { closeSync, existsSync, fstatSync, mkdirSync, openSync, readFileSync, readSync, rmSync, statSync } from "node:fs";
+import { dirname, join, resolve } from "node:path";
 import { BRIDGE_KIND } from "../bridge/types.ts";
 import { ROOT } from "../config/data-dir.ts";
 import { journalHolder } from "../daemon/lock.ts";
@@ -90,41 +90,58 @@ export function lfaCommand(command: "acceptance" | "run", args: string[], env: N
   return { file: process.execPath, args: ["--import", "tsx", join(root, "src/cli", `${command}.ts`), ...args], env, cwd: root };
 }
 
-/** node's child_process (see Spawner). */
+/**
+ * node's child_process (see Spawner). Every process writes straight to its log file (its stdout and stderr the file's
+ * descriptor), never to a pipe of this one: a child, `lfa run` or the watcher outlives a supervisor that dies (or, the
+ * watcher, one that is done) without a broken pipe ending it at its next line of output. An attached process's lines
+ * are relayed from the file as they come.
+ */
 export const nodeSpawner: Spawner = {
   spawn(cmd, o) {
-    const log = createWriteStream(o.log, { flags: "a" });
-    const p = spawn(cmd.file, cmd.args, { env: cmd.env, ...(cmd.cwd && { cwd: cmd.cwd }), stdio: ["ignore", "pipe", "pipe"] });
+    mkdirSync(dirname(o.log), { recursive: true });
+    const fd = openSync(o.log, "a");
+    let offset = fstatSync(fd).size;
+    const p = spawn(cmd.file, cmd.args, { env: cmd.env, ...(cmd.cwd && { cwd: cmd.cwd }), stdio: ["ignore", fd, fd] });
+    closeSync(fd);
     let partial = "";
-    const relay = (b: Buffer) => {
-      log.write(b);
-      const text = partial + b.toString();
-      const lines = text.split("\n");
+    const relay = () => {
+      let size: number;
+      try {
+        size = statSync(o.log).size;
+      } catch {
+        return;
+      }
+      if (size <= offset) return;
+      const buf = Buffer.alloc(size - offset);
+      const r = openSync(o.log, "r");
+      try {
+        readSync(r, buf, 0, buf.length, offset);
+      } finally {
+        closeSync(r);
+      }
+      offset = size;
+      const lines = (partial + buf.toString()).split("\n");
       partial = lines.pop() ?? "";
       for (const line of lines) o.print(`${o.prefix}${line}`);
     };
-    p.stdout!.on("data", relay);
-    p.stderr!.on("data", relay);
+    const timer = setInterval(relay, 250);
     const exited = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((r) =>
-      p.once("close", (code, signal) => {
+      p.once("exit", (code, signal) => {
+        clearInterval(timer);
+        relay();
         if (partial) o.print(`${o.prefix}${partial}`);
-        log.end();
         r({ code, signal });
       }),
     );
     return { pid: p.pid ?? -1, exited, kill: (s) => void p.kill(s) };
   },
   detach(cmd, o) {
-    mkdirSync(join(o.log, ".."), { recursive: true });
-    const out = createWriteStream(o.log, { flags: "a" });
-    const p = spawn(cmd.file, cmd.args, { env: cmd.env, ...(cmd.cwd && { cwd: cmd.cwd }), detached: true, stdio: ["ignore", "pipe", "pipe"] });
-    // Piped while this process lives; once it exits the watcher's output goes nowhere, so it is told to log to a file.
-    p.stdout!.pipe(out);
-    p.stderr!.pipe(out);
+    mkdirSync(dirname(o.log), { recursive: true });
+    const fd = openSync(o.log, "a");
+    const p = spawn(cmd.file, cmd.args, { env: cmd.env, ...(cmd.cwd && { cwd: cmd.cwd }), detached: true, stdio: ["ignore", fd, fd] });
+    closeSync(fd);
     const exited = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((r) => p.once("exit", (code, signal) => r({ code, signal })));
     p.unref();
-    (p.stdout as unknown as { unref?: () => void }).unref?.();
-    (p.stderr as unknown as { unref?: () => void }).unref?.();
     return { pid: p.pid ?? -1, exited, kill: (s) => void p.kill(s) };
   },
   alive(pid) {
