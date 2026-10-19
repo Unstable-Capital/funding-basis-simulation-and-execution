@@ -108,6 +108,35 @@ export interface Bridge {
   resume(): Promise<Transfer[]>;
   /** This bridge's transfers still in flight, from the journal (a transfer in flight blocks the next re-centre). */
   inFlight(): Transfer[];
+  /**
+   * A stand-in that credits by time (fake.ts FakeBridge with `creditMs`): lands every credit due now, so it shows on
+   * the venue read that follows (readsLandCredits) before the bridge reports the arrival, as live. The real bridge has
+   * none: its credits land on the venues by themselves. Undefined when nothing is due (the read goes on at once).
+   */
+  creditDue?(): Promise<void> | undefined;
+}
+
+/**
+ * `venue` with each of `reads` (its balance reads) preceded by `bridge.creditDue()`, when the bridge has one (a
+ * stand-in crediting by time): a credit due shows on the next read of the venue, the engine's readings and each
+ * action's compare-and-set alike. With nothing due the read is called at once, as it would be (reads started together
+ * keep their order). Any other bridge: `venue` itself. Other methods run on `venue` (a read inside one, e.g.
+ * readState's readAccount, lands nothing twice).
+ */
+export function readsLandCredits<T extends object>(venue: T, bridge: Pick<Bridge, "creditDue">, reads: readonly (keyof T & string)[]): T {
+  if (!bridge.creditDue) return venue;
+  return new Proxy(venue, {
+    get(t, prop) {
+      const v = Reflect.get(t, prop, t) as unknown;
+      if (typeof v !== "function") return v;
+      const f = v as (...a: unknown[]) => unknown;
+      if (!(reads as readonly (string | symbol)[]).includes(prop)) return f.bind(t);
+      return (...args: unknown[]) => {
+        const landing = bridge.creditDue!();
+        return landing ? landing.then(() => f.apply(t, args)) : f.apply(t, args);
+      };
+    },
+  });
 }
 
 const STATUS_OF_STEP: Record<string, TransferStatus> = {

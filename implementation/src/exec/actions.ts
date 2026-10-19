@@ -4,7 +4,8 @@
  * 1. reaches its fault points (`before|after:<kind>.<quote|intent|send|sent|confirmed>`, exec/drill.ts);
  * 2. reads its venue fresh and compares it with ctx.pre (compare-and-set): a mismatch returns `stale` having done
  *    nothing. Only fields present in ctx.pre are compared, against the venue's raw reading (wallet and freeMargin with
- *    nothing staged taken out: build ctx.pre with exec/snapshot.ts preOf);
+ *    nothing staged taken out: build ctx.pre with exec/snapshot.ts preOf; either may read up to ctx.credit higher, the
+ *    credit of our transfers in flight landing since);
  * 3. records each key (ctx.record, fsynced) before its external action, and settles it (ctx.settled) before it
  *    returns a result or throws a known class; a key whose outcome it cannot learn stays open (ActionError "unknown")
  *    for resume() and settle();
@@ -928,8 +929,12 @@ class JournaledActions implements Actions {
     this.fire(ctx, `after:${K}.sent`);
   }
 
-  private stale(ctx: Pick<ActionContext, "pre">, seen: LegState, o: { lot?: number; collateralUnit?: number } = {}): ActionResult | undefined {
-    const off = casMismatches(ctx.pre, seen, o);
+  /**
+   * The compare-and-set: `stale` (nothing done) when the venue no longer shows ctx.pre, its cash up to ctx.credit over
+   * it allowed (a credit of ours still in flight may have landed since ctx.pre was read: casMismatches).
+   */
+  private stale(ctx: Pick<ActionContext, "pre" | "credit">, seen: LegState, o: { lot?: number; collateralUnit?: number } = {}): ActionResult | undefined {
+    const off = casMismatches(ctx.pre, seen, { ...o, ...(ctx.credit && { credit: ctx.credit }) });
     if (off.length === 0) return undefined;
     this.d.log?.info("actions.stale", { off });
     return { kind: "stale", observed: seen };

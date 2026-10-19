@@ -18,7 +18,9 @@
  *
  * Modes (the Venue decides; the builder is the same):
  * - fork: an anvil fork of the market's chain (the strategy wallet's real state, or the test account with --fund), a
- *   PaperHyperliquid priced on mainnet and the FakeBridge at the rehearsal's fees; with `scripted` the fork price kit
+ *   PaperHyperliquid priced on mainnet and the FakeBridge at the rehearsal's fees and timing (cli/venue.ts
+ *   REHEARSAL_CREDIT_MS: its credit lands mid-group, before it reports the arrival, at the next balance read once due:
+ *   the Hyperliquid trader's and the Base reads go through readsLandCredits); with `scripted` the fork price kit
  *   (Venue.prices: oracle, router and paper mark moved together). A rehearsal of a live run is the same.
  * - testnet: the fork's long, the Hyperliquid testnet keyed trader, and the TestnetFloatBridge between them.
  * - live: the market's chain through the CLI's read-your-writes client and wallet, Hyperliquid mainnet's keyed trader
@@ -62,7 +64,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { formatEther, formatUnits, parseUnits } from "viem";
 import type { Bridge, Direction } from "../bridge/types.ts";
-import { BRIDGE_KIND, transferFromJournal } from "../bridge/types.ts";
+import { BRIDGE_KIND, readsLandCredits, transferFromJournal } from "../bridge/types.ts";
 import { NonceAllocator } from "../chain/nonce.ts";
 import { errorLine } from "../chain/rpc.ts";
 import { TxLane } from "../chain/txlane.ts";
@@ -277,7 +279,7 @@ export async function engineVenue(ctx: Context, v: Venue, o: EngineVenueOptions)
   if (!(waitMs > 0 && waitMs <= BRIDGE_WAIT_MAX_MS)) throw new Error(`bridgeWaitMs must be in (0, ${BRIDGE_WAIT_MAX_MS}] ms, not ${waitMs}`);
   if (v.chain.wallet.account.address.toLowerCase() !== v.user.toLowerCase()) throw new Error(`the venue signs as ${v.chain.wallet.account.address}, not its user ${v.user}`);
 
-  const hl = await v.perp();
+  const perp = await v.perp();
   // One allocator for TxLane and the live bridge; the bridge's own transactions count only on mainnet (stand-ins sign none).
   const nonces = new NonceAllocator({ client: v.client, account: v.user, journal, bridge: { chain: v.chain.route.chain, network: "mainnet" } });
   const lane = new TxLane({
@@ -293,7 +295,10 @@ export async function engineVenue(ctx: Context, v: Venue, o: EngineVenueOptions)
     log,
   });
   const bridge = await v.bridge(journal, o.fake, nonces);
-  const reads = pinnedBaseReads({ reader: v.chain.reader, market, user: v.user });
+  // A stand-in that credits by time (a rehearsal's fake bridge) lands what is due before each balance read, so its
+  // credit shows mid-group before it reports the arrival, as live CCTP fast does; any other bridge reads as it is.
+  const hl = readsLandCredits(perp, bridge, ["readState", "readAccount"]);
+  const reads = readsLandCredits(pinnedBaseReads({ reader: v.chain.reader, market, user: v.user }), bridge, ["read"]);
   const actions = createActions({
     config,
     market,

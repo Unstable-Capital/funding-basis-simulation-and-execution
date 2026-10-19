@@ -315,12 +315,29 @@ export function seededBase(market: MarketConfig, seed: JournalSeed | undefined, 
 const DEBT_DRIFT = 1e-4;
 
 /**
+ * What our transfers still in flight may credit, USD by the balance it lands in (creditSide): a compare-and-set takes
+ * that much more of it (casMismatches `credit`; ActionContext.credit).
+ */
+export type InFlightCredit = Pick<LegState, "wallet" | "freeMargin">;
+
+/**
  * Where `seen` (the venue now) differs from `expect` (an action's ctx.pre, or the result it waits to see), field by
  * field; only fields both carry are compared: collateral within half a unit, the short within half a lot, the setting
  * exactly, debt from `expect` up to its interest since, rawMargin (± `rawSlack`, for funding), wallet and freeMargin
- * within $0.01.
+ * within $0.01, or above `expect` by up to `credit` more: the credit of our own transfers still in flight toward that
+ * balance, which may land between the reading `expect` came from and this one (CCTP fast shows on Hyperliquid ~10 s
+ * before Iris reports it: the live L5 run of 2026-10-19 saw it land between a step's reading and its compare-and-set).
+ * Lower than `expect`, or higher by more than the credit, is still a mismatch.
+ *
+ * Why a credit can be taken here without weakening "never act twice": wallet and freeMargin are cash, which a credit
+ * moves as much as our own steps do, so they were never what tells an applied step of ours: an addMargin or
+ * removeMargin moves rawMargin (and freeMargin the other way), an order the short, a borrow or repay the debt, a resize
+ * of the long the collateral, and those are compared exactly as before. An applied margin move hidden by a credit (free
+ * down by the move, up by the credit) still shows as rawMargin off by the move. A transfer is never sent twice by the
+ * bridge step's adoption (actions.ts stepTransfer), not by this comparison. And taking more cash than expected never
+ * moves more: each step's amount was fixed from ctx.pre and is capped by what the venue has.
  */
-export function casMismatches(expect: LegState, seen: LegState, o: { lot?: number; collateralUnit?: number; rawSlack?: number } = {}): string[] {
+export function casMismatches(expect: LegState, seen: LegState, o: { lot?: number; collateralUnit?: number; rawSlack?: number; credit?: InFlightCredit } = {}): string[] {
   const off: string[] = [];
   const both = <K extends keyof LegState>(k: K) => expect[k] !== undefined && seen[k] !== undefined;
   const diff = (k: keyof LegState) => Math.abs((expect[k] as number) - (seen[k] as number));
@@ -328,7 +345,13 @@ export function casMismatches(expect: LegState, seen: LegState, o: { lot?: numbe
   if (both("short") && diff("short") >= (o.lot ?? 1e-9) / 2) off.push(`short ${seen.short} (expected ${expect.short})`);
   if (both("perpLeverage") && expect.perpLeverage !== seen.perpLeverage) off.push(`leverage ${seen.perpLeverage}x (expected ${expect.perpLeverage}x)`);
   if (both("debt") && (seen.debt! < expect.debt! - 0.01 || seen.debt! > expect.debt! * (1 + DEBT_DRIFT) + 0.01)) off.push(`debt ${seen.debt} (expected ${expect.debt} plus interest)`);
-  for (const k of ["rawMargin", "wallet", "freeMargin"] as const) if (both(k) && diff(k) > 0.01 + (k === "rawMargin" ? (o.rawSlack ?? 0) : 0)) off.push(`${k} ${seen[k]} (expected ${expect[k]})`);
+  if (both("rawMargin") && diff("rawMargin") > 0.01 + (o.rawSlack ?? 0)) off.push(`rawMargin ${seen.rawMargin} (expected ${expect.rawMargin})`);
+  for (const k of ["wallet", "freeMargin"] as const) {
+    if (!both(k)) continue;
+    const credit = Math.max(0, o.credit?.[k] ?? 0);
+    const up = seen[k]! - expect[k]!;
+    if (up < -0.01 || up > credit + 0.01) off.push(`${k} ${seen[k]} (expected ${expect[k]}${credit > 0 ? `, or up to ${credit.toFixed(6)} more from our transfers in flight` : ""})`);
+  }
   return off;
 }
 
@@ -355,7 +378,10 @@ export function fundingSlack(r: Pick<HlReading, "state" | "market">, since: numb
   return fundingPayment(r) * (near(since) + (hoursCrossed(since, now) > 0 ? near(now) : 0));
 }
 
-/** Whether a Hyperliquid reading shows `expect` (casMismatches, at the coin's lot); returns what differs. */
+/**
+ * Whether a Hyperliquid reading shows `expect` (casMismatches, at the coin's lot); returns what differs. Its callers
+ * expect the short, rawMargin or the setting of our own action, never a cash field: no credit to allow for.
+ */
 export const hlShows = (r: HlReading, expect: LegState, o: { rawSlack?: number } = {}): string[] =>
   casMismatches(expect, hlLegs(r), { lot: lotOf(r.market.szDecimals), rawSlack: o.rawSlack });
 

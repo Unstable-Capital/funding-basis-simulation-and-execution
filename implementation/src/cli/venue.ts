@@ -48,6 +48,16 @@ const PAPER_HEADROOM = 1.1;
  * into Hyperliquid ~0.25 USDC + 1.3 bps, Circle's 0.20 back to Base; Hyperliquid's withdrawal fee comes on top).
  */
 const REHEARSAL_BRIDGE_FEE = 250_000n;
+/**
+ * A rehearsal's fake bridge times its transfers as live CCTP fast does (2026-10-19, stage L5: Hyperliquid showed the
+ * credit ~7–10 s after the burn, Iris reported the mint ~10 s after that): the destination is credited
+ * REHEARSAL_CREDIT_MS after the send, at the next venue read once due, mid-group (FakeBridge `creditMs`), and the
+ * journal says `arrived` only once polled REHEARSAL_ARRIVAL_MS after the send. The group after a send is shorter on a
+ * fork (the paper Hyperliquid answers at once), so the credit comes sooner than live to land inside it. A test's own
+ * FakeSettings keep the old timing unless they set it: credited on arrival, after their delay (1 s by default).
+ */
+export const REHEARSAL_CREDIT_MS = 2_000;
+export const REHEARSAL_ARRIVAL_MS = 12_000;
 
 type Wallet = WalletClient<Transport, Chain, Account>;
 /** A wallet that signs locally, as TxLane requires (it journals the signed bytes before broadcasting them). */
@@ -127,8 +137,12 @@ export interface Venue {
   chain: VenueChain;
 }
 
-/** A rehearsal bridge's delivery delay and clock (its fees are the rehearsal's, REHEARSAL_BRIDGE_FEE and Hyperliquid's $1). */
-export type FakeSettings = { delayMs?: number; now?: () => number };
+/**
+ * A rehearsal bridge's delivery delay, when it credits the destination (FakeBridgeOptions.creditMs; unset: on arrival)
+ * and its clock (its fees are the rehearsal's, REHEARSAL_BRIDGE_FEE and Hyperliquid's $1). Without any, a rehearsal's
+ * timing: REHEARSAL_CREDIT_MS and REHEARSAL_ARRIVAL_MS.
+ */
+export type FakeSettings = { delayMs?: number; creditMs?: number; now?: () => number };
 
 const once = <T>(f: () => Promise<T>) => {
   let p: Promise<T> | undefined;
@@ -331,7 +345,7 @@ async function rehearseThenExecuteAs(
       return new FakeBridge({
         journal,
         chain: bridgeChain(ctx),
-        delayMs: 1_000,
+        ...(fake ? { delayMs: 1_000 } : { delayMs: REHEARSAL_ARRIVAL_MS, creditMs: REHEARSAL_CREDIT_MS }),
         fee: { toHyperCore: { fixed: REHEARSAL_BRIDGE_FEE }, fromHyperCore: { fixed: REHEARSAL_BRIDGE_FEE, sourceDebit: BigInt(HL_WITHDRAW_FEE_USD * 1e6) } },
         ...fake,
         recipients: { toHyperCore: perp.account, fromHyperCore: user },

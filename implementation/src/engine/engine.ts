@@ -26,7 +26,10 @@
  *      on, and the step finishes once the transfer settles (a transfer holds no position).
  *   3. Hyperliquid steps: removeMargin, resizeShort, addMargin. The policy sizes them from the USDC already on
  *      Hyperliquid; what needs the bridged USDC is the arrival plan (planArrival), planned by a later tick once the
- *      transfer has landed. A group never waits inside for an arrival.
+ *      transfer has landed. A group never waits inside for an arrival, but the credit may land inside the group, before
+ *      the bridge reports it (live CCTP fast shows on Hyperliquid ~10 s before Iris): each action's compare-and-set
+ *      takes our transfers in flight as cash that may appear (ctx(): ActionContext.credit), each step still moves only
+ *      its own amount, and the arrival plan finds the credit where it landed (arrivals.ts creditBaseline).
  *   4. A withdrawal from Hyperliquid, after the Hyperliquid steps that free its USDC.
  *   The exceptions: a perp emergency's free-margin addMargin (its first step; it depends on nothing) goes first; a
  *   hedge restore (L2) acts on the venue that responds; an emergency acts on the venue that responds while the other is
@@ -91,7 +94,7 @@ import { MIN_ORDER_USD } from "../perp/venue.ts";
 import type { Step } from "../rebalance/policy.ts";
 import { distances } from "../rebalance/policy.ts";
 import { lendingDistance, perpDistance } from "../strategy/targets.ts";
-import { creditBaseline, ourArrivals, ourTransfers, pendingArrival, type Arrival } from "./arrivals.ts";
+import { creditBaseline, creditInFlight, ourArrivals, ourTransfers, pendingArrival, type Arrival } from "./arrivals.ts";
 import { endingFault, EpisodeLog, fingerprint, keyId, mayRecord, NO_STAGED, openIntents, type EpisodeState } from "./episode.ts";
 import { diverges, expectedPost, staging, stagedAfter, stepProgress } from "./expect.ts";
 import { planEmergency, planFlat, planGoal, planHedge, planLocal, plansArrival, type GoalContext } from "./goals.ts";
@@ -396,7 +399,8 @@ class EpisodeEngine implements Engine {
   /**
    * K4: goal run (and a done image) plans on a reading that shows every transfer of ours that arrived: while one's
    * credit has not shown on its destination (the balance up by half of it from where our own steps left it since the
-   * send: arrivals.ts creditBaseline), for at most EXECUTION.creditWaitMs after it arrived, the tick waits, whatever
+   * send, unless one of our readings since showed it, mid-group or before the arrival was reported: arrivals.ts
+   * creditBaseline), for at most EXECUTION.creditWaitMs after it arrived, the tick waits, whatever
    * episodes were planned since (an emergency and the hedge restore still act: they are planned before the goal). So
    * no plan counts equity without a credit still to show (and then sends a transfer to make up for it). Past that it is
    * said once, and planned on the balances as they show, as the start's credit wait does (cli/engine-venue.ts).
@@ -704,7 +708,7 @@ class EpisodeEngine implements Engine {
       }
       // Principle 3: the previous step's expected post-state, on the fresh reading, before the next acts.
       if (expect) {
-        const off = diverges(expect, preOf(snap), snap.lot, 0.001 * snap.policy.short * snap.policy.mark);
+        const off = diverges(expect, preOf(snap), snap.lot, 0.001 * snap.policy.short * snap.policy.mark, creditInFlight(this.d.journal));
         expect = undefined;
         if (off.length > 0) {
           const r = climb(ep, next.index, { level: "L1", reason: `diverged from the previous step's expected post-state: ${off.join(", ")}` });
@@ -1288,7 +1292,11 @@ class EpisodeEngine implements Engine {
    * The ActionContext of one attempt. record() journals `step:<i>:intent` (fsynced, principle 1) with the key's
    * expected post-state and the staged balances once it applies, in the same Journal the nonce allocator reads;
    * settled() journals the outcome against the step's open intent of that key; fault() journals a drill's firing
-   * before it is applied.
+   * before it is applied. `credit`: what our transfers not final yet may credit (arrivals.ts creditInFlight), from the
+   * journal as it is now, so a transfer this group sent a step ago counts: its credit may land on the venue between
+   * the reading `pre` came from and the action's compare-and-set (the live L5 run of 2026-10-19: CCTP fast landed on
+   * Hyperliquid between resizeShort's read-back and addMargin's compare-and-set, which found it stale, and the image,
+   * which cannot be re-planned, aborted).
    */
   private ctx(ep: EpisodeState, index: number, step: Step, attempt: number, pre: LegState, slippageBps?: number): ActionContext {
     const id = ep.id;
@@ -1297,6 +1305,7 @@ class EpisodeEngine implements Engine {
       step: index,
       attempt,
       pre,
+      credit: creditInFlight(this.d.journal),
       urgent: this.urgent(ep),
       ...(slippageBps !== undefined && { slippageBps }),
       record: (key) => {

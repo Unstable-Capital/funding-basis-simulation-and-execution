@@ -1,6 +1,6 @@
 import { encodeAbiParameters, erc20Abi, keccak256, toHex, type Address, type PublicClient, type TestClient } from "viem";
 import type { FakeBridgeFaults } from "../engine/types.ts";
-import { Journal } from "../state/journal.ts";
+import { Journal, type JournalAction } from "../state/journal.ts";
 import type { EvmChain } from "./addresses.ts";
 import { BRIDGE_KIND, journaledTransfers, resumeAll, transferFromJournal, transferOf, type Bridge, type BridgeQuote, type Direction, type Transfer } from "./types.ts";
 
@@ -41,8 +41,17 @@ export interface FakeBridgeOptions {
   journal: Journal;
   /** The EVM chain it stands in for. */
   chain: EvmChain;
-  /** Delivery delay after send, or one per direction. */
+  /** Delivery delay after send (the journal's `arrived`, once status() is asked at or after it), or one per direction. */
   delayMs: number | Record<Direction, number>;
+  /**
+   * When the destination is credited, after the send (or one per direction), whether or not status() is asked: the
+   * credit lands at the first creditDue() at or after it (a wiring calls it before each venue read: readsLandCredits),
+   * journaled `minted` (status attested), while the journal says `arrived` only once status() is asked at or after
+   * `delayMs`. So a credit shows on the venue before the bridge reports it, mid-group, as live CCTP fast shows on
+   * Hyperliquid ~10 s before Iris reports the mint (2026-10-19). Unset (the default), or a direction left out:
+   * credited on arrival, by status().
+   */
+  creditMs?: number | Partial<Record<Direction, number>>;
   /** A flat fee in USDC base units taken from what arrives, or a fee per direction (e.g. FAKE_BRIDGE_FEES). */
   fee?: bigint | Partial<Record<Direction, FakeFee>>;
   /** Recipient per direction (the HyperCore account / the EVM wallet), recorded on each transfer. */
@@ -62,8 +71,11 @@ const MANUAL = "CHECK MANUALLY";
 /**
  * Bridge stand-in for forks and paper trading: same interface and journal as the real one, delivering after a
  * fixed delay through callbacks. Delivery happens when status()/resume() sees the delay has passed, so a test
- * controls time by when it asks (or by `now`). A crash between debit and the "sent" record is resolved as
- * failed (the debit is not undone), and one between credit and "arrived" credits again: fine for tests only.
+ * controls time by when it asks (or by `now`). With `creditMs` the destination is credited by time instead, at the
+ * first creditDue() once due (a venue read), and status() only journals the arrival once `delayMs` has passed: the
+ * credit shows before the bridge reports it, as live. A crash between debit and the "sent" record is resolved as
+ * failed (the debit is not undone), and one between credit and its "minted" or "arrived" record credits again: fine
+ * for tests only (the demo's ledger makes each credit once: daemon/fork.ts demoBridge).
  *
  * `faults` (engine/types.ts FakeBridgeFaults) arms the next transfers' failures: refused at quote or send (nothing
  * moved), failed after the burn (debited, held in flight with a CHECK MANUALLY note), stuck (held "sent"), or late.
@@ -75,6 +87,10 @@ export class FakeBridge implements Bridge {
   /** As in the real bridge: status() leaves a transfer alone while send() runs, and concurrent checks act once. */
   private readonly transfers: ReturnType<typeof journaledTransfers>;
   private armed = FakeBridge.unarmed();
+  /** When a transfer sent from now on credits its destination (FakeBridgeOptions.creditMs); a test may change it between sends. */
+  creditMs?: number | Partial<Record<Direction, number>>;
+  /** creditDue() running now: concurrent venue reads (a reading reads both venues at once) wait for the one run. */
+  private landing?: Promise<void>;
 
   readonly faults: FakeBridgeFaults = {
     fail: (stage, times = 1) => {
@@ -97,6 +113,7 @@ export class FakeBridge implements Bridge {
   constructor(private readonly o: FakeBridgeOptions) {
     this.now = o.now ?? Date.now;
     this.transfers = journaledTransfers(o.journal, (a) => transferOf(a, o.chain, "fake"));
+    this.creditMs = o.creditMs;
   }
 
   private static unarmed() {
@@ -105,6 +122,12 @@ export class FakeBridge implements Bridge {
 
   private delay(direction: Direction): number {
     return typeof this.o.delayMs === "number" ? this.o.delayMs : this.o.delayMs[direction];
+  }
+
+  /** How long after the send a transfer of `direction` credits its destination by time; undefined: on arrival. */
+  private creditDelay(direction: Direction): number | undefined {
+    const c = this.creditMs;
+    return c === undefined || typeof c === "number" ? c : c[direction];
   }
 
   private feeOf(direction: Direction): FakeFee {
@@ -146,16 +169,20 @@ export class FakeBridge implements Bridge {
         throw new Error(`bridge transfer ${id}: the fake route refused the send (armed fault); nothing was bridged`);
       }
       await this.o.debit?.(transferFromJournal(j.action(id)!), q.amount + sourceDebit);
-      const dueAt = this.now() + this.delay(q.direction) + this.armed.lateMs;
+      const late = this.armed.lateMs;
+      const dueAt = this.now() + this.delay(q.direction) + late;
+      // A late transfer credits late too (its attestation is what is late); a held one not until clear().
+      const credit = this.creditDelay(q.direction);
+      const creditAt = credit === undefined ? {} : { creditAt: this.now() + credit + late };
       this.armed.lateMs = 0;
       if (this.armed.fail.afterBurn > 0) {
         this.armed.fail.afterBurn--;
-        j.append(id, BRIDGE_KIND, "sent", { dueAt, hold: "manual", note: `${MANUAL}: the fake burn's message failed its checks (armed fault)` });
+        j.append(id, BRIDGE_KIND, "sent", { dueAt, ...creditAt, hold: "manual", note: `${MANUAL}: the fake burn's message failed its checks (armed fault)` });
       } else if (this.armed.stuck) {
         this.armed.stuck = false;
-        j.append(id, BRIDGE_KIND, "sent", { dueAt, hold: "stuck", note: "attestation delayed (fake: stuck until clear())" });
+        j.append(id, BRIDGE_KIND, "sent", { dueAt, ...creditAt, hold: "stuck", note: "attestation delayed (fake: stuck until clear())" });
       } else {
-        j.append(id, BRIDGE_KIND, "sent", { dueAt });
+        j.append(id, BRIDGE_KIND, "sent", { dueAt, ...creditAt });
       }
     });
     return transferFromJournal(j.action(id)!);
@@ -172,10 +199,47 @@ export class FakeBridge implements Bridge {
       j.end(id, BRIDGE_KIND, "failed", { note: "stopped before the fake send completed" });
     } else if (!a.data.hold && this.now() >= Number(a.data.dueAt)) {
       const t = transferFromJournal(a);
-      await this.o.credit(t, t.amount - t.fee);
+      // Credited by time already (creditDue): the arrival only reports it.
+      if (!a.data.credited) await this.o.credit(t, t.amount - t.fee);
       j.end(id, BRIDGE_KIND, "arrived", {});
     }
     return transferFromJournal(j.action(id)!);
+  }
+
+  /**
+   * Credit the destination of every transfer whose credit by time is due (FakeBridgeOptions.creditMs), not held, and
+   * not credited yet; each is journaled `minted` (status attested: what the bridge reports is still to come). A wiring
+   * calls it before each venue read (readsLandCredits), so a due credit shows on the next read, whoever reads; the
+   * transfer's status advances only when status() is asked. Concurrent calls share one run. Nothing due: undefined,
+   * at once, so a read with nothing to land runs as it would without it (no turn of the event loop between reads a
+   * caller starts together).
+   */
+  creditDue(): Promise<void> | undefined {
+    if (!this.landing && this.due().length === 0) return undefined;
+    this.landing ??= this.land().finally(() => (this.landing = undefined));
+    return this.landing;
+  }
+
+  /** The transfers whose credit by time is due now and not landed: sent, not held, not credited yet. */
+  private due(): JournalAction[] {
+    const j = this.o.journal;
+    return this.transfers
+      .inFlight()
+      .map((t) => j.action(t.id)!)
+      .filter((a) => a.step !== "intent" && !a.data.hold && !a.data.credited && a.data.creditAt !== undefined && this.now() >= Number(a.data.creditAt));
+  }
+
+  private async land(): Promise<void> {
+    for (const a of this.due()) {
+      const t = transferFromJournal(a);
+      await this.o.credit(t, t.amount - t.fee);
+      this.o.journal.append(a.id, BRIDGE_KIND, "minted", { credited: true });
+    }
+  }
+
+  /** The transfers in flight whose destination is not credited yet: what is in neither venue (equity counts it in flight). */
+  uncredited(): Transfer[] {
+    return this.transfers.inFlight().filter((t) => !this.o.journal.action(t.id)!.data.credited);
   }
 
   inFlight(): Transfer[] {

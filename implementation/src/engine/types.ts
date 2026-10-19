@@ -533,9 +533,18 @@ export interface ActionContext {
    * Compare-and-set: the action reads the venue first and acts only while it still shows this, else returns `stale`
    * having done nothing. Sizes (collateral, short, perpLeverage) compare exactly; debt within the interest accrued
    * since + $0.01; HL margin by `rawMargin` within $0.01 (`margin` moves with the mark and is not compared); wallet
-   * and freeMargin within $0.01.
+   * and freeMargin within $0.01, or above it by up to `credit`.
    */
   pre: LegState;
+  /**
+   * USD our transfers not final yet (in the bridge's journal: neither arrived nor failed) may still credit to the
+   * wallet (fromHyperCore) or to free perps USDC (toHyperCore), as the engine finds them when it builds the context
+   * (arrivals.ts creditInFlight): one sent earlier in the same group included. Its credit may land between the reading
+   * `pre` came from and the action's own (live CCTP fast shows it on Hyperliquid ~10 s before Iris reports it), so the
+   * compare-and-set takes `wallet` or `freeMargin` up to that much over `pre` (exec/snapshot.ts casMismatches, which
+   * says why that never hides a step of ours). Absent: nothing in flight (any context not built by the engine).
+   */
+  credit?: Pick<LegState, "wallet" | "freeMargin">;
   /**
    * The urgent Base deadline and fee multiple (TxLane): an emergency, a hedge restore (L2), or any step run while a leg
    * is below its emergency distance (a flat closing it). Such plans also wait for no gas cap or breaker.

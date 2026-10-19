@@ -1,6 +1,6 @@
 import { generatePrivateKey as generateDisposableKey, privateKeyToAccount as disposableAccountFromKey } from "viem/accounts";
 const primaryActor = disposableAccountFromKey(generateDisposableKey()).address;
-/** The fake bridge's fees per direction, latency, and the FakeBridgeFaults modes (bridge/fake.ts). */
+/** The fake bridge's fees per direction, latency, its credit by time, and the FakeBridgeFaults modes (bridge/fake.ts). */
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { mkdtempSync } from "node:fs";
@@ -8,7 +8,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Address } from "viem";
 import { FAKE_BRIDGE_FEES, fakeBridgeFees, FakeBridge, HL_GAS_ONLY_WITHDRAW_FEE, type FakeBridgeOptions } from "../src/bridge/fake.ts";
-import { BRIDGE_KIND, type Direction } from "../src/bridge/types.ts";
+import { BRIDGE_KIND, readsLandCredits, transferFromJournal, type Direction } from "../src/bridge/types.ts";
 import { Journal } from "../src/state/journal.ts";
 
 const ME: Address = primaryActor;
@@ -123,4 +123,71 @@ test("fake bridge: stuck stays sent (no manual-check note) past its eta until cl
   bridge.faults.clear();
   assert.deepEqual((await bridge.status(stuck.id)).status, "arrived");
   assert.equal(onTime.status, "sent");
+});
+
+test("fake bridge, credit by time (creditMs: live CCTP fast shows on Hyperliquid ~10 s before Iris reports it): the destination is credited at the first creditDue() once due, journaled minted (attested), once; the journal says arrived only when status() is asked after its delay, without crediting again; a late transfer credits late, a held one not until clear()", async () => {
+  const { bridge, options, clock, moves } = setup({ creditMs: { toHyperCore: 5_000 } });
+  const t = await send(bridge, 100_000_000n, "toHyperCore");
+  // A direction without a credit time credits on arrival, as before.
+  const out = await send(bridge, 50_000_000n, "fromHyperCore");
+  assert.deepEqual(moves, ["debit toHyperCore 100000000", "debit fromHyperCore 51000000"]);
+  clock.t += 4_999;
+  await bridge.creditDue();
+  assert.equal(moves.length, 2, "not due yet");
+  clock.t += 1;
+  await Promise.all([bridge.creditDue(), bridge.creditDue()]);
+  assert.deepEqual(moves.slice(2), ["credit toHyperCore 99737000"], "credited once, by time, however many reads ask at once");
+  const a = options.journal.action(t.id)!;
+  assert.deepEqual([a.step, a.done, transferFromJournal(a).status], ["minted", false, "attested"]);
+  assert.deepEqual(bridge.uncredited().map((x) => x.id), [out.id], "credited: on its venue, no longer only in flight");
+  assert.deepEqual(bridge.inFlight().map((x) => x.id), [t.id, out.id], "still in flight: the bridge has not reported it");
+  // Polled before its delay: still attested; after it: arrived, with no second credit.
+  assert.equal((await bridge.status(t.id)).status, "attested");
+  clock.t += 55_000;
+  await bridge.creditDue();
+  assert.deepEqual((await bridge.resume()).map((x) => x.status), ["arrived", "arrived"]);
+  assert.deepEqual(moves.slice(2), ["credit toHyperCore 99737000", "credit fromHyperCore 49800000"]);
+  // A restarted bridge on the same journal keeps each transfer's credit time; late and held transfers credit later.
+  const again = new FakeBridge({ ...options, creditMs: 5_000 });
+  again.faults.late(10_000);
+  const late = await send(again, 100_000_000n, "toHyperCore");
+  again.faults.stuck();
+  const held = await send(again, 100_000_000n, "toHyperCore");
+  clock.t += 5_000;
+  await new FakeBridge(options).creditDue();
+  assert.equal(moves.length, 6, "the late one is not due, the held one is held");
+  clock.t += 10_000;
+  await new FakeBridge(options).creditDue();
+  assert.equal(moves.at(-1), "credit toHyperCore 99737000");
+  assert.deepEqual(again.uncredited().map((x) => x.id), [held.id]);
+  again.faults.clear();
+  await again.creditDue();
+  assert.deepEqual(again.uncredited(), [], "released: its credit, long due, lands at the next read");
+  assert.equal((await again.status(late.id)).status, "attested");
+});
+
+test("readsLandCredits (the rehearsal's and sim-world's venue reads): a balance read lands the fake bridge's due credit first, so it shows the credit; with nothing due the read is called at once (reads started together keep their order); another method, or a bridge with no creditDue (the real one), reads as it is", async () => {
+  const venue = {
+    free: 0,
+    order: [] as string[],
+    async balance() {
+      this.order.push("balance");
+      return this.free;
+    },
+    async market() {
+      this.order.push("market");
+      return 1;
+    },
+  };
+  const { bridge, clock } = setup({ creditMs: 1_000, credit: async (_t, amount) => void (venue.free += Number(amount) / 1e6) });
+  const seen = readsLandCredits(venue, bridge, ["balance"]);
+  assert.equal(readsLandCredits(venue, {}, ["balance"]), venue, "no creditDue: the venue itself");
+  await send(bridge, 10_000_000n, "toHyperCore");
+  await Promise.all([seen.balance(), seen.market()]);
+  assert.deepEqual(venue.order, ["balance", "market"], "nothing due: called at once, in order");
+  clock.t += 1_000;
+  assert.equal(await seen.market(), 1);
+  assert.equal(venue.free, 0, "another method lands nothing");
+  assert.equal(await seen.balance(), 9.7487, "the balance read shows the credit (10 less 0.25 + 1.3 bps)");
+  assert.equal(await seen.balance(), 9.7487, "once");
 });
