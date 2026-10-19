@@ -5,7 +5,7 @@
  * - the expected state, from the venue reads (no position, USDC on both venues; or both legs open, hedged, above
  *   their emergency distances) and from the data directory (the state file's stage, live);
  * - spend so far under the run's limit (spend.ts spendLimit: its cap, or what the authorisation across runs leaves,
- *   less the flatten reserve sized from the position);
+ *   less the flatten reserve sized from the position, or the run's full one when more);
  * - BTC moved less than acceptance.maxBtcMove1h (1.5%) in the last hour, before every stage.
  * L0 adds: the signer is the account's own key; Base USDC and ETH, and Hyperliquid's USDC, within the profile's
  * bounds; live CCTP fast quotes both ways within the fee caps; Hyperliquid's mark within 0.5% of the oracle (the
@@ -39,6 +39,11 @@ export interface PreconditionInput {
   spend: Spend;
   /** What earlier live runs spent (the authorisation across runs: maxTotalSpendUsd); default none. */
   priorUsd?: number;
+  /**
+   * The flatten reserve the run keeps (spend.ts flattenReserve: the larger of the position now and the run's full one);
+   * default sized from the position `snap` shows alone.
+   */
+  reserveUsd?: number;
   btcMove1h: number;
   /** Live: the data directory's state file (its stage must match). */
   state?: StrategyState;
@@ -77,7 +82,7 @@ export function preconditions(p: PreconditionInput): AssertionResult[] {
     const want = p.stage.from === "idle" ? ["idle", "funded"] : ["hedged"];
     out.push(result("P.dataDir", want.includes(p.state.stage), `the state file says "${p.state.stage}" (expected ${want.map((x) => `"${x}"`).join(" or ")})`));
   }
-  const limits = { priorUsd: p.priorUsd ?? 0, reserveUsd: flattenReserve(p.acceptance, p.snap, p.config.execution.slippageBps) };
+  const limits = { priorUsd: p.priorUsd ?? 0, reserveUsd: p.reserveUsd ?? flattenReserve(p.acceptance, p.snap, p.config.execution.slippageBps) };
   const limit = spendLimit(p.acceptance, limits);
   out.push(result("P.spend", p.spend.usd < limit, `spent ${p.spend.usd.toFixed(2)} USD so far (costed ${p.spend.costedUsd.toFixed(2)}, loss ${p.spend.lossUsd.toFixed(2)}) ${p.spend.usd < limit ? "<" : "≥"} ${limitDetail(p.acceptance, limits)}`));
   out.push(

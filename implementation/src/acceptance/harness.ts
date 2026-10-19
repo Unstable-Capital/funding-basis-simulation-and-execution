@@ -58,9 +58,9 @@
  * unsafe; the hedge restore alone when even flat fails), then the run stops; `--from` resumes.
  *
  * Spend is capped (spend.ts spendLimit: the run's maxSpendUsd, or what maxTotalSpendUsd leaves after every earlier
- * live run's spend, less the flatten reserve sized from the position): at the limit (checked by the child after every
- * tick, by the supervisor at every look while `lfa run` runs a daemon phase, and by the supervisor after every stage,
- * whatever its status) the run stops and flattens, which the reserve pays for; the run is then "capped" and no stage
+ * live run's spend, less the flatten reserve sized from the larger of the position and the run's full one: N5): at the
+ * limit (checked by the child after every tick, by the supervisor at every look while `lfa run` runs a daemon phase,
+ * and by the supervisor after every stage, whatever its status) the run stops and flattens, which the reserve pays for; the run is then "capped" and no stage
  * starts on it again. A run spans invocations: `--only Lk` continues the latest live run that is not complete (its
  * run.json keeps the run's starting equity and journal position, what earlier runs had spent, and what it has spent),
  * so the cap counts every stage of it, reruns included; a capped run, or one under another capital profile, is
@@ -68,7 +68,7 @@
  * is refused once the runs' spend leaves no stage room under maxTotalSpendUsd (N4).
  */
 import { existsSync, readdirSync, readFileSync } from "node:fs";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { formatUnits } from "viem";
 import type { TransferRequest } from "../bridge/command.ts";
 import type { Direction, Transfer } from "../bridge/types.ts";
@@ -82,7 +82,7 @@ import type { Config } from "../config/schema.ts";
 import { pendingArrival } from "../engine/arrivals.ts";
 import { EpisodeLog, NO_STAGED } from "../engine/episode.ts";
 import { handoverOf, isSafe, startRebalances } from "../engine/safe.ts";
-import { configHash, EPISODE_KIND, NO_FAULTS, type AcceptanceConfig, type EngineSnapshot, type Faults, type Goal, type ReadFresh } from "../engine/types.ts";
+import { configHash, NO_FAULTS, type AcceptanceConfig, type EngineSnapshot, type Faults, type Goal, type ReadFresh } from "../engine/types.ts";
 import { isKill } from "../exec/drill.ts";
 import { rebalancePolicy } from "../rebalance/policy.ts";
 import type { Journal } from "../state/journal.ts";
@@ -92,6 +92,7 @@ import { downOf, drillFaults, FAULTS_SINCE, readClean, retrying, runChild, spend
 import type { RunConfigs } from "./config.ts";
 import {
   attempts,
+  episodeSeq,
   episodesSince,
   finalPrices,
   journalSeq,
@@ -135,8 +136,13 @@ export interface VenueExtras {
 
 /** How the harness runs a child: in this process (runChild), or as a process (a Supervisor's). */
 export interface Children {
-  /** Run `call` to its end; `restarted`: a new child after a drilled kill of the previous one. */
-  run(call: ChildCall, o: { restarted: boolean }): Promise<ChildResult>;
+  /**
+   * Run `call` to its end; `restarted`: a new child after a drilled kill of the previous one. `planCheckedAt`: a phase's
+   * first child, the journal's last episode entry (evidence.ts episodeSeq) when its plan check read the venues: a
+   * supervised child that could not start is not started again once an episode was journaled after it (the watcher
+   * that ran meanwhile acted: the plan check no longer holds, W).
+   */
+  run(call: ChildCall, o: { restarted: boolean; planCheckedAt?: number }): Promise<ChildResult>;
 }
 
 /**
@@ -359,12 +365,17 @@ export async function runAcceptance(venue: AcceptanceVenue, configs: RunConfigs,
   };
 
   // The run: the latest live one not complete continued (the spend cap spans --only invocations), else a new one.
-  const opened = openRun(venue, o, journalSeq(venue.journal), last, configs.acceptance);
+  const slippageBps = configs.base.execution.slippageBps;
+  /** The run's full position per leg on `equityUsd` (both legs at the defaults' leverage): what a stage may grow it to. */
+  const fullLeg = (equityUsd: number) => equityUsd * base.ev.targets.leverage;
+  const opened = openRun(venue, o, journalSeq(venue.journal), last, configs.acceptance, flattenReserve(configs.acceptance, last, slippageBps, { fullLegUsd: fullLeg(equityOf(last)) }));
   const { dir, anchor } = opened;
   const priorUsd = anchor.priorUsd ?? (venue.label === "live" ? olderRunsUsd(venue.logsDir, dir) : 0);
-  const slippageBps = configs.base.execution.slippageBps;
+  const fullLegUsd = fullLeg(anchor.equityUsd);
+  /** The flatten reserve on the position `snap` shows (default the last reading), or on the run's full one when more (N5). */
+  const reserveAt = (snap?: EngineSnapshot) => flattenReserve(configs.acceptance, snap ?? last, slippageBps, { fullLegUsd });
   /** The run's spend limit on the position `snap` shows (default the last reading): spend.ts spendLimit. */
-  const limits = (snap?: EngineSnapshot) => ({ priorUsd, reserveUsd: flattenReserve(configs.acceptance, snap ?? last, slippageBps) });
+  const limits = (snap?: EngineSnapshot) => ({ priorUsd, reserveUsd: reserveAt(snap), sizedAt: `on the larger of the position now and the run's full one (≈ $${fullLegUsd.toFixed(0)} per leg)` });
   const limitAt = (snap?: EngineSnapshot) => spendLimit(configs.acceptance, limits(snap));
   print(`Acceptance ${opened.continued ? "run continued" : "run"}: ${dir} (${venue.label}${venue.supervisor ? ", supervised: each child a process" : ""}, method ${o.method}, capital profile $${o.profile.name}; spend cap ${configs.acceptance.maxSpendUsd} USD${priorUsd > 0 ? `, ${(configs.acceptance.maxTotalSpendUsd - priorUsd).toFixed(2)} left of the ${configs.acceptance.maxTotalSpendUsd} authorised across runs` : ""}; stops at ${limitDetail(configs.acceptance, limits())})`);
   if (anchor.previous) print(`  (after ${anchor.previous.dir}, which spent ${anchor.previous.spentUsd.toFixed(2)} USD: acknowledged ${anchor.previous.acknowledgedUsd.toFixed(2)})`);
@@ -399,7 +410,7 @@ export async function runAcceptance(venue: AcceptanceVenue, configs: RunConfigs,
     const supervision: string[] = [];
     const children = watched(supervision);
     try {
-      r = await runStage({ venue, configs, o, stage, base, children, raw, swaps, anchor, spendNow, priorUsd, limitAt, print, supervision });
+      r = await runStage({ venue, configs, o, stage, base, children, raw, swaps, anchor, spendNow, priorUsd, reserveAt, limitAt, print, supervision });
     } catch (err) {
       // runStage records every failure after its preconditions; anything else lands here: recovered on the defaults
       // as if the stage stopped part-way, recorded, and the run stops.
@@ -478,7 +489,9 @@ interface StageDeps {
   spendNow(snap?: EngineSnapshot): Spend;
   /** What earlier live runs spent (N4). */
   priorUsd: number;
-  /** The run's spend limit on the position `snap` shows (spend.ts spendLimit, the flatten reserve sized from it). */
+  /** The flatten reserve on the position `snap` shows, or on the run's full one when more (spend.ts flattenReserve, N5). */
+  reserveAt(snap?: EngineSnapshot): number;
+  /** The run's spend limit on the position `snap` shows (spend.ts spendLimit, less reserveAt). */
   limitAt(snap?: EngineSnapshot): number;
   print(line: string): void;
   /** What the supervisor did around the stage (supervised runs). */
@@ -514,6 +527,7 @@ async function runStage(d: StageDeps): Promise<StageRecord> {
     acceptance: configs.acceptance,
     spend: d.spendNow(downOf(before) ? undefined : before),
     priorUsd: d.priorUsd,
+    reserveUsd: d.reserveAt(before),
     btcMove1h: await venue.btcMove1h().catch(() => Number.NaN),
     ...(venue.live && { state: venue.command.store.load() }),
     ...(venue.supervisor && { lock: venue.supervisor.lock() }),
@@ -528,7 +542,8 @@ async function runStage(d: StageDeps): Promise<StageRecord> {
   }
 
   const deadline = startedAt + configs.acceptance.stageDeadlineSeconds * 1000;
-  // The run's limit on the position the stage starts from (its flatten reserve sized from it: N5).
+  // The run's limit on the position the stage starts from (its flatten reserve sized from it, or from the run's full
+  // position when more: N5, so a stage that grows the position keeps what closing it may cost).
   const spend = spendCall(d.anchor.startSeq, d.limitAt(before));
   const phases: PhaseRun[] = [];
   const phaseTargets: Targets[] = [];
@@ -675,7 +690,7 @@ async function runStage(d: StageDeps): Promise<StageRecord> {
     let killed: string | undefined;
     try {
       for (let restarts = 0; ; restarts++) {
-        const r = phase.daemon && venue.supervisor ? await venue.supervisor.daemon({ fromSeq: run.fromSeq, deadline, spend }) : await d.raw.run(call, { restarted: restarts > 0 });
+        const r = phase.daemon && venue.supervisor ? await venue.supervisor.daemon({ fromSeq: run.fromSeq, deadline, spend }) : await d.raw.run(call, { restarted: restarts > 0, ...(restarts === 0 && { planCheckedAt: checkedAt }) });
         run.ticks.push(...r.ticks);
         d.swaps.push(...r.swaps);
         if (r.exit === "killed") {
@@ -879,9 +894,6 @@ function expectedTransfers(specs: readonly StagePhase[], runs: readonly PhaseRun
 
 // ── The watcher around the children (W) ───────────────────────────────────────────────────────────────────────────
 
-/** The journal's last episode entry (an action's, not a transfer's status): what the plan check's staleness compares. */
-const episodeSeq = (journal: Journal): number => journal.actions(EPISODE_KIND).reduce((m, a) => Math.max(m, a.steps.at(-1)?.seq ?? 0), 0);
-
 /** A supervisor's note for the record, printed when it is not the routine stop and start around a child. */
 function note(notes: string[], print: (line: string) => void, line: string): void {
   notes.push(line);
@@ -1082,11 +1094,14 @@ function liveRuns(logsDir: string): { dir: string; anchor: RunAnchor }[] {
  */
 export function runsUsd(logsDir: string, o: { before?: string; now?: { dir: string; usd: number } } = {}): number {
   const runs = liveRuns(logsDir);
+  // Runs are matched by their directory's name (acceptance-<UTC time>): a record names its run by the path the data
+  // directory was reached by then (LFA_DATA_DIR, --data-dir, a symlink), which another invocation may spell otherwise.
+  const name = (dir: string) => basename(dir);
   return runs
-    .filter((r) => o.before === undefined || r.dir < o.before)
+    .filter((r) => o.before === undefined || name(r.dir) < name(o.before))
     .reduce((sum, r) => {
-      const followed = runs.find((x) => x.anchor.previous?.dir === r.dir)?.anchor.previous?.spentUsd ?? 0;
-      const measured = o.now?.dir === r.dir ? o.now.usd : 0;
+      const followed = Math.max(0, ...runs.filter((x) => x.anchor.previous !== undefined && name(x.anchor.previous.dir) === name(r.dir)).map((x) => x.anchor.previous!.spentUsd));
+      const measured = o.now !== undefined && name(o.now.dir) === name(r.dir) ? o.now.usd : 0;
       return sum + Math.max(r.anchor.spent?.usd ?? 0, followed, measured);
     }, 0);
 }
@@ -1096,12 +1111,14 @@ export const olderRunsUsd = (logsDir: string, dir: string) => runsUsd(logsDir, {
 
 /**
  * Why no stage may start under the authorisation across runs (N4), if none may: what the live runs spent (`spentUsd`,
- * default as their records say), with the flatten reserve kept, reaches maxTotalSpendUsd. A further run needs a new
- * authorisation: maxTotalSpendUsd raised in the acceptance config.
+ * default as their records say), with the flatten reserve kept (`reserveUsd`: the run's, spend.ts flattenReserve on the
+ * position and the run's full one; default flattenReserveUsd), reaches maxTotalSpendUsd: the run's limit would be
+ * none. A further run needs a new authorisation: maxTotalSpendUsd raised in the acceptance config.
  */
-export function totalRefusal(a: AcceptanceConfig, spentUsd: number): string | undefined {
-  if (spentUsd + a.flattenReserveUsd < a.maxTotalSpendUsd) return undefined;
-  return `the acceptance runs so far spent ${spentUsd.toFixed(2)} USD of the ${a.maxTotalSpendUsd} authorised across runs (acceptance.maxTotalSpendUsd), and ${a.flattenReserveUsd} is kept for a flatten: no stage can start. A further run needs a new authorisation (raise maxTotalSpendUsd)`;
+export function totalRefusal(a: AcceptanceConfig, spentUsd: number, reserveUsd: number = a.flattenReserveUsd): string | undefined {
+  const reserve = Math.max(reserveUsd, a.flattenReserveUsd);
+  if (spentUsd + reserve < a.maxTotalSpendUsd) return undefined;
+  return `the acceptance runs so far spent ${spentUsd.toFixed(2)} USD of the ${a.maxTotalSpendUsd} authorised across runs (acceptance.maxTotalSpendUsd), and ${reserve.toFixed(2)} is kept for a flatten: no stage can start. A further run needs a new authorisation (raise maxTotalSpendUsd)`;
 }
 
 /**
@@ -1131,7 +1148,7 @@ const spentSince = (journal: Journal, anchor: RunAnchor, snap: EngineSnapshot): 
  * Continue the latest live run (see runRefusal), else start one at `seq` and the equity of `snap`, with what the live
  * runs before it spent (`priorUsd`, N4; refused when that leaves no stage room under maxTotalSpendUsd). Throws a refusal.
  */
-function openRun(venue: AcceptanceVenue, o: RunOptions, seq: number, snap: EngineSnapshot, acceptance: AcceptanceConfig): { dir: string; anchor: RunAnchor; continued: boolean } {
+function openRun(venue: AcceptanceVenue, o: RunOptions, seq: number, snap: EngineSnapshot, acceptance: AcceptanceConfig, reserveUsd: number): { dir: string; anchor: RunAnchor; continued: boolean } {
   let previous: RunAnchor["previous"];
   let priorUsd: number | undefined;
   if (venue.label === "live") {
@@ -1144,7 +1161,7 @@ function openRun(venue: AcceptanceVenue, o: RunOptions, seq: number, snap: Engin
       previous = { dir: latest.dir, spentUsd: spent!, acknowledgedUsd: o.acknowledgeSpendUsd!, ...(latest.anchor.capped && { capped: latest.anchor.capped }) };
     }
     priorUsd = runsUsd(venue.logsDir, latest && spent !== undefined ? { now: { dir: latest.dir, usd: spent } } : {});
-    const total = totalRefusal(acceptance, priorUsd);
+    const total = totalRefusal(acceptance, priorUsd, reserveUsd);
     if (total) throw new Error(`acceptance refused: ${total}`);
   }
   const at = venue.now();

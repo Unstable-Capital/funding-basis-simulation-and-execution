@@ -69,7 +69,7 @@ import { JournalView } from "../acceptance/journal-view.ts";
 import { previewLines } from "../acceptance/preview.ts";
 import { executeRefusal, nodeSpawner, processSupervisor, watchIfOrphaned, watcherFileOf } from "../acceptance/processes.ts";
 import { chooseProfile, PROFILES } from "../acceptance/profiles.ts";
-import { equityOf } from "../acceptance/spend.ts";
+import { equityOf, flattenReserve } from "../acceptance/spend.ts";
 import { profileStages, TRIGGER_METHODS, type TriggerMethod } from "../acceptance/stages.ts";
 import { INFO_TIMEOUT_MS, mirrorShort, readVenue, venueHarness, venueReadings } from "../acceptance/wiring.ts";
 import { HttpTransport, InfoClient } from "@nktkas/hyperliquid";
@@ -125,6 +125,9 @@ runCli(async () => {
   const method = (values.trigger as TriggerMethod | undefined) ?? profile.method ?? "plan";
   const stages = profileStages(profile, { ...(values.from !== undefined && { from: values.from }), ...(values.only !== undefined && { only: values.only }) });
   const options: RunOptions = { stages, drill: values.drill, method, profile, env: process.env, newRun: values["new-run"], ...(acknowledged !== undefined && { acknowledgeSpendUsd: acknowledged }) };
+  // The flatten reserve a run here keeps (N5): on the position now, or on the run's full one (its equity at the defaults'
+  // leverage) when more; the authorisation across runs (N4) is checked with it before anything, the rehearsal included.
+  const reserveUsd = flattenReserve(configs.acceptance, snap0, configs.base.execution.slippageBps, { fullLegUsd: (snap0 ? equityOf(snap0) : profile.equityUsd) * targets.leverage });
 
   if (!acts) {
     try {
@@ -134,7 +137,7 @@ runCli(async () => {
       const logs = ctx.path(ctx.config.paths.logs);
       const priorUsd = ctx.config.mode === "live" ? runsUsd(logs) : undefined;
       for (const line of previewLines({ configs, profile, method, stages, ...(snap && { snap }), targets, maxLeverage, ...(btc !== undefined && { btcMove1h: btc }), journal: viewer, ...(priorUsd !== undefined && { priorUsd }) })) console.log(line);
-      const refusal = ctx.config.mode === "live" ? (runRefusal(latestRun(logs), options) ?? totalRefusal(configs.acceptance, priorUsd!)) : undefined;
+      const refusal = ctx.config.mode === "live" ? (runRefusal(latestRun(logs), options) ?? totalRefusal(configs.acceptance, priorUsd!, reserveUsd)) : undefined;
       if (refusal) console.log(`--execute would be refused now: ${refusal}`);
     } finally {
       viewer.close();
@@ -173,7 +176,7 @@ runCli(async () => {
   // --execute: the run refused before anything if it may not go on; the signer (a read) and claimLive; then the
   // rehearsal on the real ETH balance and, only if it passed, the live run, supervised (this process never holds the
   // journal: its children and `lfa run` do).
-  const refusal = runRefusal(latestRun(ctx.path(ctx.config.paths.logs)), options) ?? totalRefusal(configs.acceptance, runsUsd(ctx.path(ctx.config.paths.logs)));
+  const refusal = runRefusal(latestRun(ctx.path(ctx.config.paths.logs)), options) ?? totalRefusal(configs.acceptance, runsUsd(ctx.path(ctx.config.paths.logs)), reserveUsd);
   if (refusal) throw new Error(`acceptance refused: ${refusal}`);
   const clock = { now: Date.now, sleep: realSleep };
   await retrying(clock, "the Hyperliquid signer", () => signerCheck(ctx), { print: (line) => console.log(line) });

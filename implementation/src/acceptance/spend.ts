@@ -54,10 +54,12 @@ const GAS_PER_TX_USD = 0.02;
 
 /**
  * What the cap's flatten (both legs closed, nothing withdrawn) may cost at worst on the position `s` shows (N5): the
- * long's close swapped at the full slippage bound (execution.slippageBps: its quote's minimum out), the short bought
- * back at Hyperliquid's taker fee (a reduce-only IOC of this size fills at the touch of BTC's book; its limit is a bound,
- * not a cost), and two Base transactions' gas. ≈ $2.9 at the run of record's N ≈ $528 per leg (R4: "a close at the
- * full 50 bps ≈ $2.7"), more as the capital grows.
+ * long's close swapped at the full slippage bound (execution.slippageBps: its quote's minimum out) under a quote that
+ * itself costs ≈ SWAP_BPS against the mark (the bound is the quote's, not the mark's: policy.ts emergencyCosts prices a
+ * sale likewise, the slippage on top of the swap's cost), the short bought back at Hyperliquid's taker fee (a
+ * reduce-only IOC of this size fills at the touch of BTC's book; its limit is a bound, not a cost), and two Base
+ * transactions' gas. ≈ $3.2 at the run of record's N ≈ $528 per leg (R4: "a close at the full 50 bps ≈ $2.7", the
+ * slippage alone), more as the capital grows.
  */
 export function worstFlattenUsd(s: Pick<EngineSnapshot, "policy"> | undefined, slippageBps: number): number {
   if (!s) return 0;
@@ -67,11 +69,16 @@ export function worstFlattenUsd(s: Pick<EngineSnapshot, "policy"> | undefined, s
 
 /** worstFlattenUsd of legs worth `longUsd` and `shortUsd`. */
 export const worstCloseUsd = (longUsd: number, shortUsd: number, slippageBps: number): number =>
-  longUsd * (slippageBps / 10_000) + shortUsd * TAKER_FEE + (longUsd > 0 ? 2 * GAS_PER_TX_USD : 0);
+  longUsd * ((SWAP_BPS + slippageBps) / 10_000) + shortUsd * TAKER_FEE + (longUsd > 0 ? 2 * GAS_PER_TX_USD : 0);
 
-/** The flatten reserve on the position `s` shows: flattenReserveUsd, or worstFlattenUsd when more (N5). */
-export const flattenReserve = (a: Pick<AcceptanceConfig, "flattenReserveUsd">, s: Pick<EngineSnapshot, "policy"> | undefined, slippageBps: number): number =>
-  Math.max(a.flattenReserveUsd, worstFlattenUsd(s, slippageBps));
+/**
+ * The flatten reserve (N5): flattenReserveUsd, or the worst close (worstCloseUsd) when more, of the larger of the
+ * position `s` shows and, given `fullLegUsd`, the run's full position (both legs at its starting equity × the defaults'
+ * leverage: strategy/targets.ts). A stage that opens or grows the position (L1, L2, L4's grow, L5, the relevers) is
+ * capped by a limit fixed when it starts, so the reserve that limit keeps covers the close of what it grows into.
+ */
+export const flattenReserve = (a: Pick<AcceptanceConfig, "flattenReserveUsd">, s: Pick<EngineSnapshot, "policy"> | undefined, slippageBps: number, o: { fullLegUsd?: number } = {}): number =>
+  Math.max(a.flattenReserveUsd, worstFlattenUsd(s, slippageBps), o.fullLegUsd !== undefined && o.fullLegUsd > 0 ? worstCloseUsd(o.fullLegUsd, o.fullLegUsd, slippageBps) : 0);
 
 /**
  * Where the cap stops the run (see the module comment): min(maxSpendUsd, maxTotalSpendUsd − `priorUsd`, what earlier
@@ -87,7 +94,7 @@ export function limitDetail(a: AcceptanceConfig, o: { priorUsd?: number; reserve
   const reserve = o.reserveUsd ?? a.flattenReserveUsd;
   const left = a.maxTotalSpendUsd - prior;
   const cap = left < a.maxSpendUsd ? `maxTotalSpendUsd ${a.maxTotalSpendUsd} − ${prior.toFixed(2)} spent by earlier runs = ${left.toFixed(2)} (under maxSpendUsd ${a.maxSpendUsd})` : `maxSpendUsd ${a.maxSpendUsd}${prior > 0 ? ` (maxTotalSpendUsd ${a.maxTotalSpendUsd} less ${prior.toFixed(2)} spent by earlier runs leaves ${left.toFixed(2)})` : ""}`;
-  const why = reserve > a.flattenReserveUsd + 1e-9 ? `the flatten reserve ${reserve.toFixed(2)} (a close at the full slippage ${o.sizedAt ?? "on the position now"}, over flattenReserveUsd ${a.flattenReserveUsd})` : `flattenReserveUsd ${a.flattenReserveUsd}`;
+  const why = reserve > a.flattenReserveUsd + 1e-9 ? `the flatten reserve ${reserve.toFixed(2)} (a close at the full slippage ${o.sizedAt ?? "on the position now or the run's full one"}, over flattenReserveUsd ${a.flattenReserveUsd})` : `flattenReserveUsd ${a.flattenReserveUsd}`;
   return `${cap} − ${why} = ${spendLimit(a, o).toFixed(2)}`;
 }
 

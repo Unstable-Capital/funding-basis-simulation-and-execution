@@ -58,7 +58,7 @@ import type { Journal } from "../state/journal.ts";
 import { result } from "./assertions.ts";
 import { CHILD_SPEC, type ChildSpec } from "./child-process.ts";
 import { checkSpend, childFiles, encodeJson, FAULTS_SINCE, latestEpisode, readChildResult, SpendCapReached, writeAtomic, type ChildCall, type ChildResult } from "./child.ts";
-import { journalSeq } from "./evidence.ts";
+import { episodeSeq, journalSeq } from "./evidence.ts";
 import type { Children, Supervisor } from "./harness.ts";
 
 /** A process to start: its executable, arguments and full environment (nothing inherited beyond it). */
@@ -528,6 +528,11 @@ export function processSupervisor(o: SupervisorOptions): ProcessSupervisor {
           if (stopping) return interrupted(`the child "${call.label}"`);
           const pid = holder();
           if (doubt || pid !== undefined) return { ...r, error: `${r.error}; not started again: ${doubt ?? `the journal is held by process ${pid}`}`, refused: true };
+          // A phase's child acts on the plan its supervisor checked: not once the watcher acted meanwhile (W).
+          const now = episodeSeq(o.journal);
+          if (x.planCheckedAt !== undefined && now !== x.planCheckedAt) {
+            return { ...r, error: `${r.error}; not started again: an episode was journaled while the watcher ran meanwhile (seq ${x.planCheckedAt} → ${now}: the watcher acted), so the plan check no longer holds`, refused: true };
+          }
         }
       }
     },

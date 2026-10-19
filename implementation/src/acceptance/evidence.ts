@@ -18,6 +18,12 @@ import type { PlanCheck } from "./expect.ts";
 /** The journal's last entry's seq: a window's start. */
 export const journalSeq = (journal: Journal): number => journal.actions().reduce((m, a) => Math.max(m, a.steps.at(-1)?.seq ?? 0), 0);
 
+/**
+ * The journal's last episode entry (an action's, not a transfer's status): what a plan check's staleness compares (W:
+ * one after the check read the venues, and the watcher that ran meanwhile acted).
+ */
+export const episodeSeq = (journal: Journal): number => journal.actions(EPISODE_KIND).reduce((m, a) => Math.max(m, a.steps.at(-1)?.seq ?? 0), 0);
+
 /** One journal entry of an episode, its step name split. */
 export interface TrailEntry {
   seq: number;

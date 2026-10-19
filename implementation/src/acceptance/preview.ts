@@ -12,7 +12,7 @@ import { pp as pct } from "./assertions.ts";
 import type { RunConfigs } from "./config.ts";
 import { checkPlan, expectTransfer, predictPlan, type ExpectedPlan } from "./expect.ts";
 import type { CapitalProfile } from "./profiles.ts";
-import { flattenReserve, limitDetail, spendLimit, worstCloseUsd } from "./spend.ts";
+import { equityOf, flattenReserve, limitDetail, spendLimit, worstCloseUsd } from "./spend.ts";
 import type { PhaseContext, StageSpec, TriggerMethod } from "./stages.ts";
 import { startRebalances } from "../engine/safe.ts";
 import { EpisodeLog } from "../engine/episode.ts";
@@ -59,7 +59,7 @@ export function previewLines(p: PreviewInput): string[] {
   // The flatten reserve at the profile's full position (both legs at its equity × the defaults' leverage), and now.
   const sized = worstCloseUsd(profile.equityUsd * t.leverage, profile.equityUsd * t.leverage, c.execution.slippageBps);
   const full = { priorUsd: p.priorUsd ?? 0, reserveUsd: Math.max(a.flattenReserveUsd, sized) };
-  out.push(`  acceptance: spend cap ${a.maxSpendUsd} USD a run, ${a.maxTotalSpendUsd} authorised across runs (maxTotalSpendUsd${p.priorUsd !== undefined ? `; the runs so far spent ${p.priorUsd.toFixed(2)}` : ""}); flatten reserve max(${a.flattenReserveUsd}, a close at the full ${c.execution.slippageBps} bps slippage on the position: ≈ ${sized.toFixed(2)} at the profile's ≈ ${usd(profile.equityUsd * t.leverage)} per leg): stop and flatten at ${limitDetail(a, { ...full, sizedAt: "at the profile's full size" })}; image drop ${pct(a.imageDrop)}, stage deadline ${a.stageDeadlineSeconds} s, no stage after BTC moved ${pct(a.maxBtcMove1h)} in an hour`);
+  out.push(`  acceptance: spend cap ${a.maxSpendUsd} USD a run, ${a.maxTotalSpendUsd} authorised across runs (maxTotalSpendUsd${p.priorUsd !== undefined ? `; the runs so far spent ${p.priorUsd.toFixed(2)}` : ""}); flatten reserve max(${a.flattenReserveUsd}, a close at the full ${c.execution.slippageBps} bps slippage under the swap's own ≈ 6 bps on the larger of the position and the run's full one: ≈ ${sized.toFixed(2)} at the profile's ≈ ${usd(profile.equityUsd * t.leverage)} per leg): stop and flatten at ${limitDetail(a, { ...full, sizedAt: "at the profile's full size" })}; image drop ${pct(a.imageDrop)}, stage deadline ${a.stageDeadlineSeconds} s, no stage after BTC moved ${pct(a.maxBtcMove1h)} in an hour`);
   out.push(`  targets (the defaults): lending ${pct(t.lending.trigger)} → ${pct(t.lending.target)} (emergency ${pct(t.lending.emergency)}), perp ${pct(t.perp.trigger)} → ${pct(t.perp.target)} (emergency ${pct(t.perp.emergency)}) · LTV ${pct(t.targetLtv)}, m_t ${pct(t.perpMarginRatio)}, leverage ${t.leverage.toFixed(2)}x, Base share ${pct(t.lendingShare)}, Hyperliquid ${t.perpLeverage}x`);
   for (const n of profile.notes) out.push(`  note: ${n}`);
   for (const [id, why] of Object.entries(profile.waive ?? {})) out.push(`  waives ${id} where ${id}.room passes (recorded "waived", never "pass"; SERVICE-PLAN P8c allows it at this reduced size only): ${why}`);
@@ -111,6 +111,10 @@ export function previewLines(p: PreviewInput): string[] {
   out.push(`Abort paths: a precondition that fails refuses the stage (nothing done); a plan that does not match stops the stage before it acts; a stage whose trigger finds nothing to act on is skipped, never passed; a venue failure mid-stage (an engine build, a read, the setup) is retried, then recorded as the stage's failure; a failed stage is recovered (the hedge restore and goal local under the defaults, flat when still unsafe, the hedge restore alone when flat fails) and the run stops (rerun with --from); a reading that never saw both venues is not judged; the stage deadline (${a.stageDeadlineSeconds} s) disarms its reject-until drills and fails it; spend at the run's limit (≈ ${spendLimit(a, full).toFixed(2)} at full size), after any tick or stage, stops the run and flattens (the reserve pays the flatten) and caps it: no stage starts on it again (--new-run --acknowledge-spend), and no run starts once the runs' spend leaves no room under ${a.maxTotalSpendUsd}; a drilled kill restarts the child with the same overlay; live, each phase's child is a process holding the journal (this one never does), L5's re-centre is lfa run itself (stopped with SIGTERM before anything else acts), and lfa run --emergency-only watches the position whenever no child runs (between stages, outliving the invocation, and through the supervisor's reads within a stage: stopped just before each child, started just after it); a supervisor that dies while a child runs leaves its episode to lfa run, which aborts it to local; one that dies while none runs leaves the watcher watching.`);
   const stop = spendLimit(a, full);
   out.push(`Spend estimate: ≈ ${usd(cost)} for the stages that run (cap ${usd(a.maxSpendUsd)}, stop at ≈ ${usd(stop)} at full size)${cost >= stop ? ": OVER the stop — run fewer stages or raise the cap" : ""}`);
-  if (p.snap && (p.snap.policy.collateral > 0 || p.snap.policy.short > 0)) out.push(`  on the position now: stop at ${limitDetail(a, { priorUsd: p.priorUsd ?? 0, reserveUsd: flattenReserve(a, p.snap, c.execution.slippageBps) })}`);
+  // On the balances now: the reserve a run started now keeps (the position, or its full one on today's equity).
+  if (p.snap) {
+    const fullLegUsd = equityOf(p.snap) * t.leverage;
+    out.push(`  on the balances now: stop at ${limitDetail(a, { priorUsd: p.priorUsd ?? 0, reserveUsd: flattenReserve(a, p.snap, c.execution.slippageBps, { fullLegUsd }), sizedAt: `on the larger of the position now and a full one on today's equity (≈ ${usd(fullLegUsd)} per leg)` })}`);
+  }
   return out;
 }
