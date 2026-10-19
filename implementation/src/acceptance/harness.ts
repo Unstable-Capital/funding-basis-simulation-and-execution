@@ -22,13 +22,16 @@
  *   SimulatedKill that rebuilds everything in-process (`restarted`), as a new child would.
  *
  * For each stage:
- * 1. What an earlier stage left for goal run to plan first (an arrival of ours, or a hand-over to local: a stage
- *    interrupted after its transfer arrived, or whose open episode the watcher aborted) is settled by a child under the
- *    defaults, outside the stage's evidence (settlePending): the stage's plan check would see the engine plan it
- *    instead of the stage's plan.
- * 2. Preconditions (preconditions.ts): the journal's writer lock (supervised: free or this run's watcher's; in-process:
+ * 1. Preconditions (preconditions.ts): the journal's writer lock (supervised: free or this run's watcher's; in-process:
  *    this run's), no key open, the expected state from the venue reads and the data directory, spend under the run's
- *    limit (spend.ts spendLimit), BTC moved < 1.5% in the hour.
+ *    limit (spend.ts spendLimit), BTC moved < 1.5% in the hour; for a stage that starts at rest (L5, L6, L6b, L7a:
+ *    StageSpec.startsAtRest), P.rest: goal run under the defaults plans nothing.
+ * 2. Where those but P.rest hold, what goal run under the defaults would plan first is settled by children under the
+ *    defaults, outside the stage's evidence (settlePending): before any stage from an open position, what an earlier
+ *    stage left for it (an arrival of ours, or a hand-over to local: a stage interrupted after its transfer arrived, or
+ *    whose open episode the watcher aborted), which the stage's plan check would see instead of the stage's plan; before
+ *    one that starts at rest, anything (a re-centre a failed attempt of it left), until goal run plans nothing, bounded.
+ *    Its spend is the run's (the cap checked before each child), not the stage's. Then the preconditions again.
  * 3. Each phase: its trigger (stages.ts: an overlay, an image, a fork price move, or the defaults) and its journaled
  *    setup (the operator's `lfa bridge`, a child); then the plan check before acting (expect.ts: kind, cause, step
  *    kinds, and the transfer's direction only when |excess| > minTransferUsd + fees). A mismatch stops the stage before
@@ -45,7 +48,9 @@
  * 5. Assertions A1–A11 and the stage's own checks, from venue reads at the journaled prices (assertions.ts). Only
  *    readings that saw both venues are judged (createReadFresh hands back a venue's last reading when it cannot read
  *    it, flagged in `down`): retried, else the stage "could not be judged". The after-read is taken at or past the
- *    block of every withdrawal's mint (Circle's forwarded mint raises no read-your-writes floor of ours).
+ *    block of every withdrawal's mint (Circle's forwarded mint raises no read-your-writes floor of ours). A transfer the
+ *    children left in flight is waited for (supervised: the watcher journals its arrival, awaitArrivals); one still in
+ *    flight whose credit its destination already shows is counted there only, and A5 says so (creditedInFlight).
  * 6. The record, logs/acceptance-<ts>/Lk.json (record.ts).
  * 7. (Supervised) `lfa run --emergency-only` watching (waited for until it holds the journal), the position open,
  *    until the next stage; stopped when nothing is open.
@@ -79,9 +84,8 @@ import type { Context } from "../cli/context.ts";
 import { driveDefaults } from "../cli/engine-venue.ts";
 import { deepMerge, parseConfig } from "../config/load.ts";
 import type { Config } from "../config/schema.ts";
-import { pendingArrival } from "../engine/arrivals.ts";
 import { EpisodeLog, NO_STAGED } from "../engine/episode.ts";
-import { handoverOf, isSafe, startRebalances } from "../engine/safe.ts";
+import { isSafe, startRebalances } from "../engine/safe.ts";
 import { configHash, NO_FAULTS, type AcceptanceConfig, type EngineSnapshot, type Faults, type Goal, type ReadFresh } from "../engine/types.ts";
 import { isKill } from "../exec/drill.ts";
 import { rebalancePolicy } from "../rebalance/policy.ts";
@@ -92,6 +96,7 @@ import { downOf, drillFaults, FAULTS_SINCE, readClean, retrying, runChild, spend
 import type { RunConfigs } from "./config.ts";
 import {
   attempts,
+  creditedInFlight,
   episodeSeq,
   episodesSince,
   finalPrices,
@@ -108,7 +113,7 @@ import {
   type UnhedgedWindow,
 } from "./evidence.ts";
 import { checkPlan, expectTransfer, predictPlan } from "./expect.ts";
-import { preconditions, preflightChecks, quoteFee } from "./preconditions.ts";
+import { pendingSettle, planLine, preconditions, preflightChecks, quoteFee, SETTLE_EPISODES } from "./preconditions.ts";
 import type { CapitalProfile } from "./profiles.ts";
 import { recordDir, writeRecord } from "./record.ts";
 import { costed, equityOf, feeEstimate, flattenReserve, limitDetail, spendLimit, spendOf, type Spend } from "./spend.ts";
@@ -169,6 +174,12 @@ export interface Supervisor {
    * then SIGTERM; stopped likewise once `spend` (the run's cap, as a child checks it) is reached, its result `capped`.
    */
   daemon(o: { fromSeq: number; deadline: number; spend?: { fromSeq: number; limitUsd: number } }): Promise<ChildResult>;
+  /**
+   * Look at the journal, reading only, every pollMs (its own pause) until `until()` holds or `ms` passed: whether it
+   * holds. A transfer a stage's children left in flight is followed by the watcher meanwhile (its tick polls our
+   * transfers and journals their arrival). At once once interrupted.
+   */
+  waitJournal(until: () => boolean, ms: number): Promise<boolean>;
 }
 
 /** Where a run acts: the live venues, a fork rehearsal of them, or (tests) sim-world. */
@@ -246,11 +257,14 @@ export interface StageRecord {
   endedAt: string;
   seconds: number;
   preconditions: AssertionResult[];
+  /** What goal run under the defaults planned first, settled before the stage (settlePending): the run's spend, not the stage's evidence. */
+  settled?: SettleRecord;
   phases: ReturnType<typeof phaseRecord>[];
   assertions: AssertionResult[];
   episodes: ReturnType<typeof attempts>;
   latencies: ReturnType<typeof latencies>;
-  transfers: { id: string; direction: Direction; amountUsd: number; feeUsd: number; hlFeeUsd: number; status: string; seconds?: number }[];
+  /** `credited`: in flight in the journal when judged, its credit already on its destination (evidence.ts creditedInFlight). */
+  transfers: { id: string; direction: Direction; amountUsd: number; feeUsd: number; hlFeeUsd: number; status: string; seconds?: number; credited?: string }[];
   fees: { estimateUsd: number; stage: Spend; cumulative: Spend };
   prices: { journaled?: EngineSnapshot["prices"]; before?: EngineSnapshot["prices"]; after?: EngineSnapshot["prices"]; deltaP?: number };
   unhedged: UnhedgedWindow[];
@@ -269,6 +283,22 @@ export interface RecoveryRecord {
   steps: { goal: string; outcome: string; reason: string }[];
   safe: boolean;
   reasons: string[];
+}
+
+/** What a stage settled first under the defaults (settlePending), for its record. */
+export interface SettleRecord {
+  /** What goal run under the defaults planned first (preconditions.ts pendingSettle). */
+  why: string;
+  /** Each child (goal run under the defaults until its episode ended): the plan it was started on, how it ended. */
+  steps: { plan: string; outcome: string; reason: string }[];
+  /** At rest after it (goal run under the defaults plans nothing): a stage that starts at rest only. */
+  rest?: boolean;
+  /** What it spent (costed over its journal window; the equity it lost, read before and after): the run's, not the stage's. */
+  spend: Spend;
+  /** Why it stopped short of what it settles, or never started. */
+  stopped?: string;
+  /** The run's spend cap stopped its child (runAcceptance flattens). */
+  capped?: string;
 }
 
 export interface RunResult {
@@ -386,8 +416,9 @@ export async function runAcceptance(venue: AcceptanceVenue, configs: RunConfigs,
     if (!/keeps watching/.test(note)) print(`  ${note}`);
   }
   const records: StageRecord[] = [];
-  // Costed from the journal; the equity loss only on a reading of both venues.
-  const spendNow = (snap?: EngineSnapshot): Spend => spendOf(costed(episodesSince(venue.journal, anchor.startSeq), transfersSince(venue.journal, anchor.startSeq)), snap ? anchor.equityUsd - equityOf(snap) : 0);
+  // Costed from the journal; the equity loss only on a reading of both venues, a transfer whose credit its destination
+  // already shows counted there only (`credited`: default as our journaled readings show it).
+  const spendNow = (snap?: EngineSnapshot, credited?: ReadonlyMap<string, string>): Spend => spendOf(costed(episodesSince(venue.journal, anchor.startSeq), transfersSince(venue.journal, anchor.startSeq)), snap ? anchor.equityUsd - equityAt(venue.journal, snap, credited) : 0);
   const saveAnchor = () => writeRecord(dir, "run", anchor);
 
   let status: RunResult["status"] = "pass";
@@ -486,7 +517,8 @@ interface StageDeps {
   raw: Children;
   swaps: SwapRecord[];
   anchor: RunAnchor;
-  spendNow(snap?: EngineSnapshot): Spend;
+  /** The run's spend on `snap` (`credited`: its in-flight transfers whose credit shows; default from the journal). */
+  spendNow(snap?: EngineSnapshot, credited?: ReadonlyMap<string, string>): Spend;
   /** What earlier live runs spent (N4). */
   priorUsd: number;
   /** The flatten reserve on the position `snap` shows, or on the run's full one when more (spend.ts flattenReserve, N5). */
@@ -503,36 +535,51 @@ async function runStage(d: StageDeps): Promise<StageRecord> {
   const startedAt = venue.now();
   // Supervised: the watcher keeps watching through the stage's reads (W); it is stopped only just before each child.
   const readBase = () => d.base.ev.readRaw({ staged: NO_STAGED });
-  const settled = await settlePending(d, readBase, startedAt + configs.acceptance.stageDeadlineSeconds * 1000);
-  if (settled) {
-    d.supervision.push(settled);
-    d.print(`  ${settled}`);
-  }
-  const fromSeq = journalSeq(venue.journal);
-  const swapsFrom = d.swaps.length;
   const done = (r: StageRecord): StageRecord => ({ ...r, endedAt: new Date(venue.now()).toISOString(), seconds: (venue.now() - startedAt) / 1000 });
+  const unread = (err: unknown, settled?: SettleRecord) => done({ ...emptyRecord(stage, o, venue, startedAt), status: "refused", reason: `the venues could not be read (${errorLine(err)}): nothing done${settled ? " after the settle (see `settled`)" : ""}`, ...(settled && { settled }) });
   let before: EngineSnapshot;
   try {
     before = await readClean(venue, readBase);
   } catch (err) {
-    return done({ ...emptyRecord(stage, o, venue, startedAt), status: "refused", reason: `the venues could not be read (${errorLine(err)}): nothing done` });
+    return unread(err);
   }
   const targets = d.base.ev.targets;
-  const pre = preconditions({
-    stage,
-    journal: venue.journal,
-    snap: before,
-    targets,
-    config: configs.base,
-    acceptance: configs.acceptance,
-    spend: d.spendNow(downOf(before) ? undefined : before),
-    priorUsd: d.priorUsd,
-    reserveUsd: d.reserveAt(before),
-    btcMove1h: await venue.btcMove1h().catch(() => Number.NaN),
-    ...(venue.live && { state: venue.command.store.load() }),
-    ...(venue.supervisor && { lock: venue.supervisor.lock() }),
-  });
-  const rec = (status: StageStatus, extra: Partial<StageRecord> = {}): StageRecord => done({ ...emptyRecord(stage, o, venue, startedAt, before.prices), status, preconditions: pre, ...extra });
+  const preOn = async (snap: EngineSnapshot) =>
+    preconditions({
+      stage,
+      journal: venue.journal,
+      snap,
+      targets,
+      config: configs.base,
+      acceptance: configs.acceptance,
+      spend: d.spendNow(downOf(snap) ? undefined : snap),
+      priorUsd: d.priorUsd,
+      reserveUsd: d.reserveAt(snap),
+      btcMove1h: await venue.btcMove1h().catch(() => Number.NaN),
+      ...(venue.live && { state: venue.command.store.load() }),
+      ...(venue.supervisor && { lock: venue.supervisor.lock() }),
+    });
+  let pre = await preOn(before);
+  // What goal run under the defaults would plan first (a pending arrival or hand-over; before a stage that starts at
+  // rest, anything): settled by children under the defaults, outside the stage's evidence, once every other
+  // precondition holds; then the preconditions again, P.rest among them.
+  const settle = await settlePending(d, readBase, before, pre, startedAt + configs.acceptance.stageDeadlineSeconds * 1000);
+  const settled = settle?.record;
+  if (settle?.after) {
+    before = settle.after;
+    pre = await preOn(before);
+  } else if (settled && settled.steps.length > 0) {
+    try {
+      before = await readClean(venue, readBase);
+    } catch (err) {
+      return unread(err, settled);
+    }
+    pre = await preOn(before);
+  }
+  const fromSeq = journalSeq(venue.journal);
+  const swapsFrom = d.swaps.length;
+  const rec = (status: StageStatus, extra: Partial<StageRecord> = {}): StageRecord => done({ ...emptyRecord(stage, o, venue, startedAt, before.prices), status, preconditions: pre, ...(settled && { settled }), ...extra });
+  if (settled?.capped) return rec("refused", { reason: `the settle under the defaults reached the run's spend cap: ${settled.capped}`, capped: settled.capped });
   if (!passed(pre)) return rec("refused", { reason: `preconditions: ${pre.filter((x) => x.status === "fail").map((x) => x.id).join(", ")}` });
 
   if (stage.readOnly) {
@@ -541,7 +588,8 @@ async function runStage(d: StageDeps): Promise<StageRecord> {
     return rec(passed(checks) ? "pass" : "fail", { assertions: checks, ...(passed(checks) ? {} : { reason: `preflight: ${checks.filter((x) => x.status === "fail").map((x) => x.id).join(", ")}` }) });
   }
 
-  const deadline = startedAt + configs.acceptance.stageDeadlineSeconds * 1000;
+  // The stage's own deadline counts from when it starts acting (a settle before it had its own, from the stage's start).
+  const deadline = venue.now() + configs.acceptance.stageDeadlineSeconds * 1000;
   // The run's limit on the position the stage starts from (its flatten reserve sized from it, or from the run's full
   // position when more: N5, so a stage that grows the position keeps what closing it may cost).
   const spend = spendCall(d.anchor.startSeq, d.limitAt(before));
@@ -742,11 +790,17 @@ async function runStage(d: StageDeps): Promise<StageRecord> {
     }
   }
 
+  // Supervised: a transfer the stage sent still in flight in the journal when its children ended (a phase that stopped
+  // part-way after sending it: L5's image, aborted) is followed by the watcher, which journals its arrival; the
+  // supervisor waits for that, reading only (it never holds the journal, so never asks the bridge, whose status()
+  // writes), rather than judge it in flight while its destination already shows the credit (L5 live: Hyperliquid showed
+  // it ≈ 12 s before Iris reported it). One still in flight after the wait is judged as the venues show it (below).
+  if (venue.supervisor) await awaitArrivals(venue.supervisor, venue, fromSeq, d.supervision, d.print);
+
   // The evidence, from the journal and the venues; the after-read at or past every withdrawal's mint.
   const toSeq = journalSeq(venue.journal);
   const trail = trailSince(venue.journal, fromSeq, toSeq);
-  const transfers = transfersSince(venue.journal, fromSeq, toSeq);
-  const minBlock = await arrivalsBlock(venue, transfers);
+  const minBlock = await arrivalsBlock(venue, transfersSince(venue.journal, fromSeq, toSeq));
   let after = before;
   try {
     after = await readClean(venue, () => d.base.ev.readRaw({ staged: NO_STAGED, ...(minBlock !== undefined && { minBlock }) }));
@@ -754,6 +808,8 @@ async function runStage(d: StageDeps): Promise<StageRecord> {
   } catch (err) {
     unjudged.push(`the stage's after-read: ${errorLine(err)}`);
   }
+  // The stage's transfers as the journal has them now (an arrival journaled meanwhile included).
+  const transfers = transfersSince(venue.journal, fromSeq, toSeq);
   const fp = finalPrices(trail);
   const ev: StageEvidence = { phases, episodes: episodesSince(venue.journal, fromSeq, toSeq), trail, transfers, swaps: d.swaps.slice(swapsFrom), before, after, ...(fp && { finalPrices: fp }) };
   let extras: VenueExtras;
@@ -764,8 +820,14 @@ async function runStage(d: StageDeps): Promise<StageRecord> {
   }
   const estimateUsd = feeEstimate(trail, ev.transfers);
   const judged = unjudged.length === 0;
-  const stageSpend = spendOf(costed(ev.episodes, ev.transfers), judged ? equityOf(before) - equityOf(after) : 0);
-  const cumulative = d.spendNow(judged ? after : undefined);
+  // A transfer the after-read counts in flight whose credit its destination already shows (the journal's arrival lags
+  // the venue's credit) is counted there only, and A5 says so: by the venues' own record of what it delivered (the
+  // live extras: a deposit's credit in Hyperliquid's ledger), else by our journaled readings (creditedInFlight).
+  const received = new Map(extras.transferChecks.flatMap((c) => (c.receivedUsd !== undefined ? [[c.transfer.id, c.receivedUsd] as const] : [])));
+  const credited = creditedInFlight(venue.journal, after, received);
+  for (const [id, how] of credited) d.print(`    transfer ${id} is in flight in the journal, its credit already on its destination (${how}): counted once, there`);
+  const stageSpend = spendOf(costed(ev.episodes, ev.transfers), judged ? equityAt(venue.journal, before) - equityOf(after, { credited }) : 0);
+  const cumulative = d.spendNow(judged ? after : undefined, credited);
   // A partial rewind's end (L7a) is judged under the defaults: its overlay is dropped once local completes.
   const endTargets = stage.endAt === "none" ? targets : (phaseTargets.at(-1) ?? targets);
   const market = configs.base.markets[configs.base.strategy.market]!;
@@ -784,6 +846,7 @@ async function runStage(d: StageDeps): Promise<StageRecord> {
         endConfig,
         transferChecks: extras.transferChecks,
         transfersRead: extras.unread === undefined,
+        credited,
         expectedTransfers: expectedTransfers(stage.phases, phases),
         swaps: { allowList: venue.swapRoutes.allowList, via: venue.swapRoutes.via, recorded: venue.swapRoutes.recorded, maxOracleDeviationBps: configs.base.execution.maxOracleDeviationBps, collateralDecimals: market.collateral.decimals, loanDecimals: market.loan.decimals, oracle: (ev.finalPrices ?? after.prices).oracle, ...(extras.executor && { executor: extras.executor }) },
         ...(extras.holdings && { holdings: extras.holdings }),
@@ -815,6 +878,7 @@ async function runStage(d: StageDeps): Promise<StageRecord> {
       hlFeeUsd: t.sourceDebitUsd,
       status: t.transfer.status,
       ...(t.arrivedAt !== undefined && { seconds: (t.arrivedAt - t.startedAt) / 1000 }),
+      ...(credited.has(t.transfer.id) && t.transfer.status !== "arrived" && { credited: `its destination shows the credit, the journal not final yet: ${credited.get(t.transfer.id)}` }),
     })),
     fees: { estimateUsd, stage: stageSpend, cumulative },
     prices: { ...(ev.finalPrices && { journaled: ev.finalPrices }), before: before.prices, after: after.prices, ...(ev.finalPrices && { deltaP: after.prices.mark / ev.finalPrices.mark - 1 }) },
@@ -830,39 +894,126 @@ async function runStage(d: StageDeps): Promise<StageRecord> {
 }
 
 /**
- * What an earlier stage left for goal run to plan before anything else: an arrival of ours not planned yet
- * (arrivals.ts pendingArrival: its stage stopped after the tick its transfer arrived in, and the watcher acts on
- * emergencies only), or a hand-over to local (an episode under a stage's overlay that the watcher's `lfa run` aborted
- * once its keys settled). The stage's plan check would see the engine plan it instead of the stage's own plan (A10),
- * so a child settles it first under the defaults (goal run until that episode ends), when the plan check predicts
- * exactly it, before a stage that starts from the open position; its episode and spend count for the run, not for the
- * stage's evidence. Returns what it did, for the record.
+ * What goal run under the defaults would plan before the stage's own plan, settled first by children under the
+ * defaults (preconditions.ts pendingSettle), outside the stage's evidence (its fromSeq and its before-read are taken
+ * after it): its episodes and spend count for the run (the cap, the authorisation across runs), not for the stage.
+ * - Before any stage from an open position: what an earlier stage left for goal run to plan first, an arrival of ours
+ *   (arrivals.ts pendingArrival: its stage stopped after the tick its transfer arrived in, and the watcher acts on
+ *   emergencies only) or a hand-over to local (an overlay's episode the watcher's `lfa run` aborted once its keys
+ *   settled), when goal run plans exactly it: one child (goal run until that episode ends). The stage's plan check
+ *   would otherwise see the engine plan it instead of the stage's own plan (A10).
+ * - Before a stage that starts at rest (StageSpec.startsAtRest: L5, L6, L6b, L7a), anything goal run plans (a re-centre
+ *   a failed earlier attempt left, as L5's aborted image did live): goal run until its episode ends, again until it
+ *   plans nothing (P.rest), at most SETTLE_EPISODES children and within the stage deadline from the stage's start. Never
+ *   an emergency or the hedge restore (the watcher's: P.state or P.rest then refuses the stage).
+ * Only where the stage could start: every other precondition holds on the reading before it (the lock, nothing open,
+ * the state, the run's spend under its limit, BTC's hour); and before each child the run's spend is under its limit on
+ * the reading then, each child stopping at it (as a phase's does: the run then flattens). Returns its record, and the
+ * reading after it when it took one.
  */
-async function settlePending(d: StageDeps, read: () => Promise<EngineSnapshot>, deadline: number): Promise<string | undefined> {
+async function settlePending(d: StageDeps, read: () => Promise<EngineSnapshot>, first: EngineSnapshot, pre: readonly AssertionResult[], deadline: number): Promise<{ record: SettleRecord; after?: EngineSnapshot } | undefined> {
   const { venue, configs } = d;
+  const deps = { config: configs.base, targets: d.base.ev.targets, journal: venue.journal };
   // Never before a read-only stage (L0), nor on a stage that starts from no position (goal start plans no arrival; a
   // hand-over left there shows in its plan check, which then stops it before it acts).
-  if (d.stage.readOnly || d.stage.from !== "hedged") return undefined;
-  const arrival = pendingArrival(venue.journal);
-  const handover = handoverOf(new EpisodeLog(venue.journal).newestFirst());
-  if (!arrival && !handover) return undefined;
-  const what = handover ? `a hand-over to goal ${handover.goal.kind}` : `transfer ${arrival!.id}'s arrival (${arrival!.usd.toFixed(2)} USDC ${arrival!.direction})`;
-  let snap: EngineSnapshot;
-  try {
-    snap = await readClean(venue, read);
-  } catch (err) {
-    return `${what} is pending, not settled: the venues could not be read (${errorLine(err)})`;
+  if (downOf(first)) return undefined;
+  const pending = pendingSettle(d.stage, first, deps);
+  if (!pending) return undefined;
+  const rest = d.stage.startsAtRest !== undefined;
+  const record: SettleRecord = { why: pending.what, steps: [], spend: spendOf(0, 0) };
+  const finish = (stopped?: string) => {
+    if (stopped) record.stopped = stopped;
+    d.print(`  settle first, under the defaults: ${record.why}${record.steps.length ? ` → ${record.steps.map((s) => `${s.plan} ${s.outcome}`).join(", ")}` : ""}${record.rest ? "; at rest" : ""}${record.stopped ? `; ${record.stopped}` : ""}`);
+  };
+  if (!pending.settles) {
+    finish(`not settled: goal run plans ${planLine(pending.plan)} first (${pending.plan.reason}): ${rest ? "the watcher's to act on" : "left to the stage's plan check"}`);
+    return { record };
   }
-  if (downOf(snap)) return `${what} is pending, not settled: a venue could not be read (${downOf(snap)})`;
-  const targets = d.base.ev.targets;
-  const plan = predictPlan({ kind: "run" }, snap, { config: configs.base, targets, policy: rebalancePolicy(configs.base, targets), journal: venue.journal });
-  const settles = handover ? plan.kind !== "emergency" && plan.kind !== "hedge" : plan.kind === "arrival";
-  if (!settles) return `${what} is pending; goal run plans ${plan.kind} first, not it: left to the stage's plan check`;
-  const call: ChildCall = { label: "settle", run: { goal: { kind: "run" }, until: "episode" }, fromSeq: journalSeq(venue.journal), deadline, spend: spendCall(d.anchor.startSeq, d.limitAt(snap)), configHash: configHash(configs.base) };
-  const r = await d.children.run(call, { restarted: false }).catch((err: unknown) => ({ exit: "done" as const, outcome: "failed" as const, error: errorLine(err), ticks: [], swaps: [] }));
-  d.swaps.push(...r.swaps);
-  const left = pendingArrival(venue.journal) ?? handoverOf(new EpisodeLog(venue.journal).newestFirst());
-  return `${what} was pending (an earlier stage stopped before goal run planned it): settled first under the defaults (${plan.kind}: ${plan.reason}), ${r.exit === "killed" ? "killed" : `ended ${r.outcome}${r.error ? ` (${r.error})` : ""}`}${left ? "; still pending: the stage's plan check decides" : ""}`;
+  const refusing = pre.filter((x) => x.status === "fail" && x.id !== "P.rest").map((x) => x.id);
+  if (refusing.length > 0) {
+    finish(`not settled: the stage's preconditions refuse it (${refusing.join(", ")})`);
+    return { record };
+  }
+  const fromSeq = journalSeq(venue.journal);
+  let snap = first;
+  let p: typeof pending | undefined = pending;
+  for (;;) {
+    if (record.steps.length >= SETTLE_EPISODES) {
+      record.stopped = `still not at rest after ${SETTLE_EPISODES} episodes: ${p.what}`;
+      break;
+    }
+    if (venue.now() >= deadline) {
+      record.stopped = `the stage deadline (${configs.acceptance.stageDeadlineSeconds} s from the stage's start) passed: ${p.what}`;
+      break;
+    }
+    // The run's cap before each child, on the reading now: a settle never starts past the run's stop.
+    const limit = d.limitAt(snap);
+    const spent = d.spendNow(snap);
+    if (spent.usd >= limit) {
+      record.stopped = `not settled further: the run's spend ${spent.usd.toFixed(2)} USD reached its limit (${limit.toFixed(2)})`;
+      break;
+    }
+    const call: ChildCall = { label: "settle", run: { goal: { kind: "run" }, until: "episode" }, fromSeq: journalSeq(venue.journal), deadline, spend: spendCall(d.anchor.startSeq, limit), configHash: configHash(configs.base) };
+    const r = await d.children.run(call, { restarted: false }).catch((err: unknown): ChildResult => ({ exit: "done", outcome: "failed", error: errorLine(err), ticks: [], swaps: [] }));
+    d.swaps.push(...r.swaps);
+    record.steps.push({ plan: planLine(p.plan), outcome: r.exit === "killed" ? "killed" : (r.outcome ?? "failed"), reason: r.error ?? r.reason ?? "" });
+    if (r.capped) {
+      record.capped = r.capped;
+      break;
+    }
+    if (r.exit === "killed" || r.outcome !== "idle") {
+      record.stopped = `its child ${r.exit === "killed" ? "was killed" : `ended ${r.outcome}`}${r.error ? ` (${r.error})` : ""}`;
+      break;
+    }
+    try {
+      snap = await readClean(venue, read);
+    } catch (err) {
+      record.stopped = `the venues could not be read after it (${errorLine(err)})`;
+      break;
+    }
+    if (downOf(snap)) {
+      record.stopped = `a venue could not be read after it (${downOf(snap)})`;
+      break;
+    }
+    p = pendingSettle(d.stage, snap, deps);
+    if (!p) break;
+    if (!rest) {
+      record.stopped = `still pending: ${p.what}: the stage's plan check decides`;
+      break;
+    }
+    if (!p.settles) {
+      record.stopped = `goal run then plans ${planLine(p.plan)} (${p.plan.reason}): the watcher's to act on, not settled`;
+      break;
+    }
+  }
+  if (rest) record.rest = p === undefined;
+  const after = snap === first || downOf(snap) ? undefined : snap;
+  const window = { episodes: episodesSince(venue.journal, fromSeq), transfers: transfersSince(venue.journal, fromSeq) };
+  record.spend = spendOf(costed(window.episodes, window.transfers), after ? equityAt(venue.journal, first) - equityAt(venue.journal, after) : 0);
+  finish();
+  return { record, ...(after && { after }) };
+}
+
+/** How long the supervisor waits for the journal to record the arrival of a transfer a stage's children left in flight (a transfer takes ≈ 20–35 s, Iris reports a CCTP forward ≈ 10 s after its credit, the watcher ticks every 12 s). */
+const ARRIVAL_WAIT_MS = 90_000;
+
+/**
+ * Supervised: the stage's transfers still in flight in the journal (since `fromSeq`), waited for, reading only, until
+ * the journal records them arrived or failed (the watcher follows them), at most ARRIVAL_WAIT_MS. Said in `notes`.
+ */
+async function awaitArrivals(sup: Supervisor, venue: Pick<AcceptanceVenue, "journal" | "now">, fromSeq: number, notes: string[], print: (line: string) => void): Promise<void> {
+  const open = () => transfersSince(venue.journal, fromSeq).filter((t) => t.transfer.status !== "arrived" && t.transfer.status !== "failed");
+  const left = open();
+  if (left.length === 0) return;
+  const ids = left.map((t) => `${t.transfer.id} (${t.transfer.status})`).join(", ");
+  const since = venue.now();
+  const final = await sup.waitJournal(() => open().length === 0, ARRIVAL_WAIT_MS);
+  const s = ((venue.now() - since) / 1000).toFixed(0);
+  const line = final
+    ? `in flight when the stage's children ended: ${ids}; the watcher followed it to the journal's ${transfersSince(venue.journal, fromSeq).filter((t) => left.some((x) => x.transfer.id === t.transfer.id)).map((t) => t.transfer.status).join(", ")} in ${s} s, before the stage was judged`
+    : `in flight when the stage's children ended: ${ids}; still so in the journal after ${s} s: judged as the venues show it (a credit its destination already shows counted once)`;
+  notes.push(line);
+  print(`  ${line}`);
 }
 
 /** The highest block of the stage's arrived withdrawals' mints (Base), where the venue can read it. */
@@ -1142,7 +1293,13 @@ export function runRefusal(latest: { dir: string; anchor: RunAnchor } | undefine
 
 /** What a run anchored at `anchor` has spent by the reading `snap` (costed from the journal, the equity loss). */
 const spentSince = (journal: Journal, anchor: RunAnchor, snap: EngineSnapshot): Spend =>
-  spendOf(costed(episodesSince(journal, anchor.startSeq), transfersSince(journal, anchor.startSeq)), anchor.equityUsd - equityOf(snap));
+  spendOf(costed(episodesSince(journal, anchor.startSeq), transfersSince(journal, anchor.startSeq)), anchor.equityUsd - equityAt(journal, snap));
+
+/**
+ * The equity of `snap` (spend.ts equityOf) with each transfer it counts in flight whose credit its destination already
+ * shows counted there only: `credited`, default as our journaled readings show it (evidence.ts creditedInFlight).
+ */
+const equityAt = (journal: Journal, snap: EngineSnapshot, credited?: ReadonlyMap<string, string>) => equityOf(snap, { credited: credited ?? creditedInFlight(journal, snap) });
 
 /**
  * Continue the latest live run (see runRefusal), else start one at `seq` and the equity of `snap`, with what the live
@@ -1166,7 +1323,7 @@ function openRun(venue: AcceptanceVenue, o: RunOptions, seq: number, snap: Engin
   }
   const at = venue.now();
   const dir = recordDir(venue.logsDir, at, venue.label === "live" ? undefined : venue.label);
-  const anchor: RunAnchor = { startedAt: at, startSeq: seq, equityUsd: equityOf(snap), venue: venue.label, profile: o.profile.name, method: o.method, stages: [], ...(priorUsd !== undefined && { priorUsd }), ...(previous && { previous }) };
+  const anchor: RunAnchor = { startedAt: at, startSeq: seq, equityUsd: equityAt(venue.journal, snap), venue: venue.label, profile: o.profile.name, method: o.method, stages: [], ...(priorUsd !== undefined && { priorUsd }), ...(previous && { previous }) };
   writeRecord(dir, "run", anchor);
   return { dir, anchor, continued: false };
 }

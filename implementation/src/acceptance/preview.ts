@@ -1,8 +1,9 @@
 /**
  * `lfa acceptance --plan`: what a run would do, read-only, for the R4 audit (SERVICE-PLAN P8b): the configs and the
  * derived targets, the balances read now and BTC's move in the hour, each selected stage (its phases, triggers by the
- * method, drills, the plan each phase must make, whether it can run at this capital, its cost), the predicted plan of
- * the first stage from the balances now, the abort paths, and the spend estimate against the cap.
+ * method, drills, the plan each phase must make, whether it can run at this capital, its cost, whether it starts only at
+ * rest), what the first stage would settle first under the defaults and its predicted plan from the balances now, the
+ * abort paths, and the spend estimate against the cap.
  */
 import type { EngineSnapshot } from "../engine/types.ts";
 import { distances, rebalancePolicy } from "../rebalance/policy.ts";
@@ -11,6 +12,7 @@ import type { Journal } from "../state/journal.ts";
 import { pp as pct } from "./assertions.ts";
 import type { RunConfigs } from "./config.ts";
 import { checkPlan, expectTransfer, predictPlan, type ExpectedPlan } from "./expect.ts";
+import { pendingSettle, planLine, SETTLE_EPISODES } from "./preconditions.ts";
 import type { CapitalProfile } from "./profiles.ts";
 import { equityOf, flattenReserve, limitDetail, spendLimit, worstCloseUsd } from "./spend.ts";
 import type { PhaseContext, StageSpec, TriggerMethod } from "./stages.ts";
@@ -79,6 +81,19 @@ export function previewLines(p: PreviewInput): string[] {
     if (!cannot) cost += estimate;
     out.push(`${s.id} ${s.title} — proves requirement(s) ${s.proves.join(", ")}; from ${s.from}${cannot ? ` — CANNOT RUN at $${profile.name}: ${cannot}` : ` — ≈ ${usd(estimate)}`}`);
     if (s.readOnly) out.push("    checks only: the signer is the account's own key, the balances within the profile's bounds, idle, no key open, the lock free, the executor verified, swap-service /health, Iris, CCTP fast quotes both ways within the caps, Hyperliquid's mark within 0.5% of the oracle");
+    if (s.startsAtRest) out.push(`    starts only at rest (P.rest: goal run under the defaults plans nothing; what it plans is settled first, under the defaults): ${s.startsAtRest}`);
+    // The first stage, from the balances now: what it would settle first under the defaults (harness.ts settlePending;
+    // read-only here: predicted, nothing settled), and so whether its first phase can be predicted from them.
+    const settle = s === first && !cannot && p.snap !== undefined && p.journal !== undefined && s.from === "hedged" && p.snap.policy.collateral > 0 && p.snap.policy.short > 0 ? pendingSettle(s, p.snap, { config: c, targets: t, journal: p.journal }) : undefined;
+    if (s === first && s.startsAtRest && !settle && p.snap !== undefined && p.journal !== undefined && s.from === "hedged" && p.snap.policy.collateral > 0) out.push("    now: at rest (goal run under the defaults plans nothing): nothing to settle first");
+    if (settle) {
+      out.push(`    now: ${settle.what}`);
+      out.push(
+        settle.settles
+          ? `    settles that first under the defaults (a child per episode, goal run until it ends${s.startsAtRest ? `, until goal run plans nothing: at most ${SETTLE_EPISODES} episodes, within the stage deadline` : ""}; its spend the run's, under its cap, not the stage's evidence), then the preconditions again${s.startsAtRest ? " (P.rest)" : ""}`
+          : `    not settled first (goal run plans ${planLine(settle.plan)}: ${s.startsAtRest ? "the watcher's to act on; P.state or P.rest refuses the stage" : "the stage's plan check decides"})`,
+      );
+    }
     for (const [j, ph] of s.phases.entries()) {
       // Triggers and goals computed from the reading only where it is the stage's starting state (idle or hedged).
       const open = p.snap !== undefined && p.snap.policy.collateral > 0 && p.snap.policy.short > 0;
@@ -91,7 +106,8 @@ export function previewLines(p: PreviewInput): string[] {
       // The first stage's first phase, predicted from the balances now when they are its starting state.
       const predict = s === first && j === 0 && p.journal !== undefined;
       if (predict && !ctx) out.push(`       now: the balances are not this stage's starting state (${s.from})`);
-      if (predict && ctx) {
+      if (predict && ctx && settle?.settles) out.push("       now: not predicted from the balances now: the settle moves the position first");
+      if (predict && ctx && !settle?.settles) {
         const trig = ph.trigger?.(ctx);
         if (trig?.skip) out.push(`       now: skipped (${trig.skip})`);
         else {
