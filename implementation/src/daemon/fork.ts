@@ -12,7 +12,7 @@
 import { createPublicClient, createTestClient, createWalletClient, formatUnits, http, keccak256, toHex, type Address, type Chain, type PublicClient, type TestClient } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
 import type { EvmChain } from "../bridge/addresses.ts";
-import { FAKE_BRIDGE_FEES, FakeBridge, forkUsdc } from "../bridge/fake.ts";
+import { fakeBridgeFees, FakeBridge, forkUsdc, type FakeHlWithdrawFee } from "../bridge/fake.ts";
 import { prepareFork, startRehearsal } from "../chain/rehearsal.ts";
 import { PinnedReader, viemChain } from "../chain/rpc.ts";
 import { sendCalls } from "../chain/send.ts";
@@ -90,17 +90,18 @@ export function walletBalance(fork: Pick<DemoFork, "client" | "test">, token: Ad
 }
 
 /**
- * The demo's fake bridge (see the module comment): FakeBridge on `journal`, at FAKE_BRIDGE_FEES and `delayMs`, its fork
+ * The demo's fake bridge (see the module comment): FakeBridge on `journal`, at FAKE_BRIDGE_FEES (Hyperliquid's
+ * withdrawal fee its $1, or with `hlWithdrawFee` "gas" HyperEVM's gas alone: fakeBridgeFees) and `delayMs`, its fork
  * side the wallet's USDC on the fork (`balance`) and its Hyperliquid side the paper venue, each move once per transfer
  * through the paper file's ledger.
  */
-export function demoBridge(o: { journal: Journal; chain: EvmChain; file: PaperFile; balance: ForkBalance; user: Address; delayMs: number; now?: () => number }): FakeBridge {
+export function demoBridge(o: { journal: Journal; chain: EvmChain; file: PaperFile; balance: ForkBalance; user: Address; delayMs: number; hlWithdrawFee?: FakeHlWithdrawFee; now?: () => number }): FakeBridge {
   const { file, balance } = o;
   return new FakeBridge({
     journal: o.journal,
     chain: o.chain,
     delayMs: o.delayMs,
-    fee: FAKE_BRIDGE_FEES,
+    fee: fakeBridgeFees(o.hlWithdrawFee),
     recipients: { toHyperCore: file.paper.account, fromHyperCore: o.user },
     debit: async (t, total) => {
       if (t.direction === "toHyperCore") await file.forkOnce(`debit:${t.id}`, -total, balance.read, balance.write);

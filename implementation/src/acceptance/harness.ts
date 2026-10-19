@@ -9,29 +9,35 @@
  *   that takes it and ticks the engine until quiescent; a drilled kill SIGKILLs it and the supervisor starts a new one
  *   with the same overlay (the same config hash: the episode resumes). L5's re-centre is the unmodified daemon: `lfa run`
  *   with LFA_FAULTS and --drill stripped, stopped with SIGTERM once the journal shows it quiescent, before the
- *   supervisor does anything itself. Between stages `lfa run --emergency-only` watches the position (it outlives the
- *   invocation: a reviewer reads each stage's record before the next `--only`); each stage stops it first. A supervisor
- *   that dies leaves its child's episode under the overlay's hash: the child stops after its tick and starts the
- *   watcher, whose `lfa run` aborts it to `local` once its keys settle; an interrupted one (Ctrl-C, SIGTERM, a
- *   terminal's hangup) stops the child after its tick and starts the watcher itself before it exits.
+ *   supervisor does anything itself. `lfa run --emergency-only` watches the position whenever no child runs (W): between
+ *   stages (it outlives the invocation: a reviewer reads each stage's record before the next `--only`), and within a
+ *   stage through the supervisor's own reads (preconditions, plan checks, evidence, recovery's verdicts): it is stopped
+ *   just before each child starts and started again just after the child ends (never between a drilled kill and its
+ *   restart, which resumes the overlay's episode the watcher would abort). A supervisor that dies while a child runs
+ *   leaves its episode under the overlay's hash: the child stops after its tick and starts the watcher, whose `lfa run`
+ *   aborts it to `local` once its keys settle; one that dies while no child runs leaves the watcher watching; an
+ *   interrupted one (Ctrl-C, SIGTERM, a terminal's hangup) stops the child after its tick and starts the watcher itself
+ *   before it exits.
  * - in-process (a fork rehearsal; sim-world in the unit tests): runChild in this process, a drilled kill a
  *   SimulatedKill that rebuilds everything in-process (`restarted`), as a new child would.
  *
  * For each stage:
- * 1. (Supervised) Stop the between-stage watcher (SIGTERM, then wait for it to exit). Then what an earlier stage left
- *    for goal run to plan first (an arrival of ours, or a hand-over to local: a stage interrupted after its transfer
- *    arrived, or whose open episode the watcher aborted) is settled by a child under the defaults, outside the stage's
- *    evidence (settlePending): the stage's plan check would see the engine plan it instead of the stage's plan.
- * 2. Preconditions (preconditions.ts): the journal's writer lock (supervised: free; in-process: this run's), no key
- *    open, the expected state from the venue reads and the data directory, spend under maxSpendUsd −
- *    flattenReserveUsd, BTC moved < 1.5% in the hour.
+ * 1. What an earlier stage left for goal run to plan first (an arrival of ours, or a hand-over to local: a stage
+ *    interrupted after its transfer arrived, or whose open episode the watcher aborted) is settled by a child under the
+ *    defaults, outside the stage's evidence (settlePending): the stage's plan check would see the engine plan it
+ *    instead of the stage's plan.
+ * 2. Preconditions (preconditions.ts): the journal's writer lock (supervised: free or this run's watcher's; in-process:
+ *    this run's), no key open, the expected state from the venue reads and the data directory, spend under the run's
+ *    limit (spend.ts spendLimit), BTC moved < 1.5% in the hour.
  * 3. Each phase: its trigger (stages.ts: an overlay, an image, a fork price move, or the defaults) and its journaled
  *    setup (the operator's `lfa bridge`, a child); then the plan check before acting (expect.ts: kind, cause, step
  *    kinds, and the transfer's direction only when |excess| > minTransferUsd + fees). A mismatch stops the stage before
  *    it acts (`--from Lk` reruns it), recovering whatever an earlier phase left. A trigger that finds nothing to act on
  *    skips an optional phase (the "then the defaults" relevers); any other phase skipped ends the stage "skipped",
  *    never "pass": a stage that did nothing proves nothing.
- * 4. The phase's child, driving its goal to its end: its drill armed only with --drill (LFA_FAULTS = the phase's spec,
+ * 4. (Supervised) The watcher stopped; the plan check stale if an episode was journaled since it read (the watcher
+ *    acted meanwhile): the phase stops before it acts. The phase's child, driving its goal to its end: its drill armed
+ *    only with --drill (LFA_FAULTS = the phase's spec,
  *    LFA_FAULTS_SINCE = the journal's last seq at the stage's start: an earlier stage's firings and recoveries never
  *    consume or disarm it), restarted with the same overlay after a drilled kill; the stage deadline disarms its
  *    `reject until` faults and ends it. A phase marked `until: "episode"` (L6, L6b) stops at its first episode's end:
@@ -41,7 +47,8 @@
  *    it, flagged in `down`): retried, else the stage "could not be judged". The after-read is taken at or past the
  *    block of every withdrawal's mint (Circle's forwarded mint raises no read-your-writes floor of ours).
  * 6. The record, logs/acceptance-<ts>/Lk.json (record.ts).
- * 7. (Supervised) `lfa run --emergency-only` restarted, the position open, until the next stage.
+ * 7. (Supervised) `lfa run --emergency-only` watching (waited for until it holds the journal), the position open,
+ *    until the next stage; stopped when nothing is open.
  *
  * Every failure after the preconditions lands in the stage's record and its recovery, never in an exception: the
  * engine builds, the setup, the plan check's reading, a killed child's restart and the venue reads are each retried
@@ -50,15 +57,18 @@
  * local under the defaults, with the engine's invariants, an emergency and the hedge restore, first; flat when still
  * unsafe; the hedge restore alone when even flat fails), then the run stops; `--from` resumes.
  *
- * Spend is capped: at maxSpendUsd − flattenReserveUsd (checked by the child after every tick, by the supervisor at
- * every look while `lfa run` runs a daemon phase, and by the supervisor after every stage, whatever its status) the run stops and flattens, which the reserve pays for; the run is then
- * "capped" and no stage starts on it again. A run spans invocations: `--only Lk` continues the latest live run that is
- * not complete (its run.json keeps the run's starting equity and journal position, and what it has spent), so the cap
- * counts every stage of it, reruns included; a capped run, or one under another capital profile, is refused, and a new
- * run needs `--new-run --acknowledge-spend <usd>` with at least what the previous one spent.
+ * Spend is capped (spend.ts spendLimit: the run's maxSpendUsd, or what maxTotalSpendUsd leaves after every earlier
+ * live run's spend, less the flatten reserve sized from the larger of the position and the run's full one: N5): at the
+ * limit (checked by the child after every tick, by the supervisor at every look while `lfa run` runs a daemon phase,
+ * and by the supervisor after every stage, whatever its status) the run stops and flattens, which the reserve pays for; the run is then "capped" and no stage
+ * starts on it again. A run spans invocations: `--only Lk` continues the latest live run that is not complete (its
+ * run.json keeps the run's starting equity and journal position, what earlier runs had spent, and what it has spent),
+ * so the cap counts every stage of it, reruns included; a capped run, or one under another capital profile, is
+ * refused, and a new run needs `--new-run --acknowledge-spend <usd>` with at least what the previous one spent, and
+ * is refused once the runs' spend leaves no stage room under maxTotalSpendUsd (N4).
  */
 import { existsSync, readdirSync, readFileSync } from "node:fs";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { formatUnits } from "viem";
 import type { TransferRequest } from "../bridge/command.ts";
 import type { Direction, Transfer } from "../bridge/types.ts";
@@ -72,7 +82,7 @@ import type { Config } from "../config/schema.ts";
 import { pendingArrival } from "../engine/arrivals.ts";
 import { EpisodeLog, NO_STAGED } from "../engine/episode.ts";
 import { handoverOf, isSafe, startRebalances } from "../engine/safe.ts";
-import { configHash, NO_FAULTS, type EngineSnapshot, type Faults, type Goal, type ReadFresh } from "../engine/types.ts";
+import { configHash, NO_FAULTS, type AcceptanceConfig, type EngineSnapshot, type Faults, type Goal, type ReadFresh } from "../engine/types.ts";
 import { isKill } from "../exec/drill.ts";
 import { rebalancePolicy } from "../rebalance/policy.ts";
 import type { Journal } from "../state/journal.ts";
@@ -82,6 +92,7 @@ import { downOf, drillFaults, FAULTS_SINCE, readClean, retrying, runChild, spend
 import type { RunConfigs } from "./config.ts";
 import {
   attempts,
+  episodeSeq,
   episodesSince,
   finalPrices,
   journalSeq,
@@ -100,7 +111,7 @@ import { checkPlan, expectTransfer, predictPlan } from "./expect.ts";
 import { preconditions, preflightChecks, quoteFee } from "./preconditions.ts";
 import type { CapitalProfile } from "./profiles.ts";
 import { recordDir, writeRecord } from "./record.ts";
-import { costed, equityOf, feeEstimate, spendLimit, spendOf, type Spend } from "./spend.ts";
+import { costed, equityOf, feeEstimate, flattenReserve, limitDetail, spendLimit, spendOf, type Spend } from "./spend.ts";
 import type { PhaseContext, StagePhase, StageSpec, TriggerMethod } from "./stages.ts";
 
 /** The engine on the venue under one config, with what the commands print through. */
@@ -125,8 +136,13 @@ export interface VenueExtras {
 
 /** How the harness runs a child: in this process (runChild), or as a process (a Supervisor's). */
 export interface Children {
-  /** Run `call` to its end; `restarted`: a new child after a drilled kill of the previous one. */
-  run(call: ChildCall, o: { restarted: boolean }): Promise<ChildResult>;
+  /**
+   * Run `call` to its end; `restarted`: a new child after a drilled kill of the previous one. `planCheckedAt`: a phase's
+   * first child, the journal's last episode entry (evidence.ts episodeSeq) when its plan check read the venues: a
+   * supervised child that could not start is not started again once an episode was journaled after it (the watcher
+   * that ran meanwhile acted: the plan check no longer holds, W).
+   */
+  run(call: ChildCall, o: { restarted: boolean; planCheckedAt?: number }): Promise<ChildResult>;
 }
 
 /**
@@ -135,12 +151,19 @@ export interface Children {
  */
 export interface Supervisor {
   children: Children;
-  /** P.lock: the journal's writer lock is free (no `lfa run`, no child, no other writer holds it). */
+  /**
+   * P.lock: the journal's writer lock is free, or held by this run's watcher (stopped just before each child takes it);
+   * not by `lfa run`, lfa.service, a child or any other writer.
+   */
   lock(): AssertionResult;
-  /** Stop the between-stage `lfa run --emergency-only` (SIGTERM, then wait for it to exit). What it did, for the record. */
+  /** Stop the watcher, `lfa run --emergency-only` (SIGTERM, then wait for it to exit). What it did, for the record. */
   unwatch(): Promise<string>;
-  /** Start `lfa run --emergency-only` to watch the position until the next stage (it outlives this invocation). */
-  watch(): Promise<string>;
+  /**
+   * Have `lfa run --emergency-only` watch the position (it outlives this invocation): the one running is kept, else one
+   * is started. `wait` (default true): until it holds the journal (a stage's end); false: started and recorded only
+   * (between a stage's children: the next child stops it at once). `by`: who started it, for its record.
+   */
+  watch(o?: { wait?: boolean; by?: string }): Promise<string>;
   /**
    * A `daemon` phase: `lfa run` (LFA_FAULTS and --drill stripped) until the journal shows it quiescent after `fromSeq`,
    * then SIGTERM; stopped likewise once `spend` (the run's cap, as a child checks it) is reached, its result `capped`.
@@ -267,6 +290,11 @@ export interface RunAnchor {
   stages: { stage: string; status: StageStatus; at: string }[];
   /** What the run had spent when its anchor was last saved. */
   spent?: Spend;
+  /**
+   * What the live runs before this one had spent when it started (each by its record, the one it followed as measured
+   * then): the authorisation across runs (maxTotalSpendUsd) counts it with this run's spend (N4).
+   */
+  priorUsd?: number;
   /** L8 passed: the run is complete (the next invocation starts another). */
   complete?: string;
   /** The spend cap stopped it (why): no stage starts on it again, and a new run needs --new-run --acknowledge-spend. */
@@ -321,7 +349,9 @@ export async function runAcceptance(venue: AcceptanceVenue, configs: RunConfigs,
   if (configHash(parseConfig(deepMerge(configs.raw, o.profile.config))) !== configHash(configs.base)) refused.push(`the run's configs were not built with the $${o.profile.name} profile's overrides`);
   if (refused.length > 0) throw new Error(`acceptance refused: ${refused.join("; ")}`);
   const swaps: SwapRecord[] = [];
-  const children = venue.supervisor?.children ?? inProcessChildren(venue, configs, print);
+  /** The children as started (the phases' own, restarted after a drilled kill); `watched` around each one-shot child. */
+  const raw = venue.supervisor?.children ?? inProcessChildren(venue, configs, print);
+  const watched = (notes: string[]): Children => (venue.supervisor ? watchedChildren(venue.supervisor, notes, print) : raw);
   // Nothing has acted yet: a failure to build or read here only stops the run. This engine only reads.
   const base = await retrying(venue, "the engine under the defaults", () => venue.engine(configs.base, NO_FAULTS, { restarted: false, swaps: [] }), { print });
   const readBase = () => base.ev.readRaw({ staged: NO_STAGED });
@@ -335,21 +365,36 @@ export async function runAcceptance(venue: AcceptanceVenue, configs: RunConfigs,
   };
 
   // The run: the latest live one not complete continued (the spend cap spans --only invocations), else a new one.
-  const opened = openRun(venue, o, journalSeq(venue.journal), last);
+  const slippageBps = configs.base.execution.slippageBps;
+  /** The run's full position per leg on `equityUsd` (both legs at the defaults' leverage): what a stage may grow it to. */
+  const fullLeg = (equityUsd: number) => equityUsd * base.ev.targets.leverage;
+  const opened = openRun(venue, o, journalSeq(venue.journal), last, configs.acceptance, flattenReserve(configs.acceptance, last, slippageBps, { fullLegUsd: fullLeg(equityOf(last)) }));
   const { dir, anchor } = opened;
-  print(`Acceptance ${opened.continued ? "run continued" : "run"}: ${dir} (${venue.label}${venue.supervisor ? ", supervised: each child a process" : ""}, method ${o.method}, capital profile $${o.profile.name}; spend cap ${configs.acceptance.maxSpendUsd} USD, flatten reserve ${configs.acceptance.flattenReserveUsd})`);
+  const priorUsd = anchor.priorUsd ?? (venue.label === "live" ? olderRunsUsd(venue.logsDir, dir) : 0);
+  const fullLegUsd = fullLeg(anchor.equityUsd);
+  /** The flatten reserve on the position `snap` shows (default the last reading), or on the run's full one when more (N5). */
+  const reserveAt = (snap?: EngineSnapshot) => flattenReserve(configs.acceptance, snap ?? last, slippageBps, { fullLegUsd });
+  /** The run's spend limit on the position `snap` shows (default the last reading): spend.ts spendLimit. */
+  const limits = (snap?: EngineSnapshot) => ({ priorUsd, reserveUsd: reserveAt(snap), sizedAt: `on the larger of the position now and the run's full one (≈ $${fullLegUsd.toFixed(0)} per leg)` });
+  const limitAt = (snap?: EngineSnapshot) => spendLimit(configs.acceptance, limits(snap));
+  print(`Acceptance ${opened.continued ? "run continued" : "run"}: ${dir} (${venue.label}${venue.supervisor ? ", supervised: each child a process" : ""}, method ${o.method}, capital profile $${o.profile.name}; spend cap ${configs.acceptance.maxSpendUsd} USD${priorUsd > 0 ? `, ${(configs.acceptance.maxTotalSpendUsd - priorUsd).toFixed(2)} left of the ${configs.acceptance.maxTotalSpendUsd} authorised across runs` : ""}; stops at ${limitDetail(configs.acceptance, limits())})`);
   if (anchor.previous) print(`  (after ${anchor.previous.dir}, which spent ${anchor.previous.spentUsd.toFixed(2)} USD: acknowledged ${anchor.previous.acknowledgedUsd.toFixed(2)})`);
+  // Supervised (W): an open position is watched from the start, the run's own reads included (the watcher left by the
+  // last invocation is kept; none is started beside another writer, which P.lock then refuses).
+  if (venue.supervisor && isOpen(last) && venue.supervisor.lock().status === "pass") {
+    const note = await venue.supervisor.watch({ wait: false, by: "the supervisor, at the run's start" });
+    if (!/keeps watching/.test(note)) print(`  ${note}`);
+  }
   const records: StageRecord[] = [];
-  const limit = spendLimit(configs.acceptance);
   // Costed from the journal; the equity loss only on a reading of both venues.
   const spendNow = (snap?: EngineSnapshot): Spend => spendOf(costed(episodesSince(venue.journal, anchor.startSeq), transfersSince(venue.journal, anchor.startSeq)), snap ? anchor.equityUsd - equityOf(snap) : 0);
   const saveAnchor = () => writeRecord(dir, "run", anchor);
 
   let status: RunResult["status"] = "pass";
   let reason: string | undefined;
-  /** Supervised: the reading the last watcher was started on (the run's end: nothing is read beside a watcher). */
-  let watched: EngineSnapshot | undefined;
-  let watchedAny = false;
+  /** Supervised: the reading the last stage's end was judged on (the watcher kept or stopped by it): the run's end. */
+  let ended: EngineSnapshot | undefined;
+  let endedAny = false;
   for (const stage of o.stages) {
     const cannot = o.profile.cannot[stage.id];
     if (cannot) {
@@ -363,13 +408,16 @@ export async function runAcceptance(venue: AcceptanceVenue, configs: RunConfigs,
     const startedAt = venue.now();
     let r: StageRecord;
     const supervision: string[] = [];
+    const children = watched(supervision);
     try {
-      r = await runStage({ venue, configs, o, stage, base, children, swaps, anchor, spendNow, print, supervision });
+      r = await runStage({ venue, configs, o, stage, base, children, raw, swaps, anchor, spendNow, priorUsd, reserveAt, limitAt, print, supervision });
     } catch (err) {
       // runStage records every failure after its preconditions; anything else lands here: recovered on the defaults
       // as if the stage stopped part-way, recorded, and the run stops.
       print(`  the harness failed in ${stage.id}: ${errorLine(err)}`);
       const why = `the harness failed in ${stage.id}: ${errorLine(err)}`;
+      // Supervised: the watcher on again, if the failure came between its stop and a child's start.
+      if (venue.supervisor) await afterChild(venue.supervisor, supervision, print);
       r = { ...emptyRecord(stage, o, venue, startedAt, last.prices), status: "fail", reason: why, endedAt: new Date(venue.now()).toISOString(), recovery: await recover(venue, configs, children, print, why, { partway: true }) };
     }
     records.push(r);
@@ -381,8 +429,8 @@ export async function runAcceptance(venue: AcceptanceVenue, configs: RunConfigs,
     const snap = await tryRead();
     const spend = spendNow(snap);
     anchor.spent = spend;
-    if (r.capped || spend.usd >= limit) {
-      const why = r.capped ?? `spend ${spend.usd.toFixed(2)} USD (costed ${spend.costedUsd.toFixed(2)}, loss ${spend.lossUsd.toFixed(2)}) reached maxSpendUsd − flattenReserveUsd (${limit.toFixed(2)})`;
+    if (r.capped || spend.usd >= limitAt(snap)) {
+      const why = r.capped ?? `spend ${spend.usd.toFixed(2)} USD (costed ${spend.costedUsd.toFixed(2)}, loss ${spend.lossUsd.toFixed(2)}) reached the run's limit: ${limitDetail(configs.acceptance, limits(snap))}`;
       // A reading that failed may hide an open position: flattened all the same.
       const open = snap === undefined || isOpen(snap);
       if (open) r.flatten = await flatten(venue, configs, children, print, `the spend cap: ${why}`);
@@ -392,13 +440,14 @@ export async function runAcceptance(venue: AcceptanceVenue, configs: RunConfigs,
       anchor.capped = reason;
       anchor.spent = spendNow(await tryRead());
     }
-    // Supervised: the position watched until the next stage (P8a2 step 8) whenever a leg may be open.
+    // Supervised: the position watched until the next stage (P8a2 step 8) whenever a leg may be open (the watcher the
+    // last child's end started, waited for until it holds the journal); stopped when nothing is open.
     if (venue.supervisor) {
       const end = await tryRead();
-      watched = end;
-      watchedAny = true;
+      ended = end;
+      endedAny = true;
       if (end === undefined || isOpen(end)) supervision.push(await venue.supervisor.watch().catch((err: unknown) => `THE POSITION IS NOT WATCHED: \`lfa run --emergency-only\` could not be started (${errorLine(err)}): start it by hand`));
-      else supervision.push("nothing open: no watcher started");
+      else supervision.push(`nothing open: ${await venue.supervisor.unwatch().catch((err: unknown) => `the watcher could not be stopped (${errorLine(err)})`)}`);
       for (const line of supervision.slice(-1)) print(`  ${line}`);
     }
     if (supervision.length > 0) r.supervision = supervision;
@@ -420,7 +469,7 @@ export async function runAcceptance(venue: AcceptanceVenue, configs: RunConfigs,
   }
   writeRecord(dir, "summary", { status, reason, stages: records.map((r) => ({ stage: r.stage, status: r.status, reason: r.reason, record: r.record })), ...(o.profile.gaps?.length && { notProven: o.profile.gaps }) });
   for (const g of o.profile.gaps ?? []) print(`NOT PROVEN at $${o.profile.name}: ${g}`);
-  const end = watchedAny ? watched : await tryRead();
+  const end = endedAny ? ended : await tryRead();
   return { dir, status, ...(reason && { reason }), records, spend: spendNow(end) };
 }
 
@@ -431,10 +480,19 @@ interface StageDeps {
   stage: StageSpec;
   /** The supervisor's own engine under the defaults: it only reads. */
   base: StageEngine;
+  /** One-shot children (the settle, a setup, recovery's): supervised, the watcher stopped before and started after each. */
   children: Children;
+  /** The children as started: a phase's, whose restarts after a drilled kill follow at once (runStage stops and starts the watcher around them all). */
+  raw: Children;
   swaps: SwapRecord[];
   anchor: RunAnchor;
   spendNow(snap?: EngineSnapshot): Spend;
+  /** What earlier live runs spent (N4). */
+  priorUsd: number;
+  /** The flatten reserve on the position `snap` shows, or on the run's full one when more (spend.ts flattenReserve, N5). */
+  reserveAt(snap?: EngineSnapshot): number;
+  /** The run's spend limit on the position `snap` shows (spend.ts spendLimit, less reserveAt). */
+  limitAt(snap?: EngineSnapshot): number;
   print(line: string): void;
   /** What the supervisor did around the stage (supervised runs). */
   supervision: string[];
@@ -443,12 +501,7 @@ interface StageDeps {
 async function runStage(d: StageDeps): Promise<StageRecord> {
   const { venue, configs, o, stage, children } = d;
   const startedAt = venue.now();
-  // Supervised: the between-stage watcher stopped first (it holds the lock), then the stage's window opens.
-  if (venue.supervisor) {
-    const note = await venue.supervisor.unwatch();
-    d.supervision.push(note);
-    d.print(`  ${note}`);
-  }
+  // Supervised: the watcher keeps watching through the stage's reads (W); it is stopped only just before each child.
   const readBase = () => d.base.ev.readRaw({ staged: NO_STAGED });
   const settled = await settlePending(d, readBase, startedAt + configs.acceptance.stageDeadlineSeconds * 1000);
   if (settled) {
@@ -473,6 +526,8 @@ async function runStage(d: StageDeps): Promise<StageRecord> {
     config: configs.base,
     acceptance: configs.acceptance,
     spend: d.spendNow(downOf(before) ? undefined : before),
+    priorUsd: d.priorUsd,
+    reserveUsd: d.reserveAt(before),
     btcMove1h: await venue.btcMove1h().catch(() => Number.NaN),
     ...(venue.live && { state: venue.command.store.load() }),
     ...(venue.supervisor && { lock: venue.supervisor.lock() }),
@@ -487,7 +542,9 @@ async function runStage(d: StageDeps): Promise<StageRecord> {
   }
 
   const deadline = startedAt + configs.acceptance.stageDeadlineSeconds * 1000;
-  const spend = spendCall(configs, d.anchor.startSeq);
+  // The run's limit on the position the stage starts from (its flatten reserve sized from it, or from the run's full
+  // position when more: N5, so a stage that grows the position keeps what closing it may cost).
+  const spend = spendCall(d.anchor.startSeq, d.limitAt(before));
   const phases: PhaseRun[] = [];
   const phaseTargets: Targets[] = [];
   let endConfig = configs.base;
@@ -562,6 +619,8 @@ async function runStage(d: StageDeps): Promise<StageRecord> {
     // The supervisor's reading engine under the phase's config, the journaled setup (a child), the price move (forks),
     // then the plan check before anything acts.
     let se: StageEngine;
+    /** The journal's last episode entry when the plan check read the venues: one after it, and the check is stale. */
+    let checkedAt = 0;
     try {
       se = await retrying(venue, "the phase's engine", () => venue.engine(config, NO_FAULTS, { restarted: false, swaps: [] }), { deadline, print: d.print });
       phaseTargets.push(se.ev.targets);
@@ -576,6 +635,7 @@ async function runStage(d: StageDeps): Promise<StageRecord> {
         if (t?.transfer) run.setupTransfer = t.transfer.id;
       }
       if (trigger.move !== undefined) await venue.movePrice!(trigger.move);
+      checkedAt = episodeSeq(venue.journal);
       const fresh = await readClean(venue, () => se.readFresh({ staged: NO_STAGED, goal }));
       if (downOf(fresh)) throw new Error(`a venue could not be read for the plan check (${downOf(fresh)}): no plan is checked on a cached leg`);
       const policy = rebalancePolicy(config, se.ev.targets);
@@ -612,35 +672,54 @@ async function runStage(d: StageDeps): Promise<StageRecord> {
       d.supervision.push(`${label}: \`lfa run\` (the unmodified daemon, LFA_FAULTS and --drill stripped) until quiescent, then SIGTERM`);
       run.unrecorded = "lfa run quotes and signs its own resizes: no quote is recorded (A6 judges them on the executor's history)";
     }
-    let killed: string | undefined;
-    for (let restarts = 0; ; restarts++) {
-      const r = phase.daemon && venue.supervisor ? await venue.supervisor.daemon({ fromSeq: run.fromSeq, deadline, spend }) : await children.run(call, { restarted: restarts > 0 });
-      run.ticks.push(...r.ticks);
-      d.swaps.push(...r.swaps);
-      if (r.exit === "killed") {
-        killed = r.error ?? "killed";
-        if (restarts >= MAX_RESTARTS) {
-          run.outcome = "failed";
-          run.error = `killed ${restarts + 1} times`;
-          rebuild = true;
-          break;
-        }
-        run.restarts.push({ at: venue.now(), reason: killed, configHash: run.configHash });
-        d.print(`    child killed (${killed}): restarted with the same overlay (config ${run.configHash.slice(0, 12)})`);
-        continue;
-      }
-      run.outcome = r.outcome ?? "failed";
-      if (r.error) run.error = r.error;
-      if (r.capped) capped = r.capped;
-      if (r.configHash !== undefined && r.configHash !== run.configHash) {
+    // Supervised (W): the watcher stopped just before the phase's child (or `lfa run`) and started again just after it,
+    // never between a drilled kill and its restart; the plan check stands only if nothing acted since it read.
+    if (venue.supervisor) {
+      const refused = await beforeChild(venue.supervisor, d.supervision, d.print);
+      const now = episodeSeq(venue.journal);
+      const stale = refused ?? (now !== checkedAt ? `an episode was journaled since the plan check read the venues (seq ${checkedAt} → ${now}: the watcher acted meanwhile), so its plan may not be the engine's now` : undefined);
+      if (stale) {
+        await afterChild(venue.supervisor, d.supervision, d.print);
         run.outcome = "failed";
-        run.error = `the child ran under config ${r.configHash.slice(0, 12)}, not the phase's ${run.configHash.slice(0, 12)}`;
+        run.error = `not started: ${stale}`;
+        failure = `${phase.name}: ${run.error}`;
+        finish();
+        break;
       }
-      if (killed !== undefined && r.started === false) {
-        run.error = `killed (${killed}), and the child could not be rebuilt: ${r.error}`;
-        rebuild = true;
+    }
+    let killed: string | undefined;
+    try {
+      for (let restarts = 0; ; restarts++) {
+        const r = phase.daemon && venue.supervisor ? await venue.supervisor.daemon({ fromSeq: run.fromSeq, deadline, spend }) : await d.raw.run(call, { restarted: restarts > 0, ...(restarts === 0 && { planCheckedAt: checkedAt }) });
+        run.ticks.push(...r.ticks);
+        d.swaps.push(...r.swaps);
+        if (r.exit === "killed") {
+          killed = r.error ?? "killed";
+          if (restarts >= MAX_RESTARTS) {
+            run.outcome = "failed";
+            run.error = `killed ${restarts + 1} times`;
+            rebuild = true;
+            break;
+          }
+          run.restarts.push({ at: venue.now(), reason: killed, configHash: run.configHash });
+          d.print(`    child killed (${killed}): restarted with the same overlay (config ${run.configHash.slice(0, 12)})`);
+          continue;
+        }
+        run.outcome = r.outcome ?? "failed";
+        if (r.error) run.error = r.error;
+        if (r.capped) capped = r.capped;
+        if (r.configHash !== undefined && r.configHash !== run.configHash) {
+          run.outcome = "failed";
+          run.error = `the child ran under config ${r.configHash.slice(0, 12)}, not the phase's ${run.configHash.slice(0, 12)}`;
+        }
+        if (killed !== undefined && r.started === false) {
+          run.error = `killed (${killed}), and the child could not be rebuilt: ${r.error}`;
+          rebuild = true;
+        }
+        break;
       }
-      break;
+    } finally {
+      if (venue.supervisor) await afterChild(venue.supervisor, d.supervision, d.print);
     }
     finish();
     if (trigger.move !== undefined && trigger.restore) {
@@ -779,7 +858,7 @@ async function settlePending(d: StageDeps, read: () => Promise<EngineSnapshot>, 
   const plan = predictPlan({ kind: "run" }, snap, { config: configs.base, targets, policy: rebalancePolicy(configs.base, targets), journal: venue.journal });
   const settles = handover ? plan.kind !== "emergency" && plan.kind !== "hedge" : plan.kind === "arrival";
   if (!settles) return `${what} is pending; goal run plans ${plan.kind} first, not it: left to the stage's plan check`;
-  const call: ChildCall = { label: "settle", run: { goal: { kind: "run" }, until: "episode" }, fromSeq: journalSeq(venue.journal), deadline, spend: spendCall(configs, d.anchor.startSeq), configHash: configHash(configs.base) };
+  const call: ChildCall = { label: "settle", run: { goal: { kind: "run" }, until: "episode" }, fromSeq: journalSeq(venue.journal), deadline, spend: spendCall(d.anchor.startSeq, d.limitAt(snap)), configHash: configHash(configs.base) };
   const r = await d.children.run(call, { restarted: false }).catch((err: unknown) => ({ exit: "done" as const, outcome: "failed" as const, error: errorLine(err), ticks: [], swaps: [] }));
   d.swaps.push(...r.swaps);
   const left = pendingArrival(venue.journal) ?? handoverOf(new EpisodeLog(venue.journal).newestFirst());
@@ -811,6 +890,62 @@ function expectedTransfers(specs: readonly StagePhase[], runs: readonly PhaseRun
     }
   });
   return { ...(count !== undefined && { count }), directions };
+}
+
+// ── The watcher around the children (W) ───────────────────────────────────────────────────────────────────────────
+
+/** A supervisor's note for the record, printed when it is not the routine stop and start around a child. */
+function note(notes: string[], print: (line: string) => void, line: string): void {
+  notes.push(line);
+  if (!/^(stopped the between-stage watcher|no between-stage watcher recorded|watching: |the watcher \(.*\) keeps watching)/.test(line)) print(`  ${line}`);
+}
+
+/**
+ * Supervised (W): the watcher stopped just before a child takes the journal. Undefined when the journal is free for
+ * it; else why no child may start (the watcher would not stop, or another writer holds the journal).
+ */
+async function beforeChild(sup: Supervisor, notes: string[], print: (line: string) => void): Promise<string | undefined> {
+  const stopped = await sup.unwatch();
+  note(notes, print, stopped);
+  if (/^interrupted/.test(stopped)) return stopped;
+  const lock = sup.lock();
+  // After unwatch() no watcher is recorded: a lock that passes is free (a watcher recorded meanwhile, an orphaned
+  // child's or an interrupt's, holds it otherwise, and is stopped first).
+  if (lock.status === "pass" && /is free/.test(lock.detail)) return undefined;
+  if (lock.status === "pass") {
+    note(notes, print, await sup.unwatch());
+    const again = sup.lock();
+    if (again.status === "pass" && /is free/.test(again.detail)) return undefined;
+    return again.detail;
+  }
+  return lock.detail;
+}
+
+/** Supervised (W): the watcher started again just after a child ended (not waited for: the next child stops it at once). */
+async function afterChild(sup: Supervisor, notes: string[], print: (line: string) => void): Promise<void> {
+  note(notes, print, await sup.watch({ wait: false, by: "the supervisor, between a stage's children" }).catch((err: unknown) => `THE POSITION IS NOT WATCHED: \`lfa run --emergency-only\` could not be started (${errorLine(err)}): start it by hand`));
+}
+
+/**
+ * Supervised (W): `sup`'s children, each one-shot child (the settle, a setup, recovery's and the flatten's) with the
+ * watcher stopped just before it and started again just after it; a child that may not start (the watcher would not
+ * stop, another writer) is not started: refused, its reason the result's error.
+ */
+export function watchedChildren(sup: Supervisor, notes: string[], print: (line: string) => void): Children {
+  return {
+    async run(call, o) {
+      const refused = await beforeChild(sup, notes, print);
+      if (refused) {
+        await afterChild(sup, notes, print);
+        return { exit: "done", outcome: "failed", error: `not started: ${refused}`, started: false, refused: true, ticks: [], swaps: [] };
+      }
+      try {
+        return await sup.children.run(call, o);
+      } finally {
+        await afterChild(sup, notes, print);
+      }
+    },
+  };
 }
 
 /** How long recovery and the flatten may drive a goal: at least the stage deadline, and a command's own limit. */
@@ -856,7 +991,12 @@ async function driveStep(venue: AcceptanceVenue, configs: RunConfigs, children: 
   return { goal: goal.kind, outcome: r.outcome ?? "failed", reason: r.reason ?? r.error ?? "" };
 }
 
-const UNWATCHED = "THE POSITION MAY BE UNHEDGED AND NOTHING WATCHES IT: run `npm run flatten -- --execute`, or restore the hedge by hand";
+/**
+ * What the operator does when recovery or the flatten did not reach a safe state: the watcher (if one runs) acts on
+ * emergencies and the hedge alone, and holds the journal, which `lfa flatten --execute` needs.
+ */
+const unwatched = (venue: Pick<AcceptanceVenue, "logsDir">) =>
+  `THE POSITION MAY BE UNHEDGED: if a watcher runs (${join(venue.logsDir, "acceptance-watcher.json")} names it), it acts on emergencies and the hedge restore only; to exit, stop it first (\`kill -TERM -<its pid>\`: lfa flatten refuses while it holds the journal), then run \`lfa flatten --execute\` (from source: \`npm run flatten -- --execute\`), or restore the hedge by hand`;
 
 /**
  * After a failed stage (SERVICE-PLAN P8a1, "A failed stage"): under the defaults, the engine's invariants (an
@@ -874,8 +1014,8 @@ export async function recover(venue: AcceptanceVenue, configs: RunConfigs, child
   try {
     se = await defaultsEngine(venue, configs, "the recovery's engine", print);
   } catch (err) {
-    print(`  RECOVERY FAILED: ${errorLine(err)}. ${UNWATCHED}`);
-    return { why, steps: [{ goal: "local", outcome: "failed", reason: `no engine: ${errorLine(err)}` }], safe: false, reasons: [`no engine to recover with (${errorLine(err)}): ${UNWATCHED}`] };
+    print(`  RECOVERY FAILED: ${errorLine(err)}. ${unwatched(venue)}`);
+    return { why, steps: [{ goal: "local", outcome: "failed", reason: `no engine: ${errorLine(err)}` }], safe: false, reasons: [`no engine to recover with (${errorLine(err)}): ${unwatched(venue)}`] };
   }
   let v = await verdictOf(venue, configs, se);
   if (!o.partway && v.episodesOpen === 0 && v.legsSafe) {
@@ -897,7 +1037,7 @@ export async function recover(venue: AcceptanceVenue, configs: RunConfigs, child
       v = await verdictOf(venue, configs, se);
     }
   }
-  if (!v.safe) print(`  RECOVERY DID NOT REACH A VERIFIED SAFE STATE (${v.reasons.join("; ")}). ${UNWATCHED}`);
+  if (!v.safe) print(`  RECOVERY DID NOT REACH A VERIFIED SAFE STATE (${v.reasons.join("; ")}). ${unwatched(venue)}`);
   return { why, steps, safe: v.safe && v.episodesOpen === 0, reasons: v.reasons };
 }
 
@@ -912,15 +1052,15 @@ export async function flatten(venue: AcceptanceVenue, configs: RunConfigs, child
   try {
     se = await defaultsEngine(venue, configs, "the flatten's engine", print);
   } catch (err) {
-    print(`  FLATTEN FAILED: no engine. ${UNWATCHED}`);
-    return { why, steps: [{ goal: "flat", outcome: "failed", reason: `no engine: ${errorLine(err)}` }], safe: false, reasons: [`not flattened: no engine. ${UNWATCHED}`] };
+    print(`  FLATTEN FAILED: no engine. ${unwatched(venue)}`);
+    return { why, steps: [{ goal: "flat", outcome: "failed", reason: `no engine: ${errorLine(err)}` }], safe: false, reasons: [`not flattened: no engine. ${unwatched(venue)}`] };
   }
   const flat = await driveStep(venue, configs, children, { kind: "flat" }, { label: "the spend cap's flatten", flatten: true });
   steps.push(flat);
   if (flat.outcome !== "idle") steps.push(await driveStep(venue, configs, children, { kind: "emergency-only" }, { label: "the spend cap: the hedge restore" }));
   const v = await verdictOf(venue, configs, se);
   const safe = v.safe && v.flat;
-  if (!safe) print(`  FLATTEN DID NOT REACH FLAT (${v.reasons.join("; ") || "a leg is still open"}). ${UNWATCHED}`);
+  if (!safe) print(`  FLATTEN DID NOT REACH FLAT (${v.reasons.join("; ") || "a leg is still open"}). ${unwatched(venue)}`);
   return { why, steps, safe, reasons: [...v.reasons, ...(v.flat ? ["flat"] : ["a leg is still open"])] };
 }
 
@@ -936,6 +1076,49 @@ export function latestRun(logsDir: string): { dir: string; anchor: RunAnchor } |
   const path = last && join(logsDir, last, "run.json");
   if (!path || !existsSync(path)) return undefined;
   return { dir: join(logsDir, last), anchor: JSON.parse(readFileSync(path, "utf8")) as RunAnchor };
+}
+
+/** Every live run directory under `logsDir` with a run.json, oldest first (a rehearsal's and sim-world's are not live). */
+function liveRuns(logsDir: string): { dir: string; anchor: RunAnchor }[] {
+  if (!existsSync(logsDir)) return [];
+  return readdirSync(logsDir)
+    .filter((n) => /^acceptance-\d{8}T\d{6}Z$/.test(n) && existsSync(join(logsDir, n, "run.json")))
+    .sort()
+    .map((n) => ({ dir: join(logsDir, n), anchor: JSON.parse(readFileSync(join(logsDir, n, "run.json"), "utf8")) as RunAnchor }));
+}
+
+/**
+ * What the live runs under `logsDir` spent (N4: the authorisation across runs counts every one), each by its record:
+ * the larger of its own last `spent` and what the run that followed it with --new-run measured it at then; `before`:
+ * only the runs older than that directory; `now`: a run's spend measured now (the latest, when a new run follows it).
+ */
+export function runsUsd(logsDir: string, o: { before?: string; now?: { dir: string; usd: number } } = {}): number {
+  const runs = liveRuns(logsDir);
+  // Runs are matched by their directory's name (acceptance-<UTC time>): a record names its run by the path the data
+  // directory was reached by then (LFA_DATA_DIR, --data-dir, a symlink), which another invocation may spell otherwise.
+  const name = (dir: string) => basename(dir);
+  return runs
+    .filter((r) => o.before === undefined || name(r.dir) < name(o.before))
+    .reduce((sum, r) => {
+      const followed = Math.max(0, ...runs.filter((x) => x.anchor.previous !== undefined && name(x.anchor.previous.dir) === name(r.dir)).map((x) => x.anchor.previous!.spentUsd));
+      const measured = o.now !== undefined && name(o.now.dir) === name(r.dir) ? o.now.usd : 0;
+      return sum + Math.max(r.anchor.spent?.usd ?? 0, followed, measured);
+    }, 0);
+}
+
+/** What the live runs before `dir` spent, for a run whose anchor predates `priorUsd`. */
+export const olderRunsUsd = (logsDir: string, dir: string) => runsUsd(logsDir, { before: dir });
+
+/**
+ * Why no stage may start under the authorisation across runs (N4), if none may: what the live runs spent (`spentUsd`,
+ * default as their records say), with the flatten reserve kept (`reserveUsd`: the run's, spend.ts flattenReserve on the
+ * position and the run's full one; default flattenReserveUsd), reaches maxTotalSpendUsd: the run's limit would be
+ * none. A further run needs a new authorisation: maxTotalSpendUsd raised in the acceptance config.
+ */
+export function totalRefusal(a: AcceptanceConfig, spentUsd: number, reserveUsd: number = a.flattenReserveUsd): string | undefined {
+  const reserve = Math.max(reserveUsd, a.flattenReserveUsd);
+  if (spentUsd + reserve < a.maxTotalSpendUsd) return undefined;
+  return `the acceptance runs so far spent ${spentUsd.toFixed(2)} USD of the ${a.maxTotalSpendUsd} authorised across runs (acceptance.maxTotalSpendUsd), and ${reserve.toFixed(2)} is kept for a flatten: no stage can start. A further run needs a new authorisation (raise maxTotalSpendUsd)`;
 }
 
 /**
@@ -961,9 +1144,13 @@ export function runRefusal(latest: { dir: string; anchor: RunAnchor } | undefine
 const spentSince = (journal: Journal, anchor: RunAnchor, snap: EngineSnapshot): Spend =>
   spendOf(costed(episodesSince(journal, anchor.startSeq), transfersSince(journal, anchor.startSeq)), anchor.equityUsd - equityOf(snap));
 
-/** Continue the latest live run (see runRefusal), else start one at `seq` and the equity of `snap`. Throws a refusal. */
-function openRun(venue: AcceptanceVenue, o: RunOptions, seq: number, snap: EngineSnapshot): { dir: string; anchor: RunAnchor; continued: boolean } {
+/**
+ * Continue the latest live run (see runRefusal), else start one at `seq` and the equity of `snap`, with what the live
+ * runs before it spent (`priorUsd`, N4; refused when that leaves no stage room under maxTotalSpendUsd). Throws a refusal.
+ */
+function openRun(venue: AcceptanceVenue, o: RunOptions, seq: number, snap: EngineSnapshot, acceptance: AcceptanceConfig, reserveUsd: number): { dir: string; anchor: RunAnchor; continued: boolean } {
   let previous: RunAnchor["previous"];
+  let priorUsd: number | undefined;
   if (venue.label === "live") {
     const latest = latestRun(venue.logsDir);
     const spent = latest && !latest.anchor.complete ? spentSince(venue.journal, latest.anchor, snap).usd : undefined;
@@ -973,10 +1160,13 @@ function openRun(venue: AcceptanceVenue, o: RunOptions, seq: number, snap: Engin
       if (!o.newRun) return { ...latest, continued: true };
       previous = { dir: latest.dir, spentUsd: spent!, acknowledgedUsd: o.acknowledgeSpendUsd!, ...(latest.anchor.capped && { capped: latest.anchor.capped }) };
     }
+    priorUsd = runsUsd(venue.logsDir, latest && spent !== undefined ? { now: { dir: latest.dir, usd: spent } } : {});
+    const total = totalRefusal(acceptance, priorUsd, reserveUsd);
+    if (total) throw new Error(`acceptance refused: ${total}`);
   }
   const at = venue.now();
   const dir = recordDir(venue.logsDir, at, venue.label === "live" ? undefined : venue.label);
-  const anchor: RunAnchor = { startedAt: at, startSeq: seq, equityUsd: equityOf(snap), venue: venue.label, profile: o.profile.name, method: o.method, stages: [], ...(previous && { previous }) };
+  const anchor: RunAnchor = { startedAt: at, startSeq: seq, equityUsd: equityOf(snap), venue: venue.label, profile: o.profile.name, method: o.method, stages: [], ...(priorUsd !== undefined && { priorUsd }), ...(previous && { previous }) };
   writeRecord(dir, "run", anchor);
   return { dir, anchor, continued: false };
 }

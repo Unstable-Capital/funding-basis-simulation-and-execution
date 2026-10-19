@@ -7,7 +7,7 @@ import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Address } from "viem";
-import { FAKE_BRIDGE_FEES, FakeBridge, type FakeBridgeOptions } from "../src/bridge/fake.ts";
+import { FAKE_BRIDGE_FEES, fakeBridgeFees, FakeBridge, HL_GAS_ONLY_WITHDRAW_FEE, type FakeBridgeOptions } from "../src/bridge/fake.ts";
 import { BRIDGE_KIND, type Direction } from "../src/bridge/types.ts";
 import { Journal } from "../src/state/journal.ts";
 
@@ -32,6 +32,19 @@ function setup(o: Partial<FakeBridgeOptions> = {}) {
 }
 
 const send = async (b: FakeBridge, amount: bigint, d: Direction) => b.send(await b.quote(amount, d));
+
+test("fake bridge, Hyperliquid's withdrawal fee as gas alone (fakeBridgeFees \"gas\": its ledger's $0.001631 after the first withdrawal): debited on top of the amount instead of $1; the routes' own fees unchanged", async () => {
+  assert.equal(fakeBridgeFees(), FAKE_BRIDGE_FEES);
+  assert.equal(fakeBridgeFees("flat"), FAKE_BRIDGE_FEES);
+  const gas = fakeBridgeFees("gas");
+  assert.equal(HL_GAS_ONLY_WITHDRAW_FEE, 1_631n);
+  assert.deepEqual(gas, { toHyperCore: FAKE_BRIDGE_FEES.toHyperCore, fromHyperCore: { fixed: 200_000n, sourceDebit: 1_631n } });
+  const { bridge, moves, options } = setup({ fee: gas });
+  const t = await send(bridge, 100_000_000n, "fromHyperCore");
+  assert.deepEqual(moves, ["debit fromHyperCore 100001631"]);
+  assert.equal(t.fee, 200_000n);
+  assert.equal(String(options.journal.action(t.id)!.steps[0]!.data.sourceDebit), "1631", "journaled with the transfer");
+});
 
 test("fake bridge: in 0.25 USDC + 1.3 bps, out 0.20 USDC with Hyperliquid's $1 debited on top; latency per direction", async () => {
   const { bridge, clock, moves } = setup();

@@ -30,6 +30,16 @@ import { refuseWhileHeld } from "./lock.ts";
 import { EX_CONFIG, EX_TEMPFAIL, Refusal } from "./refuse.ts";
 import { writeAtomic } from "../state/atomic.ts";
 
+/**
+ * The variable the acceptance run sets on its watcher (`lfa run --emergency-only`, acceptance/processes.ts), which it
+ * starts and stops around every child: that process's own start and stop notices go to its log and stdout only, not
+ * to Telegram (dozens a stage). Every other alert of it (an action, a failure, the clock) goes as ever.
+ */
+export const ACCEPTANCE_WATCHER = "LFA_ACCEPTANCE_WATCHER";
+
+/** Whether this `lfa run` is the acceptance run's watcher (its start and stop notices to the log only). */
+export const isAcceptanceWatcher = (env: NodeJS.ProcessEnv) => env[ACCEPTANCE_WATCHER] === "1";
+
 /** Before any network read (see the module comment); returns the strategy wallet and the journal's path. */
 export function preflight(o: { dir: string; config: Config; env: Env; processEnv?: NodeJS.ProcessEnv }): { wallet: string; journalPath: string } {
   const { dir, config, env } = o;

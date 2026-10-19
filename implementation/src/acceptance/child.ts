@@ -33,7 +33,7 @@ import { isKill } from "../exec/drill.ts";
 import { loadFaults } from "../exec/faults.ts";
 import type { Journal } from "../state/journal.ts";
 import type { RunConfigs } from "./config.ts";
-import { costed, spendLimit } from "./spend.ts";
+import { costed } from "./spend.ts";
 import { episodesSince, tickSample, transfersSince, type SwapRecord, type TickSample } from "./evidence.ts";
 import type { AcceptanceVenue, StageEngine } from "./harness.ts";
 
@@ -236,11 +236,11 @@ export async function runChild(host: ChildHost, configs: RunConfigs, call: Child
 /** Stop the child when the costed spend since `fromSeq` reached `limitUsd` (from the journal: no read per tick). */
 export function checkSpend(journal: Journal, s: { fromSeq: number; limitUsd: number }): void {
   const usd = costed(episodesSince(journal, s.fromSeq), transfersSince(journal, s.fromSeq));
-  if (usd >= s.limitUsd) throw new SpendCapReached(`${usd.toFixed(2)} USD costed since the run started, at maxSpendUsd − flattenReserveUsd (${s.limitUsd.toFixed(2)})`);
+  if (usd >= s.limitUsd) throw new SpendCapReached(`${usd.toFixed(2)} USD costed since the run started, at the run's spend limit (${s.limitUsd.toFixed(2)}: its cap, or what the authorisation across runs leaves, less the flatten reserve)`);
 }
 
-/** The run's spend cap as a child checks it. */
-export const spendCall = (configs: RunConfigs, fromSeq: number) => ({ fromSeq, limitUsd: spendLimit(configs.acceptance) });
+/** The run's spend cap as a child checks it: costed since `fromSeq` (the run's start) up to `limitUsd` (spend.ts spendLimit). */
+export const spendCall = (fromSeq: number, limitUsd: number) => ({ fromSeq, limitUsd });
 
 /** The latest episode begun after `fromSeq`, folded. */
 export function latestEpisode(journal: Journal, fromSeq: number) {

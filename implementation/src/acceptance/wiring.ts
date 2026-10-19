@@ -33,6 +33,7 @@ import { SimulatedKill } from "../exec/drill.ts";
 import { longResizer, prepareAuthorization, prepareRouters, verifyExecutor } from "../executor/executor.ts";
 import { MOCK_ROUTER } from "../fork/price.ts";
 import { PaperHyperliquid } from "../perp/paper.ts";
+import { retryHlInfo } from "../perp/hyperliquid.ts";
 import type { Journal } from "../state/journal.ts";
 import { routersFor } from "../swap/aggregator.ts";
 import { result, type AssertionResult, type TimingMode } from "./assertions.ts";
@@ -277,7 +278,8 @@ export async function mirrorShort(ctx: Pick<Context, "env" | "perp" | "market">,
   const account = ctx.env.HL_ACCOUNT_ADDRESS;
   if (!(paper instanceof PaperHyperliquid) || !account) return undefined;
   const coin = ctx.market.hedge.coin;
-  const live = (await ctx.perp.readAccount(account)).positions.find((p) => p.coin === coin && p.size < 0);
+  // The live account's read, retried on a timeout (retryHlInfo): an --execute's rehearsal does not refuse on one.
+  const live = (await retryHlInfo("account read", () => ctx.perp.readAccount(account))).positions.find((p) => p.coin === coin && p.size < 0);
   if (!live || (await paper.readAccount(paper.account)).positions.some((p) => p.coin === coin && p.size !== 0)) return undefined;
   const m = await paper.readMarket(coin);
   const size = -live.size;

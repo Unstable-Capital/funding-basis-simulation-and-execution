@@ -18,14 +18,17 @@
  *   to plan it within EXECUTION.creditWaitMs: arrivals.ts arrivalPending, for two daemon intervals), or the run's
  *   spend cap is reached (checked on the journal at every look, as a child checks it after every tick), then SIGTERM;
  *   the supervisor acts on nothing before it has exited.
- * - **The watcher** between stages, `lfa run --emergency-only` (the engine's invariants: an emergency, the hedge
- *   restore), detached in its own session with its output to a log, and restarted on failure (every exit but a clean
- *   stop, 0, and a refusal the operator must fix, 78: lfa run's exit codes) after 30 s, as systemd restarts lfa.service,
- *   so that it outlives the invocation (a reviewer reads each stage's record before the next `--only`) and a transient
- *   start-up failure or a later crash does not leave the position unwatched. Its process group and that group leader's
- *   start time are kept in logs/acceptance-watcher.json; the next stage stops it (SIGTERM to the group, then waits for
- *   every process of it to exit) when that pid is still the process recorded (its start time the same), whether or not
- *   it holds the journal's lock yet; a reused pid is left alone, and a pid that cannot be identified fails P.lock.
+ * - **The watcher**, `lfa run --emergency-only` (the engine's invariants: an emergency, the hedge restore), detached in
+ *   its own session with its output to a log, and restarted on failure (every exit but a clean stop, 0, and a refusal
+ *   the operator must fix, 78: lfa run's exit codes) after 30 s, as systemd restarts lfa.service, so that it outlives
+ *   the invocation (a reviewer reads each stage's record before the next `--only`) and a transient start-up failure or
+ *   a later crash does not leave the position unwatched. It holds the journal whenever no child does (W): between
+ *   stages, and within a stage through the supervisor's own reads (preconditions, plan checks, evidence, recovery's
+ *   verdicts), stopped just before each child (or `lfa run`) starts and started again just after it ends (harness.ts),
+ *   so a supervisor that dies while no child runs leaves the position watched. Its process group and that group
+ *   leader's start time are kept in logs/acceptance-watcher.json; unwatch() stops it (SIGTERM to the group, then waits
+ *   for every process of it to exit) when that pid is still the process recorded (its start time the same), whether or
+ *   not it holds the journal's lock yet; a reused pid is left alone, and a pid that cannot be identified fails P.lock.
  *
  * Every process is started in its own session (`detached`): a terminal's hangup or Ctrl-C reaches the supervisor only,
  * which stops the process in progress after its tick (SIGTERM) and starts the watcher before it exits (interrupt()).
@@ -47,6 +50,7 @@ import { dirname, join, resolve } from "node:path";
 import { BRIDGE_KIND } from "../bridge/types.ts";
 import { ROOT } from "../config/data-dir.ts";
 import { journalHolder } from "../daemon/lock.ts";
+import { ACCEPTANCE_WATCHER } from "../daemon/startup.ts";
 import { arrivalPending } from "../engine/arrivals.ts";
 import { EpisodeLog } from "../engine/episode.ts";
 import { EPISODE_KIND } from "../engine/types.ts";
@@ -54,7 +58,7 @@ import type { Journal } from "../state/journal.ts";
 import { result } from "./assertions.ts";
 import { CHILD_SPEC, type ChildSpec } from "./child-process.ts";
 import { checkSpend, childFiles, encodeJson, FAULTS_SINCE, latestEpisode, readChildResult, SpendCapReached, writeAtomic, type ChildCall, type ChildResult } from "./child.ts";
-import { journalSeq } from "./evidence.ts";
+import { episodeSeq, journalSeq } from "./evidence.ts";
 import type { Children, Supervisor } from "./harness.ts";
 
 /** A process to start: its executable, arguments and full environment (nothing inherited beyond it). */
@@ -94,8 +98,11 @@ export interface Spawner {
   group(pid: number): number | undefined;
 }
 
-/** Variables a supervisor never passes on: a drill is armed per phase (LFA_FAULTS, LFA_FAULTS_SINCE), an overlay and a spec are a child's own files. */
-const STRIPPED = ["LFA_FAULTS", FAULTS_SINCE, "LFA_OVERLAY", CHILD_SPEC];
+/**
+ * Variables a supervisor never passes on: a drill is armed per phase (LFA_FAULTS, LFA_FAULTS_SINCE), an overlay and a
+ * spec are a child's own files, and only the watcher is the watcher (ACCEPTANCE_WATCHER).
+ */
+const STRIPPED = ["LFA_FAULTS", FAULTS_SINCE, "LFA_OVERLAY", CHILD_SPEC, ACCEPTANCE_WATCHER];
 
 /**
  * The environment of a process the supervisor starts: its own without STRIPPED, the data directory and the config
@@ -272,11 +279,15 @@ function specFile(o: Pick<WatcherSpec, "fork">, stem: string, spec: ChildSpec): 
   return path;
 }
 
-/** `lfa run [--emergency-only]`, or on a fork its stand-in (a child whose spec names the daemon goal). */
-function daemonCommand(o: WatcherSpec, goal: "run" | "emergency-only", stem: string): Command {
+/**
+ * `lfa run [--emergency-only]`, or on a fork its stand-in (a child whose spec names the daemon goal). The watcher
+ * (emergency-only), started and stopped around every child, sends its start and stop notices to its log only
+ * (daemon/startup.ts ACCEPTANCE_WATCHER).
+ */
+export function daemonCommand(o: WatcherSpec, goal: "run" | "emergency-only", stem: string): Command {
   const command = o.command ?? lfaCommand;
   return o.daemon === "lfa-run"
-    ? command("run", goal === "emergency-only" ? ["--emergency-only"] : [], processEnv(o.env, { dataDir: o.dataDir }))
+    ? command("run", goal === "emergency-only" ? ["--emergency-only"] : [], { ...processEnv(o.env, { dataDir: o.dataDir }), ...(goal === "emergency-only" && { [ACCEPTANCE_WATCHER]: "1" }) })
     : command("acceptance", ["--child", "--stage", `daemon ${goal}`, "--capital", o.capital], processEnv(o.env, { dataDir: o.dataDir, spec: specFile(o, stem, { daemon: goal }) }));
 }
 
@@ -505,7 +516,24 @@ export function processSupervisor(o: SupervisorOptions): ProcessSupervisor {
         if (!nothing || start >= childStarts || stopping || o.now() >= call.deadline) return start > 1 && r.error ? { ...r, error: `${r.error} (started ${start} times)` } : r;
         const wait = CHILD_BACKOFF_MS * 2 ** (start - 1);
         o.print(`    [${call.label}] the child exited without acting and journaled nothing (${r.error}): started again in ${wait / 1000} s`);
+        // The watcher meanwhile (W), unless this is a drilled kill's restart: there the watcher would abort the episode
+        // the restart resumes (its overlay's config hash is not the defaults').
+        const watched = !x.restarted;
+        if (watched) await watchNow("the supervisor, while a child that could not start waits to start again", { wait: false });
         await o.sleep(wait);
+        // Interrupted meanwhile: the watcher stays (no child starts any more).
+        if (stopping) return interrupted(`the child "${call.label}"`);
+        if (watched) {
+          await stopRecorded();
+          if (stopping) return interrupted(`the child "${call.label}"`);
+          const pid = holder();
+          if (doubt || pid !== undefined) return { ...r, error: `${r.error}; not started again: ${doubt ?? `the journal is held by process ${pid}`}`, refused: true };
+          // A phase's child acts on the plan its supervisor checked: not once the watcher acted meanwhile (W).
+          const now = episodeSeq(o.journal);
+          if (x.planCheckedAt !== undefined && now !== x.planCheckedAt) {
+            return { ...r, error: `${r.error}; not started again: an episode was journaled while the watcher ran meanwhile (seq ${x.planCheckedAt} → ${now}: the watcher acted), so the plan check no longer holds`, refused: true };
+          }
+        }
       }
     },
   };
@@ -545,19 +573,50 @@ export function processSupervisor(o: SupervisorOptions): ProcessSupervisor {
     return `stopped the between-stage watcher (${w.command}, pid ${w.pid}) with SIGTERM`;
   };
 
-  /** Start the watcher and wait (up to startWaitMs) until it holds the journal. */
-  const watchNow = async (by: string): Promise<string> => {
+  /**
+   * Start the watcher and (`wait`, the default) wait up to startWaitMs until it holds the journal; without `wait` it is
+   * started and recorded only (between a stage's children: the next child stops it at once, and the stage's end waits).
+   */
+  const watchNow = async (by: string, x: { wait?: boolean } = {}): Promise<string> => {
     const { proc, what, log } = startWatcher(watcherSpec, by);
-    let exit: { code: number | null; signal: NodeJS.Signals | null } | undefined;
-    void proc.exited.then((e) => (exit = e));
+    const seen: { exit?: { code: number | null; signal: NodeJS.Signals | null } } = {};
+    watchers.set(proc.pid, seen);
+    void proc.exited.then((e) => (seen.exit = e));
+    if (x.wait === false) return `watching: ${what} started (pid ${proc.pid}, log ${log})`;
     const until = Date.now() + (o.startWaitMs ?? 120_000);
     for (;;) {
+      const exit = seen.exit;
       if (exit) {
         rmSync(watcherFile, { force: true });
-        return `THE POSITION IS NOT WATCHED: ${what} exited at start (${exit.signal ?? `code ${exit.code}`}${exit.code === 78 ? ": refused until the operator changes something" : ""}): ${tail(log, 3)}`;
+        return notWatched(what, exit, log);
       }
       if (holdsJournal(proc.pid)) return `the position watched until the next stage: ${what} (pid ${proc.pid}, log ${log})`;
       if (Date.now() >= until) return `${what} (pid ${proc.pid}) started but has not taken the journal's lock yet (it is started again on failure every ${o.restartDelaySeconds ?? 30} s, and stays recorded: the next stage stops it): check ${log}`;
+      await new Promise((r) => setTimeout(r, 250));
+    }
+  };
+
+  /** Each watcher this supervisor started, by pid, and its exit once it came (watchNow). */
+  const watchers = new Map<number, { exit?: { code: number | null; signal: NodeJS.Signals | null } }>();
+  const notWatched = (what: string, exit: { code: number | null; signal: NodeJS.Signals | null }, log: string) =>
+    `THE POSITION IS NOT WATCHED: ${what} exited at start (${exit.signal ?? `code ${exit.code}`}${exit.code === 78 ? ": refused until the operator changes something" : ""}): ${tail(log, 3)}`;
+  /** The recorded watcher when it is ours and running (not one an unwatch() told to stop). */
+  const runningWatcher = (): WatcherRecord | undefined => {
+    const w = readWatcher();
+    if (!w || watcherIdentity(o.spawner, w, holder()) !== "ours") return undefined;
+    return signalled && signalled.pid === w.pid && signalled.startTime === w.startTime ? undefined : w;
+  };
+  /** Wait (real time, up to startWaitMs) until the running watcher `w` holds the journal: what it found. */
+  const held = async (w: WatcherRecord): Promise<string> => {
+    const until = Date.now() + (o.startWaitMs ?? 120_000);
+    for (;;) {
+      const exit = watchers.get(w.pid)?.exit;
+      if (exit || !o.spawner.alive(w.pid, { group: true })) {
+        rmSync(watcherFile, { force: true });
+        return exit ? notWatched(w.command, exit, w.log) : `THE POSITION IS NOT WATCHED: ${w.command} (pid ${w.pid}) exited: ${tail(w.log, 3)}`;
+      }
+      if (holdsJournal(w.pid)) return `the position watched until the next stage: ${w.command} (pid ${w.pid}, log ${w.log})`;
+      if (Date.now() >= until) return `${w.command} (pid ${w.pid}) runs but has not taken the journal's lock yet (it is started again on failure every ${o.restartDelaySeconds ?? 30} s, and stays recorded: the next stage stops it): check ${w.log}`;
       await new Promise((r) => setTimeout(r, 250));
     }
   };
@@ -568,9 +627,10 @@ export function processSupervisor(o: SupervisorOptions): ProcessSupervisor {
     lock() {
       if (doubt) return result("P.lock", false, doubt);
       const pid = holder();
-      return pid === undefined
-        ? result("P.lock", true, "the journal's writer lock is free (no `lfa run`, child or other writer): the stage's children take it")
-        : result("P.lock", false, `the journal is held by process ${pid} (lfa run, lfa.service, or another writer): stop it first; the supervisor never takes the lock, its children do`);
+      if (pid === undefined) return result("P.lock", true, "the journal's writer lock is free (no `lfa run`, child or other writer): the stage's children take it");
+      const w = runningWatcher();
+      if (w && (pid === w.pid || o.spawner.group(pid) === w.pid)) return result("P.lock", true, `the journal is held by this run's watcher (${w.command}, pid ${w.pid}), which is stopped just before each child takes it`);
+      return result("P.lock", false, `the journal is held by process ${pid} (lfa run, lfa.service, or another writer): stop it first; the supervisor never takes the lock, its children do`);
     },
 
     foreignWriter() {
@@ -581,6 +641,8 @@ export function processSupervisor(o: SupervisorOptions): ProcessSupervisor {
     },
 
     async unwatch() {
+      // Interrupted: no child starts any more, and the watcher (the interrupt's, or the one running) stays.
+      if (stopping) return "interrupted: the watcher is left watching (no child starts any more)";
       const p = (unwatching = stopRecorded());
       try {
         return await p;
@@ -589,9 +651,11 @@ export function processSupervisor(o: SupervisorOptions): ProcessSupervisor {
       }
     },
 
-    async watch() {
+    async watch(x = {}) {
       if (stopping) return "interrupted: the supervisor's interrupt starts the watcher";
-      return watchNow("the supervisor, after the stage");
+      const w = runningWatcher();
+      if (w) return x.wait === false ? `the watcher (${w.command}, pid ${w.pid}) keeps watching` : held(w);
+      return watchNow(x.by ?? "the supervisor, after the stage", { wait: x.wait !== false });
     },
 
     async interrupt() {

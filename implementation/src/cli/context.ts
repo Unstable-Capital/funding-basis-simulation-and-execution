@@ -4,7 +4,7 @@ import { dataDir, existingDataDir, takeDataDirFlag } from "../config/data-dir.ts
 import { loadConfig, rpcUrls, selectMarket } from "../config/load.ts";
 import { createLendingMarket } from "../markets/index.ts";
 import { installProxyFromEnv } from "../net/proxy.ts";
-import { HyperliquidVenue } from "../perp/hyperliquid.ts";
+import { HyperliquidVenue, retryHlInfo } from "../perp/hyperliquid.ts";
 import { StateStore } from "../state/store.ts";
 import { deriveTargets, type Targets } from "../strategy/targets.ts";
 import { createLogger } from "../log/logger.ts";
@@ -43,9 +43,13 @@ export async function openContext() {
 
 export type Context = Awaited<ReturnType<typeof openContext>>;
 
-/** The derived targets (strategy/targets.ts) of the traded market, at its hedge coin's max leverage on Hyperliquid. */
-export async function contextTargets(ctx: Context): Promise<Targets> {
-  return deriveTargets(ctx.config.rebalance, ctx.market.lltv, (await ctx.perp.readMarket(ctx.market.hedge.coin)).maxLeverage);
+/**
+ * The derived targets (strategy/targets.ts) of the traded market, at its hedge coin's max leverage on Hyperliquid (its
+ * info read retried on a timeout: retryHlInfo; `o` a test's clock).
+ */
+export async function contextTargets(ctx: Pick<Context, "config" | "market" | "perp">, o: Parameters<typeof retryHlInfo>[2] = {}): Promise<Targets> {
+  const market = await retryHlInfo("market read", () => ctx.perp.readMarket(ctx.market.hedge.coin), o);
+  return deriveTargets(ctx.config.rebalance, ctx.market.lltv, market.maxLeverage);
 }
 
 /**

@@ -7,8 +7,10 @@
  * - loss: total equity at the start less total equity now, from venue reads (both legs at the mark, the wallet's
  *   stablecoins and collateral, Hyperliquid's free and spot USDC, transfers in flight at what they deliver): swap costs
  *   and slippage, which no step costs, show only here.
- * The cap: no stage starts once spend ≥ maxSpendUsd − flattenReserveUsd, and a stage that reaches it is stopped and
- * the position flattened; the reserve is what that flatten may spend.
+ * The cap (spendLimit): no stage starts once spend ≥ the limit, and a stage that reaches it is stopped and the position
+ * flattened. The limit is the run's cap (maxSpendUsd), or what the authorisation across runs leaves of it
+ * (maxTotalSpendUsd less what earlier live runs spent, N4), whichever is less, less the flatten reserve: what that
+ * flatten may spend, at least flattenReserveUsd and at least what closing the position may cost at worst (N5).
  */
 import { formatUnits } from "viem";
 import type { EpisodeState } from "../engine/episode.ts";
@@ -46,12 +48,55 @@ export function costed(episodes: readonly EpisodeState[], transfers: readonly Tr
 
 export const spendOf = (costedUsd: number, lossUsd: number): Spend => ({ costedUsd, lossUsd, usd: Math.max(costedUsd, lossUsd) });
 
-/** Where the cap stops the run: maxSpendUsd − flattenReserveUsd. */
-export const spendLimit = (a: AcceptanceConfig) => a.maxSpendUsd - a.flattenReserveUsd;
-
 /** Swaps at ≈ 6 bps (the plan's estimate), Hyperliquid's taker fee, gas per Base transaction. */
 const SWAP_BPS = 6;
 const GAS_PER_TX_USD = 0.02;
+
+/**
+ * What the cap's flatten (both legs closed, nothing withdrawn) may cost at worst on the position `s` shows (N5): the
+ * long's close swapped at the full slippage bound (execution.slippageBps: its quote's minimum out) under a quote that
+ * itself costs ≈ SWAP_BPS against the mark (the bound is the quote's, not the mark's: policy.ts emergencyCosts prices a
+ * sale likewise, the slippage on top of the swap's cost), the short bought back at Hyperliquid's taker fee (a
+ * reduce-only IOC of this size fills at the touch of BTC's book; its limit is a bound, not a cost), and two Base
+ * transactions' gas. ≈ $3.2 at the run of record's N ≈ $528 per leg (R4: "a close at the full 50 bps ≈ $2.7", the
+ * slippage alone), more as the capital grows.
+ */
+export function worstFlattenUsd(s: Pick<EngineSnapshot, "policy"> | undefined, slippageBps: number): number {
+  if (!s) return 0;
+  const p = s.policy;
+  return worstCloseUsd((p.collateral + (p.walletCollateral ?? 0)) * p.mark * p.ratio, Math.max(0, p.short) * p.mark, slippageBps);
+}
+
+/** worstFlattenUsd of legs worth `longUsd` and `shortUsd`. */
+export const worstCloseUsd = (longUsd: number, shortUsd: number, slippageBps: number): number =>
+  longUsd * ((SWAP_BPS + slippageBps) / 10_000) + shortUsd * TAKER_FEE + (longUsd > 0 ? 2 * GAS_PER_TX_USD : 0);
+
+/**
+ * The flatten reserve (N5): flattenReserveUsd, or the worst close (worstCloseUsd) when more, of the larger of the
+ * position `s` shows and, given `fullLegUsd`, the run's full position (both legs at its starting equity × the defaults'
+ * leverage: strategy/targets.ts). A stage that opens or grows the position (L1, L2, L4's grow, L5, the relevers) is
+ * capped by a limit fixed when it starts, so the reserve that limit keeps covers the close of what it grows into.
+ */
+export const flattenReserve = (a: Pick<AcceptanceConfig, "flattenReserveUsd">, s: Pick<EngineSnapshot, "policy"> | undefined, slippageBps: number, o: { fullLegUsd?: number } = {}): number =>
+  Math.max(a.flattenReserveUsd, worstFlattenUsd(s, slippageBps), o.fullLegUsd !== undefined && o.fullLegUsd > 0 ? worstCloseUsd(o.fullLegUsd, o.fullLegUsd, slippageBps) : 0);
+
+/**
+ * Where the cap stops the run (see the module comment): min(maxSpendUsd, maxTotalSpendUsd − `priorUsd`, what earlier
+ * live runs spent) − `reserveUsd` (default flattenReserveUsd).
+ */
+export function spendLimit(a: AcceptanceConfig, o: { priorUsd?: number; reserveUsd?: number } = {}): number {
+  return Math.min(a.maxSpendUsd, a.maxTotalSpendUsd - (o.priorUsd ?? 0)) - (o.reserveUsd ?? a.flattenReserveUsd);
+}
+
+/** How spendLimit came to its figure, for a record or a refusal. */
+export function limitDetail(a: AcceptanceConfig, o: { priorUsd?: number; reserveUsd?: number; sizedAt?: string } = {}): string {
+  const prior = o.priorUsd ?? 0;
+  const reserve = o.reserveUsd ?? a.flattenReserveUsd;
+  const left = a.maxTotalSpendUsd - prior;
+  const cap = left < a.maxSpendUsd ? `maxTotalSpendUsd ${a.maxTotalSpendUsd} − ${prior.toFixed(2)} spent by earlier runs = ${left.toFixed(2)} (under maxSpendUsd ${a.maxSpendUsd})` : `maxSpendUsd ${a.maxSpendUsd}${prior > 0 ? ` (maxTotalSpendUsd ${a.maxTotalSpendUsd} less ${prior.toFixed(2)} spent by earlier runs leaves ${left.toFixed(2)})` : ""}`;
+  const why = reserve > a.flattenReserveUsd + 1e-9 ? `the flatten reserve ${reserve.toFixed(2)} (a close at the full slippage ${o.sizedAt ?? "on the position now or the run's full one"}, over flattenReserveUsd ${a.flattenReserveUsd})` : `flattenReserveUsd ${a.flattenReserveUsd}`;
+  return `${cap} − ${why} = ${spendLimit(a, o).toFixed(2)}`;
+}
 
 /**
  * A9's fee estimate of a stage from what it did: each transfer's route fee and Hyperliquid's withdrawal fee, each

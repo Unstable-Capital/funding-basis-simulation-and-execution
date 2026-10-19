@@ -494,6 +494,14 @@ export function stageChecks(c: StageCheckInput): AssertionResult[] {
   });
 }
 
+/**
+ * The most a consolidating close (L8) may leave on Hyperliquid: planFlat withdraws all but HL_WITHDRAW_RESERVE_USD
+ * ($1.01: Hyperliquid's $1 fee and HyperEVM's gas), in whole cents, and Hyperliquid may charge only the gas (the
+ * mainnet ledger, 2026-10-15: $1.002189 on the account's first withdrawal, $0.001631 on the next), leaving ≈ $1.008
+ * plus up to a cent of rounding: the reserve and a cent.
+ */
+export const CLOSED_HL_MAX_USD = HL_WITHDRAW_RESERVE_USD + 0.01;
+
 const CHECKS: Record<StageCheck, (c: StageCheckInput, id: string) => AssertionResult | AssertionResult[]> = {
   transferWithin120s(c, id) {
     const t = c.ev.transfers.find((x) => x.arrivedAt !== undefined);
@@ -690,8 +698,8 @@ const CHECKS: Record<StageCheck, (c: StageCheckInput, id: string) => AssertionRe
     const s = c.ev.after.policy;
     const hl = c.ev.after.balances.hyperliquid.withdrawable + c.ev.after.balances.hyperliquid.spotUsdc;
     const empty = !c.holdings || (c.holdings.executorUsdc === 0 && c.holdings.executorCollateral === 0);
-    const ok = s.collateral === 0 && s.debt < 0.01 && s.short === 0 && empty && hl <= 1 + 1e-9 && c.cumulative.usd <= c.acceptance.maxSpendUsd;
-    return result(id, ok, `collateral ${s.collateral}, debt ${s.debt.toFixed(2)}, short ${s.short}; executor ${c.holdings ? (empty ? "empty" : "not empty") : "not read"}; Hyperliquid ${hl.toFixed(2)} USDC (at most 1); cumulative spend ${c.cumulative.usd.toFixed(2)} (at most ${c.acceptance.maxSpendUsd})`);
+    const ok = s.collateral === 0 && s.debt < 0.01 && s.short === 0 && empty && hl <= CLOSED_HL_MAX_USD + 1e-9 && c.cumulative.usd <= c.acceptance.maxSpendUsd;
+    return result(id, ok, `collateral ${s.collateral}, debt ${s.debt.toFixed(2)}, short ${s.short}; executor ${c.holdings ? (empty ? "empty" : "not empty") : "not read"}; Hyperliquid ${hl.toFixed(3)} USDC (at most ${CLOSED_HL_MAX_USD.toFixed(2)}: the ${HL_WITHDRAW_RESERVE_USD.toFixed(2)} the consolidating close keeps for its withdrawal's fee, and a cent); cumulative spend ${c.cumulative.usd.toFixed(2)} (at most ${c.acceptance.maxSpendUsd})`);
   },
 };
 

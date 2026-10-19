@@ -10,11 +10,13 @@ import { redactUrl } from "../chain/rpc.ts";
 import { longAmounts, pct, usd } from "../format.ts";
 import { deriveTargets, MARGIN_BUFFER, type Distances } from "../strategy/targets.ts";
 import { loadStrategyWallet } from "../wallet/accounts.ts";
+import { retryHlInfo } from "../perp/hyperliquid.ts";
 import { openContext, runCli } from "./context.ts";
 
 runCli(async () => {
   const { proxied, config, env, key, market, chainCfg, chain, lending, perp, store, log } = await openContext();
-  const perpMarket = await perp.readMarket(market.hedge.coin);
+  // Hyperliquid's info reads asked again on a timeout (retryHlInfo): the operator reads this between acceptance stages.
+  const perpMarket = await retryHlInfo("market read", () => perp.readMarket(market.hedge.coin));
   const t = deriveTargets(config.rebalance, market.lltv, perpMarket.maxLeverage);
   const distances = (d: Distances) => `trigger ${pct(d.trigger)} → target ${pct(d.target)}, emergency ${pct(d.emergency)}`;
 
@@ -64,7 +66,7 @@ runCli(async () => {
   console.log(`\nHyperliquid account: ${hlAccount ?? "not configured (set HL_ACCOUNT_ADDRESS)"}`);
   console.log(`  ${perpMarket.coin} mid ${perpMarket.mid} · mark ${perpMarket.mark} · max leverage ${perpMarket.maxLeverage}x (${perp.network})`);
   if (hlAccount) {
-    const a = await perp.readAccount(hlAccount);
+    const a = await retryHlInfo("account read", () => perp.readAccount(hlAccount));
     console.log(`  ${a.abstraction} account · perp equity ${usd(a.perpEquity)} · withdrawable ${usd(a.withdrawable)} · free spot ${usd(a.spotUsdc)}`);
     for (const pos of a.positions) {
       console.log(`  Position: ${pos.coin} ${pos.size} @ ${pos.entryPrice} · liquidation ${pos.liquidationPrice ?? "none"} · ${pos.leverage.type} ${pos.leverage.value}x`);

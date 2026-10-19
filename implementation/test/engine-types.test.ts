@@ -203,9 +203,13 @@ test("engine types: keys, config hash, faults gate, config blocks and commands",
   assert.ok(!faultSpecSchema.safeParse({ kind: "reject", point: "resizeShort" }).success);
   // config/acceptance.live.json's blocks parse; strict, and the reserve stays below the cap.
   const engine = { maxUnhedgedSeconds: 60, maxRetries: 3, maxReplans: 3, gasCapGwei: 0.5, lowEthAlert: 0.0015, maxEpisodeCostUsd: 3, maxDailyCostUsd: 30 };
-  const acceptance = { maxSpendUsd: 15, flattenReserveUsd: 2, imageDrop: 0.05, stageDeadlineSeconds: 900, maxBtcMove1h: 0.015 };
+  const acceptance = { maxSpendUsd: 15, maxTotalSpendUsd: 30, flattenReserveUsd: 2, imageDrop: 0.05, stageDeadlineSeconds: 900, maxBtcMove1h: 0.015 };
   assert.deepEqual(engineConfigSchema.parse(engine), engine);
   assert.deepEqual(acceptanceConfigSchema.parse(acceptance), acceptance);
+  // N4: the authorisation across runs defaults to the plan's $30.
+  const { maxTotalSpendUsd: _total, ...withoutTotal } = acceptance;
+  assert.equal(acceptanceConfigSchema.parse(withoutTotal).maxTotalSpendUsd, 30);
+  assert.ok(!acceptanceConfigSchema.safeParse({ ...acceptance, maxTotalSpendUsd: 0 }).success);
   assert.ok(!engineConfigSchema.safeParse({ ...engine, retries: 3 }).success);
   assert.ok(!engineConfigSchema.safeParse({ ...engine, maxEpisodeCostUsd: 31 }).success);
   assert.ok(!acceptanceConfigSchema.safeParse({ ...acceptance, flattenReserveUsd: 15 }).success);
