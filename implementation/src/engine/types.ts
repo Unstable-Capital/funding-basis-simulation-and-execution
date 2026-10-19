@@ -681,6 +681,18 @@ export type ReadFresh = (o: FreshOptions) => Promise<EngineSnapshot>;
 export const EXECUTION = {
   /** L0: the first attempt, then engine.maxRetries retries after these delays (the last repeats), each with a fresh quote and state. */
   retryDelaysMs: [2_000, 5_000, 15_000],
+  /**
+   * The unhedged budget (recover.ts overBudget): while this episode's own steps have the hedge off, an L0 retry starts
+   * only if, after its delay, this much of engine.maxUnhedgedSeconds (counted from the step that took the hedge off) is
+   * left, by the venue the restore acts on (the other one than the retried step's: L2 never retries the venue that
+   * failed). It holds the retry, the reading after it should it fail too, and the restore. Live (2026-10-19, stages
+   * L1, L3, L5, L7a): a retry's reading and the step's own read 4–10 s past its delay (the short's 4 s, the bridge's
+   * 5–11 s), the reading after a failure 1.5–6 s, a restore on Hyperliquid 7–10 s (its read 4–6 s, the order to its
+   * done ~3 s), on Base 11–21 s (its read 5–10 s, the tx to its pinned read-back 6–11 s). At the slow ends: a Base
+   * step's or the bridge's retry, then Hyperliquid, 10 + 6 + 10 = 26 s; the short's, then Base, 6 + 6 + 21 = 33 s;
+   * each with 4–7 s of margin.
+   */
+  restoreReserveMs: { hl: 30_000, base: 40_000 },
   /** A Base tx not mined by its deadline is cancelled at its nonce, never fee-bumped. */
   baseDeadlineMs: { normal: 120_000, urgent: 30_000 },
   /** maxFeePerGas = multiple × base fee + tip, fixed at signing; a cancel pays cancelFeeBump × that. */

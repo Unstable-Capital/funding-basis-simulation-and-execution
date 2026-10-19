@@ -106,6 +106,11 @@ export class Journal {
     return `${kind}-${t}-${randomBytes(3).toString("hex")}`;
   }
 
+  /** Now on the clock entries are stamped with: what a time read from an entry's `at` is compared against. */
+  time(): number {
+    return this.now();
+  }
+
   /** Release the writer lock (also released when the process exits). */
   close(): void {
     if (!this.lock) return;

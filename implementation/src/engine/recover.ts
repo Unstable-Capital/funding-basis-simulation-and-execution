@@ -80,6 +80,40 @@ export function nextRung(f: Failure): Rung {
   return { level: "L1", reason: why };
 }
 
+/** How a rung the unhedged budget took (overBudget) begins its reason: what acceptance reads a cut retry by (shortAttempts, bridgeAttempts, A11). */
+export const UNHEDGED_BUDGET = "the unhedged budget";
+
+/**
+ * Plans whose steps restore the hedge themselves, which the unhedged budget and the hedge first leave alone: an
+ * emergency (both legs, its own rules), a hedge restore (L2: its own time limit, l2Since, then L5), a flat (it closes
+ * what is open; its buy-back is its restore).
+ */
+export const restoresHedge = (plan: EpisodePlan["kind"]) => plan === "emergency" || plan === "hedge" || plan === "flat";
+
+/**
+ * The unhedged budget (SERVICE-PLAN decision 5, ladder L0): why an L0 retry must not start, or undefined. While this
+ * episode's own steps have the hedge off since `since` (safe.ts hedgeOffSince: journaled, so a restart keeps it), a
+ * retry that starts after `delayMs` must leave EXECUTION.restoreReserveMs of engine.maxUnhedgedSeconds for itself and,
+ * should it fail too, the restore on `restoreOn` (the other venue than the retried step's). Past that, the step takes at
+ * once the rung it would take out of retries (outOfRetries: the bridge L3, the short L2, a start's short L4, any other
+ * step L1), whose restore then fits in the limit; the engine does so only when that rung can restore the hedge from
+ * its reading (engine.ts restores: else the retry is the one restore left). Retries while hedged are not judged here.
+ */
+export function overBudget(o: { now: number; delayMs: number; since: number; maxUnhedgedSeconds: number; restoreOn: "base" | "hl" }): string | undefined {
+  const reserve = EXECUTION.restoreReserveMs[o.restoreOn];
+  const limit = o.since + o.maxUnhedgedSeconds * 1000;
+  const left = limit - (o.now + o.delayMs);
+  if (left >= reserve) return undefined;
+  const s = (ms: number) => `${Math.round(ms / 1000)} s`;
+  return `${UNHEDGED_BUDGET}: the hedge has been off ${s(o.now - o.since)} by this episode's steps; a retry in ${s(o.delayMs)} would leave ${s(Math.max(0, left))} of engine.maxUnhedgedSeconds (${o.maxUnhedgedSeconds} s), under the ${s(reserve)} it and a restore on ${o.restoreOn === "hl" ? "Hyperliquid" : "Base"} take`;
+}
+
+/** The rung `f`'s step takes out of retries and remainders (an L0 the budget refused), `why` before its reason. */
+export function outOfRetries(f: Failure, why: string): Rung {
+  const r = nextRung({ ...f, retries: Math.max(f.retries, f.maxRetries, EXECUTION.buyBackSlippageBps.length - 1), remainders: Math.max(f.remainders, f.maxRetries) });
+  return r.level === "L0" ? r : { ...r, reason: `${why}: ${r.reason}` };
+}
+
 /**
  * L2's hedge-restoring steps from a fresh reading, or why there are none (L5). Never the venue whose action just
  * failed:
