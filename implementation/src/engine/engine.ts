@@ -75,10 +75,11 @@
  *     engine.maxUnhedgedSeconds of the failure, else L5); L3 and L4 switch the goal to local or flat and re-plan
  *     (resume plans that goal, or L1's again, if the process died between the two entries: fold `unplanned`). An L1 or
  *     L3 while this episode's own steps have the hedge off journals L2's steps first (the hedge first, above), and
- *     plans its goal once they are done; an L2 that only restores the hedge first still counts as a rewind.
- *   - An episode a rewind (L2, L3, L4) finished ends `aborted` (`aborted:drill` when the failure whose rung started the
- *     rewind hit a drill's fault: episode.ts endingFault), so a goal that keeps failing trips the breakers (3 aborted in
- *     24 h → L5, never a flatten). A
+ *     plans its goal once they are done. A new plan starts L2's time limit afresh (fold clears l2Since).
+ *   - An episode a rewind (L2, L3, L4; not an L1's hedge first: the goal is re-planned after it, so an ordinary
+ *     transient failure that ends in L1 never counts) finished ends `aborted` (`aborted:drill` when the failure whose
+ *     rung started the rewind hit a drill's fault: episode.ts endingFault), so a goal that keeps failing trips the
+ *     breakers (3 aborted in 24 h → L5, never a flatten). A
  *     flat (goal flat, or a goal switched to it) is never stopped by a breaker: it only reduces exposure (the gas cap
  *     and the venue-down halt still apply); the operator's exits are not counted as aborted (safe.ts breaker).
  *
@@ -171,6 +172,7 @@ const MAX_STEPS_PER_TICK = 64;
 const READS_AFTER_STEP = 3;
 /** L2 at most twice per episode: the short, then (that venue having failed) the long. */
 const MAX_L2 = 2;
+const l2Left = (ep: Pick<EpisodeState, "recoveries">) => ep.recoveries.filter((r) => r.level === "L2").length < MAX_L2;
 const MANUAL = "CHECK MANUALLY";
 
 /** A transfer poll: Actions.settle reads the transfer's status (which advances it) and journals nothing. */
@@ -1043,10 +1045,9 @@ class EpisodeEngine implements Engine {
    */
   private restores(ep: EpisodeState, step: Step, rung: Rung): boolean {
     const snap = this.snap!;
-    const l2Left = ep.recoveries.filter((r) => r.level === "L2").length < MAX_L2;
     switch (rung.level) {
       case "L2":
-        return l2Left && "steps" in hedgeSteps(snap.policy, this.d.targets, rung.failed, !snap.down.hl, !snap.down.base);
+        return l2Left(ep) && "steps" in hedgeSteps(snap.policy, this.d.targets, rung.failed, !snap.down.hl, !snap.down.base);
       case "L1":
       case "L3": {
         if (rung.level === "L1" && ep.l1 >= this.d.engine.maxReplans) return false;
@@ -1055,7 +1056,7 @@ class EpisodeEngine implements Engine {
         } catch {
           return false;
         }
-        return l2Left && this.restoreSteps(venueOf(step)) !== undefined;
+        return l2Left(ep) && this.restoreSteps(venueOf(step)) !== undefined;
       }
       case "L4":
         return this.bothUp(snap);
@@ -1184,7 +1185,7 @@ class EpisodeEngine implements Engine {
       case "L2": {
         // Hedged within tolerance after all: nothing to restore, the plan is re-made instead.
         if (!unhedged(snap.policy, this.d.policy.maxNetDeltaRatio)) return this.climb(ep, index, { level: "L1", reason: `${rung.reason} (still hedged)` });
-        if (ep.recoveries.filter((r) => r.level === "L2").length >= MAX_L2) return this.halt(ep.id, `the hedge cannot be restored: ${rung.reason}`);
+        if (!l2Left(ep)) return this.halt(ep.id, `the hedge cannot be restored: ${rung.reason}`);
         const h = hedgeSteps(snap.policy, this.d.targets, rung.failed, hlUp, baseUp);
         if ("halt" in h) return this.halt(ep.id, `${rung.reason}; ${h.halt}`);
         // The rest of the episode is dropped: L2's steps are its plan from here (fold), timed from when the hedge broke.
@@ -1252,7 +1253,7 @@ class EpisodeEngine implements Engine {
   private hedgeFirst(ep: EpisodeState): { steps: Step[]; reason: string } | undefined {
     const snap = this.snap!;
     if (restoresHedge(ep.plan.kind) || ep.goal.kind === "flat" || !unhedged(snap.policy, this.d.policy.maxNetDeltaRatio)) return undefined;
-    if (ep.recoveries.filter((r) => r.level === "L2").length >= MAX_L2) return undefined;
+    if (!l2Left(ep)) return undefined;
     const since = this.hedgeOffSince(ep);
     if (since === undefined) return undefined;
     try {
@@ -1332,12 +1333,13 @@ class EpisodeEngine implements Engine {
 
   /**
    * The plan is done: `completed`, unless it was a rewind (L2, L3 or L4 took over from the goal, which was not
-   * reached): then `aborted` (`aborted:drill` when a drill caused it), so a goal that keeps failing trips the breaker.
+   * reached; not an L1's hedge first, after which the goal was re-planned: episode.ts `rewind`): then `aborted`
+   * (`aborted:drill` when a drill caused it), so a goal that keeps failing trips the breaker.
    */
   private complete(ep: EpisodeState): TickResult {
     // An end is valid only with no key open (an older step's key still settling, e.g. under an emergency's re-plan).
     if (ep.open.length > 0) return this.finish("waiting", ep.id, `the plan is done; ${ep.open.length} key(s) still settling before the episode ends`);
-    const rewind = ep.recoveries.find((r) => r.level === "L2" || r.level === "L3" || r.level === "L4");
+    const rewind = ep.rewind;
     if (rewind) return this.abortResult(ep, `rewound (${rewind.level}): ${rewind.reason}`);
     this.log.end(ep.id, "completed", { costUsd: ep.costUsd });
     return this.finish("ended", ep.id, `completed: ${ep.plan.reason}`, "completed");

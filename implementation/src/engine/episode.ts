@@ -92,9 +92,17 @@ export interface EpisodeState extends Episode {
   endedBy?: "operator";
   /**
    * When the hedge broke, for L2's time limit (engine.maxUnhedgedSeconds): the journal time of the first entry of the
-   * step whose failure took the first L2 (else of that recovery entry). Read from the journal, so a restart keeps it.
+   * step whose failure took the plan's first L2 (else of that recovery entry). Read from the journal, so a restart keeps
+   * it. A new plan (`replanned`) clears it: an L2 after it (the hedge first's L2, then the rung's plan breaking the
+   * hedge again) times its own window, never one an earlier restore already closed.
    */
   l2Since?: number;
+  /**
+   * The first rewind (L2, L3, L4) of the episode, which ends it `aborted` (engine.ts complete). Not an L1's hedge first
+   * (an L2 journaled while that L1's plan is still to make, unplanned "L1"): the goal is re-planned after it, so the
+   * episode completes when that plan does.
+   */
+  rewind?: Episode["recoveries"][number];
   /**
    * The L1 re-plans engine.maxReplans bounds: those since the plan last became an emergency (an emergency pre-empting
    * a plan gets its own budget, so one that replaces a plan out of re-plans is not flattened at its first stale step).
@@ -229,11 +237,16 @@ export function fold(entries: readonly EpisodeEntry[]): EpisodeState {
         ep.replans += 1;
         ep.staged = e.data.staged;
         ep.unplanned = undefined;
+        ep.l2Since = undefined;
         break;
-      case "recovery":
+      case "recovery": {
+        // An L1's hedge first (engine.ts planRung): an L2 right after the L1, its plan still to make.
+        const l1First = e.data.level === "L2" && ep.unplanned === "L1" && ep.recoveries.at(-1)?.level === "L1";
+        const rewind = (e.data.level === "L2" && !l1First) || e.data.level === "L3" || e.data.level === "L4";
         ep.recoveries.push(e.data);
         if (e.data.level === "L1") ep.l1 += 1;
-        if ((e.data.level === "L2" || e.data.level === "L3" || e.data.level === "L4") && ep.rewindCause === undefined) {
+        if (rewind) ep.rewind ??= e.data;
+        if (rewind && ep.rewindCause === undefined) {
           const failed = e.data.step !== undefined ? steps.get(e.data.step)?.failed.at(-1) : undefined;
           const cause = failed && e.data.step !== undefined ? { step: e.data.step, attempt: failed.attempt } : ep.lastFailure;
           if (cause) ep.rewindCause = cause;
@@ -247,6 +260,7 @@ export function fold(entries: readonly EpisodeEntry[]): EpisodeState {
           newPlan(ep, plan, fingerprint(plan));
         }
         break;
+      }
       case "halted":
         ep.halted = e.data;
         break;
