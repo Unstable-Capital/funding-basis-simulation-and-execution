@@ -7,7 +7,9 @@
 import { formatUnits } from "viem";
 import { BRIDGE_KIND, transferFromJournal, type Transfer } from "../bridge/types.ts";
 import type { Config } from "../config/schema.ts";
+import { ourTransfers } from "../engine/arrivals.ts";
 import { EpisodeLog, type EpisodeState } from "../engine/episode.ts";
+import { creditSide, preOf } from "../exec/snapshot.ts";
 import { EPISODE_KIND, parseEpisodeStep, type EngineSnapshot, type EpisodePhase, type EpisodePlan, type Goal, type LegState, type LongResizer, type PriceStamp, type StepDone, type StepIntent, type TickResult } from "../engine/types.ts";
 import type { ClosePlan, OpenPlan } from "../executor/executor.ts";
 import { hedgeToleranceUsd } from "../rebalance/policy.ts";
@@ -85,6 +87,95 @@ export function transfersSince(journal: Journal, from: number, to = Infinity): T
         sourceDebitUsd: Number(formatUnits(BigInt((a.data.sourceDebit as string | undefined) ?? 0), 6)),
       };
     });
+}
+
+/** The step kinds whose action may move a transfer's destination balance: Hyperliquid's free USDC, or the wallet's. */
+const MOVES: Record<"freeMargin" | "wallet", ReadonlySet<string>> = {
+  freeMargin: new Set(["resizeShort", "addMargin", "removeMargin", "bridge"]),
+  wallet: new Set(["resizeLong", "borrow", "repay", "bridge"]),
+};
+
+/**
+ * The transfers `snap` counts in flight (its journal's open ones) whose credit their destination already shows, by id
+ * with how it shows: the bridge journals an arrival only once its own source reports it (Iris reports a CCTP forward
+ * ≈ 10 s after Hyperliquid credits it; Circle's mint on the chain before Iris names its transaction), and the process
+ * that would follow it may have stopped meanwhile (L5 live: the image aborted with its deposit in flight, judged while
+ * Hyperliquid showed the credit: counted twice, its loss read −25.17). Such a transfer is in its destination's balance
+ * and is not counted in flight too (spend.ts equityOf); A5 says it is credited, the journal not final yet. Read-only
+ * (the supervisor never holds the journal, so never asks the bridge, whose status() writes):
+ * - `received`: what a record of the venues' own shows it delivered (Hyperliquid's ledger, a mint's receipt: the live
+ *   extras, by transfer id);
+ * - else our journaled readings of its destination since it was sent: a rise of half its net amount between two of them
+ *   with no action of ours between that may move that balance (an attempt's fresh pre-state over the reading before it;
+ *   a stale attempt's read-back, nothing done, over the attempt's pre-state), or in `snap` over the last of them. A credit
+ *   that landed under one of our own actions (between its pre-state and its read-back) is not told from it here.
+ */
+export function creditedInFlight(journal: Journal, snap: Pick<EngineSnapshot, "inFlight" | "policy" | "balances" | "rawMargin">, received: ReadonlyMap<string, number> = new Map()): Map<string, string> {
+  const out = new Map<string, string>();
+  if (snap.inFlight.length === 0) return out;
+  const ours = ourTransfers(journal);
+  const entries = journal
+    .actions(EPISODE_KIND)
+    .flatMap((a) => a.steps.map((e) => ({ e, episode: a.id })))
+    .sort((x, y) => x.e.seq - y.e.seq);
+  for (const t of snap.inFlight) {
+    const net = Number(formatUnits(t.amount - t.fee, 6));
+    const where = t.direction === "toHyperCore" ? "Hyperliquid" : "the wallet";
+    const got = received.get(t.id);
+    if (got !== undefined) {
+      out.set(t.id, `${where}'s own record shows ${got.toFixed(2)} USDC received`);
+      continue;
+    }
+    const side = creditSide(t.direction);
+    const from = ours.get(t.id)?.seq ?? journal.action(t.id)?.steps[0]?.seq;
+    if (from === undefined || !(net > 0)) continue;
+    /** Our last reading of the destination, and whether no action of ours that may move it came after it. */
+    let last: { usd: number; clean: boolean } | undefined;
+    const pres = new Map<string, number>();
+    let shown: string | undefined;
+    const rose = (usd: number, base: number | undefined) => base !== undefined && usd >= base + net / 2;
+    const says = (usd: number, base: number, what: string) => `${where}'s ${side === "freeMargin" ? "free USDC" : "USDC"} ${usd.toFixed(2)}, up from ${base.toFixed(2)} ${what}`;
+    for (const { e, episode } of entries) {
+      if (e.seq < from) continue;
+      const name = parseEpisodeStep(e.step);
+      if (name?.index === undefined) continue;
+      const key = `${episode}:${name.index}`;
+      if (name.phase === "intent") {
+        const kind = (e.data as StepIntent).target.kind;
+        const usd = (e.data as StepIntent).pre[side];
+        if (usd === undefined) {
+          if (last && MOVES[side].has(kind)) last = { ...last, clean: false };
+          continue;
+        }
+        if (last?.clean && rose(usd, last.usd)) {
+          shown = says(usd, last.usd, `at our reading before it (seq ${e.seq})`);
+          break;
+        }
+        pres.set(key, usd);
+        last = { usd, clean: !MOVES[side].has(kind) };
+      } else if (name.phase === "done" || name.phase === "failed") {
+        const usd = (e.data.observed as LegState | undefined)?.[side];
+        // The attempt's pre-state: a stale attempt journaled before its intent (its check against ctx.pre) has none.
+        const pre = pres.get(key);
+        pres.delete(key);
+        if (usd === undefined) continue;
+        if (name.phase === "failed" && e.data.class === "stale") {
+          const base = pre ?? (last?.clean ? last.usd : undefined);
+          if (rose(usd, base)) {
+            shown = says(usd, base!, `before a stale attempt that did nothing (seq ${e.seq})`);
+            break;
+          }
+        }
+        last = { usd, clean: true };
+      }
+    }
+    if (!shown && last?.clean) {
+      const usd = preOf(snap as EngineSnapshot)[side];
+      if (usd !== undefined && rose(usd, last.usd)) shown = says(usd, last.usd, "at our last reading since it was sent");
+    }
+    if (shown) out.set(t.id, shown);
+  }
+  return out;
 }
 
 /** One resize of the long as quoted and signed (its plan after the last re-quote): A6 judges its routes. */

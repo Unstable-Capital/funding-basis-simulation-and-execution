@@ -51,6 +51,7 @@ export interface StageSpec {
     title: string;
     proves: number[];
     from: "idle" | "hedged";
+    startsAtRest?: string;
     readOnly?: boolean;
     phases: StagePhase[];
     endAt: "last" | "flat" | "none";

@@ -5,8 +5,9 @@
  *   route fee with Hyperliquid's withdrawal fee on top of a withdrawal: exec/actions.ts costs both), plus the route fee
  *   and Hyperliquid's fee of transfers no episode made (a stage's `lfa bridge` setup);
  * - loss: total equity at the start less total equity now, from venue reads (both legs at the mark, the wallet's
- *   stablecoins and collateral, Hyperliquid's free and spot USDC, transfers in flight at what they deliver): swap costs
- *   and slippage, which no step costs, show only here.
+ *   stablecoins and collateral, Hyperliquid's free and spot USDC, transfers in flight at what they deliver, but not one
+ *   whose credit its destination already shows: evidence.ts creditedInFlight): swap costs and slippage, which no step
+ *   costs, show only here.
  * The cap (spendLimit): no stage starts once spend ≥ the limit, and a stage that reaches it is stopped and the position
  * flattened. The limit is the run's cap (maxSpendUsd), or what the authorisation across runs leaves of it
  * (maxTotalSpendUsd less what earlier live runs spent, N4), whichever is less, less the flatten reserve: what that
@@ -18,15 +19,19 @@ import type { AcceptanceConfig, EngineSnapshot } from "../engine/types.ts";
 import { TAKER_FEE } from "../perp/venue.ts";
 import type { TrailEntry, TransferRun } from "./evidence.ts";
 
-/** Total equity on one reading (raw: nothing staged taken out), USD at the mark. */
-export function equityOf(s: EngineSnapshot): number {
+/**
+ * Total equity on one reading (raw: nothing staged taken out), USD at the mark. `credited`: transfers in flight in the
+ * journal whose credit their destination already shows (evidence.ts creditedInFlight): in its balance, not counted in
+ * flight too (L5 live: Hyperliquid showed a deposit ≈ 12 s before Iris reported it, and the stage's loss read −25.17).
+ */
+export function equityOf(s: EngineSnapshot, o: { credited?: { has(id: string): boolean } } = {}): number {
   const p = s.policy;
   const px = p.mark * p.ratio;
   const hl = s.balances.hyperliquid;
   const wallet = s.balances.walletUsdc + s.balances.otherStables.reduce((a, x) => a + x.amount, 0);
   // capital/deposits.ts freePerpUsdc: under a unified account the spot hold covers the perp equity, so the sum counts each dollar once.
   const free = hl.withdrawable + hl.spotUsdc;
-  const inFlight = s.inFlight.reduce((a, t) => a + Number(formatUnits(t.amount - t.fee, 6)), 0);
+  const inFlight = s.inFlight.filter((t) => !o.credited?.has(t.id)).reduce((a, t) => a + Number(formatUnits(t.amount - t.fee, 6)), 0);
   return (p.collateral + (p.walletCollateral ?? 0)) * px - p.debt + wallet + (p.short > 0 ? p.margin : 0) + free + inFlight;
 }
 

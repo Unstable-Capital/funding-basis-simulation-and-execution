@@ -658,6 +658,15 @@ export function processSupervisor(o: SupervisorOptions): ProcessSupervisor {
       return watchNow(x.by ?? "the supervisor, after the stage", { wait: x.wait !== false });
     },
 
+    async waitJournal(until, ms) {
+      const end = o.now() + ms;
+      for (;;) {
+        if (until()) return true;
+        if (stopping || o.now() >= end) return false;
+        await o.sleep(o.pollMs);
+      }
+    },
+
     async interrupt() {
       if (stopping) return "already stopping";
       stopping = true;

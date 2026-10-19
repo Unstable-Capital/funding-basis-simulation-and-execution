@@ -6,7 +6,9 @@
  *   their emergency distances) and from the data directory (the state file's stage, live);
  * - spend so far under the run's limit (spend.ts spendLimit: its cap, or what the authorisation across runs leaves,
  *   less the flatten reserve sized from the position, or the run's full one when more);
- * - BTC moved less than acceptance.maxBtcMove1h (1.5%) in the last hour, before every stage.
+ * - BTC moved less than acceptance.maxBtcMove1h (1.5%) in the last hour, before every stage;
+ * - a stage that starts at rest (StageSpec.startsAtRest: L5, L6, L6b, L7a): goal run under the defaults plans nothing,
+ *   nothing in flight, no hand-over (P.rest), after what they planned was settled first (harness.ts settlePending).
  * L0 adds: the signer is the account's own key; Base USDC and ETH, and Hyperliquid's USDC, within the profile's
  * bounds; live CCTP fast quotes both ways within the fee caps; Hyperliquid's mark within 0.5% of the oracle (the
  * collateral's market price against Morpho's); and the venue's own probes (the executor verified, the swap service's
@@ -17,13 +19,16 @@ import { BRIDGE_COMMAND_KIND } from "../bridge/command.ts";
 import { feeCapUsd } from "../bridge/config.ts";
 import { BRIDGE_KIND, errorLine, type Direction } from "../bridge/types.ts";
 import type { Config } from "../config/schema.ts";
+import { pendingArrival } from "../engine/arrivals.ts";
 import { EpisodeLog } from "../engine/episode.ts";
-import { belowEmergency, unhedged } from "../engine/safe.ts";
-import { EPISODE_KIND, type AcceptanceConfig, type EngineSnapshot } from "../engine/types.ts";
+import { belowEmergency, handoverOf, unhedged } from "../engine/safe.ts";
+import { EPISODE_KIND, type AcceptanceConfig, type EngineSnapshot, type EpisodePlan } from "../engine/types.ts";
+import { rebalancePolicy } from "../rebalance/policy.ts";
 import type { Journal } from "../state/journal.ts";
 import type { StrategyState } from "../state/store.ts";
 import type { Targets } from "../strategy/targets.ts";
 import { pp as pct, result, type AssertionResult } from "./assertions.ts";
+import { predictPlan } from "./expect.ts";
 import type { CapitalProfile } from "./profiles.ts";
 import { flattenReserve, limitDetail, spendLimit, type Spend } from "./spend.ts";
 import type { StageSpec } from "./stages.ts";
@@ -90,7 +95,67 @@ export function preconditions(p: PreconditionInput): AssertionResult[] {
       ? result("P.btc", p.btcMove1h < p.acceptance.maxBtcMove1h, `BTC moved ${pct(p.btcMove1h)} in the last hour (under ${pct(p.acceptance.maxBtcMove1h)})`)
       : result("P.btc", false, "BTC's move over the last hour could not be read (Hyperliquid's candles): no stage starts without it"),
   );
+  const rest = restResult(p.stage, p.snap, { config: p.config, targets: p.targets, journal: p.journal });
+  if (rest) out.push(rest);
   return out;
+}
+
+/**
+ * Children a settle before a stage that starts at rest runs at most, one episode each: a hand-over's local, a
+ * re-centre, the arrival of its transfer (a re-centre that withdraws from Hyperliquid, or bridges to it, ends with the
+ * transfer in flight), and the re-centre that finishes a relever once its margin landed (assertions.ts FOLLOW_UPS).
+ */
+export const SETTLE_EPISODES = 4;
+
+/** A plan as the records print it: kind/cause [steps]. */
+export const planLine = (p: Pick<EpisodePlan, "kind" | "cause" | "steps">) => `${p.kind}${p.cause ? `/${p.cause}` : ""} [${p.steps.map((s) => s.kind).join(", ")}]`;
+
+/** What a stage settles first under the defaults (pendingSettle). */
+export interface PendingSettle {
+  /** What is pending, for the record. */
+  what: string;
+  /** Goal run's plan under the defaults on the reading (engine.ts newEpisode, as predictPlan has it). */
+  plan: EpisodePlan;
+  /**
+   * A child under the defaults settles it: false when goal run plans an emergency or the hedge restore first (the
+   * watcher's to act on; P.state or P.rest refuses the stage), or, for a stage that need not start at rest, anything
+   * but the arrival or the hand-over pending (its plan check decides).
+   */
+  settles: boolean;
+}
+
+/**
+ * What a stage that starts from an open position settles first under the defaults (harness.ts settlePending), on this
+ * reading, if anything: for one that starts at rest (StageSpec.startsAtRest), whatever goal run under the defaults would
+ * do now (a plan with steps, a transfer of ours in flight, a hand-over to local; nothing: at rest); for any other, only
+ * what an earlier stage left for goal run to plan first: an arrival of ours (arrivals.ts pendingArrival: a stage
+ * interrupted after its transfer arrived) or a hand-over to local (an overlay's episode the watcher aborted), whose plan
+ * the stage's plan check would otherwise see instead of its own. Read-only: `lfa acceptance --plan` predicts it too.
+ */
+export function pendingSettle(stage: Pick<StageSpec, "from" | "readOnly" | "startsAtRest">, snap: EngineSnapshot, d: { config: Config; targets: Targets; journal: Journal }): PendingSettle | undefined {
+  if (stage.readOnly || stage.from !== "hedged") return undefined;
+  const arrival = pendingArrival(d.journal);
+  const handover = handoverOf(new EpisodeLog(d.journal).newestFirst());
+  const plan = predictPlan({ kind: "run" }, snap, { config: d.config, targets: d.targets, policy: rebalancePolicy(d.config, d.targets), journal: d.journal });
+  const urgent = plan.kind === "emergency" || plan.kind === "hedge";
+  if (stage.startsAtRest) {
+    const inFlight = snap.inFlight.map((t) => `transfer ${t.id} in flight (${t.status})`);
+    if (plan.steps.length === 0 && inFlight.length === 0 && !handover) return undefined;
+    const what = [...(handover ? [`a hand-over to goal ${handover.goal.kind}`] : []), ...(arrival ? [`transfer ${arrival.id}'s arrival (${arrival.usd.toFixed(2)} USDC ${arrival.direction})`] : []), ...inFlight, ...(plan.steps.length > 0 ? [`${planLine(plan)}: ${plan.reason}`] : [])].join("; ");
+    return { what: `goal run under the defaults plans ${what}`, plan, settles: !urgent };
+  }
+  if (!arrival && !handover) return undefined;
+  const what = handover ? `a hand-over to goal ${handover.goal.kind}` : `transfer ${arrival!.id}'s arrival (${arrival!.usd.toFixed(2)} USDC ${arrival!.direction})`;
+  return { what, plan, settles: handover ? !urgent : plan.kind === "arrival" };
+}
+
+/** P.rest of a stage that starts at rest (StageSpec.startsAtRest): goal run under the defaults plans nothing now. */
+export function restResult(stage: Pick<StageSpec, "id" | "from" | "readOnly" | "startsAtRest">, snap: EngineSnapshot, d: { config: Config; targets: Targets; journal: Journal }): AssertionResult | undefined {
+  if (!stage.startsAtRest || stage.readOnly || stage.from !== "hedged") return undefined;
+  if (!(snap.policy.collateral > 0 && snap.policy.short > 0)) return result("P.rest", false, "the position is not open: no rest to start from");
+  const p = pendingSettle(stage, snap, d);
+  if (!p) return result("P.rest", true, `at rest: goal run under the defaults plans nothing (${stage.id} starts only at rest: ${stage.startsAtRest})`);
+  return result("P.rest", false, `not at rest: ${p.what}; ${stage.id} starts only at rest (${stage.startsAtRest})`);
 }
 
 /** L0's checks from the reading and the bridge (beyond the preconditions and the venue's own probes). */

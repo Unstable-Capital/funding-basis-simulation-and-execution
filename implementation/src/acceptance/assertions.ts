@@ -13,7 +13,9 @@
  * - A3: |Q·r − S| × mark ≤ max(maxNetDeltaRatio × N, $10 + 1 lot) at the live mark.
  * - A5: transfers as planned: each bridge step's one transfer, none outside them, the count and direction the plan
  *   check expected, the amount within 2% of the step's, each arrived with its fee within its quote, a withdrawal's
- *   Hyperliquid debit the amount plus at most $1.01 (check/position.ts A5 on what the venues show).
+ *   Hyperliquid debit the amount plus at most $1.01 (check/position.ts A5 on what the venues show). One still in flight
+ *   in the journal whose credit its destination already shows (evidence.ts creditedInFlight) is said so and judged on
+ *   what a record of the venues' shows it delivered; never passed on a balance alone, nor when its credit does not show.
  * - A6: each resize's routes through allow-listed routers, its minimum out within maxOracleDeviationBps of its input's
  *   oracle value, `via` the service or the library; live, the executor's own history (check/position.ts A6). Where the
  *   venue records its swaps, a confirmed resizeLong with no synthetic quote fails it.
@@ -131,9 +133,11 @@ function bridgeSteps(episodes: readonly EpisodeState[]) {
  * and the transfers its later episodes may add (an image's or a start's arrival has none; a re-centre to the chain
  * plans none more): the count asserted is the sum where every phase's is known. `read`: the checks are the venues'
  * reads (false: their reads failed and the checks are as journaled, which R.extras fails on its own: a fact not shown
- * is then not A5's failure too).
+ * is then not A5's failure too). `credited`: transfers still in flight in the journal whose credit their destination
+ * already shows (evidence.ts creditedInFlight), with how: each is "credited, the journal not final yet", judged on what
+ * the venues' record shows it delivered (its fee within its quote), and not verified without such a record.
  */
-export function assertTransfers(ev: StageEvidence, checks: readonly TransferCheck[], expected: { count?: number; directions: string[] }, read = true): AssertionResult {
+export function assertTransfers(ev: StageEvidence, checks: readonly TransferCheck[], expected: { count?: number; directions: string[] }, read = true, credited: ReadonlyMap<string, string> = new Map()): AssertionResult {
   const steps = bridgeSteps(ev.episodes);
   const problems: string[] = [];
   const named = new Map<string, string>();
@@ -171,8 +175,20 @@ export function assertTransfers(ev: StageEvidence, checks: readonly TransferChec
   // arrived transfer the venues did not show (a credit not found, a mint to no one, a debit not in the ledger) is no
   // pass here, as `check` reports it: A5 is what the run of record proves of each transfer.
   const mine = checks.filter((c) => moved.some((t) => t.transfer.id === c.transfer.id));
-  const venue = mine.length > 0 ? checkTransfers({ transfers: mine }) : undefined;
+  // In flight in the journal, its credit already on its destination (the bridge journals an arrival only once its own
+  // source reports it: Iris ≈ 10 s after Hyperliquid's credit): not "in flight", and not passed on nothing either.
+  const early = mine.filter((c) => c.transfer.status !== "arrived" && c.transfer.status !== "failed" && !c.transfer.note?.includes("CHECK MANUALLY") && credited.has(c.transfer.id));
+  const final = mine.filter((c) => !early.includes(c));
+  const venue = final.length > 0 ? checkTransfers({ transfers: final }) : undefined;
   if (venue?.status === "fail") problems.push(venue.detail);
+  for (const c of early) {
+    const amount = Number(formatUnits(c.transfer.amount, 6));
+    const fee = Number(formatUnits(c.transfer.fee, 6));
+    const what = `${c.transfer.id} is credited (${credited.get(c.transfer.id)}), the journal not final yet (${c.transfer.status})`;
+    if (c.receivedUsd === undefined) {
+      if (read) problems.push(`${what}, and no record of the venues' shows what it delivered: not verified`);
+    } else if (amount - c.receivedUsd > fee + 1e-6) problems.push(`${what}: ${c.receivedUsd.toFixed(2)} received of ${amount.toFixed(2)}, a fee of ${(amount - c.receivedUsd).toFixed(2)} over its quote's ${fee.toFixed(2)}`);
+  }
   const unverified = mine.flatMap((c) => [
     ...(c.transfer.status === "arrived" && c.receivedUsd === undefined ? [`${c.transfer.id}: what its destination received`] : []),
     ...(c.transfer.direction === "fromHyperCore" && c.transfer.status !== "failed" && !c.hlDebit ? [`${c.transfer.id}: Hyperliquid's debit`] : []),
@@ -182,7 +198,8 @@ export function assertTransfers(ev: StageEvidence, checks: readonly TransferChec
     if (t.transfer.direction === "fromHyperCore" && t.sourceDebitUsd > HL_WITHDRAW_RESERVE_USD + 1e-9) problems.push(`transfer ${t.transfer.id}: Hyperliquid debited ${t.sourceDebitUsd} on top of the amount (at most ${HL_WITHDRAW_RESERVE_USD})`);
   }
   if (moved.length === 0 && (expected.count ?? 0) === 0) return result("A5", problems.length === 0, problems.join("; ") || "no transfer, as planned");
-  const detail = `${ofEpisodes.length} by the engine${setupCount ? ` + ${setupCount} setup` : ""}: ${moved.map((t) => `${t.transfer.id} ${t.transfer.direction} ${formatUnits(t.transfer.amount, 6)} (fee ≤ ${formatUnits(t.transfer.fee, 6)}, ${t.transfer.status}${t.arrivedAt ? ` in ${((t.arrivedAt - t.startedAt) / 1000).toFixed(0)} s` : ""})`).join("; ")}${venue ? ` · ${venue.detail}` : ""}`;
+  const status = (t: (typeof moved)[number]) => (early.some((c) => c.transfer.id === t.transfer.id) ? `credited on its destination, the journal not final yet: ${t.transfer.status}` : t.transfer.status);
+  const detail = `${ofEpisodes.length} by the engine${setupCount ? ` + ${setupCount} setup` : ""}: ${moved.map((t) => `${t.transfer.id} ${t.transfer.direction} ${formatUnits(t.transfer.amount, 6)} (fee ≤ ${formatUnits(t.transfer.fee, 6)}, ${status(t)}${t.arrivedAt ? ` in ${((t.arrivedAt - t.startedAt) / 1000).toFixed(0)} s` : ""})`).join("; ")}${venue ? ` · ${venue.detail}` : ""}${early.length ? ` · ${early.map((c) => `${c.transfer.id}: ${credited.get(c.transfer.id)}${c.receivedUsd !== undefined ? ` (${c.receivedUsd.toFixed(2)} of ${formatUnits(c.transfer.amount, 6)} received, fee ≤ ${formatUnits(c.transfer.fee, 6)})` : ""}`).join("; ")}` : ""}`;
   return result("A5", problems.length === 0, problems.length ? `${problems.join("; ")} · ${detail}` : detail);
 }
 
@@ -713,6 +730,8 @@ export function assertStage(o: {
   transferChecks: readonly TransferCheck[];
   /** The transfer checks are the venues' reads (false: as journaled, their reads failed: R.extras). */
   transfersRead?: boolean;
+  /** Transfers in flight in the journal whose credit their destination already shows (evidence.ts creditedInFlight). */
+  credited?: ReadonlyMap<string, string>;
   expectedTransfers: { count?: number; directions: string[] };
   swaps: Parameters<typeof assertSwaps>[1];
   holdings?: { executorUsdc: number; executorCollateral: number };
@@ -735,7 +754,7 @@ export function assertStage(o: {
   else out.push(...["A1", "A2", "A4"].map((id) => na(id, stage.endAt === "flat" ? "flat: no position" : "not judged at the targets: this stage ends off them by design (a partial rewind, or a resize under Hyperliquid's minimum)")));
   if (stage.endAt !== "flat") out.push(...assertLive(s, o.endTargets, at?.mark));
   out.push(assertHedge(s, o.endConfig.monitor.maxNetDeltaRatio));
-  out.push(assertTransfers(ev, o.transferChecks, o.expectedTransfers, o.transfersRead ?? true));
+  out.push(assertTransfers(ev, o.transferChecks, o.expectedTransfers, o.transfersRead ?? true, o.credited));
   out.push(assertSwaps(ev, o.swaps));
   out.push(assertOrder(ev.trail, ev.episodes));
   out.push(assertClean(ev, { collateralDecimals: o.swaps.collateralDecimals, ...(o.holdings && { holdings: o.holdings }) }));

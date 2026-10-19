@@ -94,6 +94,12 @@ export async function readTransfers(r: Pick<CheckReads, "config" | "market" | "c
     if (real && t.status === "arrived") {
       const received = t.direction === "fromHyperCore" ? await mintedTo(r, t) : creditOf(ledger, t);
       if (received !== undefined) c.receivedUsd = received;
+    } else if (real && t.direction === "toHyperCore" && t.status !== "failed") {
+      // A deposit Hyperliquid credited before the bridge journaled its arrival (Iris reports a forward ≈ 10 s after the
+      // credit): its ledger already shows it. checkTransfers still calls the transfer in flight; acceptance's A5 and its
+      // equity count it once, credited (evidence.ts creditedInFlight).
+      const received = creditOf(ledger, t);
+      if (received !== undefined) c.receivedUsd = received;
     }
     if (real && t.direction === "fromHyperCore" && t.hlNonce !== undefined && ledger) {
       const entry = ledger.find((u) => "nonce" in u.delta && u.delta.nonce === t.hlNonce && u.delta.type === "send");
