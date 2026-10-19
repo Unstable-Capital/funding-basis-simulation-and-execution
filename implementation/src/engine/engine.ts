@@ -58,7 +58,9 @@
  *     a refused quote's retry) that would leave less of engine.maxUnhedgedSeconds than EXECUTION.restoreReserveMs (for
  *     itself and the restore after it, on the other venue) is not made: the step takes at once the rung it would take
  *     out of retries, its reason saying so. Not for a plan that restores the hedge itself (an emergency, a hedge
- *     restore under L2's own limit, a flat), nor while hedged: retries then are as they were.
+ *     restore under L2's own limit, a flat), nor while hedged: retries then are as they were; nor for a partial fill's
+ *     remainder (the venue just filled part of the order: the remainder, at once, is the restore). Timed on the
+ *     journal's clock, which stamped when the hedge broke.
  *   - Out of retries, or infeasible: the bridge, or a removeMargin staging a withdrawal → L3 (goal local); the short →
  *     L2 (the other leg follows it back; never the venue that just failed); a start's short → L4 (flat); a flat's step
  *     → L5 (its buy-back gets one attempt per slippage first); anything else → L1. A stale or diverged result (the
@@ -1025,13 +1027,17 @@ class EpisodeEngine implements Engine {
    * than the step's) is not made: the step takes at once the rung it would take out of retries (outOfRetries), whose
    * reason says so. A plan that restores the hedge itself (an emergency, a hedge restore with its own limit, a flat)
    * and any retry while hedged keep their retries; so does a step whose rung could not restore the hedge from this
-   * reading (restores()): the retry is then the one restore left.
+   * reading (restores()): the retry is then the one restore left. A partial fill's remainder keeps it too: the venue
+   * just filled part of the order, so the remainder (at once, on the venue that responds) restores the hedge sooner
+   * than any rung (L2 would shrink the long on Base). The time is the journal's (Journal.time), the clock `since` was
+   * stamped on: the engine's own clock may differ (a test moves it to age the journal for the breakers and deadlines),
+   * and an episode journaled after such a move would read as unhedged since before it.
    */
   private budgeted(ep: EpisodeState, f: Failure, rung: Rung): Rung {
-    if (rung.level !== "L0" || f.hedged !== false || restoresHedge(ep.plan.kind)) return rung;
+    if (rung.level !== "L0" || f.hedged !== false || f.cls === "partial" || restoresHedge(ep.plan.kind)) return rung;
     const since = this.hedgeOffSince(ep);
     if (since === undefined) return rung;
-    const why = overBudget({ now: this.d.now(), delayMs: rung.delayMs, since, maxUnhedgedSeconds: this.d.engine.maxUnhedgedSeconds, restoreOn: venueOf(f.step) === "hl" ? "base" : "hl" });
+    const why = overBudget({ now: this.d.journal.time(), delayMs: rung.delayMs, since, maxUnhedgedSeconds: this.d.engine.maxUnhedgedSeconds, restoreOn: venueOf(f.step) === "hl" ? "base" : "hl" });
     const cut = why ? outOfRetries(f, why) : undefined;
     return cut && this.restores(ep, f.step, cut) ? cut : rung;
   }
