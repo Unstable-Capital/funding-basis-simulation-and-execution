@@ -57,7 +57,8 @@ export function ourArrivals(journal: Journal, ours = ourTransfers(journal)): { a
  * in the same group included, and one whose burn is not confirmed yet, its key pending) or the operator's `lfa bridge`.
  * Its credit may show on the destination before the bridge reports it (live CCTP fast: Hyperliquid shows it ~10 s
  * before Iris; the journal's status moves only when polled), so the engine hands this to every action's
- * compare-and-set (ActionContext.credit) and to its own check between two steps (expect.ts diverges).
+ * compare-and-set (ActionContext.credit). Its check between two steps (expect.ts diverges) needs none: an expected
+ * post-state carries no cash field (expectedPost).
  */
 export function creditInFlight(journal: Journal): InFlightCredit {
   const out = { wallet: 0, freeMargin: 0 };
@@ -120,7 +121,7 @@ function worthRise(side: "freeMargin" | "wallet", a: LegState, b: LegState, pric
  * a step's reading and its compare-and-set (which takes it: ActionContext.credit), or before the step's read-back,
  * mixed with what the step itself moved. Undefined: no reading of the balance since the send.
  */
-export function creditBaseline(journal: Journal, x: { arrival: Arrival; action: JournalAction; sent: OpenAction & { seq: number } }): number | "shown" | undefined {
+export function creditBaseline(journal: Journal, x: { arrival: Pick<Arrival, "direction" | "usd">; sent: { seq: number } }): number | "shown" | undefined {
   const side = creditSide(x.arrival.direction);
   const entries = journal
     .actions(EPISODE_KIND)

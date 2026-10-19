@@ -13,7 +13,7 @@
 import { decodeFunctionData, formatUnits, parseTransaction, type Hex } from "viem";
 import { HL_WITHDRAW_RESERVE_USD } from "../bridge/hypercore.ts";
 import type { MarketConfig } from "../config/schema.ts";
-import { casMismatches, type InFlightCredit } from "../exec/snapshot.ts";
+import { casMismatches } from "../exec/snapshot.ts";
 import { leverageExecutorAbi } from "../executor/artifact.ts";
 import { morphoBlueAbi } from "../markets/morpho/abi.ts";
 import type { Step } from "../rebalance/policy.ts";
@@ -140,8 +140,5 @@ export function stagedAfter(key: ActionKey, ep: EpisodeState, index: number, ste
 /**
  * Where a fresh reading no longer shows the previous step's expected post-state (casMismatches: debt up to its
  * interest, the short within half a lot, rawMargin within a cent plus `rawSlack` for funding, the setting exactly).
- * `credit`: what our transfers in flight may add to the wallet or free USDC since (arrivals.ts creditInFlight), taken
- * as the actions' compare-and-set takes it. An expected post-state carries no cash field today (expectedPost: only
- * what moves exactly), so it only matters once one does.
  */
-export const diverges = (expect: LegState, seen: LegState, lot: number, rawSlack: number, credit?: InFlightCredit) => casMismatches(expect, seen, { lot, rawSlack, ...(credit && { credit }) });
+export const diverges = (expect: LegState, seen: LegState, lot: number, rawSlack: number) => casMismatches(expect, seen, { lot, rawSlack });

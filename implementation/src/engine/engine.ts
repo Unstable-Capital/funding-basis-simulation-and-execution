@@ -708,7 +708,7 @@ class EpisodeEngine implements Engine {
       }
       // Principle 3: the previous step's expected post-state, on the fresh reading, before the next acts.
       if (expect) {
-        const off = diverges(expect, preOf(snap), snap.lot, 0.001 * snap.policy.short * snap.policy.mark, creditInFlight(this.d.journal));
+        const off = diverges(expect, preOf(snap), snap.lot, 0.001 * snap.policy.short * snap.policy.mark);
         expect = undefined;
         if (off.length > 0) {
           const r = climb(ep, next.index, { level: "L1", reason: `diverged from the previous step's expected post-state: ${off.join(", ")}` });
