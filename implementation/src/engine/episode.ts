@@ -101,10 +101,12 @@ export interface EpisodeState extends Episode {
    */
   l1: number;
   /**
-   * A rung that switched the goal (L3 local, L4 flat) whose new plan is not journaled yet: the process died between
-   * the recovery entry and its replanned. Resume plans that goal before anything runs (never the abandoned plan).
+   * A rung that re-plans (L1; L3 local and L4 flat, which switch the goal) whose new plan is not journaled yet: until its
+   * replanned. Either the process died between the recovery entry and its plan (resume plans it before anything runs,
+   * never the abandoned plan), or the hedge goes first (an L2 journaled right after the rung, which keeps it: engine.ts
+   * planRung plans the rung once L2's steps are done, on the reading after them).
    */
-  unplanned?: "L3" | "L4";
+  unplanned?: "L1" | "L3" | "L4";
   /** The last failed attempt, in journal order. */
   lastFailure?: { step: number; attempt: number };
   /**
@@ -237,11 +239,9 @@ export function fold(entries: readonly EpisodeEntry[]): EpisodeState {
           if (cause) ep.rewindCause = cause;
         }
         if (e.data.level === "L2" && ep.l2Since === undefined) ep.l2Since = (e.data.step !== undefined ? steps.get(e.data.step)?.first : undefined) ?? at;
-        if (e.data.goal) {
-          ep.goal = e.data.goal;
-          if (e.data.level === "L3" || e.data.level === "L4") ep.unplanned = e.data.level;
-        }
-        // L2's hedge-restoring steps are the episode's plan from then on.
+        if (e.data.goal) ep.goal = e.data.goal;
+        if (e.data.level === "L1" || e.data.level === "L3" || e.data.level === "L4") ep.unplanned = e.data.level;
+        // L2's hedge-restoring steps are the episode's plan from then on (a rung's plan still to make waits for them).
         if (e.data.steps) {
           const plan: EpisodePlan = { kind: "hedge", cause: "hedge", steps: e.data.steps, reason: e.data.reason };
           newPlan(ep, plan, fingerprint(plan));

@@ -20,20 +20,24 @@
  *   oracle value, `via` the service or the library; live, the executor's own history (check/position.ts A6). Where the
  *   venue records its swaps, a confirmed resizeLong with no synthetic quote fails it.
  * - A7: within each plan, every Base step settled before its first Hyperliquid action; the only exception is an
- *   emergency's free-margin step (its first).
+ *   emergency's free-margin step (its first). A hedge restored first in recovery (engine.ts hedgeFirst: L2's steps on
+ *   Hyperliquid before L3 local's repay on Base) is a plan of its own, and the rung's plan after it another: each is
+ *   judged on its own, with no exemption.
  * - A8: the executor holds nothing, the wallet ≤ 1000 sats of collateral, ≤ $5 of USDC on each venue beside an open
  *   position, no key open, one transaction per nonce, one transfer per bridge step.
  * - A9: stage loss ≤ 1.5 × the fee estimate + Σ(unhedged notional × |ΔP|) + $0.5; cumulative loss ≤ maxSpendUsd.
  * - A10: each phase's plan matched its expected plan before it acted, and the engine then planned that plan.
- * - A11: each armed point fired as specified (`reject until` = 1 + maxRetries times, then disarmed; `×n` n times; a
- *   kill once), nothing fired where none was armed, and every episode a drill ended is `aborted:drill` (the breakers do
- *   not count it), with no other aborted episode.
+ * - A11: each armed point fired as specified (`reject until` = 1 + maxRetries times, or fewer and at least once when
+ *   the unhedged budget took its rung early (refusals()), then disarmed; `×n` n times; a kill once), nothing fired where
+ *   none was armed, and every episode a drill ended is `aborted:drill` (the breakers do not count it), with no other
+ *   aborted episode.
  */
 import { formatUnits } from "viem";
 import { HL_WITHDRAW_RESERVE_USD } from "../bridge/hypercore.ts";
 import { checkHedge, checkLending, checkPerp, checkShares, checkSwaps, checkTransfers, CHECK_TOLERANCE, type CheckResult, type ExecutorCheck, type TransferCheck } from "../check/position.ts";
 import type { Config } from "../config/schema.ts";
 import { endingFault, type EpisodeState } from "../engine/episode.ts";
+import { UNHEDGED_BUDGET } from "../engine/recover.ts";
 import { RECOVERY_LEVELS, type AcceptanceConfig, type EngineConfig, type EpisodePlan, type PriceStamp, type StepDone, type StepIntent } from "../engine/types.ts";
 import { parseFaults } from "../exec/faults.ts";
 import { ADVERSE_MOVE, distances, type PolicyState } from "../rebalance/policy.ts";
@@ -118,6 +122,22 @@ export const assertHedge = (s: Legs, maxNetDeltaRatio: number): AssertionResult 
 
 /** The steps of `kind` in the stage's episodes. */
 const stepsOf = (ev: Pick<StageEvidence, "episodes">, kind: string) => ev.episodes.flatMap((ep) => ep.steps.filter((s) => s.intents[0]?.target.kind === kind).map((s) => ({ ep, s })));
+
+/**
+ * A drilled `reject until` step's refusals (shortAttempts, bridgeAttempts, A11): the first attempt and
+ * engine.maxRetries retries, or fewer (at least one) when the unhedged budget cut its retries: while the episode's own
+ * steps had the hedge off, a retry that would leave too little of engine.maxUnhedgedSeconds for the restore is not
+ * made, and the step takes its out-of-retries rung at once, its reason beginning with UNHEDGED_BUDGET (recover.ts
+ * overBudget). Live, its Base steps take long enough that the bridge's or the short's later retries are cut (L7a on
+ * 2026-10-19: 4 refusals and a 100 s window before the budget); a fork rehearsal (maxUnhedgedSeconds 300) cuts none.
+ */
+function refusals(n: number, want: number, cut: boolean): { ok: boolean; says: string } {
+  if (!cut) return { ok: n === want, says: `expected ${want}: the first attempt and engine.maxRetries` };
+  return { ok: n >= 1 && n < want, says: `expected ${want}, or fewer and at least 1: the unhedged budget cut its retries` };
+}
+
+/** Whether the rung that ended the retries of step `index` of `ep` was the unhedged budget's (its recovery's reason says so). */
+const budgetCut = (ep: Pick<EpisodeState, "recoveries">, index: number) => ep.recoveries.some((r) => r.step === index && r.reason.startsWith(UNHEDGED_BUDGET));
 
 /** The bridge steps the stage's episodes ran: their planned amount and the transfer each recorded. */
 function bridgeSteps(episodes: readonly EpisodeState[]) {
@@ -434,11 +454,13 @@ export function assertFaults(ev: StageEvidence, maxRetries: number): AssertionRe
     }
     for (const spec of parseFaults(p.drill)) {
       const here = fired.filter((f) => f.point === spec.point && f.kind === spec.kind);
-      const want = spec.until ? 1 + maxRetries : (spec.times ?? 1);
-      if (here.length !== want) problems.push(`${p.name}: ${spec.kind}@${spec.point} fired ${here.length} time(s), expected ${want}`);
+      const rung = spec.until === undefined ? undefined : spec.until === "recovery" ? 1 : RECOVERY_LEVELS.indexOf(spec.until);
+      const recovered = rung === undefined ? undefined : ev.trail.find((e) => e.phase === "recovery" && p.episodes.includes(e.episode) && RECOVERY_LEVELS.indexOf(e.data.level as (typeof RECOVERY_LEVELS)[number]) >= rung);
+      // A `reject until` fires at each attempt of its step until the rung: 1 + maxRetries, or fewer when the unhedged
+      // budget took the rung early (refusals()).
+      const want = spec.until ? refusals(here.length, 1 + maxRetries, String(recovered?.data.reason ?? "").startsWith(UNHEDGED_BUDGET)) : { ok: here.length === (spec.times ?? 1), says: `expected ${spec.times ?? 1}` };
+      if (!want.ok) problems.push(`${p.name}: ${spec.kind}@${spec.point} fired ${here.length} time(s), ${want.says}`);
       if (spec.until) {
-        const rung = spec.until === "recovery" ? 1 : RECOVERY_LEVELS.indexOf(spec.until);
-        const recovered = ev.trail.find((e) => e.phase === "recovery" && p.episodes.includes(e.episode) && RECOVERY_LEVELS.indexOf(e.data.level as (typeof RECOVERY_LEVELS)[number]) >= rung);
         if (!recovered) problems.push(`${p.name}: ${spec.kind}@${spec.point} until ${spec.until}: no recovery past it was journaled`);
         else if (here.some((f) => f.seq > recovered.seq)) problems.push(`${p.name}: ${spec.kind}@${spec.point} fired after its recovery (${recovered.data.level}): not disarmed`);
       }
@@ -534,9 +556,10 @@ const CHECKS: Record<StageCheck, (c: StageCheckInput, id: string) => AssertionRe
   },
   shortAttempts(c, id) {
     const want = 1 + c.engine.maxRetries;
-    const refused = stepsOf(c.ev, "resizeShort").map(({ s }) => s.failed.filter((f) => f.class === "refused").length);
-    const most = Math.max(0, ...refused);
-    return result(id, most === want, `the short refused ${most} time(s) (expected ${want}: the first attempt and engine.maxRetries)`);
+    const refused = stepsOf(c.ev, "resizeShort").map(({ ep, s }) => ({ n: s.failed.filter((f) => f.class === "refused").length, cut: budgetCut(ep, s.index) }));
+    const most = refused.reduce((a, x) => (x.n > a.n ? x : a), { n: 0, cut: false });
+    const r = refusals(most.n, want, most.cut);
+    return result(id, r.ok, `the short refused ${most.n} time(s) (${r.says})`);
   },
   flatAfterRewind(c, id) {
     const l4 = c.ev.episodes.some((ep) => ep.recoveries.some((r) => r.level === "L4"));
@@ -678,8 +701,10 @@ const CHECKS: Record<StageCheck, (c: StageCheckInput, id: string) => AssertionRe
   },
   bridgeAttempts(c, id) {
     const want = 1 + c.engine.maxRetries;
-    const refused = Math.max(0, ...stepsOf(c.ev, "bridge").map(({ s }) => s.failed.filter((f) => f.class === "refused").length));
-    return result(id, refused === want, `the bridge refused ${refused} time(s) (expected ${want})`);
+    const refused = stepsOf(c.ev, "bridge").map(({ ep, s }) => ({ n: s.failed.filter((f) => f.class === "refused").length, cut: budgetCut(ep, s.index) }));
+    const most = refused.reduce((a, x) => (x.n > a.n ? x : a), { n: 0, cut: false });
+    const r = refusals(most.n, want, most.cut);
+    return result(id, r.ok, `the bridge refused ${most.n} time(s) (${r.says})`);
   },
   l2ShrankLong(c, id) {
     const ep = c.ev.episodes.find((x) => x.recoveries.some((r) => r.level === "L2"));

@@ -6,7 +6,7 @@
 import { distances, hedgeToleranceUsd, type PolicyState, type Step } from "../rebalance/policy.ts";
 import type { Targets } from "../strategy/targets.ts";
 import type { EpisodeState } from "./episode.ts";
-import { EXECUTION, STEP_VENUE, type ActionKey, type EngineConfig, type Goal, type OpenAction, type SafeVerdict, type Staged } from "./types.ts";
+import { EXECUTION, STEP_VENUE, type ActionKey, type EngineConfig, type EpisodeEntry, type Goal, type LegState, type OpenAction, type SafeVerdict, type Staged } from "./types.ts";
 
 /** The long's hedge-coin exposure, the collateral still in the wallet counted with it (as the policy counts it). */
 export const exposure = (s: Pick<PolicyState, "collateral" | "walletCollateral" | "ratio">) => (s.collateral + (s.walletCollateral ?? 0)) * s.ratio;
@@ -83,6 +83,48 @@ export function waitsForKeys(step: Step, open: readonly ActionKey[], emergency: 
   if (venueOf(step) !== "hl") return false;
   if (!emergency) return open.some((k) => k.kind === "hlOrder" || k.kind === "hlMargin" || k.kind === "hlLeverage");
   return step.kind !== "addMargin" && orderOpen(open);
+}
+
+// ── The hedge in one episode's journal ──────────────────────────────────────────────────────────────────────────
+
+/**
+ * Since when this episode's own steps have had the hedge off (recover.ts overBudget, and the hedge first: engine.ts
+ * hedgeFirst): the journal time (ms) of the step result after which |Q·r − S| × mark passed the hedge tolerance, while
+ * the legs as the episode's entries last show them are still off; undefined while they are hedged, and when the window
+ * opened on a reading before any step of the episode had a result (not its own doing: a gap of another cause, which a
+ * plan of its own restores). Journal-derived, so a restart keeps it (as l2Since). The legs are tracked as acceptance
+ * measures its windows (evidence.ts unhedgedWindows): each intent's `pre` (a full reading) and each done's `observed`
+ * (its own leg), at each done's mark; a failed attempt's `observed` too, a result when the attempt moved its venue (a
+ * partial fill, a diverged move). A window a reading opens after a result that showed no leg opens at that result.
+ */
+export function hedgeOffSince(entries: readonly EpisodeEntry[], o: { ratio: number; lot: number; maxNetDeltaRatio: number; mark: number }): number | undefined {
+  let q: number | undefined;
+  let s: number | undefined;
+  let mark = o.mark;
+  /** The latest step result's time, and when the open window opened (undefined in it: before any result). */
+  let result: number | undefined;
+  let open: { since: number | undefined } | undefined;
+  for (const e of entries) {
+    if (!("index" in e)) continue;
+    const at = Date.parse(e.at);
+    let leg: LegState | undefined;
+    if (e.phase === "intent") leg = e.data.pre;
+    else if (e.phase === "done") {
+      leg = e.data.observed;
+      mark = e.data.prices.mark;
+      result = at;
+    } else if (e.phase === "failed" && e.data.observed) {
+      leg = e.data.observed;
+      if (e.data.class === "partial" || e.data.class === "diverged") result = at;
+    } else continue;
+    if (leg.collateral !== undefined) q = leg.collateral;
+    if (leg.short !== undefined) s = leg.short;
+    if (q === undefined || s === undefined) continue;
+    const off = Math.abs(q * o.ratio - s) * mark > hedgeToleranceUsd({ collateral: q, ratio: o.ratio, short: s, mark, lot: o.lot }, o.maxNetDeltaRatio);
+    if (!off) open = undefined;
+    else open ??= { since: e.phase === "intent" ? result : at };
+  }
+  return open?.since;
 }
 
 // ── Rules over episode history (newest first) ────────────────────────────────────────────────────────────────────
