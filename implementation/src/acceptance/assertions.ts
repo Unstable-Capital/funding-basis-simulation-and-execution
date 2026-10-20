@@ -26,7 +26,9 @@
  * - A8: the executor holds nothing, the wallet ≤ 1000 sats of collateral, ≤ $5 of USDC on each venue beside an open
  *   position, no key open, one transaction per nonce, one transfer per bridge step.
  * - A9: stage loss ≤ 1.5 × the fee estimate + Σ(unhedged notional × |ΔP|) + $0.5; cumulative loss ≤ maxSpendUsd.
- * - A10: each phase's plan matched its expected plan before it acted, and the engine then planned that plan.
+ * - A10: each phase's plan matched its expected plan before it acted (a rise's transfer to Hyperliquid staged by one
+ *   borrow, or kept by the shrink whose proceeds cover it: expect.ts `staged`), and the engine then planned that plan
+ *   (a shrink that keeps counting as the shrink and its borrow: samePlanShape).
  * - A11: each armed point fired as specified (`reject until` = 1 + maxRetries times, or fewer and at least once when
  *   the unhedged budget took its rung early (refusals()), then disarmed; `×n` n times; a kill once), nothing fired where
  *   none was armed, and every episode a drill ended is `aborted:drill` (the breakers do not count it), with no other
@@ -44,7 +46,7 @@ import { ADVERSE_MOVE, distances, type PolicyState } from "../rebalance/policy.t
 import { TAKER_FEE } from "../perp/venue.ts";
 import type { Targets } from "../strategy/targets.ts";
 import { REHEARSAL_MAX_UNHEDGED_SECONDS } from "./config.ts";
-import { samePlanShape } from "./expect.ts";
+import { samePlanShape, stepLabels } from "./expect.ts";
 import { firings, quotesOf, stageWindows, type StageEvidence, type TrailEntry } from "./evidence.ts";
 import type { Spend } from "./spend.ts";
 import type { StageCheck, StageSpec } from "./stages.ts";
@@ -120,6 +122,15 @@ export function assertLive(s: Legs, targets: Targets, journaledMark?: number): A
 
 export const assertHedge = (s: Legs, maxNetDeltaRatio: number): AssertionResult => fromCheck(checkHedge({ legs: s, maxNetDeltaRatio }));
 
+/**
+ * The most USDC an episode held staged on the chain for its bridge to Hyperliquid: what its borrow, or its shrink that
+ * keeps (resizeLong.keep: the shrink and the borrow in one close), staged, as the journaled `staged` of each applied
+ * key says (capped at the target LTV on the fresh oracle: what the bridge then sends). Staging only adds until the
+ * bridge or local's repay takes it off, so the peak is what was staged.
+ */
+export const stagedOnChain = (ep: Pick<EpisodeState, "steps">): number =>
+  Math.max(0, ...ep.steps.flatMap((s) => s.settled.filter((x) => x.status === "applied").map((x) => s.intents[x.intent]!.staged.chainUsd)));
+
 /** The steps of `kind` in the stage's episodes. */
 const stepsOf = (ev: Pick<StageEvidence, "episodes">, kind: string) => ev.episodes.flatMap((ep) => ep.steps.filter((s) => s.intents[0]?.target.kind === kind).map((s) => ({ ep, s })));
 
@@ -182,12 +193,12 @@ export function assertTransfers(ev: StageEvidence, checks: readonly TransferChec
     if (!t) continue;
     const amount = Number(formatUnits(t.transfer.amount, 6));
     // What the engine sent (its key's usd) is the transfer, to the cent; against the plan's step ± 2%, except where
-    // the engine sends what its borrow staged, capped at the target LTV on the fresh oracle (principle 3: the shrink
-    // before it repaid its swap's minimum, not its proceeds, so the room under the LTV is that much less).
+    // the engine sends what its borrow or its shrink's keep staged, capped at the target LTV on the fresh oracle
+    // (principle 3: the shrink repaid its swap's minimum, not its proceeds, so the room under the LTV is that much less).
     const sent = s.keys.find((k) => k.kind === "bridge" && Math.abs(k.usd - amount) <= 0.01);
     if (!sent) problems.push(`transfer ${t.transfer.id}: ${amount.toFixed(2)} USD, not what its bridge step sent (${s.keys.map((k) => (k.kind === "bridge" ? k.usd.toFixed(2) : "?")).join(", ")})`);
     const ep = ev.episodes.find((x) => x.id === s.episode);
-    const staged = ep?.steps.filter((x) => x.intents[0]?.target.kind === "borrow" && x.done).reduce((a, x) => a + ((x.done!.observed.debt ?? 0) - (x.intents[0]!.pre.debt ?? 0)), 0) ?? 0;
+    const staged = ep ? stagedOnChain(ep) : 0;
     const capped = amount < s.target.usd && staged > 0 && Math.abs(amount - staged) <= 0.02;
     if (Math.abs(amount - s.target.usd) > 0.02 * s.target.usd + 0.01 && s.target.usd > 0 && !capped) problems.push(`transfer ${t.transfer.id}: ${amount.toFixed(2)} USD against its step's ${s.target.usd.toFixed(2)} (± 2%)`);
   }
@@ -385,11 +396,11 @@ export function assertLoss(ev: StageEvidence, o: { stage: Spend; cumulative: Spe
 }
 
 /**
- * A10: every phase's plan check passed before it acted, the first episode it began was planned as predicted, and it
- * began no other but what a transfer its episodes sent brings, begun after it arrived (FOLLOW_UPS per transfer: its
- * arrival, and the re-centre that finishes a relever once its margin landed, policy.ts): an unplanned second re-centre
- * that bridges nothing is caught by no other assertion (A9's estimate grows with what was traded, A5 counts transfers
- * only).
+ * A10: every phase's plan check passed before it acted, the first episode it began was planned as predicted (its shape:
+ * samePlanShape, a shrink that keeps as the shrink and its borrow), and it began no other but what a transfer its
+ * episodes sent brings, begun after it arrived (FOLLOW_UPS per transfer: its arrival, and the re-centre that finishes a
+ * relever once its margin landed, policy.ts): an unplanned second re-centre that bridges nothing is caught by no other
+ * assertion (A9's estimate grows with what was traded, A5 counts transfers only).
  */
 export function assertPlans(ev: StageEvidence): AssertionResult {
   const problems: string[] = [];
@@ -407,7 +418,7 @@ export function assertPlans(ev: StageEvidence): AssertionResult {
     const first = ev.episodes.find((ep) => p.episodes.includes(ep.id));
     const planned = first && plannedPlan(first, ev.trail);
     if (planned && !samePlanShape(planned, p.predicted)) {
-      problems.push(`${p.name}: the engine planned ${planned.kind}${planned.cause ? `/${planned.cause}` : ""} (${planned.steps.map((s) => s.kind).join(", ")}), not the plan checked (${p.check.steps.join(", ")})`);
+      problems.push(`${p.name}: the engine planned ${planned.kind}${planned.cause ? `/${planned.cause}` : ""} (${stepLabels(planned.steps).join(", ")}), not the plan checked (${p.check.steps.join(", ")})`);
     }
     const extra = beyondPlan(ev, p.episodes);
     if (extra.length > 0) problems.push(`${p.name}: ${extra.length} episode(s) beyond its plan (not the arrival of a transfer it sent): ${extra.map((ep) => `${ep.id} ${ep.planKind}${ep.plan.cause ? `/${ep.plan.cause}` : ""}`).join(", ")}`);
@@ -685,19 +696,22 @@ const CHECKS: Record<StageCheck, (c: StageCheckInput, id: string) => AssertionRe
   localUnstaged(c, id) {
     const ep = c.ev.episodes.find((x) => x.recoveries.some((r) => r.level === "L3"));
     if (!ep) return result(id, false, "no L3 (local) recovery");
-    const borrowed = ep.steps.filter((s) => s.intents[0]?.target.kind === "borrow" && s.done).reduce((a, s) => a + ((s.done!.observed.debt ?? 0) - (s.intents[0]!.pre.debt ?? 0)), 0);
+    // What was staged for the refused bridge: kept by the rise's shrink (resizeLong.keep, one transaction) or borrowed
+    // after it, as each applied key journaled it.
+    const stagedUsd = stagedOnChain(ep);
+    const how = ep.steps.some((s) => s.done && s.intents[0]?.target.kind === "resizeLong" && (s.intents[0].target.keep ?? 0) > 0) ? "kept by the shrink" : "borrowed";
     const repaid = ep.steps.filter((s) => s.intents[0]?.target.kind === "repay" && s.done).reduce((a, s) => a + ((s.intents[0]!.pre.debt ?? 0) - (s.done!.observed.debt ?? 0)), 0);
     const shrank = ep.steps.some((s) => s.intents[0]?.target.kind === "resizeLong" && s.done);
     const sent = c.ev.transfers.some((t) => !(t.transfer.status === "failed" && !t.transfer.sourceTx && !t.transfer.sourceMoved));
     const staged = ep.staged.chainUsd + ep.staged.hlUsd;
-    // The staged borrow repaid in full; local may repay more, the wallet's idle USDC when the stage began (policy.ts
-    // repayIdle), never less, and never more than that idle USDC (both within 2% of the borrow and 2 cents).
+    // The staged USDC repaid in full; local may repay more, the wallet's idle USDC when the stage began (policy.ts
+    // repayIdle), never less, and never more than that idle USDC (both within 2% of what was staged and 2 cents).
     const idle = c.ev.before.policy.wallet;
-    const slack = 0.02 * borrowed + 0.02;
-    const more = repaid - borrowed;
-    const ok = shrank && borrowed > 0 && more >= -slack && more <= idle + slack && !sent && staged < 0.01;
+    const slack = 0.02 * stagedUsd + 0.02;
+    const more = repaid - stagedUsd;
+    const ok = shrank && stagedUsd > 0 && more >= -slack && more <= idle + slack && !sent && staged < 0.01;
     const extra = more > 0.005 ? `; ${more.toFixed(2)} more${more > idle + slack ? `, past the wallet's idle ${idle.toFixed(2)}` : ` (the wallet held ${idle.toFixed(2)} idle)`}` : "";
-    return result(id, ok, `${shrank ? "shrank" : "did not shrink"}; borrowed ${borrowed.toFixed(2)}, local repaid ${repaid.toFixed(2)} (the staged borrow, and at most the wallet's idle USDC more, within 2%${extra}); ${sent ? "a transfer moved" : "no transfer"}; staged left ${staged.toFixed(2)}`);
+    return result(id, ok, `${shrank ? "shrank" : "did not shrink"}; staged ${stagedUsd.toFixed(2)} (${how}), local repaid ${repaid.toFixed(2)} (the staged USDC, and at most the wallet's idle USDC more, within 2%${extra}); ${sent ? "a transfer moved" : "no transfer"}; staged left ${staged.toFixed(2)}`);
   },
   bridgeAttempts(c, id) {
     const want = 1 + c.engine.maxRetries;

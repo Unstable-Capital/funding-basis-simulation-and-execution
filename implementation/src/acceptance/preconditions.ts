@@ -28,7 +28,7 @@ import type { Journal } from "../state/journal.ts";
 import type { StrategyState } from "../state/store.ts";
 import type { Targets } from "../strategy/targets.ts";
 import { pp as pct, result, type AssertionResult } from "./assertions.ts";
-import { predictPlan } from "./expect.ts";
+import { predictPlan, stepLabels } from "./expect.ts";
 import type { CapitalProfile } from "./profiles.ts";
 import { flattenReserve, limitDetail, spendLimit, type Spend } from "./spend.ts";
 import type { StageSpec } from "./stages.ts";
@@ -107,8 +107,8 @@ export function preconditions(p: PreconditionInput): AssertionResult[] {
  */
 export const SETTLE_EPISODES = 4;
 
-/** A plan as the records print it: kind/cause [steps]. */
-export const planLine = (p: Pick<EpisodePlan, "kind" | "cause" | "steps">) => `${p.kind}${p.cause ? `/${p.cause}` : ""} [${p.steps.map((s) => s.kind).join(", ")}]`;
+/** A plan as the records print it: kind/cause [steps], a shrink that keeps with what it keeps (stepLabels). */
+export const planLine = (p: Pick<EpisodePlan, "kind" | "cause" | "steps">) => `${p.kind}${p.cause ? `/${p.cause}` : ""} [${stepLabels(p.steps).join(", ")}]`;
 
 /** What a stage settles first under the defaults (pendingSettle). */
 export interface PendingSettle {

@@ -1,7 +1,7 @@
 import { encodeFunctionData, type Account, type Address, type Chain, type Hex, type PublicClient, type Transport, type WalletClient } from "viem";
 import type { TxFees } from "../chain/send.ts";
 import type { MarketConfig } from "../config/schema.ts";
-import type { LongResizer } from "../engine/types.ts";
+import type { LongResizer, ShrinkKeep } from "../engine/types.ts";
 import { prepareApproval } from "../markets/approval.ts";
 import { morphoBlueAbi } from "../markets/morpho/abi.ts";
 import { MORPHO_BLUE, readMarketParams, withInterestBuffer } from "../markets/morpho/adapter.ts";
@@ -148,10 +148,20 @@ export interface ClosePlan {
   /** The debt repaid: `repayAssets` loan base units, or all of it by shares when `repayShares` > 0. */
   repayAssets: bigint;
   repayShares: bigint;
+  /** What the close leaves in the wallet at least, beside the swap's surplus over its minimum: closeKeeps (a shrink's keep). */
+  kept: bigint;
 }
 
 /** What one close call repays, given its swap's quote. */
 export type CloseTerms = Pick<ClosePlan, "flash" | "repayAssets" | "repayShares">;
+
+/**
+ * What a signed close leaves in the wallet at least: minLoanOut − flash, or nothing. The contract reverts unless the
+ * swap returns out ≥ minLoanOut; the repay takes at most `flash` (repayAssets, or the debt by shares under its flash
+ * of debt + 0.1%) and Morpho takes the flash loan back, so out − repaid ≥ minLoanOut − flash is swept to the owner. A
+ * shrink that keeps (keepTerms) is staged by it (expect.ts keptBy, from the calldata).
+ */
+export const closeKeeps = (flash: bigint, minLoanOut: bigint): bigint => (minLoanOut > flash ? minLoanOut - flash : 0n);
 
 /**
  * The executor `close` call selling `collateral` (see prepareClose and prepareShrink): the swap is quoted, `terms`
@@ -168,7 +178,7 @@ async function prepareCloseCall(p: {
   check?: (q: SwapQuote) => string[];
   /** The terms for a quote, and what is wrong with it. */
   terms: (q: SwapQuote) => CloseTerms & { issues: string[] };
-  describe: (t: CloseTerms) => string;
+  describe: (t: CloseTerms & Pick<ClosePlan, "kept">) => string;
 }): Promise<ClosePlan> {
   const [params, chainId] = await Promise.all([readMarketParams(p.client, p.market.marketId as Hex), p.client.getChainId()]);
   const quoteClose = async () => {
@@ -181,12 +191,13 @@ async function prepareCloseCall(p: {
     });
     const { issues: wrong, ...terms } = p.terms(quote);
     const issues = [...wrong, ...(p.check?.(quote) ?? [])];
+    // minLoanOut is the quote's minimum for every close (a keeping shrink's too: keepTerms).
     const data = encodeFunctionData({
       abi: leverageExecutorAbi,
       functionName: "close",
       args: [params, terms.flash, terms.repayAssets, terms.repayShares, p.collateral, [toSwap(quote)], quote.minAmountOut],
     });
-    return { planned: { quote, ...terms }, issues, data };
+    return { planned: { quote, ...terms, kept: closeKeeps(terms.flash, quote.minAmountOut) }, issues, data };
   };
   const first = await quoteClose();
   if (first.issues.length) throw new Error(`${first.issues.join("; ")}; nothing sent`);
@@ -264,9 +275,10 @@ export async function prepareGrow(p: Parameters<LongResizer["prepareGrow"]>[0]):
  * guarantees repaying debt: flash = repayAssets = the quote's minimum out while it is below `position.debt`, so only
  * the swap's surplus over its minimum reaches the wallet (prepareClose with a fraction returns about a quarter). From
  * the debt up, all of it is repaid by shares (borrowShares, read here) on a flash of the debt plus 0.1%, as in a full
- * close, and the rest reaches the wallet; the remaining collateral stays (shrinkTerms). The terms are derived again from
- * the re-quote right before the close is sent (the ClosePlan then describes the signed close). `check`
- * (sellOracleCheck) is required: the terms put no floor under the price.
+ * close, and the rest reaches the wallet; the remaining collateral stays (shrinkTerms). With `keep` (a rise's re-centre)
+ * the close repays that much less and leaves it in the wallet (keepTerms). The terms are derived again from the
+ * re-quote right before the close is sent (the ClosePlan then describes the signed close). `check` (sellOracleCheck) is
+ * required: the terms put no floor under the price.
  */
 export async function prepareShrink(p: Parameters<LongResizer["prepareShrink"]>[0]): Promise<ClosePlan> {
   const { collateral, position, market } = p;
@@ -276,16 +288,44 @@ export async function prepareShrink(p: Parameters<LongResizer["prepareShrink"]>[
   const [, borrowShares] = await p.client.readContract({ address: MORPHO_BLUE, abi: morphoBlueAbi, functionName: "position", args: [market.marketId as Hex, p.user] });
   // The close always repays, and Morpho refuses a repay of nothing.
   if (borrowShares === 0n) throw new Error("shrink long: the long has no debt to repay; the executor's close cannot sell collateral alone");
+  if (p.keep && (p.keep.amount < 0n || p.keep.minRepay <= 0n)) throw new Error(`shrink long: keep ${p.keep.amount} with a least repay of ${p.keep.minRepay}: the kept amount must not be negative, the repay positive`);
   return prepareCloseCall({
     ...p,
     terms: (q) => ({
-      ...shrinkTerms(q.minAmountOut, position.debt, borrowShares),
+      ...keepTerms(q.minAmountOut, position.debt, borrowShares, p.keep),
       issues: q.minAmountOut === 0n ? [`selling ${collateral} collateral is quoted to return nothing`] : [],
     }),
     describe: (t) =>
       `shrink long: sell ${collateral} ${market.collateral.symbol} base units, ` +
-      (t.repayShares > 0n ? `repay all the debt (the rest of the quote's minimum to the wallet)` : `repay ${t.repayAssets} ${market.loan.symbol} (all the quote's minimum)`),
+      (t.repayShares > 0n
+        ? `repay all the debt (the rest of the quote's minimum to the wallet)`
+        : t.kept > 0n
+          ? `repay ${t.repayAssets} ${market.loan.symbol}, keep ${t.kept} for the bridge (the quote's minimum less it)`
+          : `repay ${t.repayAssets} ${market.loan.symbol} (all the quote's minimum)`),
   });
+}
+
+/**
+ * What a shrink selling for at least `minOut` repays when it keeps `keep` (a rise's re-centre: the shrink and the
+ * borrow after it, in one close). It keeps k = min(keep.amount, maxDebt − (debt − minOut), minOut − minRepay): the debt
+ * after it, debt − (minOut − k), at most maxDebt (as the borrow after a shrink is capped on the fresh oracle), and the
+ * close still repaying minRepay (Morpho refuses a repay of nothing). Then flash = repayAssets = minOut − k, the call's
+ * minLoanOut the quote's minOut as every shrink's (prepareCloseCall), so at the slippage bound (the swap returning
+ * exactly minOut, the least the contract accepts):
+ * - the flash loan is repaid: out ≥ minOut > repayAssets = flash, and the repay spent the flash loan itself;
+ * - the wallet gets out − repayAssets ≥ k: no tolerance is taken off k; above the bound, k plus the swap's surplus over
+ *   its minimum. That is exactly the shrink's and the borrow's (minOut repaid, then k borrowed): debt D − minOut + k,
+ *   the wallet the surplus + k. The bridge then sends what is staged, k (closeKeeps: minLoanOut − flash, read back
+ *   off the calldata by expect.ts keptBy), never more than its plan.
+ * Nothing to keep (k ≤ 0, or no keep), or a repay reaching the debt: shrinkTerms (the latter repays all the debt by
+ * shares and leaves at least minOut − flash, which closeKeeps also counts).
+ */
+export function keepTerms(minOut: bigint, debt: bigint, borrowShares: bigint, keep: ShrinkKeep | undefined): CloseTerms {
+  let k = keep?.amount ?? 0n;
+  if (keep?.maxDebt !== undefined && keep.maxDebt - debt + minOut < k) k = keep.maxDebt - debt + minOut;
+  if (keep && minOut - keep.minRepay < k) k = minOut - keep.minRepay;
+  if (k <= 0n || minOut - k >= debt) return shrinkTerms(minOut, debt, borrowShares);
+  return { flash: minOut - k, repayAssets: minOut - k, repayShares: 0n };
 }
 
 /**

@@ -44,6 +44,7 @@ import {
   type LongResizer,
   type OpenAction,
   type Settlement,
+  type ShrinkKeep,
   type SignedHlAction,
 } from "../engine/types.ts";
 import type { Logger } from "../log/logger.ts";
@@ -51,7 +52,7 @@ import { ORACLE_PRICE_SCALE } from "../markets/morpho/math.ts";
 import type { Call, LendingMarket } from "../markets/types.ts";
 import { HlTransportError, type HlReply, type KeyedHyperliquid, type SignedSend } from "../perp/keyed.ts";
 import { limitPriceFor, lotOf, MIN_ORDER_USD, removalFloor, TAKER_FEE, wholeLots } from "../perp/venue.ts";
-import { ADVERSE_MOVE, GROWTH_FILL_ALLOWANCE } from "../rebalance/policy.ts";
+import { ADVERSE_MOVE, GROWTH_FILL_ALLOWANCE, MIN_KEEP_REPAY_USD } from "../rebalance/policy.ts";
 import type { Journal, JournalEntry } from "../state/journal.ts";
 import { buyOracleCheck, sellOracleCheck } from "../strategy/long.ts";
 import { deriveTargets, perpDistance, type Targets } from "../strategy/targets.ts";
@@ -248,7 +249,7 @@ class JournaledActions implements Actions {
 
   // ── Base ───────────────────────────────────────────────────────────────────────────────────────────────────────
 
-  async ensureLong(target: { collateral: number; equityUsd?: number }, ctx: ActionContext): Promise<ActionResult> {
+  async ensureLong(target: { collateral: number; equityUsd?: number; keep?: { usd: number; maxLtv?: number } }, ctx: ActionContext): Promise<ActionResult> {
     const b = this.need(this.d.base, "Base");
     const K = "resizeLong";
     const { collateral: col, loan } = this.d.market;
@@ -281,7 +282,8 @@ class JournaledActions implements Actions {
           if (plan.issues.length) throw new ActionError("refused", `grow long refused: ${plan.issues.join("; ")}`);
           calls = [...calls, ...plan.calls];
         } else if (trades) {
-          const plan = await b.resizer.prepareShrink({ ...b.resize, position: { collateral: r.position.collateral, debt: r.position.debt }, collateral: -trade, check: sellOracleCheck(this.d.config, r.oraclePrice) });
+          const keep = target.keep && target.keep.usd > 0 ? this.shrinkKeep(target.keep, r, r.position.collateral + trade) : undefined;
+          const plan = await b.resizer.prepareShrink({ ...b.resize, position: { collateral: r.position.collateral, debt: r.position.debt }, collateral: -trade, check: sellOracleCheck(this.d.config, r.oraclePrice), ...(keep && { keep }) });
           calls = [...calls, ...plan.calls];
         }
       } catch (err) {
@@ -519,6 +521,19 @@ class JournaledActions implements Actions {
     const costUsd = await this.gas(costWei);
     if (!r) return { kind: "done", observed: {}, prices: { block, ts: this.now() }, costUsd };
     return { kind: "done", observed: baseLegs(r, this.d.market), prices: { oracle: r.oracle, block: r.block, ts: this.now() }, costUsd };
+  }
+
+  /**
+   * A shrink's keep in loan base units (executor.ts keepTerms applies it to each quote): `keep.usd`, capped as the borrow
+   * after the shrink would be (engine.ts call(): the target LTV on the fresh oracle): the debt after it at most maxLtv of
+   * the collateral `left` on Morpho, valued at the oracle read now; the close still repaying MIN_KEEP_REPAY_USD.
+   */
+  private shrinkKeep(keep: { usd: number; maxLtv?: number }, r: BaseReading, left: bigint): ShrinkKeep {
+    const { loan } = this.d.market;
+    const units = (usd: number) => parseUnits(usd.toFixed(loan.decimals), loan.decimals);
+    const value = (left * r.oraclePrice) / ORACLE_PRICE_SCALE;
+    const maxDebt = keep.maxLtv === undefined ? undefined : (value * BigInt(Math.floor(keep.maxLtv * 1e9))) / 1_000_000_000n;
+    return { amount: units(keep.usd), minRepay: units(MIN_KEEP_REPAY_USD), ...(maxDebt !== undefined && { maxDebt }) };
   }
 
   private baseDone(r: BaseReading): ActionResult {
