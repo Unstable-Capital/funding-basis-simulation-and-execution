@@ -5,7 +5,9 @@
  * 2. reads its venue fresh and compares it with ctx.pre (compare-and-set): a mismatch returns `stale` having done
  *    nothing. Only fields present in ctx.pre are compared, against the venue's raw reading (wallet and freeMargin with
  *    nothing staged taken out: build ctx.pre with exec/snapshot.ts preOf; either may read up to ctx.credit higher, the
- *    credit of our transfers in flight landing since);
+ *    credit of our transfers in flight landing since; rawMargin up to one funding payment off per hour boundary since
+ *    ctx.hlAt). A borrow's, repay's or margin move's amount is fixed from ctx.pre, not from what the action reads: what
+ *    accrued since (Morpho's interest, funding) stays on the venue;
  * 3. records each key (ctx.record, fsynced) before its external action, and settles it (ctx.settled) before it
  *    returns a result or throws a known class; a key whose outcome it cannot learn stays open (ActionError "unknown")
  *    for resume() and settle();
@@ -58,7 +60,7 @@ import { buyOracleCheck, sellOracleCheck } from "../strategy/long.ts";
 import { deriveTargets, perpDistance, type Targets } from "../strategy/targets.ts";
 import { bumpMinOut, DrillError, DrillReject, fireFault, isKill, killProcess } from "./drill.ts";
 import { awaitHlOrder, hlGiveUpAt, settleOrder, settleSigned, type HlKeyDeps, type HlOrderKey, type HlSignedKey } from "./hl-keys.ts";
-import { baseLegs, casMismatches, fundingSlack, hlLegs, hlShows, journaledBlock, pollHl, readHl, type BaseReading, type BaseReads, type HlReading, type PollDeps } from "./snapshot.ts";
+import { baseLegs, casMismatches, fundingPayment, fundingSlack, hlLegs, hlShows, hoursCrossed, journaledBlock, pollHl, readHl, type BaseReading, type BaseReads, type HlReading, type PollDeps } from "./snapshot.ts";
 import { sleep } from "../time.ts";
 
 /** The lending leg: TxLane for every transaction, the resize API for the long, borrow and repay calls, pinned reads. */
@@ -311,7 +313,12 @@ class JournaledActions implements Actions {
       const stale = this.stale(ctx, baseLegs(r, this.d.market));
       if (stale) return stale;
       const want = parseUnits(Math.max(0, target.debt).toFixed(loan.decimals), loan.decimals);
-      const delta = want - r.position.debt;
+      // The amount is the step's, fixed from the reading it was sized on (ctx.pre, which the compare-and-set just
+      // matched): the interest accrued since stays on the debt, never in the amount. Taken from the debt read now, a
+      // repay of all the wallet held would ask for that interest on top (live L7b, 2026-10-20: repaying 1.086649 from
+      // the 1.086648 of an idle wallet, infeasible at every re-plan). Without ctx.pre.debt, from the debt now.
+      const from = ctx.pre.debt !== undefined ? parseUnits(ctx.pre.debt.toFixed(loan.decimals), loan.decimals) : r.position.debt;
+      const delta = want - from;
       const K: BaseStepKind = delta < 0n ? "repay" : "borrow";
       if (Math.abs(Number(formatUnits(delta, loan.decimals))) < MIN_DEBT_MOVE_USD) return this.baseDone(r);
       let calls: Call[];
@@ -319,10 +326,17 @@ class JournaledActions implements Actions {
       else {
         // To zero by shares (no dust left): Morpho pulls what is owed when it mines, the debt now plus the interest
         // until then (an hour's at the IRM's rate, and a unit). The approval allows more (adapter.ts withInterestBuffer).
-        const all = want === 0n;
-        const owed = all ? r.position.debt + BigInt(Math.ceil((Number(r.position.debt) * r.borrowApr) / HOURS_PER_YEAR)) + 1n : -delta;
+        // A wallet short of that repays by assets down to a cent instead, as engine.ts call() asks of a wallet short of
+        // its own bound (the debt + 1 bp + $0.01, which an hour's interest passes above ≈ 88% a year: an adaptive IRM
+        // in a utilisation squeeze; infeasible there, the same at every re-plan, the run aborted or an emergency's cut
+        // turned into L4 flat).
+        const owedAll = r.position.debt + BigInt(Math.ceil((Number(r.position.debt) * r.borrowApr) / HOURS_PER_YEAR)) + 1n;
+        const all = want === 0n && r.walletLoan >= owedAll;
+        const amount = want === 0n && !all ? from - parseUnits("0.01", loan.decimals) : -delta;
+        if (amount <= 0n) return this.baseDone(r);
+        const owed = all ? owedAll : amount;
         if (r.walletLoan < owed) throw new ActionError("infeasible", `repaying ${formatUnits(owed, loan.decimals)} ${loan.symbol} needs it in the wallet, which holds ${formatUnits(r.walletLoan, loan.decimals)}`);
-        calls = await b.lending.prepareRepay(user, all ? "all" : -delta);
+        calls = await b.lending.prepareRepay(user, all ? "all" : amount);
       }
       this.fire(ctx, `after:${K}.quote`);
       return await this.sendCalls(K, calls, ctx);
@@ -340,7 +354,7 @@ class JournaledActions implements Actions {
       let r = await this.readHl();
       const lot = lotOf(r.market.szDecimals);
       this.checkShortable(r);
-      const stale = this.stale(ctx, hlLegs(r), { lot });
+      const stale = this.stale(ctx, hlLegs(r), { lot, rawSlack: this.fundingRoom(ctx, r) });
       if (stale) return stale;
       this.fire(ctx, `after:${K}.quote`);
       const held = hlLegs(r).short!;
@@ -405,11 +419,17 @@ class JournaledActions implements Actions {
       this.fire(ctx, `before:${guess}.quote`);
       const r = await this.readHl();
       this.checkShortable(r);
-      const stale = this.stale(ctx, hlLegs(r), { lot: lotOf(r.market.szDecimals) });
+      const stale = this.stale(ctx, hlLegs(r), { lot: lotOf(r.market.szDecimals), rawSlack: this.fundingRoom(ctx, r) });
       if (stale) return stale;
       const p = r.state.position;
       if (!p) throw new ActionError("infeasible", `no ${this.coin} position to move margin on`);
-      const delta = target.rawMargin - p.rawMargin;
+      // The step's amount, fixed from the reading it was sized on (ctx.pre, which the compare-and-set just matched), as
+      // ensureDebt's: funding settled into rawUsd at :00 since stays on the margin, never in the amount. Taken from the
+      // rawMargin read now, a withdrawal's staging removal of m moved m − f when the short paid f across the hour, and
+      // the withdrawal sized on all m frees (policy.ts perpSteps: free + m − the reserve) was infeasible: L3, aborted.
+      // Without ctx.pre.rawMargin, from the rawMargin now. Capped, as before, at what is free (an add) or removable (a
+      // removal) now.
+      const delta = target.rawMargin - (ctx.pre.rawMargin ?? p.rawMargin);
       const K: HlStepKind = delta < 0 ? "removeMargin" : "addMargin";
       if (Math.abs(delta) < MARGIN_EPSILON_USD) return this.hlDone(r, 0);
       this.fire(ctx, `after:${K}.quote`);
@@ -946,13 +966,22 @@ class JournaledActions implements Actions {
 
   /**
    * The compare-and-set: `stale` (nothing done) when the venue no longer shows ctx.pre, its cash up to ctx.credit over
-   * it allowed (a credit of ours still in flight may have landed since ctx.pre was read: casMismatches).
+   * it allowed (a credit of ours still in flight may have landed since ctx.pre was read: casMismatches); a Hyperliquid
+   * step's rawMargin up to `rawSlack` off (fundingRoom).
    */
-  private stale(ctx: Pick<ActionContext, "pre" | "credit">, seen: LegState, o: { lot?: number; collateralUnit?: number } = {}): ActionResult | undefined {
+  private stale(ctx: Pick<ActionContext, "pre" | "credit">, seen: LegState, o: { lot?: number; collateralUnit?: number; rawSlack?: number } = {}): ActionResult | undefined {
     const off = casMismatches(ctx.pre, seen, { ...o, ...(ctx.credit && { credit: ctx.credit }) });
     if (off.length === 0) return undefined;
     this.d.log?.info("actions.stale", { off });
     return { kind: "stale", observed: seen };
+  }
+
+  /**
+   * The funding a Hyperliquid reading `r` may show settled into rawMargin since ctx.pre's (ctx.hlAt): one payment per
+   * hour boundary crossed (:00 UTC), as readFresh allows it against hlExpect; 0 without ctx.hlAt.
+   */
+  private fundingRoom(ctx: Pick<ActionContext, "hlAt">, r: HlReading): number {
+    return ctx.hlAt === undefined ? 0 : fundingPayment(r) * hoursCrossed(ctx.hlAt, r.at);
   }
 
   /** A drilled reject as the venue's refusal (ActionError "refused"); everything else passes through. */

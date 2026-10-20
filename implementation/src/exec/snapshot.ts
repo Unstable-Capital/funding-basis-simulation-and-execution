@@ -311,7 +311,11 @@ export function seededBase(market: MarketConfig, seed: JournalSeed | undefined, 
   };
 }
 
-/** Debt grows with interest between the engine's read and the action's: up to 1 bp of it, plus $0.01, still matches. */
+/**
+ * Debt grows with interest between the engine's read and the action's: up to 1 bp of it, plus $0.01, still matches.
+ * What a borrow or repay moves stays the amount fixed on the engine's read (actions.ts ensureDebt): the interest is
+ * left on the debt, and a done step's read-back is judged with the same allowance (expect.ts diverges).
+ */
 const DEBT_DRIFT = 1e-4;
 
 /**
@@ -545,6 +549,7 @@ export function createReadFresh(d: ReadFreshDeps): ReadFresh {
         ...(apiWallet !== undefined && { apiWallet }),
       },
       rawMargin: h.rawMargin!,
+      hlAt: hl.at,
       staged: o.staged,
       prices: { oracle: base.oracle, block: base.block, mark: hl.market.mark, ts: poll.now() },
       lot,
