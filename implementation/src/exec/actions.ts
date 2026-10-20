@@ -311,7 +311,12 @@ class JournaledActions implements Actions {
       const stale = this.stale(ctx, baseLegs(r, this.d.market));
       if (stale) return stale;
       const want = parseUnits(Math.max(0, target.debt).toFixed(loan.decimals), loan.decimals);
-      const delta = want - r.position.debt;
+      // The amount is the step's, fixed from the reading it was sized on (ctx.pre, which the compare-and-set just
+      // matched): the interest accrued since stays on the debt, never in the amount. Taken from the debt read now, a
+      // repay of all the wallet held would ask for that interest on top (live L7b, 2026-10-20: repaying 1.086649 from
+      // the 1.086648 of an idle wallet, infeasible at every re-plan). Without ctx.pre.debt, from the debt now.
+      const from = ctx.pre.debt !== undefined ? parseUnits(ctx.pre.debt.toFixed(loan.decimals), loan.decimals) : r.position.debt;
+      const delta = want - from;
       const K: BaseStepKind = delta < 0n ? "repay" : "borrow";
       if (Math.abs(Number(formatUnits(delta, loan.decimals))) < MIN_DEBT_MOVE_USD) return this.baseDone(r);
       let calls: Call[];

@@ -628,7 +628,12 @@ export interface Actions {
    * under policy.ts MIN_KEEP_REPAY_USD (executor.ts keepTerms): what its signed close keeps is what is staged.
    */
   ensureLong(target: { collateral: number; equityUsd?: number; keep?: { usd: number; maxLtv?: number } }, ctx: ActionContext): Promise<ActionResult>;
-  /** borrow / repay: the debt to `debt` loan tokens. */
+  /**
+   * borrow / repay: the debt to `debt` loan tokens as ctx.pre read it, i.e. `debt` − ctx.pre.debt moved (the step's
+   * amount; without ctx.pre.debt, from the debt read now): Morpho's interest since that reading, which the
+   * compare-and-set allows, stays on the debt, so a repay of all a wallet holds never asks for more. `debt` 0 repays
+   * all of it by shares, which needs the debt read then plus an hour's interest in the wallet.
+   */
   ensureDebt(target: { debt: number }, ctx: ActionContext): Promise<ActionResult>;
   /** resizeShort: IOC orders with cloids; surplus margin moved out, or the leverage setting raised, before growing (each its own key, settled before the next). */
   ensureShort(target: { size: number }, ctx: ActionContext): Promise<ActionResult>;
