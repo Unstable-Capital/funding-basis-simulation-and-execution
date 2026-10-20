@@ -549,6 +549,7 @@ export function createReadFresh(d: ReadFreshDeps): ReadFresh {
         ...(apiWallet !== undefined && { apiWallet }),
       },
       rawMargin: h.rawMargin!,
+      hlAt: hl.at,
       staged: o.staged,
       prices: { oracle: base.oracle, block: base.block, mark: hl.market.mark, ts: poll.now() },
       lot,

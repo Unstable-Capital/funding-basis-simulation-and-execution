@@ -957,7 +957,7 @@ class EpisodeEngine implements Engine {
       const urgent = this.urgent(ep);
       const pre = preOf(snap);
       const slippageBps = ep.plan.kind === "flat" && step.kind === "resizeShort" ? EXECUTION.buyBackSlippageBps[Math.min(retries, EXECUTION.buyBackSlippageBps.length - 1)] : undefined;
-      const ctx = this.ctx(ep, index, step, attempt, pre, slippageBps);
+      const ctx = this.ctx(ep, index, step, attempt, pre, slippageBps, snap.hlAt);
       const act = this.call(ep, index, step, snap);
       let res: ActionResult | undefined;
       let err: ActionError | undefined;
@@ -1461,9 +1461,10 @@ class EpisodeEngine implements Engine {
    * journal as it is now, so a transfer this group sent a step ago counts: its credit may land on the venue between
    * the reading `pre` came from and the action's compare-and-set (the live L5 run of 2026-10-19: CCTP fast landed on
    * Hyperliquid between resizeShort's read-back and addMargin's compare-and-set, which found it stale, and the image,
-   * which cannot be re-planned, aborted).
+   * which cannot be re-planned, aborted). `hlAt`: when `pre`'s Hyperliquid reading was taken, for the funding settled
+   * at :00 since (ActionContext.hlAt).
    */
-  private ctx(ep: EpisodeState, index: number, step: Step, attempt: number, pre: LegState, slippageBps?: number): ActionContext {
+  private ctx(ep: EpisodeState, index: number, step: Step, attempt: number, pre: LegState, slippageBps?: number, hlAt?: number): ActionContext {
     const id = ep.id;
     return {
       episode: id,
@@ -1471,6 +1472,7 @@ class EpisodeEngine implements Engine {
       attempt,
       pre,
       credit: creditInFlight(this.d.journal),
+      ...(hlAt !== undefined && { hlAt }),
       urgent: this.urgent(ep),
       ...(slippageBps !== undefined && { slippageBps }),
       record: (key) => {

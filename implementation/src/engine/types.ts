@@ -561,6 +561,13 @@ export interface ActionContext {
    */
   credit?: Pick<LegState, "wallet" | "freeMargin">;
   /**
+   * When `pre`'s Hyperliquid fields were read (EngineSnapshot.hlAt). Hyperliquid settles hourly funding into the
+   * isolated rawUsd at :00 UTC, so a Hyperliquid step's compare-and-set allows rawMargin one funding payment per hour
+   * boundary since (exec/snapshot.ts fundingPayment × hoursCrossed), as readFresh does with hlExpect: a payment over
+   * the cent compared otherwise made the step stale (a withdrawal's staging removal: L3, aborted). Absent: none.
+   */
+  hlAt?: number;
+  /**
    * The urgent Base deadline and fee multiple (TxLane): an emergency, a hedge restore (L2), or any step run while a leg
    * is below its emergency distance (a flat closing it). Such plans also wait for no gas cap or breaker.
    */
@@ -632,12 +639,18 @@ export interface Actions {
    * borrow / repay: the debt to `debt` loan tokens as ctx.pre read it, i.e. `debt` − ctx.pre.debt moved (the step's
    * amount; without ctx.pre.debt, from the debt read now): Morpho's interest since that reading, which the
    * compare-and-set allows, stays on the debt, so a repay of all a wallet holds never asks for more. `debt` 0 repays
-   * all of it by shares, which needs the debt read then plus an hour's interest in the wallet.
+   * all of it by shares, which needs the debt read then plus an hour's interest in the wallet; a wallet short of that
+   * (the engine asks for all of it on 1 bp + $0.01, less than an hour's interest above ≈ 88% a year) repays by assets
+   * down to a cent.
    */
   ensureDebt(target: { debt: number }, ctx: ActionContext): Promise<ActionResult>;
   /** resizeShort: IOC orders with cloids; surplus margin moved out, or the leverage setting raised, before growing (each its own key, settled before the next). */
   ensureShort(target: { size: number }, ctx: ActionContext): Promise<ActionResult>;
-  /** addMargin / removeMargin: the short's rawMargin to `rawMargin`; removals stop at the removal floor. */
+  /**
+   * addMargin / removeMargin: the short's rawMargin to `rawMargin` as ctx.pre read it, i.e. `rawMargin` −
+   * ctx.pre.rawMargin moved (without it, from the rawMargin read now): funding settled since stays on the margin;
+   * adds stop at what is free, removals at the removal floor.
+   */
   ensureMargin(target: { rawMargin: number }, ctx: ActionContext): Promise<ActionResult>;
   /** bridge: one transfer for stepKey(episode, step), adopting one an intent of the step started; never resent. Done once sent. */
   bridgeOnce(target: { direction: Direction; usd: number }, ctx: ActionContext): Promise<ActionResult>;
@@ -658,6 +671,8 @@ export interface EngineSnapshot {
   /** The raw venue reads: what `start` plans from (planStartup) and the low-ETH alert reads. */
   balances: StartBalances;
   rawMargin: number;
+  /** When its Hyperliquid reading was taken (HlReading.at; Hyperliquid down: its last good reading's): ActionContext.hlAt. */
+  hlAt?: number;
   staged: Staged;
   /** For a venue that is down, its last good reading; the engine completes each ActionResult's prices from these. */
   prices: PriceStamp;
