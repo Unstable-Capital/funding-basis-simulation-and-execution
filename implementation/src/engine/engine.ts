@@ -20,10 +20,14 @@
  * not done yet as one group, in this order (groupRank), ties in plan order:
  *   1. Base (lending) steps: repay, resizeLong, borrow. They go first because Base is the slower, less reliable venue,
  *      and each is confirmed (TxLane's receipt, then a reading pinned at its block, checked against the step's
- *      expected post-state) before the next step starts, so nothing that depends on it acts on a guess.
- *   2. The bridge send to Hyperliquid (the burn on Base). Its quote passed its fee cap before the borrow that stages it
- *      (principle 6). A burn still unmined when bridgeOnce stops following it leaves its key pending: the group goes
- *      on, and the step finishes once the transfer settles (a transfer holds no position).
+ *      expected post-state) before the next step starts, so nothing that depends on it acts on a guess. A rise's
+ *      shrink keeps what the chain bridges (resizeLong.keep, policy.ts shrinkKeeps: k ≤ x, what its quote's minimum
+ *      covers), the shrink and the borrow in one transaction, one Base step fewer while the hedge is off (live: 20–35
+ *      s each); the bridge then sends the k it kept.
+ *   2. The bridge send to Hyperliquid (the burn on Base). Its quote passed its fee cap before the step that stages it,
+ *      the borrow or the shrink that keeps (principle 6). A burn still unmined when bridgeOnce stops following it leaves
+ *      its key pending: the group goes on, and the step finishes once the transfer settles (a transfer holds no
+ *      position).
  *   3. Hyperliquid steps: removeMargin, resizeShort, addMargin. The policy sizes them from the USDC already on
  *      Hyperliquid; what needs the bridged USDC is the arrival plan (planArrival), planned by a later tick once the
  *      transfer has landed. A group never waits inside for an arrival, but the credit may land inside the group, before
@@ -87,8 +91,8 @@
  *
  * Principles 1-8, where they live: 1 intent before action: ctx().record (journaled and fsynced before the action
  * runs); 2 an unknown outcome halts (L5) and is never resent: nextRung, climb, continueEpisode; 3 call() derives each
- * amount from the fresh reading (less what the step's applied keys already did: expect.ts stepProgress; a borrow
- * capped at the target LTV on the fresh oracle), runGroup checks the previous step's expected post-state, whether the
+ * amount from the fresh reading (less what the step's applied keys already did: expect.ts stepProgress; a borrow, or a
+ * shrink's keep, capped at the target LTV on the fresh oracle), runGroup checks the previous step's expected post-state, whether the
  * next step still fits (unfit) and whether a new emergency pre-empts, and each intent journals the staged USDC once it
  * applies (expect.ts stagedAfter); 4 read() passes minBlock and hlExpect, and shows a venue it cannot read as our last
  * step there left it (withConfirmed); 5 groupRank (chain first, but an emergency's free-margin step); 6 bridgeToQuote
@@ -111,7 +115,7 @@ import { distances } from "../rebalance/policy.ts";
 import { lendingDistance, perpDistance } from "../strategy/targets.ts";
 import { creditBaseline, creditInFlight, ourArrivals, ourTransfers, pendingArrival, type Arrival } from "./arrivals.ts";
 import { endingFault, EpisodeLog, fingerprint, keyId, mayRecord, NO_STAGED, openIntents, type EpisodeState } from "./episode.ts";
-import { diverges, expectedPost, staging, stagedAfter, stepProgress } from "./expect.ts";
+import { diverges, expectedPost, staging, stagedAfter, stagingFor, stepProgress } from "./expect.ts";
 import { planEmergency, planFlat, planGoal, planHedge, planLocal, plansArrival, type GoalContext } from "./goals.ts";
 import { hedgeSteps, nextRung, outOfRetries, overBudget, resolveCommands, restoresHedge, rungIndex, type Failure, type Rung } from "./recover.ts";
 import { belowEmergency, breaker, exposure, handoverOf, hedgeOffSince, imageDone, inWindow, isSafe, onLots, orderOpen, sameStreak, unhedged, venueOf, waitsForKeys } from "./safe.ts";
@@ -903,13 +907,16 @@ class EpisodeEngine implements Engine {
     return undefined;
   }
 
-  /** The bridge step to quote before `step` runs (principle 6): before its staging step, else before the bridge itself. */
+  /**
+   * The bridge step to quote before `step` runs (principle 6): before its staging step (a borrow, a shrink that keeps,
+   * a removeMargin: expect.ts stagingFor), else before the bridge itself.
+   */
   private bridgeToQuote(ep: EpisodeState, index: number, step: Step, quoted: Set<number>): { index: number; step: Extract<Step, { kind: "bridge" }> } | undefined {
     const pos = index - ep.planBase;
     const steps = ep.plan.steps;
     let at: number | undefined;
-    if (staging(ep, index, step)) at = steps.findIndex((s, i) => i > pos && s.kind === "bridge" && s.direction === (step.kind === "borrow" ? "toHyperCore" : "fromHyperCore"));
-    else if (step.kind === "bridge" && !steps.slice(0, pos).some((s, i) => staging(ep, ep.planBase + i, s) && (s.kind === "borrow") === (step.direction === "toHyperCore"))) at = pos;
+    if (staging(ep, index, step)) at = steps.findIndex((s, i) => i > pos && s.kind === "bridge" && s.direction === stagingFor(step));
+    else if (step.kind === "bridge" && !steps.slice(0, pos).some((s, i) => staging(ep, ep.planBase + i, s) && stagingFor(s) === step.direction)) at = pos;
     if (at === undefined || at < 0 || quoted.has(ep.planBase + at)) return undefined;
     const b = steps[at]!;
     if (b.kind !== "bridge" || ep.plan.kind === "flat") return undefined;
@@ -1086,12 +1093,16 @@ class EpisodeEngine implements Engine {
     const done = stepProgress(ep.steps.find((x) => x.index === index));
     switch (step.kind) {
       case "resizeLong": {
-        // Its swap landed: the long is resized (a re-run would trade the swap's slippage again).
+        // Its swap landed: the long is resized (a re-run would trade the swap's slippage again), and what it kept staged.
         if (done.swapped) return undefined;
         // Goal start opens the long from the wallet's unstaged USDC as equity, at the target LTV on the oracle; every
         // other grow takes none.
         const equityUsd = ep.goal.kind === "start" ? Math.max(0, Math.min((pre.wallet ?? 0) - ep.staged.chainUsd, (step.collateral - s.collateral) * s.oracle * (1 - this.d.targets.targetLtv))) : undefined;
-        return (ctx) => a.ensureLong({ collateral: step.collateral, ...(equityUsd !== undefined && { equityUsd }) }, ctx);
+        // A shrink that keeps what a borrow after it would take, for its bridge (policy.ts shrinkKeeps): capped as that
+        // borrow would be, at the target LTV on the oracle (the action caps it on the collateral left, read then), and
+        // by its quote's minimum less the least repay (executor.ts keepTerms: a pure rise keeps k a little under x).
+        const keep = step.keep !== undefined && step.keep > 0 && staging(ep, index, step) ? { usd: step.keep, maxLtv: this.d.targets.targetLtv } : undefined;
+        return (ctx) => a.ensureLong({ collateral: step.collateral, ...(equityUsd !== undefined && { equityUsd }), ...(keep && { keep }) }, ctx);
       }
       case "borrow": {
         // Never past the target LTV on the fresh oracle (the policy's cap, x ≤ targetLtv × q × oracle − debt); an image
@@ -1139,9 +1150,14 @@ class EpisodeEngine implements Engine {
           // A consolidating flat moves what is free once the short is closed, less the withdrawal reserve.
           usd = maxWithdrawalUsd(pre.freeMargin ?? 0);
           if (usd < this.d.policy.minTransferUsd) return undefined;
-        } else if (step.direction === "toHyperCore" && this.stagedByBorrow(ep)) {
-          // What its borrow staged, which a borrow capped on the fresh oracle made less than planned.
-          if (ep.staged.chainUsd + 0.01 < usd) usd = Math.floor(ep.staged.chainUsd * 1e6) / 1e6;
+        } else if (step.direction === "toHyperCore" && this.stagesToHl(ep)) {
+          // What its borrow or its shrink's keep staged, never more: a cap at the target LTV on the fresh oracle (a
+          // shrink's keep also at its quote's minimum less the least repay: executor.ts keepTerms) made it less than
+          // planned, the rest of x staying as debt not taken, a little less margin to Hyperliquid. No cent's tolerance
+          // up to x: a keep k a cent or less under x leaves the wallet k and the swap's surplus over its minimum, none
+          // at the slippage bound, so a burn of x there is refused, and each retry with it. Floored to the base unit
+          // (the staged sum's float noise, under a millionth of one, is not a unit short).
+          usd = Math.min(usd, Math.floor(ep.staged.chainUsd * 1e6 + 1e-6) / 1e6);
           if (usd < this.d.policy.minTransferUsd) return undefined;
         }
         return (ctx) => a.bridgeOnce({ direction: step.direction, usd }, ctx);
@@ -1149,9 +1165,9 @@ class EpisodeEngine implements Engine {
     }
   }
 
-  /** The plan stages USDC for its transfer to Hyperliquid with a borrow. */
-  private stagedByBorrow(ep: EpisodeState): boolean {
-    return ep.plan.steps.some((s, i) => s.kind === "borrow" && staging(ep, ep.planBase + i, s));
+  /** The plan stages USDC for its transfer to Hyperliquid: a borrow, or a shrink that keeps (expect.ts stagingFor). */
+  private stagesToHl(ep: EpisodeState): boolean {
+    return ep.plan.steps.some((s, i) => stagingFor(s) === "toHyperCore" && staging(ep, ep.planBase + i, s));
   }
 
   /**

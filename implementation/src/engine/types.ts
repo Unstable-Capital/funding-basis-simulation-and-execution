@@ -70,7 +70,7 @@ export type Goal = z.infer<typeof goalSchema>;
 
 /** The policy's Step as journaled. Sizes (collateral, size) are targets; USD amounts are moved as given. */
 export const stepSchema = z.discriminatedUnion("kind", [
-  z.strictObject({ kind: z.literal("resizeLong"), collateral: amount }),
+  z.strictObject({ kind: z.literal("resizeLong"), collateral: amount, keep: amount.optional() }),
   z.strictObject({ kind: z.literal("borrow"), usd: amount }),
   z.strictObject({ kind: z.literal("repay"), usd: amount }),
   z.strictObject({ kind: z.literal("bridge"), direction, usd: amount }),
@@ -125,7 +125,8 @@ export type LegState = z.infer<typeof legStateSchema>;
 type _LegFields = Assert<Same<Omit<LegState, "rawMargin">, Partial<Pick<PolicyState, "collateral" | "debt" | "short" | "margin" | "freeMargin" | "wallet" | "perpLeverage">>>>;
 
 /**
- * USDC set aside for an episode's transfers: borrowed for a bridge (on the chain) or released for a withdrawal (on HL).
+ * USDC set aside for an episode's transfers: borrowed for a bridge, or kept from a shrink's proceeds for one (on the
+ * chain), or released for a withdrawal (on HL).
  * The engine passes the policy `wallet` and `freeMargin` net of it (EngineSnapshot.policy), so the policy takes no
  * staged input and never reads it as an arrival (policy.ts's wallet rule would repay it).
  */
@@ -320,9 +321,10 @@ export const EPISODE_DATA = {
     .refine((p) => configHash(p.config) === p.configHash, { path: ["configHash"], message: "not the hash of config" }),
   /**
    * Before each external action of step i, once per key, fsynced; the amount was derived from `pre`, read fresh.
-   * `staged`: the staged balances once this key applies (a staging borrow or removeMargin adds its amount, the bridge
-   * send or a local repay or re-add takes it off, a cancel and most keys leave it). A step records its next key only
-   * once the previous one settled, except a cancel (cancelOf) beside its open txs (see ActionContext.record).
+   * `staged`: the staged balances once this key applies (a staging borrow or removeMargin adds its amount, a shrink
+   * that keeps what its signed close leaves in the wallet at least (expect.ts keptBy), the bridge send or a local repay
+   * or re-add takes it off, a cancel and most keys leave it). A step records its next key only once the previous one
+   * settled, except a cancel (cancelOf) beside its open txs (see ActionContext.record).
    */
   intent: z.strictObject({ target: stepSchema, attempt: count, pre: legStateSchema, expectedPost: legStateSchema, key: actionKeySchema, staged: stagedSchema }),
   /**
@@ -511,9 +513,22 @@ export interface LongResizer {
    * Sell `collateral` base units. While the quote's minOut is below the debt, flash = repayAssets = minOut, so all the
    * guaranteed proceeds repay (prepareClose's fraction returns about 25% to the wallet); from the debt up, all of it is
    * repaid by shares (flash = debt + 0.1%), only `collateral` is withdrawn and the rest reaches the wallet. A long with
-   * no debt cannot be shrunk this way. A full close stays prepareClose(fraction 1).
+   * no debt cannot be shrunk this way. A full close stays prepareClose(fraction 1). With `keep` (a rise's re-centre:
+   * the shrink and its borrow in one transaction), flash = repayAssets = minOut − kept, so at least `kept` reaches the
+   * wallet beside the swap's surplus (executor.ts keepTerms; ClosePlan.kept).
    */
-  prepareShrink(p: LongResizeContext & { position: Pick<PositionSnapshot, "collateral" | "debt">; collateral: bigint; check: (q: SwapQuote) => string[] }): Promise<ClosePlan>;
+  prepareShrink(p: LongResizeContext & { position: Pick<PositionSnapshot, "collateral" | "debt">; collateral: bigint; check: (q: SwapQuote) => string[]; keep?: ShrinkKeep }): Promise<ClosePlan>;
+}
+/**
+ * What a shrink keeps of its proceeds (LongResizer.prepareShrink, executor.ts keepTerms): `amount` loan base units left
+ * in the wallet instead of repaying debt, at most what keeps the debt after it at or under `maxDebt` (the target LTV on
+ * the collateral left, at the oracle read before it: the cap a borrow after the shrink takes), and never so much that
+ * the close repays less than `minRepay` (policy.ts MIN_KEEP_REPAY_USD).
+ */
+export interface ShrinkKeep {
+  amount: bigint;
+  maxDebt?: bigint;
+  minRepay: bigint;
 }
 export interface LongResizeContext {
   client: PublicClient;
@@ -599,17 +614,20 @@ export class ActionError extends Error {
 export interface Actions {
   /**
    * Principle 6: the bridge's fee and timing for `usd`, or ActionError("refused") when the route refuses or the fee is
-   * over its cap. For every plan with a bridge step the engine calls it before the step that stages for it (the borrow
-   * or removeMargin; without one, before the bridge step), as the bridge step's attempt: a refusal stages nothing
-   * (L0, then L3).
+   * over its cap. For every plan with a bridge step the engine calls it before the step that stages for it (the borrow,
+   * the shrink that keeps, or removeMargin; without one, before the bridge step), as the bridge step's attempt: a
+   * refusal stages nothing (L0, then L3).
    */
   quoteBridge(target: { direction: Direction; usd: number }, ctx: Pick<ActionContext, "fault">): Promise<{ feeUsd: number; etaSeconds: number }>;
   /**
    * resizeLong: the long to `collateral` tokens through the LongResizer. A grow borrows Δq × price − equityUsd and
    * takes `equityUsd` (default 0) of wallet USDC: goal `start` passes the unstaged wallet USDC, read fresh (at most
-   * Δq × price), every other grow 0; expectedPost.debt follows from it.
+   * Δq × price), every other grow 0; expectedPost.debt follows from it. A shrink with `keep` leaves `keep.usd` of its
+   * proceeds in the wallet (staged for its bridge), at most what keeps the debt after it at `keep.maxLtv` of the
+   * collateral left at the oracle (as a borrow after it is capped; absent: no cap), and never so much that it repays
+   * under policy.ts MIN_KEEP_REPAY_USD (executor.ts keepTerms): what its signed close keeps is what is staged.
    */
-  ensureLong(target: { collateral: number; equityUsd?: number }, ctx: ActionContext): Promise<ActionResult>;
+  ensureLong(target: { collateral: number; equityUsd?: number; keep?: { usd: number; maxLtv?: number } }, ctx: ActionContext): Promise<ActionResult>;
   /** borrow / repay: the debt to `debt` loan tokens. */
   ensureDebt(target: { debt: number }, ctx: ActionContext): Promise<ActionResult>;
   /** resizeShort: IOC orders with cloids; surplus margin moved out, or the leverage setting raised, before growing (each its own key, settled before the next). */
@@ -688,11 +706,14 @@ export const EXECUTION = {
    * failed). It holds the retry, the reading after it should it fail too, and the restore. Live (2026-10-19, stages
    * L1, L3, L5, L7a): a retry's reading and the step's own read 4–10 s past its delay (the short's 4 s, the bridge's
    * 5–11 s), the reading after a failure 1.5–6 s, a restore on Hyperliquid 7–10 s (its read 4–6 s, the order to its
-   * done ~3 s), on Base 11–21 s (its read 5–10 s, the tx to its pinned read-back 6–11 s). At the slow ends: a Base
-   * step's or the bridge's retry, then Hyperliquid, 10 + 6 + 10 = 26 s; the short's, then Base, 6 + 6 + 21 = 33 s;
-   * each with 4–7 s of margin.
+   * done ~3 s), on Base 11–21 s (its read 5–10 s, the tx to its pinned read-back 6–11 s). The live L7a reruns (44–63
+   * s unhedged) measured the bridge's retry, its read and attempt, at 16 s and the restore on Hyperliquid after it at
+   * ~13 s: 29 s against the 30 s first set here, so a restore on Hyperliquid keeps 40 s (11 s of margin for a slower
+   * read through the RPC proxy). On Base 40 s stays: the 16 s was the bridge's attempt, on Base; a retry of the short
+   * is a Hyperliquid order (4 s past its delay live; ≤ 10 s assumed with a slow read of both venues), then the reading
+   * ≤ 6 s and a Base step ≤ 21 s: 31–37 s.
    */
-  restoreReserveMs: { hl: 30_000, base: 40_000 },
+  restoreReserveMs: { hl: 40_000, base: 40_000 },
   /** A Base tx not mined by its deadline is cancelled at its nonce, never fee-bumped. */
   baseDeadlineMs: { normal: 120_000, urgent: 30_000 },
   /** maxFeePerGas = multiple × base fee + tip, fixed at signing; a cancel pays cancelFeeBump × that. */

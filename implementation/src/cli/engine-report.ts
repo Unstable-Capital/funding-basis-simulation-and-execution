@@ -46,7 +46,9 @@ export function reportingResizer(inner: LongResizer, ctx: Pick<Context, "key" | 
     async prepareShrink(p) {
       const plan = await inner.prepareShrink(p);
       const all = p.collateral >= p.position.collateral;
-      print(`${all ? "Closing the long" : "Shrinking the long"}: sell ${whole(p.collateral, collateral.decimals)} ${collateral.symbol}, swap back ${swapLine(plan.quote, loan.symbol)}`);
+      // A rise's shrink that keeps the borrow (resizeLong.keep): what its close leaves in the wallet for the bridge.
+      const kept = p.keep && plan.kept > 0n ? `, keeping ${usd(whole(plan.kept, loan.decimals))} for the bridge (the borrow in the same transaction)` : "";
+      print(`${all ? "Closing the long" : "Shrinking the long"}: sell ${whole(p.collateral, collateral.decimals)} ${collateral.symbol}, swap back ${swapLine(plan.quote, loan.symbol)}${kept}`);
       return plan;
     },
   };

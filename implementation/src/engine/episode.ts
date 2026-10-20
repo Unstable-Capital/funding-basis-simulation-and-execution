@@ -53,7 +53,7 @@ export function fingerprint(plan: EpisodePlan): string {
   const steps = plan.steps.map((s) => {
     switch (s.kind) {
       case "resizeLong":
-        return `resizeLong:${sig3(s.collateral)}`;
+        return `resizeLong:${sig3(s.collateral)}${s.keep ? `:keep:${sig3(s.keep)}` : ""}`;
       case "resizeShort":
         return `resizeShort:${sig3(s.size)}`;
       case "bridge":

@@ -5,23 +5,29 @@
  *   close repays `repayAssets`, or everything when `repayShares` > 0; Morpho's borrow and repay likewise; never the
  *   flash amount), an HL order's size and side, a margin move's amount, a leverage setting. Only debt, short,
  *   rawMargin and perpLeverage are expected: they move exactly, while a swap's collateral and the mark-dependent
- *   margin do not.
+ *   margin do not. A shrink that keeps (resizeLong.keep) is expected at debt − repayAssets, the shrink's and its
+ *   borrow's debt; its wallet rises by what it keeps plus the swap's surplus over its minimum, not exactly: what it
+ *   keeps is staged (below), not expected.
  * - staged: what a key leaves staged once it applies. A borrow for a later bridge to Hyperliquid, or a removeMargin
- *   for a later withdrawal, adds its amount; the bridge send takes it off (a withdrawal with its reserve); under goal
- *   local a repay or re-add takes it off; every other key leaves it.
+ *   for a later withdrawal, adds its amount; a shrink that keeps part of its proceeds for a later bridge to Hyperliquid
+ *   (resizeLong.keep: the executor's close repaying that much less) adds what its signed close leaves in the wallet at
+ *   least (keptBy); the bridge send takes it off (a withdrawal with its reserve); under goal local a repay or re-add
+ *   takes it off; every other key leaves it.
  */
 import { decodeFunctionData, formatUnits, parseTransaction, type Hex } from "viem";
 import { HL_WITHDRAW_RESERVE_USD } from "../bridge/hypercore.ts";
+import type { Direction } from "../bridge/types.ts";
 import type { MarketConfig } from "../config/schema.ts";
 import { casMismatches } from "../exec/snapshot.ts";
 import { leverageExecutorAbi } from "../executor/artifact.ts";
+import { closeKeeps } from "../executor/executor.ts";
 import { morphoBlueAbi } from "../markets/morpho/abi.ts";
 import type { Step } from "../rebalance/policy.ts";
 import type { EpisodeState, StepRecord } from "./episode.ts";
 import type { ActionKey, LegState, Staged } from "./types.ts";
 
 /** A signed Base tx's call: the executor's open or close, Morpho's borrow or repay, or something else (approvals). */
-type Decoded = { fn: "open"; debt: bigint } | { fn: "close"; repayAssets: bigint; repayShares: bigint } | { fn: "borrow"; assets: bigint } | { fn: "repay"; assets: bigint; shares: bigint } | { fn: "other" };
+type Decoded = { fn: "open"; debt: bigint } | { fn: "close"; flash: bigint; repayAssets: bigint; repayShares: bigint; minLoanOut: bigint } | { fn: "borrow"; assets: bigint } | { fn: "repay"; assets: bigint; shares: bigint } | { fn: "other" };
 
 export function decodeBaseTx(raw: Hex): Decoded {
   const data = parseTransaction(raw).data;
@@ -30,7 +36,7 @@ export function decodeBaseTx(raw: Hex): Decoded {
     const d = decodeFunctionData({ abi: leverageExecutorAbi, data });
     const a = d.args as readonly unknown[];
     if (d.functionName === "open") return { fn: "open", debt: a[3] as bigint };
-    if (d.functionName === "close") return { fn: "close", repayAssets: a[2] as bigint, repayShares: a[3] as bigint };
+    if (d.functionName === "close") return { fn: "close", flash: a[1] as bigint, repayAssets: a[2] as bigint, repayShares: a[3] as bigint, minLoanOut: a[6] as bigint };
   } catch {
     // not the executor's
   }
@@ -105,12 +111,27 @@ export function stepProgress(rec: Pick<StepRecord, "intents" | "settled"> | unde
 /** The plan's steps after `pos` (an index into the active plan), from `pos + 1`. */
 const later = (ep: EpisodeState, index: number) => ep.plan.steps.slice(index - ep.planBase + 1);
 
-/** A borrow for a later bridge to Hyperliquid, or a removeMargin for a later withdrawal: it stages USDC. */
+/**
+ * The direction of the bridge a step stages USDC for, or undefined: a borrow, or a shrink that keeps part of its
+ * proceeds (resizeLong.keep), for a later bridge to Hyperliquid; a removeMargin for a later withdrawal.
+ */
+export function stagingFor(step: Step): Direction | undefined {
+  if (step.kind === "borrow" || (step.kind === "resizeLong" && (step.keep ?? 0) > 0)) return "toHyperCore";
+  if (step.kind === "removeMargin") return "fromHyperCore";
+  return undefined;
+}
+
+/** A step that stages USDC (stagingFor) with its bridge still to come in the plan. */
 export function staging(ep: EpisodeState, index: number, step: Step): boolean {
-  const rest = later(ep, index);
-  if (step.kind === "borrow") return rest.some((s) => s.kind === "bridge" && s.direction === "toHyperCore");
-  if (step.kind === "removeMargin") return rest.some((s) => s.kind === "bridge" && s.direction === "fromHyperCore");
-  return false;
+  const direction = stagingFor(step);
+  return direction !== undefined && later(ep, index).some((s) => s.kind === "bridge" && s.direction === direction);
+}
+
+/** What a signed close of a keeping shrink stages, in USD: what it leaves in the wallet at least (executor.ts closeKeeps). */
+export function keptBy(key: ActionKey, market: { loan: Pick<MarketConfig["loan"], "decimals"> }): number {
+  if (key.kind !== "baseTx" || key.cancelOf) return 0;
+  const d = decodeBaseTx(key.raw);
+  return d.fn === "close" ? Number(formatUnits(closeKeeps(d.flash, d.minLoanOut), market.loan.decimals)) : 0;
 }
 
 /** The staged balances once `key` (of step `index`) applies. */
@@ -125,6 +146,7 @@ export function stagedAfter(key: ActionKey, ep: EpisodeState, index: number, ste
       if (key.cancelOf) return s;
       const d = decodeBaseTx(key.raw);
       if (d.fn === "borrow" && staging(ep, index, step)) return { ...s, chainUsd: s.chainUsd + usd(d.assets) };
+      if (d.fn === "close" && staging(ep, index, step)) return { ...s, chainUsd: s.chainUsd + keptBy(key, market) };
       if (d.fn === "repay" && local) return { ...s, chainUsd: d.shares > 0n ? 0 : Math.max(0, s.chainUsd - usd(d.assets)) };
       return s;
     }
