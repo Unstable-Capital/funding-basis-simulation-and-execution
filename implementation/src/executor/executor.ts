@@ -308,17 +308,22 @@ export async function prepareShrink(p: Parameters<LongResizer["prepareShrink"]>[
 /**
  * What a shrink selling for at least `minOut` repays when it keeps `keep` (a rise's re-centre: the shrink and the
  * borrow after it, in one close). It keeps k = min(keep.amount, maxDebt − (debt − minOut), minOut − minRepay): the debt
- * after it, debt − (minOut − k), at most maxDebt (as the borrow after a shrink is capped on the fresh oracle), and the
- * close still repaying minRepay (Morpho refuses a repay of nothing). Then flash = repayAssets = minOut − k, the call's
- * minLoanOut the quote's minOut as every shrink's (prepareCloseCall), so at the slippage bound (the swap returning
- * exactly minOut, the least the contract accepts):
+ * after it, debt − (minOut − k), at most maxDebt (as the borrow after a shrink is capped on the fresh oracle, which also
+ * keeps the close's withdrawal, made before its swap on the debt less repayAssets, healthy), and the close still
+ * repaying minRepay (policy.ts MIN_KEEP_REPAY_USD: Morpho reverts a flash loan or a repay of nothing). Then flash =
+ * repayAssets = minOut − k, the call's minLoanOut the quote's minOut as every shrink's (prepareCloseCall), so at the
+ * slippage bound (the swap returning exactly minOut, the least the contract accepts):
  * - the flash loan is repaid: out ≥ minOut > repayAssets = flash, and the repay spent the flash loan itself;
  * - the wallet gets out − repayAssets ≥ k: no tolerance is taken off k; above the bound, k plus the swap's surplus over
- *   its minimum. That is exactly the shrink's and the borrow's (minOut repaid, then k borrowed): debt D − minOut + k,
- *   the wallet the surplus + k. The bridge then sends what is staged, k (closeKeeps: minLoanOut − flash, read back
- *   off the calldata by expect.ts keptBy), never more than its plan.
- * Nothing to keep (k ≤ 0, or no keep), or a repay reaching the debt: shrinkTerms (the latter repays all the debt by
- * shares and leaves at least minOut − flash, which closeKeeps also counts).
+ *   its minimum. That is the shrink's and a borrow of k's (minOut repaid, then k borrowed): debt D − minOut + k, the
+ *   wallet the surplus + k. The bridge then sends what is staged, k (closeKeeps: minLoanOut − flash, read back off the
+ *   calldata by expect.ts keptBy), never more than its plan.
+ * k < keep.amount where the quote's minimum less the least repay is short of it (a pure rise sells about what it
+ * bridges: k ≈ keep less the sale's slippage and costs and minRepay). Against the shrink and a borrow of keep.amount
+ * (capped at maxDebt as here): the same collateral and wallet surplus, the debt and the USDC bridged lower by
+ * min(keep.amount, maxDebt − (debt − minOut)) − k, at most keep.amount − k. Nothing to keep (k ≤ 0, or no keep), or a
+ * repay reaching the debt: shrinkTerms (the latter repays all the debt by shares and leaves at least minOut − flash,
+ * which closeKeeps also counts).
  */
 export function keepTerms(minOut: bigint, debt: bigint, borrowShares: bigint, keep: ShrinkKeep | undefined): CloseTerms {
   let k = keep?.amount ?? 0n;

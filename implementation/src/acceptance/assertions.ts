@@ -27,8 +27,8 @@
  *   position, no key open, one transaction per nonce, one transfer per bridge step.
  * - A9: stage loss ≤ 1.5 × the fee estimate + Σ(unhedged notional × |ΔP|) + $0.5; cumulative loss ≤ maxSpendUsd.
  * - A10: each phase's plan matched its expected plan before it acted (a rise's transfer to Hyperliquid staged by one
- *   borrow, or kept by the shrink whose proceeds cover it: expect.ts `staged`), and the engine then planned that plan
- *   (a shrink that keeps counting as the shrink and its borrow: samePlanShape).
+ *   borrow, or kept by the shrink: expect.ts `staged`), and the engine then planned that plan (a shrink that keeps
+ *   counting as the shrink and its borrow: samePlanShape).
  * - A11: each armed point fired as specified (`reject until` = 1 + maxRetries times, or fewer and at least once when
  *   the unhedged budget took its rung early (refusals()), then disarmed; `×n` n times; a kill once), nothing fired where
  *   none was armed, and every episode a drill ended is `aborted:drill` (the breakers do not count it), with no other
@@ -194,7 +194,9 @@ export function assertTransfers(ev: StageEvidence, checks: readonly TransferChec
     const amount = Number(formatUnits(t.transfer.amount, 6));
     // What the engine sent (its key's usd) is the transfer, to the cent; against the plan's step ± 2%, except where
     // the engine sends what its borrow or its shrink's keep staged, capped at the target LTV on the fresh oracle
-    // (principle 3: the shrink repaid its swap's minimum, not its proceeds, so the room under the LTV is that much less).
+    // (principle 3: the shrink repaid its swap's minimum, not its proceeds, so the room under the LTV is that much less)
+    // and, for a keep, at its quote's minimum less the least repay (executor.ts keepTerms: a pure rise's k ≈ x less the
+    // sale's slippage and costs).
     const sent = s.keys.find((k) => k.kind === "bridge" && Math.abs(k.usd - amount) <= 0.01);
     if (!sent) problems.push(`transfer ${t.transfer.id}: ${amount.toFixed(2)} USD, not what its bridge step sent (${s.keys.map((k) => (k.kind === "bridge" ? k.usd.toFixed(2) : "?")).join(", ")})`);
     const ep = ev.episodes.find((x) => x.id === s.episode);

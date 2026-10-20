@@ -21,8 +21,9 @@
  *   1. Base (lending) steps: repay, resizeLong, borrow. They go first because Base is the slower, less reliable venue,
  *      and each is confirmed (TxLane's receipt, then a reading pinned at its block, checked against the step's
  *      expected post-state) before the next step starts, so nothing that depends on it acts on a guess. A rise's
- *      shrink whose proceeds cover what the chain bridges keeps it (resizeLong.keep, policy.ts shrinkKeeps): the
- *      shrink and the borrow in one transaction, one Base step fewer while the hedge is off (live: 20–35 s each).
+ *      shrink keeps what the chain bridges (resizeLong.keep, policy.ts shrinkKeeps: k ≤ x, what its quote's minimum
+ *      covers), the shrink and the borrow in one transaction, one Base step fewer while the hedge is off (live: 20–35
+ *      s each); the bridge then sends the k it kept.
  *   2. The bridge send to Hyperliquid (the burn on Base). Its quote passed its fee cap before the step that stages it,
  *      the borrow or the shrink that keeps (principle 6). A burn still unmined when bridgeOnce stops following it leaves
  *      its key pending: the group goes on, and the step finishes once the transfer settles (a transfer holds no
@@ -1098,7 +1099,8 @@ class EpisodeEngine implements Engine {
         // other grow takes none.
         const equityUsd = ep.goal.kind === "start" ? Math.max(0, Math.min((pre.wallet ?? 0) - ep.staged.chainUsd, (step.collateral - s.collateral) * s.oracle * (1 - this.d.targets.targetLtv))) : undefined;
         // A shrink that keeps what a borrow after it would take, for its bridge (policy.ts shrinkKeeps): capped as that
-        // borrow would be, at the target LTV on the oracle (the action caps it on the collateral left, read then).
+        // borrow would be, at the target LTV on the oracle (the action caps it on the collateral left, read then), and
+        // by its quote's minimum less the least repay (executor.ts keepTerms: a pure rise keeps k a little under x).
         const keep = step.keep !== undefined && step.keep > 0 && staging(ep, index, step) ? { usd: step.keep, maxLtv: this.d.targets.targetLtv } : undefined;
         return (ctx) => a.ensureLong({ collateral: step.collateral, ...(equityUsd !== undefined && { equityUsd }), ...(keep && { keep }) }, ctx);
       }
@@ -1150,7 +1152,8 @@ class EpisodeEngine implements Engine {
           if (usd < this.d.policy.minTransferUsd) return undefined;
         } else if (step.direction === "toHyperCore" && this.stagesToHl(ep)) {
           // What its borrow or its shrink's keep staged, which a cap at the target LTV on the fresh oracle (a shrink's
-          // keep also its quote: executor.ts keepTerms) made less than planned.
+          // keep also its quote's minimum less the least repay: executor.ts keepTerms) made less than planned; the rest
+          // of x stays as debt not taken, a little less margin to Hyperliquid.
           if (ep.staged.chainUsd + 0.01 < usd) usd = Math.floor(ep.staged.chainUsd * 1e6) / 1e6;
           if (usd < this.d.policy.minTransferUsd) return undefined;
         }

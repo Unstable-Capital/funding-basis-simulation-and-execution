@@ -706,11 +706,14 @@ export const EXECUTION = {
    * failed). It holds the retry, the reading after it should it fail too, and the restore. Live (2026-10-19, stages
    * L1, L3, L5, L7a): a retry's reading and the step's own read 4–10 s past its delay (the short's 4 s, the bridge's
    * 5–11 s), the reading after a failure 1.5–6 s, a restore on Hyperliquid 7–10 s (its read 4–6 s, the order to its
-   * done ~3 s), on Base 11–21 s (its read 5–10 s, the tx to its pinned read-back 6–11 s). At the slow ends: a Base
-   * step's or the bridge's retry, then Hyperliquid, 10 + 6 + 10 = 26 s; the short's, then Base, 6 + 6 + 21 = 33 s;
-   * each with 4–7 s of margin.
+   * done ~3 s), on Base 11–21 s (its read 5–10 s, the tx to its pinned read-back 6–11 s). The live L7a reruns (44–63
+   * s unhedged) measured the bridge's retry, its read and attempt, at 16 s and the restore on Hyperliquid after it at
+   * ~13 s: 29 s against the 30 s first set here, so a restore on Hyperliquid keeps 40 s (11 s of margin for a slower
+   * read through the RPC proxy). On Base 40 s stays: the 16 s was the bridge's attempt, on Base; a retry of the short
+   * is a Hyperliquid order (4 s past its delay live; ≤ 10 s assumed with a slow read of both venues), then the reading
+   * ≤ 6 s and a Base step ≤ 21 s: 31–37 s.
    */
-  restoreReserveMs: { hl: 30_000, base: 40_000 },
+  restoreReserveMs: { hl: 40_000, base: 40_000 },
   /** A Base tx not mined by its deadline is cancelled at its nonce, never fee-bumped. */
   baseDeadlineMs: { normal: 120_000, urgent: 30_000 },
   /** maxFeePerGas = multiple × base fee + tip, fixed at signing; a cancel pays cancelFeeBump × that. */

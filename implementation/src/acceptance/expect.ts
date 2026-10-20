@@ -50,8 +50,10 @@ export interface ExpectedPlan {
   byDirection?: Partial<Record<Direction, StepPattern[]>>;
   transfer: TransferBasis;
   /**
-   * Its transfer to Hyperliquid is staged on the chain by exactly one step, of the transfer's amount: a borrow, or the
-   * shrink that keeps it (resizeLong.keep: policy.ts shrinkKeeps), which then has no borrow beside it (its `borrow?`).
+   * Its transfer to Hyperliquid is staged on the chain by exactly one step, of the transfer's planned amount: a borrow,
+   * or the shrink that keeps it (resizeLong.keep: policy.ts shrinkKeeps), which then has no borrow beside it (its
+   * `borrow?`). Run, the shrink's close keeps k ≤ that (its quote's minimum less the least repay: executor.ts
+   * keepTerms) and the bridge sends k, as a borrow capped at the target LTV sends what it borrowed (A5: what was staged).
    */
   staged?: boolean;
 }
@@ -166,15 +168,19 @@ const withTransfer = (e: ExpectedPlan, direction: Direction) => e.byDirection?.[
 /** A step that stages USDC on the chain for the bridge to Hyperliquid, and how much: a borrow, or a shrink that keeps. */
 const stagedBy = (s: Step): number | undefined => (s.kind === "borrow" ? s.usd : s.kind === "resizeLong" && (s.keep ?? 0) > 0 ? s.keep : undefined);
 
-/** The plan's step kinds, a shrink that keeps marked with what it keeps (`resizeLong(keeps 18.40)`): what a record shows. */
-export const stepLabels = (steps: readonly Step[]): string[] => steps.map((s) => (s.kind === "resizeLong" && (s.keep ?? 0) > 0 ? `resizeLong(keeps ${s.keep!.toFixed(2)})` : s.kind));
+/**
+ * The plan's step kinds, a shrink that keeps marked with the most it keeps (`resizeLong(keeps ≤ 18.40)`: its close keeps
+ * k ≤ that, by its quote's minimum, and the bridge sends k): what a record and `--plan` show.
+ */
+export const stepLabels = (steps: readonly Step[]): string[] => steps.map((s) => (s.kind === "resizeLong" && (s.keep ?? 0) > 0 ? `resizeLong(keeps ≤ ${s.keep!.toFixed(2)})` : s.kind));
 
 /** Assert `plan` against `expected`, its transfer by `transfer` (see the module comment). */
 export function checkPlan(expected: ExpectedPlan, plan: Pick<EpisodePlan, "kind" | "cause" | "steps">, transfer: TransferExpectation): PlanCheck {
   const problems: string[] = [];
   const kinds = plan.steps.map((s) => s.kind);
-  // What stages the transfer to Hyperliquid: one step, of its amount (a borrow, or the shrink that keeps it); a shrink
-  // that keeps with no such transfer after it is no plan the policy makes.
+  // What stages the transfer to Hyperliquid: one step, of its planned amount (a borrow, or the shrink that keeps it: k ≤
+  // it when run, which the bridge then sends); a shrink that keeps with no such transfer after it is no plan the policy
+  // makes.
   const toHl = plan.steps.filter((s): s is Extract<Step, { kind: "bridge" }> => s.kind === "bridge" && s.direction === "toHyperCore");
   const staging = plan.steps.filter((s) => stagedBy(s) !== undefined);
   if (expected.staged && toHl.length === 1 && (staging.length !== 1 || Math.abs(stagedBy(staging[0]!)! - toHl[0]!.usd) > 1e-6)) {
@@ -204,9 +210,9 @@ export function checkPlan(expected: ExpectedPlan, plan: Pick<EpisodePlan, "kind"
 
 /**
  * Two plans with the same kind, cause and step kinds (A10 after the fact: the engine planned what was predicted). A
- * shrink that keeps counts as the shrink and the borrow it stands for (resizeLong.keep: the same post-state), so a
- * reading a few cents either side of policy.ts shrinkKeeps' line between the plan check and the engine's plan is the
- * same plan.
+ * shrink that keeps counts as the shrink and the borrow it stands for (resizeLong.keep: the post-state within x − k of
+ * theirs), so a reading either side of policy.ts shrinkKeeps' line between the plan check and the engine's plan (the
+ * bridge's minimum, a repay reaching the debt) is the same plan.
  */
 export function samePlanShape(a: Pick<EpisodePlan, "kind" | "cause" | "steps">, b: Pick<EpisodePlan, "kind" | "cause" | "steps">): boolean {
   return a.kind === b.kind && a.cause === b.cause && JSON.stringify(shapeKinds(a.steps)) === JSON.stringify(shapeKinds(b.steps)) && sameDirections(a.steps, b.steps);

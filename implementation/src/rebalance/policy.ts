@@ -46,8 +46,10 @@
  * - The short's leverage setting is never lowered; a growth raises it to the target's (R0b: raising keeps the margin
  *   and, from 10x, lowers the removal floor to 10% of notional), so new fills are planned at the higher of the two,
  *   while the surplus margin moved out before the growth is sized at the current setting (the removal runs first).
- * - A re-centre's shrink whose proceeds cover what the chain bridges keeps it (resizeLong.keep: the shrink and the
- *   borrow in one executor transaction, the same post-state; shrinkKeeps); the simulation borrows after the resize.
+ * - Live, a re-centre that shrinks the long and bridges x keeps it in the shrink (resizeLong.keep: the shrink and the
+ *   borrow in one executor transaction; shrinkKeeps), as much of x as its proceeds' minimum covers with a least repay
+ *   left (the post-state within x − k of the borrow's, and less than a transfer's worth); the simulation borrows after
+ *   the resize.
  *
  * Steps on the lending chain come first, then the Hyperliquid steps that depend on them.
  */
@@ -112,7 +114,8 @@ export type Step =
    * debt with all of the proceeds. Live, the target counts PolicyState.walletCollateral: supplied first, the rest traded.
    * `keep` (live, a shrink only): USD of the proceeds the close leaves in the wallet instead of repaying them, staged
    * for the bridge to Hyperliquid after it: the shrink and the borrow of a rise's re-centre in one transaction
-   * (recentre(), shrinkKeeps).
+   * (recentre(), shrinkKeeps). It is the most kept, the bridge's x: the close keeps k ≤ x of its quote's minimum
+   * (executor.ts keepTerms), and the bridge sends what it kept.
    */
   | { kind: "resizeLong"; collateral: number; keep?: number }
   | { kind: "borrow"; usd: number }
@@ -161,8 +164,8 @@ export interface Policy {
   /** Live: capital.maxEquityUsd. Wallet stablecoins that would take equity past it are idle (see counted()). */
   maxEquityUsd?: number;
   /**
-   * Live: a re-centre whose shrink's proceeds cover the borrow keeps it in the shrink (resizeLong.keep, shrinkKeeps)
-   * rather than borrowing after it; default true. False plans the separate borrow (tests compare the two).
+   * Live: a re-centre that shrinks the long and bridges keeps what it bridges in the shrink (resizeLong.keep,
+   * shrinkKeeps) rather than borrowing it after; default true. False plans the separate borrow (tests compare the two).
    */
   keepOnShrink?: boolean;
   costs: Costs;
@@ -176,11 +179,15 @@ export const MIN_MARGIN_MOVE_USD = 1;
 export const MIN_IDLE_USD = 1;
 /**
  * Live: the least a shrink that keeps part of its proceeds (resizeLong.keep) still repays, at the planned proceeds net
- * of their costs (shrinkKeeps) and at the quote's minimum when it runs (executor.ts keepTerms): the executor's close
- * always repays, and Morpho refuses a repay of nothing; a dollar keeps it clear of rounding and of a quote a little
- * under the plan's.
+ * of their costs (shrinkKeeps) and at the signed quote's minimum when it runs (executor.ts keepTerms). The executor's
+ * close flash-borrows and repays repayAssets = minOut − k (repayShares 0), and Morpho Blue reverts a flash loan of
+ * nothing (flashLoan: `require(assets != 0, ZERO_ASSETS)`) and a repay of no assets and no shares (repay:
+ * `exactlyOneZero(assets, shares)`, INCONSISTENT_INPUT): one base unit is the least valid. A cent: the least amount
+ * the engine moves anywhere (engine.ts call()), clear of the USD → base-unit conversion (actions.ts shrinkKeep), and
+ * all it costs the bridge. No allowance for a quote under the plan's: keepTerms takes it off the quote it signs (the
+ * re-quote right before the send), and the cap at the target LTV, not the repay, keeps the close's withdrawal healthy.
  */
-export const MIN_KEEP_REPAY_USD = 1;
+export const MIN_KEEP_REPAY_USD = 0.01;
 /**
  * Live: how far the mark may rise between the reading and a Hyperliquid step. Margin removals leave room for it above
  * the floor, growth asks for that much more free USDC, and margin released by a reduction is counted net of its loss.
@@ -416,9 +423,9 @@ function roundCut(s: PolicyState, p: Policy, q: number): { q: number; deeper: bo
  *
  * - The chain holds the excess (its equity ≥ notional × (1 − target LTV); typically the price rose): resize both legs
  *   now, growth capped so the oracle LTV stays at target (live: and so the short can follow); then borrow the excess,
- *   never past the target LTV on the oracle, and bridge it to Hyperliquid. Live, a shrink whose proceeds cover the
- *   excess keeps it instead of borrowing it after (shrinkKeeps): the same post-state, one Base transaction fewer
- *   while the hedge is off.
+ *   never past the target LTV on the oracle, and bridge it to Hyperliquid. Live, a shrink keeps the excess instead of
+ *   borrowing it after (shrinkKeeps: what its proceeds' minimum covers, a pure rise's too): one Base transaction fewer
+ *   while the hedge is off, the post-state within x − k of the borrow's and less than a transfer's worth from it.
  * - Hyperliquid holds the excess (typically the price fell): withdraw down to m_t × notional and bridge it to the chain;
  *   on arrival, repay and resize (planArrival). Live, the amount plus Hyperliquid's fee leaves perps; with too little
  *   to bridge, both legs go as far towards target as each side can on its own.
@@ -455,8 +462,8 @@ function recentre(s0: PolicyState, p: Policy, d: { lending: number; perp: number
     const onMorpho = resized ? q : s.collateral - (s.walletCollateral ?? 0);
     const x = Math.min(collateral * px - debt - lendingNeed, t.targetLtv * onMorpho * s.oracle - debt);
     const send = transferable(p, x, "toHyperCore");
-    // Live: a shrink whose proceeds cover x keeps it in the wallet (one transaction), else the borrow after it.
-    const keeps = send && resized && shrinkKeeps(p, (s.collateral - q) * px, x);
+    // Live: a shrink that bridges keeps x in the wallet (one transaction: k ≤ x of it, by its quote), else the borrow.
+    const keeps = send && resized && shrinkKeeps(p, s, { soldUsd: (s.collateral - q) * px, x, maxDebt: t.targetLtv * q * s.oracle });
     const chain: Step[] = resized ? [keeps ? { kind: "resizeLong", collateral: q, keep: x } : { kind: "resizeLong", collateral: q }] : [];
     if (send) chain.push(...(keeps ? [] : [{ kind: "borrow", usd: x } as Step]), { kind: "bridge", direction: "toHyperCore", usd: x });
     const perp = perpSteps(s, p, resized ? q * s.ratio : keep(s, p), {});
@@ -659,21 +666,37 @@ function perpSteps(s: PolicyState, p: Policy, size: number, o: { withdraw?: numb
 }
 
 /**
- * Live: whether a re-centre's shrink selling `soldUsd` at the market price keeps the `x` it would borrow (resizeLong.keep,
- * staged for the bridge after it) instead of a borrow after it: one Base transaction fewer while the hedge is off, and
- * the LTV never above the post-state's (a borrow before the shrink would put the long past its trigger). The shrink
- * repays its quote's minimum out (executor.ts shrinkTerms), budgeted at soldUsd × emergencyCosts().sale (the route's
- * SWAP_COST_ALLOWANCE and execution.slippageBps under the quote); keeping x it repays that less x (executor.ts
- * keepTerms), so it keeps x only when that still repays MIN_KEEP_REPAY_USD. Debt and wallet after it are then the
- * shrink's and the borrow's: D − minOut + x, and the swap's surplus over its minimum plus x. Not in the simulation
- * (its replay is simulate()'s steps), nor with policy.keepOnShrink false.
+ * Live: whether a re-centre's shrink selling `o.soldUsd` at the market price keeps the `o.x` the chain bridges
+ * (resizeLong.keep, staged for the bridge after it) instead of a borrow after it: one Base transaction fewer while the
+ * hedge is off, and the LTV never above the post-state's (a borrow before the shrink would put the long past its
+ * trigger). The close repays its quote's minimum out less what it keeps, k = min(x, the room under `o.maxDebt`,
+ * minOut − MIN_KEEP_REPAY_USD) (executor.ts keepTerms: the room maxDebt − (debt − minOut), the cap the borrow after
+ * the shrink takes, engine.ts call()), and the bridge sends k. Budgeted here at minOut = soldUsd ×
+ * emergencyCosts().sale (the route's SWAP_COST_ALLOWANCE and execution.slippageBps under the quote). Against the
+ * shrink and that borrow, b = min(x, the room): the same collateral and the same swap surplus left idle in the wallet
+ * (repaid by the next re-centre: repayIdle); the debt, and what the bridge takes to Hyperliquid's margin, lower by d =
+ * b − k ≤ x − k. It keeps unless:
+ * - k is not worth a transfer (transferable, as x is: at or below zero, or under the bridge's minimum, the close would
+ *   stage what no bridge sends);
+ * - the repay, minOut − k, reaches the debt (keepTerms then repays all of it by shares, as a shrink alone; the debt a
+ *   re-centre leaves is the target's on what is left, so its own x never gets there);
+ * - d reaches minTransferUsd: no keep leaves a transfer's worth of the excess unmoved, which the policy would bridge
+ *   (an excess under it it leaves where it is anyway). A debt under its target does: the $18 profile's L3, after
+ *   L7a's local repaid what its shrink kept, sells $1.25 to bridge $2.97.
  *
- * A pure rise from the targets sells x before costs (proceeds − x = D − LTV_t × the new notional, the debt over the
- * new notional's target debt), so it keeps x only where the notional falls (the targets' leverage lowered, as
- * acceptance's rise overlay does; equity lost) or the debt sits over its target (interest, an oracle under the market).
+ * A pure rise from the targets sells about x before costs (proceeds − x = D − LTV_t × the new notional): b is x less
+ * the sale's costs (the room under the target LTV is that much less), k ≈ x less the sale's costs and the least
+ * repay, d = (x − proceeds + MIN_KEEP_REPAY_USD)⁺ at the oracle the mark: a cent from the targets, more by what the
+ * debt sits under its target (equity gained since: funding over interest). A lower notional (the targets' leverage
+ * lowered, as acceptance's rise overlay does) or debt over its target sells more than x and keeps all of it, d = 0.
+ * Not in the simulation (its replay is simulate()'s steps), nor with policy.keepOnShrink false.
  */
-function shrinkKeeps(p: Policy, soldUsd: number, x: number): boolean {
-  return p.rules === "live" && p.keepOnShrink !== false && soldUsd > 0 && soldUsd * emergencyCosts(p).sale - x >= MIN_KEEP_REPAY_USD;
+function shrinkKeeps(p: Policy, s: Pick<PolicyState, "debt">, o: { soldUsd: number; x: number; maxDebt: number }): boolean {
+  if (p.rules !== "live" || p.keepOnShrink === false || !(o.soldUsd > 0)) return false;
+  const minOut = o.soldUsd * emergencyCosts(p).sale;
+  const borrowed = Math.min(o.x, o.maxDebt - (s.debt - minOut));
+  const k = Math.min(borrowed, minOut - MIN_KEEP_REPAY_USD);
+  return transferable(p, k, "toHyperCore") && minOut - k < s.debt && borrowed - k < p.minTransferUsd;
 }
 
 /** A transfer goes only if it exceeds its fee (and, live, the bridge's minimum). */
@@ -687,7 +710,7 @@ function plan(kind: Plan["kind"], cause: Plan["cause"], steps: Step[], why: stri
 function describeStep(s: Step): string {
   switch (s.kind) {
     case "resizeLong":
-      return `long to ${s.collateral.toFixed(6)} collateral${s.keep ? `, keeping ${usd(s.keep)} of the proceeds` : ""}`;
+      return `long to ${s.collateral.toFixed(6)} collateral${s.keep ? `, keeping up to ${usd(s.keep)} of the proceeds` : ""}`;
     case "borrow":
       return `borrow ${usd(s.usd)}`;
     case "repay":

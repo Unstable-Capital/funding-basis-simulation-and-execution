@@ -22,7 +22,7 @@ import { EpisodeLog } from "../engine/episode.ts";
 const usd = (x: number) => `$${x.toFixed(2)}`;
 
 const describe = (e: ExpectedPlan) =>
-  `${e.kind}${e.cause ? `/${e.cause}` : ""} [${(e.steps.length ? e.steps : (e.byDirection?.toHyperCore ?? [])).join(", ")}]${e.noTransfer ? ` or, with no transfer, [${e.noTransfer.join(", ")}]` : ""} · transfer: ${typeof e.transfer === "object" ? `always ${e.transfer.fixed}` : e.transfer === "excess" ? "by the excess (the direction rule)" : e.transfer === "start" ? "by the split's gap" : e.transfer === "consolidate" ? "Hyperliquid's USDC, if over minTransferUsd" : "none"}${e.staged ? "; one to Hyperliquid staged by a borrow, or kept by the shrink whose proceeds cover it (one transaction)" : ""}`;
+  `${e.kind}${e.cause ? `/${e.cause}` : ""} [${(e.steps.length ? e.steps : (e.byDirection?.toHyperCore ?? [])).join(", ")}]${e.noTransfer ? ` or, with no transfer, [${e.noTransfer.join(", ")}]` : ""} · transfer: ${typeof e.transfer === "object" ? `always ${e.transfer.fixed}` : e.transfer === "excess" ? "by the excess (the direction rule)" : e.transfer === "start" ? "by the split's gap" : e.transfer === "consolidate" ? "Hyperliquid's USDC, if over minTransferUsd" : "none"}${e.staged ? "; one to Hyperliquid staged by a borrow, or kept by the shrink (one transaction: its close keeps k ≤ the transfer, by its quote, and the bridge sends k)" : ""}`;
 
 /** A phase's goal kind without a reading (the goals depend on it only for an image's size). */
 function goalKind(ph: StageSpec["phases"][number]): string {
