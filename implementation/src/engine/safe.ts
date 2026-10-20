@@ -88,14 +88,26 @@ export function waitsForKeys(step: Step, open: readonly ActionKey[], emergency: 
 // ── The hedge in one episode's journal ──────────────────────────────────────────────────────────────────────────
 
 /**
+ * The legs a step's `done` shows (hedgeOffSince, evidence.ts unhedgedWindows): its read-back, and a resize of the long
+ * at its target (its intent's) where the read-back has no collateral, as engine.ts confirm() keeps it (the receipt
+ * confirms the swap). A read-back that failed (actions.ts sendCalls: every RPC still behind the receipt's block) would
+ * otherwise hide the shrink that took the hedge off until a later intent's `pre`; a rise's keeping close is followed by
+ * its bridge, whose attempts can fail before they journal one (a quote refused, the source's read), so no window
+ * would open: no budget on their retries, no hedge first.
+ */
+export function doneLegs(observed: LegState, target: Step | undefined): LegState {
+  return target?.kind === "resizeLong" && observed.collateral === undefined ? { ...observed, collateral: target.collateral } : observed;
+}
+
+/**
  * Since when this episode's own steps have had the hedge off (recover.ts overBudget, and the hedge first: engine.ts
  * hedgeFirst): the journal time (ms) of the step result after which |Q·r − S| × mark passed the hedge tolerance, while
  * the legs as the episode's entries last show them are still off; undefined while they are hedged, and when the window
  * opened on a reading before any step of the episode had a result (not its own doing: a gap of another cause, which a
  * plan of its own restores). Journal-derived, so a restart keeps it (as l2Since). The legs are tracked as acceptance
- * measures its windows (evidence.ts unhedgedWindows): each intent's `pre` (a full reading) and each done's `observed`
- * (its own leg), at each done's mark; a failed attempt's `observed` too, a result when the attempt moved its venue (a
- * partial fill, a diverged move). A window a reading opens after a result that showed no leg opens at that result.
+ * measures its windows (evidence.ts unhedgedWindows): each intent's `pre` (a full reading) and each done's legs
+ * (doneLegs: its own), at each done's mark; a failed attempt's `observed` too, a result when the attempt moved its venue
+ * (a partial fill, a diverged move). A window a reading opens after a result that showed no leg opens at that result.
  */
 export function hedgeOffSince(entries: readonly EpisodeEntry[], o: { ratio: number; lot: number; maxNetDeltaRatio: number; mark: number }): number | undefined {
   let q: number | undefined;
@@ -104,13 +116,16 @@ export function hedgeOffSince(entries: readonly EpisodeEntry[], o: { ratio: numb
   /** The latest step result's time, and when the open window opened (undefined in it: before any result). */
   let result: number | undefined;
   let open: { since: number | undefined } | undefined;
+  const targets = new Map<number, Step>();
   for (const e of entries) {
     if (!("index" in e)) continue;
     const at = Date.parse(e.at);
     let leg: LegState | undefined;
-    if (e.phase === "intent") leg = e.data.pre;
-    else if (e.phase === "done") {
-      leg = e.data.observed;
+    if (e.phase === "intent") {
+      leg = e.data.pre;
+      targets.set(e.index, e.data.target);
+    } else if (e.phase === "done") {
+      leg = doneLegs(e.data.observed, targets.get(e.index));
       mark = e.data.prices.mark;
       result = at;
     } else if (e.phase === "failed" && e.data.observed) {

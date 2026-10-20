@@ -1151,10 +1151,13 @@ class EpisodeEngine implements Engine {
           usd = maxWithdrawalUsd(pre.freeMargin ?? 0);
           if (usd < this.d.policy.minTransferUsd) return undefined;
         } else if (step.direction === "toHyperCore" && this.stagesToHl(ep)) {
-          // What its borrow or its shrink's keep staged, which a cap at the target LTV on the fresh oracle (a shrink's
-          // keep also its quote's minimum less the least repay: executor.ts keepTerms) made less than planned; the rest
-          // of x stays as debt not taken, a little less margin to Hyperliquid.
-          if (ep.staged.chainUsd + 0.01 < usd) usd = Math.floor(ep.staged.chainUsd * 1e6) / 1e6;
+          // What its borrow or its shrink's keep staged, never more: a cap at the target LTV on the fresh oracle (a
+          // shrink's keep also at its quote's minimum less the least repay: executor.ts keepTerms) made it less than
+          // planned, the rest of x staying as debt not taken, a little less margin to Hyperliquid. No cent's tolerance
+          // up to x: a keep k a cent or less under x leaves the wallet k and the swap's surplus over its minimum, none
+          // at the slippage bound, so a burn of x there is refused, and each retry with it. Floored to the base unit
+          // (the staged sum's float noise, under a millionth of one, is not a unit short).
+          usd = Math.min(usd, Math.floor(ep.staged.chainUsd * 1e6 + 1e-6) / 1e6);
           if (usd < this.d.policy.minTransferUsd) return undefined;
         }
         return (ctx) => a.bridgeOnce({ direction: step.direction, usd }, ctx);

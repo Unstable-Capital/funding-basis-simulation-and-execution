@@ -9,6 +9,7 @@ import { BRIDGE_KIND, transferFromJournal, type Transfer } from "../bridge/types
 import type { Config } from "../config/schema.ts";
 import { ourTransfers } from "../engine/arrivals.ts";
 import { EpisodeLog, type EpisodeState } from "../engine/episode.ts";
+import { doneLegs } from "../engine/safe.ts";
 import { creditSide, preOf } from "../exec/snapshot.ts";
 import { EPISODE_KIND, parseEpisodeStep, type EngineSnapshot, type EpisodePhase, type EpisodePlan, type Goal, type LegState, type LongResizer, type PriceStamp, type StepDone, type StepIntent, type TickResult } from "../engine/types.ts";
 import type { ClosePlan, OpenPlan } from "../executor/executor.ts";
@@ -308,8 +309,9 @@ export interface UnhedgedWindow {
 
 /**
  * The unhedged windows of a trail: both legs tracked from each intent's `pre` (a full fresh reading) and each done's
- * `observed` (its own leg), at each step's journaled prices; a window opens when the net delta passes the hedge
- * tolerance and closes at the step that brings it back (or at the trail's end).
+ * legs (safe.ts doneLegs: its own, a resize of the long at its target where its read-back failed), at each step's
+ * journaled prices; a window opens when the net delta passes the hedge tolerance and closes at the step that brings it
+ * back (or at the trail's end). The engine's unhedged budget tracks them the same way (safe.ts hedgeOffSince).
  *
  * A drilled kill (its `fault` entry, journaled before the SIGKILL) stops the process between a step's effect and its
  * `done` (L4: after the long's grow is confirmed): the legs moved at or before the kill, but the trail shows it only
@@ -325,16 +327,20 @@ export function unhedgedWindows(trail: readonly TrailEntry[], o: { ratio: number
   let open: { from: number; mark: number; notional: number; netLong: boolean } | undefined;
   /** A drilled kill's time, until the next entry that carries legs. */
   let killedAt: number | undefined;
+  /** Each step's target, by episode and index (its latest intent's). */
+  const targets = new Map<string, StepIntent["target"]>();
   for (const e of trail) {
     let leg: LegState | undefined;
     if (e.phase === "fault") {
       if (e.data.kind === "kill") killedAt ??= e.at;
       continue;
     }
-    if (e.phase === "intent") leg = (e.data as StepIntent).pre;
-    else if (e.phase === "done") {
+    if (e.phase === "intent") {
+      leg = (e.data as StepIntent).pre;
+      targets.set(`${e.episode}:${e.index}`, (e.data as StepIntent).target);
+    } else if (e.phase === "done") {
       const d = e.data as StepDone;
-      leg = d.observed;
+      leg = doneLegs(d.observed, targets.get(`${e.episode}:${e.index}`));
       mark = d.prices.mark;
     } else continue;
     // The first entry after a kill that shows a leg (the killed step's `done` may show none: its read-back was lost).
