@@ -385,15 +385,18 @@ export class TxLane {
    * fees of every transaction journaled at that nonce × 1.5 (a replacement must raise both), recorded through
    * ctx.record (cancelOf: the transaction it clears) before its broadcast, with the urgent deadline. Whichever mines
    * there settles every key journaled at it (a bridge transfer whose burn it clears fails, nothing bridged). None when
-   * that nonce holds no journaled transaction (not ours to clear), a cancel there is still within its deadline, or a
-   * transaction there already pays the urgent price now (it is only rebroadcast).
+   * that nonce holds no journaled transaction (not ours to clear), a transaction there already pays the urgent price
+   * now, or a cancel is still within its deadline. Urgent work may replace a lower cancel before its deadline when
+   * it no longer pays the urgent price; it must not wait for a normal bridge cancel after a fee jump.
    */
   private async unblock(key: BaseTxKey, ctx: KeyContext, o: { own?: boolean } = {}): Promise<BaseTxKey | undefined> {
     const low = await this.d.client.getTransactionCount({ address: this.account, blockTag: "latest" });
     if (low > key.nonce || (low === key.nonce && !o.own)) return undefined;
     const there = await this.d.nonces.at(low);
     const target = there.find((t) => !t.cancelOf) ?? there[0];
-    if (!target || there.some((t) => t.cancelOf && (t.deadline ?? 0) > this.now())) return undefined;
+    if (!target) return undefined;
+    const waitingCancel = there.some((t) => t.cancelOf && (t.deadline ?? 0) > this.now());
+    if (waitingCancel && (!ctx.urgent || low === key.nonce)) return undefined;
     const now = await baseFees(this.d.client, true, this.d.tip);
     const prior = there.map((t) => feesOf(t.raw));
     // One there already pays what a further cancel would (broadcasting it again is all that helps): no fee spiral.
