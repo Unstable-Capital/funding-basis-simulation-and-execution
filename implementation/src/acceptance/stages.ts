@@ -1,5 +1,6 @@
 import type { Direction } from "../bridge/types.ts";
 import type { Config } from "../config/schema.ts";
+import { deepMerge } from "../config/load.ts";
 import { ACCEPTANCE_STAGES, type AcceptanceStage, type EngineSnapshot, type Goal } from "../engine/types.ts";
 import { distances, equity, planRebalance, rebalancePolicy, type Policy } from "../rebalance/policy.ts";
 import { deriveTargets, type Targets } from "../strategy/targets.ts";
