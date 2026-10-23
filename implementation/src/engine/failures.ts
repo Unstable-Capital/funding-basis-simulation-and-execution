@@ -1,5 +1,5 @@
 /** Typed local precondition evidence and scoped operator control, outside the frozen episode/key schemas. */
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { z } from "zod";
 import type { Config } from "../config/schema.ts";
 import { isAddress } from "viem";
@@ -11,6 +11,7 @@ export const FAILURE_CONTROL_KIND = "engineFailure";
 const CODE = "repay-wallet-shortfall" as const;
 const BACKOFF = { first: 60_000, max: 3_600_000 };
 const digest = (x: unknown) => createHash("sha256").update(JSON.stringify(x)).digest("hex");
+const newControlId = () => `${FAILURE_CONTROL_KIND}-${randomBytes(16).toString("hex")}`;
 const hash = z.string().regex(/^[a-f0-9]{64}$/);
 const seq = z.number().int().positive();
 const binding = z.union([hash, z.literal("unbound")]);
@@ -38,9 +39,14 @@ export class RepayWalletShortfall extends ActionError {
 const rows = (j: Journal) => j.actions().flatMap(a => a.steps).sort((a, b) => a.seq - b.seq);
 const urgent = (kind: string) => kind === "emergency" || kind === "hedge" || kind === "flat";
 
-function realm(j: Journal, all: JournalEntry[]) {
+function realm(j: Journal, all: JournalEntry[], initialControlId?: string) {
   const first = all[0];
   if (!first) throw new Error("failure control has no journal anchor");
+  // The first control's random128-bit action ID is the durable logical-journal anchor, even if its failed row
+  // was never appended. Identity entries and fixed clocks are identical across independent journals. A literal
+  // copy/move continues the same logical journal and retains this anchor; the filesystem path is not its identity.
+  const anchor = j.actions(FAILURE_CONTROL_KIND)[0]?.id ?? initialControlId;
+  if (!anchor || !/^engineFailure-[a-f0-9]{32}$/.test(anchor)) throw new Error("failure control has no valid unique journal anchor");
   const associations = j.actions("hlIdentity");
   let identity = "unbound";
   if (associations.length > 0) {
@@ -49,7 +55,7 @@ function realm(j: Journal, all: JournalEntry[]) {
     if (associations.length !== 1 || a.id !== "hl-identity-v1" || !a.done || a.steps.length !== 1 || d.version !== 1 || (d.network !== "mainnet" && d.network !== "testnet") || typeof d.account !== "string" || !isAddress(d.account) || typeof d.signer !== "string" || !isAddress(d.signer)) throw new Error("invalid immutable account binding for failure control");
     identity = digest({ version: 1, network: d.network, account: d.account.toLowerCase(), signer: d.signer.toLowerCase() });
   }
-  return { journal: digest({ id: first.id, kind: first.kind, at: first.at }), binding: identity };
+  return { journal: digest({ anchor, id: first.id, kind: first.kind, at: first.at }), binding: identity };
 }
 
 /** Every observation links the exact strict failed entry. An interrupted write-ahead record is harmless. */
@@ -136,7 +142,8 @@ export function recordRepayFailure(j: Journal, ep: EpisodeState, index: number, 
   const entries = j.action(ep.id)!.steps;
   if (urgent(ep.plan.kind) || entries.some(e => parseEpisodeStep(e.step)?.phase === "fault" && parseEpisodeStep(e.step)?.index === index && e.data.attempt === attempt)) return;
   const all = rows(j);
-  const current = realm(j, all);
+  const id = newControlId();
+  const current = realm(j, all, id);
   const state = read(j);
   const market = (ep.config as Config).strategy.market;
   const prefix = shape(ep.plan).slice(0, index - ep.planBase + 1) as z.infer<typeof prefixSchema>;
@@ -148,7 +155,7 @@ export function recordRepayFailure(j: Journal, ep: EpisodeState, index: number, 
   const prior = priorHold ?? evidence.findLast(e => e.data.episode === ep.id && e.data.context === context && e.data.failedSeq === lastFailed?.seq && e.data.failedSeq > success);
   const data: Observation = { version: 1, code: CODE, ...current, market, episode: ep.id, step: index, attempt, failedSeq: all.at(-1)!.seq + 2, failedHash: digest(failed), context, prefix };
   const strikes = priorHold ? priorHold.data.strikes + 1 : 1;
-  j.end(Journal.newId(FAILURE_CONTROL_KIND), FAILURE_CONTROL_KIND, prior ? "hold" : "observed", {
+  j.end(id, FAILURE_CONTROL_KIND, prior ? "hold" : "observed", {
     ...data, ...(prior && { prior: prior.entry.seq, strikes, until: j.time() + Math.min(BACKOFF.first * 2 ** (strikes - 1), BACKOFF.max) }),
   });
 }
@@ -165,6 +172,6 @@ export function acknowledgeFailure(j: Journal, market: string, token: string, no
   const log = new EpisodeLog(j);
   if (log.openIds().length > 0 || j.open().some(a => String(a.data.note ?? "").includes("CHECK MANUALLY"))) throw new Error("end open episodes and resolve open keys/CHECK MANUALLY transfers before acknowledging; acknowledgement never unhalts or resolves them");
   const current = realm(j, rows(j));
-  j.end(Journal.newId(FAILURE_CONTROL_KIND), FAILURE_CONTROL_KIND, "ack", { version: 1, holdSeq: h.seq, binding: current.binding, token, note: text, pid: process.pid });
+  j.end(newControlId(), FAILURE_CONTROL_KIND, "ack", { version: 1, holdSeq: h.seq, binding: current.binding, token, note: text, pid: process.pid });
   return h;
 }
