@@ -181,6 +181,35 @@ test("send: a refused simulation signs, journals and sends nothing, and leaves t
   assert.equal(out.key.nonce, 0); // the refused call used up nothing
 });
 
+test("protocol gas headroom is signed only after simulation and affordability, with ordinary nonce/record/deadline rules", async () => {
+  let balance = 65_000n * 16_000_000n;
+  const w = world({ automine: true, balance: () => balance, refuses: c => c.data === "0xdead" });
+  const normal = keyRecorder(w.journal);
+  const padded = { ...call(), gasHeadroom: 100_000n };
+  // The balance covered the old unpadded transaction. The full new limit must be affordable before any signature.
+  await assert.rejects(w.lane.send(padded, normal), TxRefusedError);
+  assert.deepEqual([normal.keys(), w.chain.broadcasts], [[], []]);
+  balance = 10n ** 18n;
+  await assert.rejects(w.lane.send({ ...padded, data: "0xdead" }, normal), TxRefusedError);
+  assert.deepEqual([normal.keys(), w.chain.broadcasts], [[], []]);
+  const recorded: boolean[] = [];
+  w.chain.onBroadcast = tx => recorded.push(normal.keys().some(k => k.hash === tx.hash));
+  const now = w.clock.t;
+  const out = await w.lane.send(padded, normal);
+  assert.equal(parseTransaction(out.key.raw).gas, 195_000n); // (50,000 estimate + 100,000 protocol reserve) ×1.3
+  assert.equal(out.key.nonce, 0);
+  assert.equal(out.key.deadline, now + EXECUTION.baseDeadlineMs.normal);
+  assert.deepEqual(recorded, [true]);
+  assertOnePerNonce(w, normal, 0, out.key.hash);
+  const urgent = keyRecorder(w.journal, { episode: normal.episode, step: 1, urgent: true });
+  balance = 195_000n * 21_000_000n;
+  const u = await w.lane.send(padded, urgent);
+  assert.equal(parseTransaction(u.key.raw).gas, 195_000n);
+  assert.equal(fees(u.key.raw).maxFeePerGas, 21_000_000n, "urgent fee affordability includes the reserved gas");
+  assert.equal(u.key.nonce, 1);
+  assert.equal(u.key.deadline, w.clock.t + EXECUTION.baseDeadlineMs.urgent);
+});
+
 test("send: a re-quote that fails its checks (Call.refresh throws) is refused: nothing signed, journaled or sent", async () => {
   const w = world({ automine: true });
   const rec = keyRecorder(w.journal);

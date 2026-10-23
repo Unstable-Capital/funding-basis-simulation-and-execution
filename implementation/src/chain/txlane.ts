@@ -17,7 +17,7 @@ import type { Logger } from "../log/logger.ts";
 import type { Call } from "../markets/types.ts";
 import type { JournaledTx, NonceAllocator } from "./nonce.ts";
 import { errorLine, PinnedReader, type ReadFloor } from "./rpc.ts";
-import type { TxFees } from "./send.ts";
+import { gasForCall, type TxFees } from "./send.ts";
 import { sleep } from "../time.ts";
 
 /** A Base transaction's key (decision 5): its nonce, the signed bytes, their hash and the deadline. */
@@ -48,7 +48,7 @@ export interface TxLaneDeps {
   reader?: PinnedReader;
   /** The priority fee (wei) sends pay; default the client's estimate. A fork rehearsal passes the live chain's. */
   tip?: () => Promise<bigint>;
-  /** Pads the gas estimate (Morpho calls can under-estimate interest accrual); default 1.3. */
+  /** Multiplies the passing estimate plus Call.gasHeadroom; default 1.3. */
   gasMultiplier?: number;
   now?: () => number;
   sleep?: (ms: number) => Promise<void>;
@@ -184,7 +184,7 @@ export class TxLane {
     } catch (err) {
       throw new TxRefusedError(`${call.description}: refused by its simulation (${errorLine(err)}); nothing was sent`, { cause: err });
     }
-    const gas = (estimate * BigInt(Math.round(gasMultiplier * 100))) / 100n;
+    const gas = gasForCall(estimate, gasMultiplier, call);
     const fees = await this.affordable(call, gas, await baseFees(client, ctx.urgent, this.d.tip), ctx.urgent);
     const key = await this.d.nonces.withNonce(async (nonce) => {
       const raw = await this.sign({ to: call.to, data, gas, nonce, ...fees });

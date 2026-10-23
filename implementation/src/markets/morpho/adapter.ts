@@ -4,6 +4,7 @@ import { prepareApproval } from "../approval.ts";
 import type { Call, LendingMarket, MarketSnapshot, PositionSnapshot } from "../types.ts";
 import { irmAbi, morphoBlueAbi, oracleAbi } from "./abi.ts";
 import { accrue, ORACLE_PRICE_SCALE, positionMetrics, ratio, rateToApy, toAssetsUp, type MarketTotals } from "./math.ts";
+import { MORPHO_ACCRUAL_GAS_HEADROOM } from "./gas.ts";
 
 /** Morpho Blue singleton; same address on Ethereum and Base. */
 export const MORPHO_BLUE: Address = "0xBBBBBbbBBb9cC5e90e3b3Af64bdAF62C37EEFFCb";
@@ -125,8 +126,8 @@ export class MorphoBlueMarket implements LendingMarket {
     return positionOf(position!, totals, price, params.lltv);
   }
 
-  private call(description: string, data: Hex): Call {
-    return { to: MORPHO_BLUE, data, description };
+  private call(description: string, data: Hex, accrues = false): Call {
+    return { to: MORPHO_BLUE, data, description, ...(accrues && { gasHeadroom: MORPHO_ACCRUAL_GAS_HEADROOM }) };
   }
 
   async prepareSupplyCollateral(user: Address, amount: bigint): Promise<Call[]> {
@@ -147,6 +148,7 @@ export class MorphoBlueMarket implements LendingMarket {
       this.call(
         `withdraw ${amount} ${this.config.collateral.symbol} base units of collateral`,
         encodeFunctionData({ abi: morphoBlueAbi, functionName: "withdrawCollateral", args: [p, amount, user, receiver] }),
+        true,
       ),
     ];
   }
@@ -157,6 +159,7 @@ export class MorphoBlueMarket implements LendingMarket {
       this.call(
         `borrow ${amount} ${this.config.loan.symbol} base units`,
         encodeFunctionData({ abi: morphoBlueAbi, functionName: "borrow", args: [p, amount, 0n, user, receiver] }),
+        true,
       ),
     ];
   }
@@ -182,6 +185,7 @@ export class MorphoBlueMarket implements LendingMarket {
       this.call(
         amount === "all" ? `repay all ${loan.symbol} debt (${shares} shares)` : `repay ${assets} ${loan.symbol} base units`,
         encodeFunctionData({ abi: morphoBlueAbi, functionName: "repay", args: [p, assets, shares, user, "0x"] }),
+        true,
       ),
     ];
   }

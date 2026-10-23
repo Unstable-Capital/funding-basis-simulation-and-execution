@@ -8,10 +8,16 @@ export interface TxFees {
   maxPriorityFeePerGas: bigint;
 }
 
+/** Both send paths reserve the protocol's missing state-dependent work, then apply the ordinary multiplier. */
+export function gasForCall(estimate: bigint, multiplier: number, call: Pick<Call, "gasHeadroom">): bigint {
+  const headroom = call.gasHeadroom ?? 0n;
+  if (typeof headroom !== "bigint" || headroom < 0n) throw new Error("call gas headroom must be a nonnegative bigint");
+  return ((estimate + headroom) * BigInt(Math.round(multiplier * 100))) / 100n;
+}
+
 export interface SendOptions {
   /**
-   * Gas estimates for Morpho calls can be too low: if the market was touched in the latest block the estimate
-   * skips interest accrual, which then runs when the transaction lands later. Pad estimates by this factor.
+   * Multiply the passing estimate plus any protocol-specific Call.gasHeadroom; default 1.3.
    */
   gasMultiplier?: number;
   onSent?: (call: Call, receipt: TransactionReceipt) => void;
@@ -76,7 +82,7 @@ export async function sendCalls(
   for (const prepared of calls) {
     const { data, estimate } = await simulate(client, wallet, prepared, { onRequote, requoteDelayMs });
     const call = { ...prepared, data };
-    const gas = (estimate * BigInt(Math.round(gasMultiplier * 100))) / 100n;
+    const gas = gasForCall(estimate, gasMultiplier, call);
     const hash = await wallet.sendTransaction({ to: call.to, data: call.data, gas, ...(fees && (await fees())) });
     const receipt = await client.waitForTransactionReceipt({ hash, ...(receiptTimeoutMs !== undefined && { timeout: receiptTimeoutMs }) }).catch((err: unknown) => {
       throw new UnconfirmedTransactionError(`transaction ${hash} (${call.description}) was sent but not confirmed and may still land: ${errorLine(err)}`, { cause: err });

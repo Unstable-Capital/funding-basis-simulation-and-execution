@@ -6,6 +6,8 @@ export interface Call {
   to: Address;
   data: Hex;
   description: string;
+  /** Trusted protocol-specific gas absent from the estimated state; added before the normal gas multiplier. */
+  gasHeadroom?: bigint;
   /**
    * Build `data` again right before sending: aggregator calldata goes stale within minutes, so a swap is quoted
    * again (under the same checks, which may refuse it by throwing) once the calls before it have confirmed.

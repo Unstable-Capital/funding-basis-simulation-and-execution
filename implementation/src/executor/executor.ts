@@ -5,6 +5,7 @@ import type { LongResizer, ShrinkKeep } from "../engine/types.ts";
 import { prepareApproval } from "../markets/approval.ts";
 import { morphoBlueAbi } from "../markets/morpho/abi.ts";
 import { MORPHO_BLUE, readMarketParams, withInterestBuffer } from "../markets/morpho/adapter.ts";
+import { MORPHO_ACCRUAL_GAS_HEADROOM } from "../markets/morpho/gas.ts";
 import type { Call } from "../markets/types.ts";
 import { quoteSwap, routersFor, type SwapQuote, type SwapSettings, type SwapToken } from "../swap/aggregator.ts";
 import { leverageExecutorAbi, leverageExecutorBytecode } from "./artifact.ts";
@@ -69,11 +70,12 @@ export const toSwap = (q: SwapQuote) => ({ router: q.router, tokenIn: q.tokenIn,
  * under the same checks. A fresh quote with issues refuses the call; an accepted one goes to `accepted`, which updates
  * the plan, so that once the call is sent the plan describes it as signed.
  */
-function requotedCall<Q extends { data: Hex; issues: string[] }>(executor: Address, description: string, data: Hex, quote: () => Promise<Q>, accepted: (q: Q) => void): Call {
+function requotedCall<Q extends { data: Hex; issues: string[] }>(executor: Address, description: string, data: Hex, quote: () => Promise<Q>, accepted: (q: Q) => void, accrues = false): Call {
   return {
     to: executor,
     data,
     description,
+    ...(accrues && { gasHeadroom: MORPHO_ACCRUAL_GAS_HEADROOM }),
     refresh: async () => {
       const q = await quote();
       if (q.issues.length) throw new Error(`re-quoted ${description} refused: ${q.issues.join("; ")}; not sent`);
@@ -132,6 +134,7 @@ export async function prepareOpen(p: {
     ...(await prepareApproval(p.client, p.equityToken.address, p.user, p.executor, p.equity, "equity")),
     requotedCall(p.executor, `open long: ${p.equity} equity + ${p.debt} flash-borrowed ${p.market.loan.symbol} → ${p.market.collateral.symbol}`, data, quoteOpen, (q) =>
       Object.assign(plan, { quotes: q.quotes, expectedCollateral: q.expectedCollateral, minCollateral: q.minCollateral }),
+      true,
     ),
   ];
   return plan;
@@ -204,7 +207,7 @@ async function prepareCloseCall(p: {
   const plan: ClosePlan = { calls: [], ...first.planned };
   plan.calls = [
     ...(await prepareAuthorization(p.client, p.user, p.executor)),
-    requotedCall(p.executor, p.describe(first.planned), first.data, quoteClose, (q) => Object.assign(plan, q.planned)),
+    requotedCall(p.executor, p.describe(first.planned), first.data, quoteClose, (q) => Object.assign(plan, q.planned), true),
   ];
   return plan;
 }
