@@ -813,10 +813,18 @@ async function runStage(d: StageDeps): Promise<StageRecord> {
   const fp = finalPrices(trail);
   const ev: StageEvidence = { phases, episodes: episodesSince(venue.journal, fromSeq, toSeq), trail, transfers, swaps: d.swaps.slice(swapsFrom), before, after, ...(fp && { finalPrices: fp }) };
   let extras: VenueExtras;
+  let partialExtras: VenueExtras | undefined;
   try {
-    extras = await retrying(venue, "the venues' transfer and executor reads", () => venue.extras(d.base, { at: startedAt, block: before.prices.block }), { print: d.print, tries: 3 });
+    // Live wiring preserves partial evidence on a failed read by returning `unread`, rather than throwing. Retry
+    // these reads too, without re-entering a child or repeating a stage action. An exhausted read stays unverified.
+    extras = await retrying(venue, "the venues' transfer and executor reads", async () => {
+      const read = await venue.extras(d.base, { at: startedAt, block: before.prices.block });
+      partialExtras = read;
+      if (read.unread !== undefined) throw new Error(read.unread);
+      return read;
+    }, { print: d.print, tries: 3 });
   } catch (err) {
-    extras = { transferChecks: transfers.map((t) => ({ transfer: t.transfer })), unread: errorLine(err) };
+    extras = { ...(partialExtras ?? { transferChecks: transfers.map((t) => ({ transfer: t.transfer })) }), unread: errorLine(err) };
   }
   const estimateUsd = feeEstimate(trail, ev.transfers);
   const judged = unjudged.length === 0;
