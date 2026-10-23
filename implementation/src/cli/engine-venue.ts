@@ -303,6 +303,7 @@ export async function engineVenue(ctx: Context, v: Venue, o: EngineVenueOptions)
   const hl = readsLandCredits(perp, bridge, ["readState", "readAccount"]);
   const reads = readsLandCredits(pinnedBaseReads({ reader: v.chain.reader, market, user: v.user }), bridge, ["read"]);
   if (identity) await ensureHlIdentity(journal, identity, async () => {
+    await hl.checkSigner();
     const [base, account] = await Promise.all([reads.read(), hl.readAccount(identity.account)]);
     return base.position.collateral === 0n && base.position.debt === 0n && account.positions.every((p) => p.size === 0);
   });

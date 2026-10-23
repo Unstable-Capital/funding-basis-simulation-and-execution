@@ -29,7 +29,8 @@ import { EPISODE_KIND, hlSettleAt, keyRef, type ActionKey, type KnownSettlement,
 import { transferOfIntent, transferSettlement } from "../exec/actions.ts";
 import type { Journal } from "../state/journal.ts";
 import type { HlIdentity } from "../perp/keyed.ts";
-import { checkHlKeyIdentity } from "../state/hl-identity.ts";
+import { isPaperSignedAction } from "../perp/paper.ts";
+import { checkHlKeyIdentity, HL_KEY_IDENTITY_KIND, storedHlIdentity } from "../state/hl-identity.ts";
 import { sleep } from "../time.ts";
 
 /** One open key as `lfa resolve` lists it. */
@@ -140,12 +141,13 @@ async function checked(journal: Journal, o: OpenAction, status: KnownSettlement[
     case "hlOrder":
     case "hlMargin":
     case "hlLeverage": {
-      if (c.requireHlIdentity && !c.hlIdentity) throw new Error("Hyperliquid resolution requires the original account and signer identity; unproven legacy keys require explicit account-association migration evidence. Read-only inspection remains available");
+      const paper = !storedHlIdentity(journal) && journal.actions(HL_KEY_IDENTITY_KIND).length === 0 && isPaperSignedAction(k.signed);
+      if (c.requireHlIdentity && !c.hlIdentity && !paper) throw new Error("Hyperliquid resolution requires the original account and signer identity; unproven legacy keys require explicit account-association migration evidence. Read-only inspection remains available");
       const expiresAfter = k.kind === "hlOrder" ? k.expiresAfter : k.signed.expiresAfter;
       if (status === "none" && now < hlSettleAt(expiresAfter)) {
         throw new Error(`${describeKey(k)} may still land until ${new Date(hlSettleAt(expiresAfter)).toISOString()} (its settle horizon); settle it none after that`);
       }
-      if (c.hlIdentity) await checkHlKeyIdentity(journal, c.hlIdentity, k);
+      if (c.hlIdentity && !paper) await checkHlKeyIdentity(journal, c.hlIdentity, k);
       return { status, note };
     }
     case "bridge": {

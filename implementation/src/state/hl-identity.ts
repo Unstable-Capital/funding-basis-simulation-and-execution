@@ -87,12 +87,12 @@ export async function ensureHlIdentity(journal: Journal, identity: HlIdentity, f
   const open = episodes.flatMap((e) => e.open.map((o) => o.key));
   const hl = episodes.flatMap((e) => e.steps.flatMap((s) => s.intents.map((i) => i.key))).filter(isHlJournalKey);
   let basis: string;
-  if (open.length === 0 && !journal.open().some((a) => a.kind !== "episode") && flat && await flat()) {
+  if (hl.length > 0 && (await Promise.all(hl.map((k) => ownerSigned(k, current)))).every(Boolean)) {
+    basis = "legacy-owner-signatures";
+  } else if (open.length === 0 && !journal.open().some((a) => a.kind !== "episode") && flat && await flat()) {
     basis = "flat-no-open-keys";
   } else {
-    if (hl.length === 0) throw migration();
-    if (!(await Promise.all(hl.map((k) => ownerSigned(k, current)))).every(Boolean)) throw migration();
-    basis = "legacy-owner-signatures";
+    throw migration();
   }
   // A concurrent call may have enrolled while a read/signature check was awaited. Journal has one writer, and the
   // immutable final action prevents a second association from replacing it.
@@ -100,7 +100,13 @@ export async function ensureHlIdentity(journal: Journal, identity: HlIdentity, f
   return current;
 }
 
-const digest = (key: HlJournalKey) => createHash("sha256").update(JSON.stringify(key)).digest("hex");
+/** Normalize only the unsigned envelope's field order: schema replay may reorder it. Opaque action order is kept. */
+const digest = (key: HlJournalKey) => {
+  const signed = key.signed && { action: key.signed.action, nonce: key.signed.nonce, expiresAfter: key.signed.expiresAfter, signature: { r: key.signed.signature.r, s: key.signed.signature.s, v: key.signed.signature.v } };
+  const fields = key.kind === "hlOrder" ? { cloid: key.cloid, expiresAfter: key.expiresAfter, side: key.side, size: key.size, reduceOnly: key.reduceOnly }
+    : key.kind === "hlMargin" ? { usd: key.usd, pre: { rawMargin: key.pre.rawMargin } } : { leverage: key.leverage, pre: { leverage: key.pre.leverage } };
+  return createHash("sha256").update(JSON.stringify({ kind: key.kind, ...fields, signed })).digest("hex");
+};
 
 /** Write-ahead association for a NEW key, fsynced before its intent and external send. Orphan metadata is harmless. */
 export function recordHlKeyIdentity(journal: Journal, identity: HlIdentity, key: HlJournalKey): void {

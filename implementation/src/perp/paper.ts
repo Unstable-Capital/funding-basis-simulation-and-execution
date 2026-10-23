@@ -610,6 +610,13 @@ function signatureOf(action: unknown, nonce: number, expiresAfter: number): Sign
   return { r, s: keccak256(r), v: 27 };
 }
 
+/** A positive marker of this stand-in's synthetic payload, never inferred from the process's selected mode. */
+export function isPaperSignedAction(signed: SignedHlAction | undefined): boolean {
+  if (!signed) return false;
+  const expected = signatureOf(signed.action, signed.nonce, signed.expiresAfter);
+  return signed.signature.r === expected.r && signed.signature.s === expected.s && signed.signature.v === expected.v;
+}
+
 const replyOf = (r: Reply): HlReply => (r.ok ? { status: "ok" } : classifyRefusal(r.error));
 
 
