@@ -171,7 +171,7 @@ export class Daemon<V extends DaemonVenue> {
     try {
       return await this.loop();
     } finally {
-      // A clock check under way finishes (and alerts) before run() returns.
+      // A clock check under way finishes before run() returns; alert delivery is independent.
       await this.clockRun;
     }
   }
@@ -212,7 +212,7 @@ export class Daemon<V extends DaemonVenue> {
       if (this.failing) {
         const lasted = Math.round((this.now() - this.failing.since) / 1000);
         this.failing = undefined;
-        await this.alert("info", `the engine ticks again (ticks failed for ${lasted} s)`);
+        void this.alert("info", `the engine ticks again (ticks failed for ${lasted} s)`);
       }
       return r;
     } catch (err) {
@@ -233,7 +233,7 @@ export class Daemon<V extends DaemonVenue> {
           : f?.key === key
             ? `ticks have failed for ${lasted} s: ${line}`
             : `a tick failed: ${line}`;
-        await this.alert(critical ? "critical" : "warn", text);
+        void this.alert(critical ? "critical" : "warn", text);
         this.failing = { key, toldAt: now, since, critical };
       }
       return undefined;
@@ -249,7 +249,7 @@ export class Daemon<V extends DaemonVenue> {
       if (e.step !== "planned" && e.step !== "replanned") continue;
       const plan = e.data.plan as EpisodePlan;
       if (plan.steps.length === 0) continue;
-      await this.alert("critical", `emergency-only: acting on ${plan.kind}${plan.cause ? ` (${plan.cause})` : ""} in episode ${e.id}: ${plan.reason} (steps: ${plan.steps.map((s) => s.kind).join(", ")}; tick ${r.status})`);
+      void this.alert("critical", `emergency-only: acting on ${plan.kind}${plan.cause ? ` (${plan.cause})` : ""} in episode ${e.id}: ${plan.reason} (steps: ${plan.steps.map((s) => s.kind).join(", ")}; tick ${r.status})`);
     }
   }
 
@@ -261,33 +261,33 @@ export class Daemon<V extends DaemonVenue> {
     const inFlight = v.bridge.inFlight();
     if (open.length > 0 || inFlight.length > 0) {
       const why = open.length > 0 ? `episode ${open.join(", ")} is open` : `transfer ${inFlight.map((t) => t.id).join(", ")} is in flight`;
-      if (why !== this.reloadWaiting) await this.alert("info", `SIGHUP: the config reload waits until ${why} (a config changes only between episodes)`);
+      if (why !== this.reloadWaiting) void this.alert("info", `SIGHUP: the config reload waits until ${why} (a config changes only between episodes)`);
       this.reloadWaiting = why;
       return false;
     }
     this.reloadWanted = false;
     this.reloadWaiting = undefined;
     if (!this.o.reload) {
-      await this.alert("warn", "SIGHUP: this process cannot reload its config; restart it");
+      void this.alert("warn", "SIGHUP: this process cannot reload its config; restart it");
       return false;
     }
     let next: Config;
     try {
       next = this.o.reload();
     } catch (err) {
-      await this.alert("warn", `SIGHUP: the config was not reloaded, the running one is kept: ${errorLine(err)}`);
+      void this.alert("warn", `SIGHUP: the config was not reloaded, the running one is kept: ${errorLine(err)}`);
       return false;
     }
     const [was, now] = [fixedParts(v.config), fixedParts(next)];
     const changed = Object.keys(was).filter((k) => JSON.stringify(now[k]) !== JSON.stringify(was[k]));
     if (changed.length > 0) {
       const names: Record<string, string> = { market: `the market's definition (markets.${v.config.strategy.market} beyond its rebalance)`, chain: "its chain" };
-      await this.alert("warn", `SIGHUP: the config was not reloaded: ${changed.map((k) => names[k] ?? k).join(", ")} changed, which needs a restart of lfa run (the running config is kept)`);
+      void this.alert("warn", `SIGHUP: the config was not reloaded: ${changed.map((k) => names[k] ?? k).join(", ")} changed, which needs a restart of lfa run (the running config is kept)`);
       return false;
     }
     const hash = configHash(next);
     if (hash === v.configHash) {
-      await this.alert("info", `SIGHUP: the config is unchanged (${short(hash)})`);
+      void this.alert("info", `SIGHUP: the config is unchanged (${short(hash)})`);
       return false;
     }
     try {
@@ -295,11 +295,11 @@ export class Daemon<V extends DaemonVenue> {
     } catch (err) {
       // The venue could not be built (a read failed): the running engine stays, and the reload is tried again.
       this.reloadWanted = true;
-      await this.alert("warn", `SIGHUP: the engine could not be built on the new config, the running one is kept (retried next tick): ${errorLine(err)}`);
+      void this.alert("warn", `SIGHUP: the engine could not be built on the new config, the running one is kept (retried next tick): ${errorLine(err)}`);
       return false;
     }
     this.o.log.info("daemon.reload", { from: v.configHash, to: hash });
-    await this.alert("info", `SIGHUP: config reloaded (${short(v.configHash)} → ${short(hash)}); the next episode plans under it`);
+    void this.alert("info", `SIGHUP: config reloaded (${short(v.configHash)} → ${short(hash)}); the next episode plans under it`);
     return true;
   }
 
@@ -320,11 +320,11 @@ export class Daemon<V extends DaemonVenue> {
     const s = await checkSkew(this.v!.hl, this.o.clockSamples);
     this.o.log.info("daemon.clock", { ok: s.ok, skewMs: s.skewMs, reason: s.reason });
     if (!s.ok) {
-      if (s.bound !== this.clockOff) await this.alert(s.critical ? "critical" : "warn", `clock: ${s.reason}`);
+      if (s.bound !== this.clockOff) void this.alert(s.critical ? "critical" : "warn", `clock: ${s.reason}`);
       this.clockOff = s.bound;
     } else if (this.clockOff) {
       this.clockOff = undefined;
-      await this.alert("info", `clock: back within bounds (${s.skewMs} ms ahead of Hyperliquid's)`);
+      void this.alert("info", `clock: back within bounds (${s.skewMs} ms ahead of Hyperliquid's)`);
     }
   }
 
@@ -335,6 +335,7 @@ export class Daemon<V extends DaemonVenue> {
     this.wake = undefined;
   }
 
+  /** Notification delivery never holds the tick loop, clock checks or configuration reloads. */
   private async alert(severity: "info" | "warn" | "critical", text: string): Promise<void> {
     try {
       await this.o.alerter.send(severity, text);

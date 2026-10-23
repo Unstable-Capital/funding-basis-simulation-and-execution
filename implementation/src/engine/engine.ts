@@ -646,7 +646,8 @@ class EpisodeEngine implements Engine {
   private async begin(goal: Goal, plan: EpisodePlan, staged: Staged = NO_STAGED): Promise<TickResult> {
     const id = this.log.begin({ goal, fingerprint: fingerprint(plan), plan, config: this.config, configHash: this.d.configHash, staged });
     if (!sameStaged(staged, this.snap!.staged)) this.snap = withStaged(this.snap!, staged);
-    await this.alert(plan.kind === "emergency" ? "critical" : "info", `${goal.kind}: ${plan.kind}${plan.cause ? ` (${plan.cause})` : ""}: ${plan.reason}`);
+    // Delivery can stall independently of the venues. The journal is already durable; no plan waits for its alert.
+    void this.alert(plan.kind === "emergency" ? "critical" : "info", `${goal.kind}: ${plan.kind}${plan.cause ? ` (${plan.cause})` : ""}: ${plan.reason}`);
     return this.runGroup(this.log.load(id));
   }
 
