@@ -98,8 +98,8 @@ export interface Bridge {
   quote(amount: bigint, direction: Direction): Promise<BridgeQuote>;
   /**
    * Start the transfer; resolves once the source side is done (status "sent"), not on arrival. Throws
-   * {@link TransferInFlightError} when the transfer may still go through: poll status(error.transfer.id), never
-   * send it again. Any other error means nothing was bridged (a transfer already journaled is recorded as failed).
+   * {@link TransferInFlightError} while an approval or source send is unresolved: poll status(error.transfer.id),
+   * never send it again. Any other error means nothing was bridged (a journaled transfer is recorded as failed).
    */
   send(quote: BridgeQuote): Promise<Transfer>;
   /** Re-check one transfer against chain/API state and advance its journal as far as it has got. */
@@ -141,6 +141,7 @@ export function readsLandCredits<T extends object>(venue: T, bridge: Pick<Bridge
 
 const STATUS_OF_STEP: Record<string, TransferStatus> = {
   intent: "pending",
+  approving: "pending",
   sending: "pending",
   sent: "sent",
   burned: "burned",
@@ -178,7 +179,7 @@ export function transferFromJournal(a: JournalAction): Transfer {
   };
 }
 
-/** send() got past its write-ahead record and then lost sight of the transfer, which may still go through. */
+/** send() lost sight of a write-ahead approval or source send; follow its existing transfer before another send. */
 export class TransferInFlightError extends Error {
   constructor(
     readonly transfer: Transfer,

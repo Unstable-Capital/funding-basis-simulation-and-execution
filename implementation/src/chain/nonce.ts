@@ -9,7 +9,7 @@ export interface JournaledTx {
   nonce: number;
   hash: Hex;
   raw: Hex;
-  /** "txlane": a `baseTx` key of an episode intent; "bridge": a bridge transfer's burn, deposit or mint. */
+  /** "txlane": an episode intent; "bridge": a transfer's approval, burn, deposit, mint or cancel. */
   source: "txlane" | "bridge";
   /** The episode step (`<episode>:<step>`) or the bridge transfer id it belongs to. */
   ref: string;
@@ -60,7 +60,7 @@ export class NonceAllocator {
    * every new transaction.
    */
   async journaled(): Promise<JournaledTx[]> {
-    const all = [...txlaneTxs(this.o.journal), ...bridgeTxs(this.o.journal, this.o.bridge)];
+    const all = [...txlaneTxs(this.o.journal), ...bridgeTransactions(this.o.journal, this.o.bridge)];
     const unknown = all.filter((t) => !this.ours.has(t.hash));
     if (unknown.length > 0) {
       this.chainId ??= await this.o.client.getChainId();
@@ -136,17 +136,23 @@ function txlaneTxs(journal: Journal): JournaledTx[] {
   return out;
 }
 
-/** The bridge's signed transactions (`sending` tx, `minting` mintTx) of its transfers on this chain and network. */
-function bridgeTxs(journal: Journal, bridge: NonceAllocatorOptions["bridge"]): JournaledTx[] {
-  const out: JournaledTx[] = [];
+/** Bridge transactions on this chain/network; raw signatures are checked by NonceAllocator.journaled(). */
+export function bridgeTransactions(journal: Journal, bridge: NonceAllocatorOptions["bridge"]): JournaledTx[] {
+  const out = new Map<Hex, JournaledTx>();
   for (const a of journal.actions(BRIDGE_KIND)) {
     if (!transferOf(a, bridge.chain, bridge.network)) continue;
     for (const e of a.steps) {
-      for (const field of ["tx", "mintTx"] as const) {
+      for (const field of ["approvalTx", "tx", "mintTx", "txLaneKey"] as const) {
         const tx = e.data[field];
-        if (isTx(tx)) out.push({ nonce: tx.nonce, hash: tx.hash, raw: tx.raw, source: "bridge", ref: a.id });
+        if (!isTx(tx)) continue;
+        const extra = tx as typeof tx & { deadline?: number; cancelOf?: Hex };
+        out.set(tx.hash, {
+          nonce: tx.nonce, hash: tx.hash, raw: tx.raw, source: "bridge", ref: a.id,
+          ...(extra.deadline !== undefined && { deadline: extra.deadline }),
+          ...(extra.cancelOf && { cancelOf: extra.cancelOf }),
+        });
       }
     }
   }
-  return out;
+  return [...out.values()];
 }

@@ -36,6 +36,7 @@ import {
   type TransactionSerializable,
 } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
+import { bridgeTransactions, NonceAllocator } from "../src/chain/nonce.ts";
 import { decodeHandlerMessage, spokePoolAbi, validateAcrossQuote } from "../src/bridge/across.ts";
 import { bridgeAddresses, CCTP_CHAINS, type BridgeAddresses, type BridgeNetwork, type EvmChain } from "../src/bridge/addresses.ts";
 import { BRIDGE_RECEIPT_WAIT_MS, HyperCoreBridge, type HyperCoreBridgeDeps } from "../src/bridge/bridge.ts";
@@ -426,8 +427,9 @@ interface FakeEvmOptions {
 type ChainView = { allowance: Map<Address, bigint>; nonce: number };
 
 /**
- * An EVM chain and signer: approvals go through sendTransaction; burns, deposits and mints are signed, then
- * broadcast raw. Approvals set the allowance, which the call to the spender uses up and needs to simulate.
+ * An EVM chain and signer: approvals, burns, deposits and mints are signed then broadcast raw. Approvals set the
+ * allowance, which the call to the spender uses up and needs to simulate. hold/broadcastFails target the source
+ * or mint (approval failure/restart coverage uses the real-signature FakeChain in txlane.test.ts).
  * `log` records the reads and sends around an approval, in order.
  */
 function fakeEvm(o: FakeEvmOptions) {
@@ -449,8 +451,14 @@ function fakeEvm(o: FakeEvmOptions) {
   };
   const mine = (tx: FakeTx, h: Hex) => {
     const status = tx.to === o.reverts ? "reverted" : "success";
-    receipts.set(h, { status, transactionHash: h, logs: o.onSend?.(tx) ?? [] });
-    if (status === "success" && synced.allowance.has(tx.to)) change((v) => v.allowance.delete(tx.to)); // an exact approval is used up
+    receipts.set(h, { status, transactionHash: h, blockNumber: 1000n, gasUsed: 21_000n, effectiveGasPrice: 1n, logs: o.onSend?.(tx) ?? [] });
+    if (status === "success" && tx.data.startsWith("0x095ea7b3")) {
+      const action = decodeFunctionData({ abi: erc20Abi, data: tx.data });
+      assert.equal(action.functionName, "approve");
+      if (action.functionName !== "approve") throw new Error("expected approval");
+      const [spender, amount] = action.args;
+      change((v) => v.allowance.set(getAddress(spender), amount));
+    } else if (status === "success" && synced.allowance.has(tx.to)) change((v) => v.allowance.delete(tx.to));
   };
   const client = {
     getChainId: async () => o.chainId,
@@ -499,45 +507,37 @@ function fakeEvm(o: FakeEvmOptions) {
     },
   } as unknown as PublicClient;
   const wallet = {
-    account: { address: ME, type: "local" },
-    // Approvals, at the next nonce as a node in sync sees it.
-    sendTransaction: async ({ to, data }: FakeTx) => {
-      const tx = { to, data, nonce: synced.nonce };
-      sent.push(tx);
-      const h = hash(sent.length);
-      const { functionName, args } = decodeFunctionData({ abi: erc20Abi, data });
-      if (functionName !== "approve") throw new Error(`unexpected ${functionName}`);
-      [before, lastApproval, reads] = [synced, h, 0];
-      change((v) => {
-        v.allowance.set(getAddress(args[0]), args[1]);
-        v.nonce++;
-      });
-      nonces.set(h, tx.nonce);
-      log.push(`approve ${args[1]} at nonce ${tx.nonce}`);
-      mine(tx, h);
-      return h;
-    },
+    account: { address: ME, type: "local", signTransaction: async (r: TransactionSerializable) => serializeTransaction(r) },
+    chain: { id: o.chainId },
+    sendTransaction: async () => assert.fail("bridge approvals must be signed and journaled before broadcast"),
     prepareTransactionRequest: async (r: object) => ({ ...r, chainId: o.chainId, type: "eip1559", maxFeePerGas: 2n, maxPriorityFeePerGas: 1n }),
     // Unsigned bytes stand in for a signature: the hash is still fixed before the broadcast.
     signTransaction: async (r: TransactionSerializable) => serializeTransaction(r),
     sendRawTransaction: async ({ serializedTransaction: raw }: { serializedTransaction: Hex }) => {
-      if (o.broadcastFails === "lost") throw new Error("socket hang up");
+      const isApproval = parseTransaction(raw).data?.startsWith("0x095ea7b3");
+      if (!isApproval && o.broadcastFails === "lost") throw new Error("socket hang up");
       const h = keccak256(raw);
       if (!broadcast.has(h)) {
         broadcast.add(h);
         const { to, data, nonce } = parseTransaction(raw);
         const tx = { to: getAddress(to!), data: data!, nonce };
+        if (isApproval) {
+          [before, lastApproval, reads] = [synced, h, 0];
+          const [, amount] = decodeFunctionData({ abi: erc20Abi, data: tx.data }).args;
+          log.push(`approve ${amount} at nonce ${nonce}`);
+        }
         sent.push(tx);
         nonces.set(h, nonce!);
         if (nonce! >= synced.nonce) change((v) => (v.nonce = nonce! + 1));
-        log.push(`broadcast at nonce ${nonce}`);
-        if (o.hold) held.push([tx, h]);
+        if (!isApproval) log.push(`broadcast at nonce ${nonce}`);
+        if (o.hold && !isApproval) held.push([tx, h]);
         else mine(tx, h);
       }
-      if (o.broadcastFails === "late") throw new Error("The operation was aborted due to timeout");
+      if (!isApproval && o.broadcastFails === "late") throw new Error("The operation was aborted due to timeout");
       return h;
     },
   } as unknown as NonNullable<HyperCoreBridgeDeps["evm"]["wallet"]>;
+  client.sendRawTransaction = wallet.sendRawTransaction.bind(wallet) as typeof client.sendRawTransaction;
   return { client, wallet, sent, log, release: () => held.splice(0).forEach(([tx, h]) => mine(tx, h)) };
 }
 
@@ -610,12 +610,16 @@ function makeBridge(p: {
   const journal = p.journal ?? tmpJournal();
   const network = p.network ?? "mainnet";
   const chain = p.chain ?? "base";
+  // This fixture serializes unsigned transactions. Mock only signature ownership, retaining the production
+  // journal collector/allocation and settlement. Real-signature coverage lives in TxLane and fork tests.
+  const nonces = new NonceAllocator({ client: p.evm.client, account: ME, journal, bridge: { chain, network } });
+  nonces.journaled = async () => bridgeTransactions(journal, { chain, network });
   const bridge = new HyperCoreBridge({
     network,
     chain,
     config: { ...BRIDGE_DEFAULTS, ...p.config },
     journal,
-    evm: { client: p.evm.client, account: ME, wallet: p.evm.wallet },
+    evm: { client: p.evm.client, account: ME, wallet: p.evm.wallet, nonces },
     hyperliquid: { info: p.info ?? fakeInfo(network), account: p.account ?? ME, exchange: p.exchange },
     hyperEvm: p.hyperEvm ?? fakeHyperEvm({ chainId: network === "mainnet" ? 999 : 998 }),
     apis: { iris: p.iris ?? fakeIris(), ...p.apis },
@@ -699,7 +703,7 @@ test("send (Base, CCTP fast): exact approval to TokenMessengerV2, the burn signe
   checkBurnCall(a, { ...evm.sent[1]!, description: "" }, { recipient: ME, amount: 1_000_000_000n, maxFee: q.fee, speed: "fast" });
   // The approval took the account's next nonce, 7; the burn the one after.
   assert.deepEqual([evm.sent[0]!.nonce, evm.sent[1]!.nonce, tx.nonce], [7, 8, 8]);
-  assert.deepEqual(journal.action(t.id)!.steps.map((s) => s.step), ["intent", "sending", "sent"]);
+  assert.deepEqual(journal.action(t.id)!.steps.map((s) => s.step), ["intent", "approving", "approving", "sending", "sent"]);
   assert.deepEqual([journal.action(t.id)!.data.network, journal.action(t.id)!.data.chain], ["mainnet", "base"]);
 });
 
@@ -713,6 +717,7 @@ test("send: after the approval, waits until a lagging RPC shows it; the burn is 
   assert.deepEqual([t.status, t.note], ["sent", undefined]);
   assert.deepEqual(lagging.log, [
     "allowance 0",
+    "nonce 7", // the approval also reserves and journals its nonce before broadcast
     "approve 1000000000 at nonce 7",
     ...["tx unknown", "allowance 0", "tx unknown", "allowance 0", "tx unknown", "allowance 1000000000"], // polled every 2 s
     "tx 7",
@@ -731,7 +736,7 @@ test("send: after the approval, waits until a lagging RPC shows it; the burn is 
   assert.ok(!(err instanceof TransferInFlightError));
   assert.match(String(err), /the approval 0x[0-9a-f]{64} was mined but the RPC has not shown it for 10 s/);
   const [failed] = never.journal.actions(BRIDGE_KIND);
-  assert.deepEqual(failed!.steps.map((s) => s.step), ["intent", "failed"]);
+  assert.deepEqual(failed!.steps.map((s) => s.step), ["intent", "approving", "approving", "failed"]);
   assert.match(failed!.data.note as string, /^nothing was bridged: the approval 0x[0-9a-f]{64} was mined but the RPC has not shown it for 10 s$/);
   assert.deepEqual([blind.sent.length, blind.log.filter((x) => x.startsWith("allowance")).length], [1, 1 + 5]);
   assert.ok(!blind.log.some((x) => x.startsWith("simulate") || x.startsWith("broadcast")));
@@ -754,7 +759,10 @@ test("send: refuses below the minimum, above the fee cap, a stale quote, another
   await assert.rejects(bridge.send({ ...q, fee: 100_000_000n }), /fee up to 100 USDC is above the cap of 3 USDC/);
   await assert.rejects(bridge.send({ ...q, quotedAt: Date.now() - 6 * 60_000 }), /more than 5 minutes old/);
   await assert.rejects(bridge.send({ ...q, chain: "ethereum" }), /ethereum quote cannot be sent through the base bridge/);
-  const { bridge: wrongChain } = makeBridge({ evm: fakeEvm({ chainId: 1 }) });
+  assert.throws(() => makeBridge({ evm: fakeEvm({ chainId: 1 }) }), /the base signer is on chain 1, expected 8453/);
+  const wrongRpc = fakeEvm({ chainId: 8453 });
+  wrongRpc.client.getChainId = async () => 1;
+  const { bridge: wrongChain } = makeBridge({ evm: wrongRpc });
   await assert.rejects(wrongChain.send(q), /the base client is on chain 1, expected Base \(8453\)/);
 });
 
@@ -825,11 +833,12 @@ test("resume (EVM send interrupted after its write-ahead step): settled by the j
   t = await replaced.bridge.status(seed(replaced.journal, intent, sending));
   assert.deepEqual([t.status, t.note], ["failed", "nonce 3 went to another transaction, so this one can never land; nothing was bridged"]);
 
-  // Pending for over 15 minutes: a call for a manual check (replace or cancel it).
+  // A legacy pending transaction is adopted with a deadline from its journal time, then cancelled by TxLane.
   const seeded = tmpJournal();
   const stuckId = seed(seeded, intent, sending);
   const stuck = makeBridge({ journal: aged(seeded, 16 * 60_000), evm: fakeEvm({ chainId: 8453, latestNonce: 3, hold: true }) });
   assert.equal((await stuck.bridge.status(stuckId)).note, "CHECK MANUALLY: no progress for over 15 min (the transaction is still pending)");
+  assert.equal((stuck.journal.action(stuckId)!.data.txLaneKey as { cancelOf: Hex }).cancelOf, tx.hash);
 
   // A transfer stopped before its write-ahead step sent nothing but maybe an approval.
   const early = makeBridge({ evm: fakeEvm({ chainId: 8453 }) });
@@ -1095,7 +1104,7 @@ test("send (Across): the quoted deposit is checked again before signing; exact a
   assert.deepEqual([t.route, t.status, t.depositId, t.note], ["across", "sent", "4242", undefined]);
   assert.deepEqual(decodeFunctionData({ abi: erc20Abi, data: evm.sent[0]!.data }).args, [a.across!.spokePool, 100_000_000n]);
   assert.deepEqual(evm.sent[1], { to: a.across!.spokePool, data: raw.swapTx.data, nonce: 3 }); // the approval took 2
-  assert.deepEqual(journal.action(t.id)!.steps.map((s) => s.step), ["intent", "sending", "sent"]);
+  assert.deepEqual(journal.action(t.id)!.steps.map((s) => s.step), ["intent", "approving", "approving", "sending", "sent"]);
   // A deposit changed after it was quoted is refused before anything is signed.
   const altered = tampered(raw, (x) => (x[1] = b32(alternativeActor))).swapTx.data;
   await assert.rejects(bridge.send({ ...q, across: { ...q.across!, call: { ...q.across!.call, data: altered } } }), /not Across's HyperliquidDepositHandler/);

@@ -235,13 +235,23 @@ export class TxLane {
    * latest cancel broadcast again until that one's deadline, then a further cancel (unblock). Pending until one mines.
    */
   async settle(key: BaseTxKey, ctx: KeyContext): Promise<Settlement> {
+    return (await this.settleWithReceipt(key, ctx)).settlement;
+  }
+
+  /** The same settlement, with the original transaction's receipt for bridge event decoding (never a cancel's). */
+  async settleWithReceipt(key: BaseTxKey, ctx: KeyContext): Promise<{ settlement: Settlement; receipt?: TransactionReceipt }> {
     await this.checkChain();
     const seen = await this.lookAll(key);
     if (seen) {
       const s = this.settlementOf(key, seen);
       ctx.settled(key, s);
-      return s;
+      return { settlement: s, ...(seen.mined?.tx.hash === key.hash && { receipt: seen.mined.receipt }) };
     }
+    return { settlement: await this.settlePending(key, ctx) };
+  }
+
+  /** Re-submit or cancel an unresolved key; one status call never waits out the transaction's deadline. */
+  private async settlePending(key: BaseTxKey, ctx: KeyContext): Promise<Settlement> {
     const last = latest(await this.cancelsAt(key.nonce));
     if (last) {
       if (this.now() < last.deadline) {
@@ -409,16 +419,16 @@ export class TxLane {
     return (await this.cancelsAt(key.nonce)).filter((t) => t.cancelOf === key.hash);
   }
 
-  /** Every journaled TxLane cancel at `nonce`, oldest first. */
+  /** Every journaled cancel at `nonce`, including one recorded by a bridge status call. */
   private async cancelsAt(nonce: number): Promise<BaseTxKey[]> {
-    return (await this.d.nonces.at(nonce)).filter((t) => t.source === "txlane" && t.cancelOf).map((t) => this.keyOf(t));
+    return (await this.d.nonces.at(nonce)).filter((t) => t.cancelOf).map((t) => this.keyOf(t));
   }
 
   /** Journal the key through the step (fsynced), and refuse to go on unless the allocator now sees it. */
   private async record(key: BaseTxKey, ctx: KeyContext): Promise<void> {
     ctx.record(key);
     if (!(await this.d.nonces.at(key.nonce)).some((t) => t.hash === key.hash)) {
-      throw new Error(`txlane: record() did not journal ${key.hash} in the allocator's journal as an episode intent; nothing was broadcast`);
+      throw new Error(`txlane: record() did not journal ${key.hash} in the allocator's journal; nothing was broadcast`);
     }
   }
 
