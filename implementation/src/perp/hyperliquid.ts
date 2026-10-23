@@ -107,6 +107,8 @@ function toAccount(abstraction: string, perp: ClearinghouseState, spot: SpotStat
       liquidationPrice: p.liquidationPx === null ? null : Number(p.liquidationPx),
       // Isolated: rawUsd + szi × mark, the position's margin with unrealized PnL.
       marginUsed: Number(p.marginUsed),
+      // Unknown/malformed funding must remain unknown; an empty string must not become a false zero.
+      ...(typeof p.cumFunding?.sinceOpen === "string" && /^-?\d+(\.\d+)?$/.test(p.cumFunding.sinceOpen) && Number.isFinite(Number(p.cumFunding.sinceOpen)) ? { fundingSinceOpen: Number(p.cumFunding.sinceOpen) } : {}),
       leverage: { type: p.leverage.type, value: p.leverage.value },
     })),
   };

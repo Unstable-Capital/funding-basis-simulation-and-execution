@@ -9,6 +9,8 @@ interface Position {
   entry: number;
   /** Isolated margin deposited, without unrealized PnL: rawUsd + size × entry. */
   margin: number;
+  /** Same sign as Hyperliquid cumFunding.sinceOpen: paid positive, received negative; missing in older saved states. */
+  fundingSinceOpen?: number;
 }
 
 /** An order as Hyperliquid records it under its cloid, refused ones included. */
@@ -201,7 +203,7 @@ export class PaperHyperliquid implements PerpTrader, KeyedHyperliquid {
     if (p) {
       if (p.leverage.type !== "isolated") throw new Error(`the ${coin} position is cross-margined; the paper venue is isolated only`);
       paper.setting = { ...p.leverage };
-      paper.position = { size: p.size, entry: p.entryPrice, margin: p.marginUsed + p.size * (p.entryPrice - market.mark) };
+      paper.position = { size: p.size, entry: p.entryPrice, margin: p.marginUsed + p.size * (p.entryPrice - market.mark), ...(Number.isFinite(p.fundingSinceOpen) && { fundingSinceOpen: p.fundingSinceOpen }) };
     } else if (real.readState) {
       // Without a position the setting is read on its own (a keyed trader can).
       paper.setting = { ...(await real.readState(coin)).leverage };
@@ -232,7 +234,7 @@ export class PaperHyperliquid implements PerpTrader, KeyedHyperliquid {
     if (!isAddressEqual(user, this.account)) return { abstraction: "default", perpEquity: 0, withdrawable: 0, spotUsdc: 0, positions: [] };
     const p = this.position;
     const positions = p
-      ? [{ coin: this.market.coin, size: p.size, entryPrice: p.entry, liquidationPrice: this.liquidationPrice(p), marginUsed: this.equity(p), leverage: { ...this.setting } }]
+      ? [{ coin: this.market.coin, size: p.size, entryPrice: p.entry, liquidationPrice: this.liquidationPrice(p), marginUsed: this.equity(p), leverage: { ...this.setting }, ...(p.fundingSinceOpen !== undefined && { fundingSinceOpen: p.fundingSinceOpen }) }]
       : [];
     return { abstraction: this.abstraction, perpEquity: this.free + (p ? this.equity(p) : 0), withdrawable: this.free, spotUsdc: this.spot, positions };
   }
@@ -356,6 +358,7 @@ export class PaperHyperliquid implements PerpTrader, KeyedHyperliquid {
     if (!this.position) return;
     const usdc = -this.position.size * price * rate;
     this.position.margin += usdc;
+    if (this.position.fundingSinceOpen !== undefined) this.position.fundingSinceOpen -= usdc;
     this.fundings.push({ at: this.hlNow(), usdc });
   }
 
@@ -555,7 +558,7 @@ export class PaperHyperliquid implements PerpTrader, KeyedHyperliquid {
 
   private grow(size: number, fill: number) {
     const { mark, szDecimals } = this.market;
-    const p = (this.position ??= { size: 0, entry: fill, margin: 0 });
+    const p = (this.position ??= { size: 0, entry: fill, margin: 0, fundingSinceOpen: 0 });
     // Margined at the mark, plus what the fill was on the wrong side of it.
     const take = Math.abs(size) * (mark / this.setting.value + Math.sign(size) * (fill - mark));
     this.free -= take;

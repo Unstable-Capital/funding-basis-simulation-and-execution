@@ -14,7 +14,7 @@
  *   least (keptBy); the bridge send takes it off (a withdrawal with its reserve); under goal local a repay or re-add
  *   takes it off; every other key leaves it.
  */
-import { decodeFunctionData, formatUnits, parseTransaction, type Hex } from "viem";
+import { decodeFunctionData, formatUnits, parseTransaction, type Address, type Hex } from "viem";
 import { HL_WITHDRAW_RESERVE_USD } from "../bridge/hypercore.ts";
 import type { Direction } from "../bridge/types.ts";
 import type { MarketConfig } from "../config/schema.ts";
@@ -27,7 +27,7 @@ import type { EpisodeState, StepRecord } from "./episode.ts";
 import type { ActionKey, LegState, Staged } from "./types.ts";
 
 /** A signed Base tx's call: the executor's open or close, Morpho's borrow or repay, or something else (approvals). */
-type Decoded = { fn: "open"; debt: bigint } | { fn: "close"; flash: bigint; repayAssets: bigint; repayShares: bigint; minLoanOut: bigint } | { fn: "borrow"; assets: bigint } | { fn: "repay"; assets: bigint; shares: bigint } | { fn: "other" };
+type Decoded = { fn: "open"; debt: bigint; equity: bigint; equityToken: Address } | { fn: "close"; flash: bigint; repayAssets: bigint; repayShares: bigint; minLoanOut: bigint } | { fn: "borrow"; assets: bigint } | { fn: "repay"; assets: bigint; shares: bigint } | { fn: "other" };
 
 export function decodeBaseTx(raw: Hex): Decoded {
   const data = parseTransaction(raw).data;
@@ -35,7 +35,7 @@ export function decodeBaseTx(raw: Hex): Decoded {
   try {
     const d = decodeFunctionData({ abi: leverageExecutorAbi, data });
     const a = d.args as readonly unknown[];
-    if (d.functionName === "open") return { fn: "open", debt: a[3] as bigint };
+    if (d.functionName === "open") return { fn: "open", debt: a[3] as bigint, equity: a[2] as bigint, equityToken: a[1] as Address };
     if (d.functionName === "close") return { fn: "close", flash: a[1] as bigint, repayAssets: a[2] as bigint, repayShares: a[3] as bigint, minLoanOut: a[6] as bigint };
   } catch {
     // not the executor's

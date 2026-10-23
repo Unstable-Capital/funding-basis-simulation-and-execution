@@ -66,6 +66,8 @@ export interface PerpPosition {
   liquidationPrice: number | null;
   /** Isolated: the position's margin with unrealized PnL. Cross: its initial margin. */
   marginUsed: number;
+  /** Funding paid since this position opened (received is negative): HL-RULES test 11, -userFunding.usdc. Unknown on older snapshots. */
+  fundingSinceOpen?: number;
   leverage: { type: "cross" | "isolated"; value: number };
 }
 

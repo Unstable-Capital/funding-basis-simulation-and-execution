@@ -119,6 +119,7 @@ import { diverges, expectedPost, staging, stagedAfter, stagingFor, stepProgress 
 import { planEmergency, planFlat, planGoal, planHedge, planLocal, plansArrival, type GoalContext } from "./goals.ts";
 import { hedgeSteps, nextRung, outOfRetries, overBudget, resolveCommands, restoresHedge, rungIndex, type Failure, type Rung } from "./recover.ts";
 import { belowEmergency, breaker, exposure, handoverOf, hedgeOffSince, imageDone, inWindow, isSafe, onLots, orderOpen, sameStreak, unhedged, venueOf, waitsForKeys } from "./safe.ts";
+import { startMarginPlan } from "./start-margin.ts";
 import {
   ActionError,
   appliedPost,
@@ -742,6 +743,19 @@ class EpisodeEngine implements Engine {
         }
       }
       // Principle 3: a step the fresh reading no longer fits (the price moved since the plan) is re-planned.
+      const startMargin = startMarginPlan(ep, next.index, next.step, snap, { config: this.d.config, market: this.market, targets: this.d.targets, addable: this.addable(ep, next.index, snap) });
+      if (startMargin) {
+        if ("halt" in startMargin) {
+          const r = this.haltHedged(ep, startMargin.halt, restoring);
+          if (r) return r;
+          restoring = startMargin.halt;
+          expect = undefined;
+          continue;
+        }
+        this.replan(ep, startMargin.plan, startMargin.plan.reason);
+        if (startMargin.shortfall >= 0.01) this.once(`start-margin-${ep.id}`, "warn", startMargin.plan.reason);
+        continue;
+      }
       const unfit = this.unfit(ep, next.index, next.step, snap);
       if (unfit) {
         const r = climb(ep, next.index, { level: "L1", reason: unfit });
@@ -1136,7 +1150,8 @@ class EpisodeEngine implements Engine {
         // An emergency puts everything free on the short (it stages and withdraws nothing, and its re-add runs after the
         // reduction, on a fresh reading): the policy plans the released margin net of a cushion (ADVERSE_MOVE) that would
         // leave the perp under its trigger. Anything else adds at most its plan.
-        const usd = ep.plan.kind === "emergency" ? this.addable(ep, index, snap) : Math.min(step.usd - done.usd, this.addable(ep, index, snap));
+        const want = ep.plan.kind === "start" ? Math.max(0, this.d.targets.perpMarginRatio * s.short * s.mark - s.margin) : Infinity;
+        const usd = ep.plan.kind === "emergency" ? this.addable(ep, index, snap) : Math.min(step.usd - done.usd, want, this.addable(ep, index, snap));
         if (usd < 0.01 || !(s.short > 0)) return undefined;
         return (ctx) => a.ensureMargin({ rawMargin: snap.rawMargin + usd }, ctx);
       }
