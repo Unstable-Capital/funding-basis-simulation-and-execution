@@ -151,7 +151,8 @@ export function journalReporter(ctx: Pick<Context, "key" | "market" | "config">,
         return;
       }
       case "completed":
-        if (ep.plan.kind === "start" && ep.plan.steps.some((s) => s.kind === "resizeShort")) await onOpened(e.id);
+        // A final margin-only replan still completed this start's earlier short. Read its durable step history.
+        if (ep.plan.kind === "start" && log.load(e.id).steps.some((s) => s.done && (s.intents[0]?.target ?? stepAt(e.id, s.index))?.kind === "resizeShort")) await onOpened(e.id);
         return;
       case "aborted":
       case "aborted:drill":
