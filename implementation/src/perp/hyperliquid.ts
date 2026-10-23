@@ -251,13 +251,16 @@ export class HyperliquidTrader extends HyperliquidVenue implements PerpTrader, K
    */
   async clockSkew(): Promise<number> {
     const base = (this.keeper?.inner as { apiUrl?: string | URL } | undefined)?.apiUrl ?? transport(this.network).apiUrl;
-    const res = await requestProfiler("hyperliquid", this.network)("clockSkew", () => fetch(new URL("/info", base), {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify({ type: "userRole", user: this.account }),
-      signal: AbortSignal.timeout(10_000),
-    }));
-    const received = Date.now();
+    const { res, received } = await requestProfiler("hyperliquid", this.network)("clockSkew", async () => {
+      const res = await fetch(new URL("/info", base), {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ type: "userRole", user: this.account }),
+        signal: AbortSignal.timeout(10_000),
+      });
+      // Capture receipt time before profiling writes: a slow sink is not clock skew.
+      return { res, received: Date.now() };
+    });
     await res.body?.cancel();
     const date = Date.parse(res.headers.get("date") ?? "");
     if (!Number.isFinite(date)) throw new Error(`Hyperliquid's reply (HTTP ${res.status}) carries no Date header`);
