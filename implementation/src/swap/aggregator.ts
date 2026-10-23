@@ -1,7 +1,8 @@
-import { quote as quoteInProcess, quoteViaService, type AggregatorName, type QuoteRequest, type QuoteResult, type Route } from "aggregator-service";
+import { setTimeout as pause } from "node:timers/promises";
+import { quote as quoteInProcess, quoteViaService, type AggregatorName, type QuoteOptions, type QuoteRequest, type QuoteResult, type Route } from "aggregator-service";
 import { isAddressEqual, type Address } from "viem";
 import type { Config } from "../config/schema.ts";
-import { sleep } from "../time.ts";
+import { EXECUTION } from "../engine/types.ts";
 
 /**
  * The router (call target = spender) of every aggregator aggregator-service may return, per chain; the executor
@@ -24,11 +25,26 @@ export function routersFor(chainId: number): Address[] {
   return Object.values(routers);
 }
 
-/** How long the local service gets before the quote is made in-process (it answers within its 8 s per-aggregator limit). */
+/** Upper bound for the local service; the shared quote budget can expire first. */
 const SERVICE_TIMEOUT_MS = 10_000;
+/**
+ * Quoting gets 10 s in all, including service fallback and rate-limit pauses: one quarter of the existing 40 s
+ * recovery reserve, leaving 30 s there for failure reads and the restore (Base's measured step was 11–21 s).
+ * The engine's usual 60 s unhedged bound and its retry admission rule remain unchanged.
+ */
+export const SWAP_QUOTE_TIMEOUT_MS = Math.min(EXECUTION.restoreReserveMs.base, EXECUTION.restoreReserveMs.hl) / 4;
+
+export class SwapQuoteTimeoutError extends Error {
+  constructor() {
+    super(`swap quote cannot finish within its ${SWAP_QUOTE_TIMEOUT_MS} ms overall budget; no route accepted`);
+    this.name = "SwapQuoteTimeoutError";
+  }
+}
+
+type LocalQuoter = (req: QuoteRequest, options?: QuoteOptions) => Promise<QuoteResult>;
 
 export interface SwapSettings {
-  /** The local aggregator-service; when it does not answer, the same quoter runs in-process. */
+  /** The local aggregator-service; a failed call falls back in-process while the quote budget remains. */
   serviceUrl: string;
   /** Max slippage in basis points, e.g. 50 = 0.5%. */
   slippageBps: number;
@@ -49,7 +65,7 @@ export interface SwapSettings {
 export interface ScriptedQuoter {
   /** The call target and spender of every route it returns. */
   readonly router: Address;
-  quote(req: QuoteRequest): Promise<SwapQuote>;
+  quote(req: QuoteRequest, options?: QuoteOptions): Promise<SwapQuote>;
 }
 
 export const swapSettings = (config: Config): SwapSettings => ({ serviceUrl: config.execution.swapServiceUrl, slippageBps: config.execution.slippageBps });
@@ -135,37 +151,78 @@ export const rateLimited = (err: unknown) => /\bHTTP 429\b|too many requests|rat
 
 /**
  * Quote a swap for the executor through the local aggregator-service, or in-process with the same library when the
- * service is down, slow, failing or has no usable route, so a swap (an emergency included) never depends on a second
- * process. `local` is the in-process quoter (replaced in tests). With `s.scripted` (a fork only) that quoter answers
+ * service fails or has no usable route and the shared budget remains. A stalled service exhausts that budget with
+ * nothing signed. `local` is the in-process quoter (replaced in tests). With `s.scripted` (a fork only) that quoter answers
  * instead, and no aggregator is asked. No route because of a rate limit: asked again after RATE_LIMIT_RETRY_MS
- * (`o.sleep`: a test's pause), at most 12 s in all; any other failure is final.
+ * only while the same overall SWAP_QUOTE_TIMEOUT_MS budget allows it; any other failure is final. Cancellation
+ * reaches the service, adapter quote work and retry waits; an operation ignoring abort can never return a late route.
  */
 export async function quoteSwap(
   s: SwapSettings,
   r: SwapRequest,
-  local: (req: QuoteRequest) => Promise<QuoteResult> = quoteInProcess,
-  o: { sleep?: (ms: number) => Promise<void> } = {},
+  local: LocalQuoter = quoteInProcess,
+  o: { sleep?: (ms: number, signal?: AbortSignal) => Promise<void>; now?: () => number; signal?: AbortSignal; service?: typeof quoteViaService } = {},
 ): Promise<SwapQuote> {
   const req = quoteRequest(s, r);
-  if (s.scripted) return checkScripted(req, s.scripted.router, await s.scripted.quote(req));
-  for (let n = 0; ; n++) {
+  const now = o.now ?? (() => performance.now());
+  const deadline = now() + SWAP_QUOTE_TIMEOUT_MS;
+  const ctrl = new AbortController();
+  const expire = () => ctrl.abort(new SwapQuoteTimeoutError());
+  const cancelled = () => ctrl.abort(o.signal!.reason);
+  o.signal?.addEventListener("abort", cancelled, { once: true });
+  if (o.signal?.aborted) cancelled();
+  const timer = setTimeout(expire, SWAP_QUOTE_TIMEOUT_MS);
+  const remaining = () => {
+    const left = deadline - now();
+    if (left <= 0 && !ctrl.signal.aborted) expire();
+    ctrl.signal.throwIfAborted();
+    return left;
+  };
+  const bounded = async <T>(run: (signal: AbortSignal) => Promise<T>): Promise<T> => {
+    remaining();
+    let aborted!: () => void;
+    const cancellation = new Promise<never>((_, reject) => {
+      aborted = () => reject(ctrl.signal.reason);
+      ctrl.signal.addEventListener("abort", aborted, { once: true });
+    });
     try {
-      return await quoteOnce(s, req, local);
-    } catch (err) {
-      if (!rateLimited(err) || n >= RATE_LIMIT_RETRY_MS.length) throw err;
-      // Said on stderr (a rehearsal's and the fork suite's count of rate limits: K8's measurement).
-      console.warn(`swap quote rate-limited (${reason(err).slice(0, 160)}): asked again in ${RATE_LIMIT_RETRY_MS[n]! / 1000} s`);
-      await (o.sleep ?? sleep)(RATE_LIMIT_RETRY_MS[n]!);
+      const value = await Promise.race([run(ctrl.signal), cancellation]);
+      remaining(); // A response observed at/past the deadline is never accepted, even if it ignored abort.
+      return value;
+    } finally {
+      ctrl.signal.removeEventListener("abort", aborted);
     }
+  };
+  try {
+    if (s.scripted) return checkScripted(req, s.scripted.router, await bounded(signal => s.scripted!.quote(req, { signal })));
+    for (let n = 0; ; n++) {
+      try {
+        return await quoteOnce(s, req, local, bounded, remaining, o.service ?? quoteViaService);
+      } catch (err) {
+        remaining(); // A cancelled service must never start a fallback or another retry.
+        if (!rateLimited(err) || n >= RATE_LIMIT_RETRY_MS.length) throw err;
+        const delay = RATE_LIMIT_RETRY_MS[n]!;
+        if (delay >= remaining()) { expire(); ctrl.signal.throwIfAborted(); }
+        // Said on stderr (a rehearsal's and the fork suite's count of rate limits: K8's measurement).
+        console.warn(`swap quote rate-limited (${reason(err).slice(0, 160)}): asked again in ${delay / 1000} s`);
+        await bounded(signal => o.sleep ? o.sleep(delay, signal) : pause(delay, undefined, { signal }));
+      }
+    }
+  } finally {
+    clearTimeout(timer);
+    o.signal?.removeEventListener("abort", cancelled);
   }
 }
 
 /** One quote: the service's route, else the library's (see quoteSwap). */
-async function quoteOnce(s: SwapSettings, req: QuoteRequest, local: (req: QuoteRequest) => Promise<QuoteResult>): Promise<SwapQuote> {
+async function quoteOnce(
+  s: SwapSettings, req: QuoteRequest, local: LocalQuoter,
+  bounded: <T>(run: (signal: AbortSignal) => Promise<T>) => Promise<T>, remaining: () => number, service: typeof quoteViaService,
+): Promise<SwapQuote> {
   try {
-    return { ...selectRoute(req, await quoteViaService(s.serviceUrl, req, SERVICE_TIMEOUT_MS)), via: "service" };
+    return { ...selectRoute(req, await bounded(signal => service(s.serviceUrl, req, Math.min(SERVICE_TIMEOUT_MS, Math.ceil(remaining())), signal))), via: "service" };
   } catch (err) {
-    return { ...selectRoute(req, await local(req)), via: "library", fallbackReason: reason(err) };
+    return { ...selectRoute(req, await bounded(signal => local(req, { signal }))), via: "library", fallbackReason: reason(err) };
   }
 }
 
