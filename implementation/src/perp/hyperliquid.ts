@@ -147,9 +147,11 @@ export class KeepingTransport implements IRequestTransport {
   }
 }
 
-/** The signed payload as the engine journals it (`vaultAddress`, unset, is left out: JSON drops it on the wire too). */
-const toSigned = (payload: Record<string, unknown>): SignedHlAction =>
-  signedHlActionSchema.parse({ action: payload.action, nonce: payload.nonce, expiresAfter: payload.expiresAfter, signature: payload.signature });
+/** Only direct-account payloads fit the engine's frozen key: never discard an effective vault/subaccount target. */
+const toSigned = (payload: Record<string, unknown>): SignedHlAction => {
+  if (payload.vaultAddress != null) throw new Error("Hyperliquid vault/subaccount payloads are unsupported by the journal identity guard; nothing was sent");
+  return signedHlActionSchema.parse({ action: payload.action, nonce: payload.nonce, expiresAfter: payload.expiresAfter, signature: payload.signature });
+};
 
 /** A raw /exchange reply as an HlReply: `{status: "err", response}`, or an error inside the response data. */
 function replyOf(r: unknown): HlReply {
@@ -188,6 +190,7 @@ export class HyperliquidTrader extends HyperliquidVenue implements PerpTrader, K
 
   /** Orders are placed for the address that signs them, or for its master when the signer is an API wallet. */
   async journalIdentity() {
+    if (this.exchange.config_.defaultVaultAddress != null) throw new Error("Hyperliquid defaultVaultAddress is unsupported by the journal identity guard; use the original direct account credentials");
     return { network: this.network, account: this.account, signer: await getWalletAddress(this.exchange.config_.wallet) };
   }
 
