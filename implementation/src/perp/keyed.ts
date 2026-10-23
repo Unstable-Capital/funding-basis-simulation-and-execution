@@ -14,7 +14,7 @@
  *
  * Hyperliquid implements it (perp/hyperliquid.ts HyperliquidTrader) and so does the paper venue (perp/paper.ts).
  */
-import type { Hex } from "viem";
+import type { Address, Hex } from "viem";
 import type { SignedHlAction } from "../engine/types.ts";
 import type { HyperliquidAccount, PerpTrader } from "./venue.ts";
 
@@ -104,7 +104,16 @@ export interface SignedSend {
   beforeSend: BeforeSend;
 }
 
+/** Public identity of the account and the exact signer whose nonce lane fences a signed action. */
+export interface HlIdentity {
+  network: "mainnet" | "testnet";
+  account: Address;
+  signer: Address;
+}
+
 export interface KeyedHyperliquid extends PerpTrader {
+  /** Real traders expose this local identity. Paper/test stand-ins have no remote account or signing credentials. */
+  journalIdentity?(): Promise<HlIdentity>;
   readState(coin: string): Promise<HlState>;
   /**
    * Funding settled into the coin's position since `since` (ms), in USDC: + received, − paid (Hyperliquid's userFunding

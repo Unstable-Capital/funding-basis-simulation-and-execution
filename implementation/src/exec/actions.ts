@@ -56,6 +56,7 @@ import { HlTransportError, type HlReply, type KeyedHyperliquid, type SignedSend 
 import { limitPriceFor, lotOf, MIN_ORDER_USD, removalFloor, TAKER_FEE, wholeLots } from "../perp/venue.ts";
 import { ADVERSE_MOVE, GROWTH_FILL_ALLOWANCE, MIN_KEEP_REPAY_USD } from "../rebalance/policy.ts";
 import type { Journal, JournalEntry } from "../state/journal.ts";
+import { checkHlKeyIdentity, ensureHlIdentity, isHlJournalKey, recordHlKeyIdentity } from "../state/hl-identity.ts";
 import { buyOracleCheck, sellOracleCheck } from "../strategy/long.ts";
 import { deriveTargets, perpDistance, type Targets } from "../strategy/targets.ts";
 import { bumpMinOut, DrillError, DrillReject, fireFault, isKill, killProcess } from "./drill.ts";
@@ -454,6 +455,10 @@ class JournaledActions implements Actions {
 
   async settle(open: OpenAction, ctx: Pick<ActionContext, "record" | "settled" | "fault" | "urgent">): Promise<Settlement> {
     const key = open.key;
+    if (isHlJournalKey(key)) {
+      const identity = await this.d.hl?.journalIdentity?.();
+      if (identity) await checkHlKeyIdentity(this.d.journal, identity, key);
+    }
     let s: Settlement;
     switch (key.kind) {
       case "baseTx":
@@ -685,6 +690,8 @@ class JournaledActions implements Actions {
    */
   private async order(K: HlStepKind, o: { side: "buy" | "sell"; size: number; reduceOnly: boolean }, r: HlReading, ctx: ActionContext): Promise<ActionResult> {
     const hl = this.need(this.d.hl, "Hyperliquid");
+    const identity = await hl.journalIdentity?.();
+    if (identity) await ensureHlIdentity(this.d.journal, identity);
     const cloid = cloidFor(ctx.episode, ctx.step, ctx.attempt);
     // Cloids are not unique on Hyperliquid: an order under a used one trades again. Each attempt signs one order.
     let prior;
@@ -712,6 +719,7 @@ class JournaledActions implements Actions {
         expiresAfter,
         keep: (signed) => {
           key = { kind: "hlOrder", cloid, expiresAfter, side: o.side, size, reduceOnly: o.reduceOnly, signed };
+          if (identity) recordHlKeyIdentity(this.d.journal, identity, key);
           ctx.record(key);
           this.beforeSending(ctx, K, key);
         },
@@ -831,6 +839,8 @@ class JournaledActions implements Actions {
     send: (s: SignedSend) => Promise<HlReply>,
     ctx: ActionContext,
   ): Promise<KnownSettlement> {
+    const identity = await this.d.hl?.journalIdentity?.();
+    if (identity) await ensureHlIdentity(this.d.journal, identity);
     this.fire(ctx, `before:${K}.intent`);
     await this.clockBehind();
     let key: HlSignedKey | undefined;
@@ -840,6 +850,7 @@ class JournaledActions implements Actions {
         expiresAfter: this.now() + EXECUTION.hlExpiresAfterMs,
         beforeSend: (signed) => {
           key = { ...base, signed } as HlSignedKey;
+          if (identity) recordHlKeyIdentity(this.d.journal, identity, key);
           ctx.record(key);
           this.beforeSending(ctx, K, key);
         },

@@ -187,6 +187,10 @@ export class HyperliquidTrader extends HyperliquidVenue implements PerpTrader, K
   }
 
   /** Orders are placed for the address that signs them, or for its master when the signer is an API wallet. */
+  async journalIdentity() {
+    return { network: this.network, account: this.account, signer: await getWalletAddress(this.exchange.config_.wallet) };
+  }
+
   async checkSigner(): Promise<{ apiWallet: boolean }> {
     const signer = await getWalletAddress(this.exchange.config_.wallet);
     if (isAddressEqual(signer, this.account)) return { apiWallet: false };

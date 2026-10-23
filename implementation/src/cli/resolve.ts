@@ -19,6 +19,7 @@ import { EpisodeLog } from "../engine/episode.ts";
 import { Journal } from "../state/journal.ts";
 import { openContext, runCli } from "./context.ts";
 import { listOpenKeys, resolveKey } from "./resolve-keys.ts";
+import { HyperliquidTrader } from "../perp/hyperliquid.ts";
 
 runCli(async () => {
   const { values } = parseArgs({ options: { applied: { type: "string" }, none: { type: "string" }, note: { type: "string" } } });
@@ -54,7 +55,11 @@ runCli(async () => {
   try {
     // TxLane's reader: the chain's healthy RPCs, each its own client (a Base tx's nonce and receipts read on one).
     const reader = createPinnedReader(ctx.chain.healthy.map((e) => e.url), ctx.chainCfg.chainId);
+    const { HL_ACCOUNT_ADDRESS: account, HL_SIGNER_PRIVATE_KEY: key } = ctx.env;
+    const hlIdentity = account && key ? await HyperliquidTrader.fromKey(ctx.config.mode === "testnet" ? "testnet" : "mainnet", account, key).journalIdentity() : undefined;
     const s = await resolveKey(journal, ref, status, values.note, {
+      requireHlIdentity: true,
+      ...(hlIdentity && { hlIdentity }),
       base: { reader, client: ctx.chain.client, chain: ctx.market.chain as EvmChain },
       route: { chain: ctx.market.chain, network: bridgeRouteFor(ctx.config.mode) },
     });

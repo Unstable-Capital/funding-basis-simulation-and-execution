@@ -28,6 +28,8 @@ import { EpisodeLog } from "../engine/episode.ts";
 import { EPISODE_KIND, hlSettleAt, keyRef, type ActionKey, type KnownSettlement, type OpenAction } from "../engine/types.ts";
 import { transferOfIntent, transferSettlement } from "../exec/actions.ts";
 import type { Journal } from "../state/journal.ts";
+import type { HlIdentity } from "../perp/keyed.ts";
+import { checkHlKeyIdentity } from "../state/hl-identity.ts";
 import { sleep } from "../time.ts";
 
 /** One open key as `lfa resolve` lists it. */
@@ -69,6 +71,9 @@ export function listOpenKeys(journal: Journal): OpenKeyLine[] {
 
 /** What resolve reads of the venues to check the operator's word. */
 export interface ResolveChecks {
+  /** CLI writers require the selected real account/signer; stand-in tests may omit this guard. */
+  hlIdentity?: HlIdentity;
+  requireHlIdentity?: boolean;
   /**
    * The chain the Base txs are on (the market's): `reader` a PinnedReader over its RPCs (each endpoint its own client:
    * the nonce and the receipts are read on one), `client` its chain id for the journal's transactions, `chain` the
@@ -135,10 +140,12 @@ async function checked(journal: Journal, o: OpenAction, status: KnownSettlement[
     case "hlOrder":
     case "hlMargin":
     case "hlLeverage": {
+      if (c.requireHlIdentity && !c.hlIdentity) throw new Error("Hyperliquid resolution requires the original account and signer identity; unproven legacy keys require explicit account-association migration evidence. Read-only inspection remains available");
       const expiresAfter = k.kind === "hlOrder" ? k.expiresAfter : k.signed.expiresAfter;
       if (status === "none" && now < hlSettleAt(expiresAfter)) {
         throw new Error(`${describeKey(k)} may still land until ${new Date(hlSettleAt(expiresAfter)).toISOString()} (its settle horizon); settle it none after that`);
       }
+      if (c.hlIdentity) await checkHlKeyIdentity(journal, c.hlIdentity, k);
       return { status, note };
     }
     case "bridge": {

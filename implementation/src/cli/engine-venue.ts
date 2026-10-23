@@ -90,6 +90,7 @@ import {
   type TickResult,
 } from "../engine/types.ts";
 import { BRIDGE_FOLLOW_MS, createActions } from "../exec/actions.ts";
+import { assertHlIdentity, ensureHlIdentity } from "../state/hl-identity.ts";
 import { loadFaults } from "../exec/faults.ts";
 import { arrivedAt, createReadFresh, creditShows, creditSide, pinnedBaseReads, type BaseReads } from "../exec/snapshot.ts";
 import { longResizer } from "../executor/executor.ts";
@@ -280,6 +281,8 @@ export async function engineVenue(ctx: Context, v: Venue, o: EngineVenueOptions)
   if (v.chain.wallet.account.address.toLowerCase() !== v.user.toLowerCase()) throw new Error(`the venue signs as ${v.chain.wallet.account.address}, not its user ${v.user}`);
 
   const perp = await v.perp();
+  const identity = await perp.journalIdentity?.();
+  if (identity) assertHlIdentity(journal, identity);
   // One allocator for TxLane and the live bridge; the bridge's own transactions count only on mainnet (stand-ins sign none).
   const nonces = new NonceAllocator({ client: v.client, account: v.user, journal, bridge: { chain: v.chain.route.chain, network: "mainnet" } });
   const lane = new TxLane({
@@ -299,6 +302,10 @@ export async function engineVenue(ctx: Context, v: Venue, o: EngineVenueOptions)
   // credit shows mid-group before it reports the arrival, as live CCTP fast does; any other bridge reads as it is.
   const hl = readsLandCredits(perp, bridge, ["readState", "readAccount"]);
   const reads = readsLandCredits(pinnedBaseReads({ reader: v.chain.reader, market, user: v.user }), bridge, ["read"]);
+  if (identity) await ensureHlIdentity(journal, identity, async () => {
+    const [base, account] = await Promise.all([reads.read(), hl.readAccount(identity.account)]);
+    return base.position.collateral === 0n && base.position.debt === 0n && account.positions.every((p) => p.size === 0);
+  });
   const actions = createActions({
     config,
     market,
