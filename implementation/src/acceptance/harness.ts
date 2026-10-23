@@ -819,7 +819,11 @@ async function runStage(d: StageDeps): Promise<StageRecord> {
     // these reads too, without re-entering a child or repeating a stage action. An exhausted read stays unverified.
     extras = await retrying(venue, "the venues' transfer and executor reads", async () => {
       const read = await venue.extras(d.base, { at: startedAt, block: before.prices.block });
-      partialExtras = read;
+      const executor = read.executor ?? partialExtras?.executor;
+      const holdings = read.holdings ?? partialExtras?.holdings;
+      // Preserve available diagnostics if a later failed read is poorer. `unread` still fails R.extras; a complete
+      // successful read returns below as-is, and never borrows these earlier holdings/history to pass verification.
+      partialExtras = { ...read, ...(executor && { executor }), ...(holdings && { holdings }) };
       if (read.unread !== undefined) throw new Error(read.unread);
       return read;
     }, { print: d.print, tries: 3 });
