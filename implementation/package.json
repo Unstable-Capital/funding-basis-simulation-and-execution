@@ -38,6 +38,7 @@
     "test:fork:venues": "node --import tsx --import '#test-tmp' --test --test-concurrency=6 'test/fork/{bridge,bridge-lane-boundary,deposits,executor,executor.base,executor.resize,long,monitor,morpho,morpho.gas,price,snapshot,txlane}.fork.test.ts'",
     "test:testnet": "node --import tsx --import '#test-tmp' --test --test-concurrency=1 'test/testnet/*.test.ts'",
     "test:cross:diagnostics": "node --import tsx --import '#test-tmp' --test --test-concurrency=1 --test-name-pattern='C1/C3/C8|C2:' 'test/testnet/cross-margin.testnet.test.ts'",
+    "test:cross:funding": "node --import tsx --import '#test-tmp' --test --test-concurrency=1 --test-name-pattern='C7:' 'test/testnet/cross-margin.testnet.test.ts'",
     "test:mainnet": "node --import tsx --import '#test-tmp' --test --test-concurrency=1 'test/mainnet/*.test.ts'",
     "test:acceptance:fork": "node --import tsx --import '#test-tmp' --test --test-concurrency=1 'test/fork/acceptance.*.fork.test.ts'",
     "test:acceptance:live": "node --import tsx --import '#test-tmp' --test --test-concurrency=1 'test/mainnet/acceptance.mainnet.test.ts'",
