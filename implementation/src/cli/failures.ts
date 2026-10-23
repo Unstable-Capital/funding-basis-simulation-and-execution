@@ -17,9 +17,10 @@ runCli(async () => {
   const dir = existingDataDir(dataDir());
   // Load config only: inspection/acknowledgement must not require or read the data directory's private .env.
   let raw: unknown = DEFAULT_CONFIG;
-  for (const path of [join(dir, "config/local.json"), process.env.LFA_CONFIG]) {
-    if (path && existsSync(path)) raw = deepMerge(raw, JSON.parse(readFileSync(path, "utf8")));
-  }
+  const local = join(dir, "config/local.json");
+  if (existsSync(local)) raw = deepMerge(raw, JSON.parse(readFileSync(local, "utf8")));
+  // A requested override is mandatory, as in loadConfig: a typo must not select the default journal instead.
+  if (process.env.LFA_CONFIG) raw = deepMerge(raw, JSON.parse(readFileSync(process.env.LFA_CONFIG, "utf8")));
   const config = parseConfig(raw);
   const journal = new Journal(resolve(dir, config.paths.journal), { readOnly: values.ack === undefined });
   try {
