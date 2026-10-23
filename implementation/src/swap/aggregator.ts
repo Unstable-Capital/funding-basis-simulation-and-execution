@@ -186,7 +186,11 @@ export async function quoteSwap(
       ctrl.signal.addEventListener("abort", aborted, { once: true });
     });
     try {
-      const value = await Promise.race([run(ctrl.signal), cancellation]);
+      // A synchronous implementation may abort the caller and throw before Promise.race observes cancellation.
+      // Normalize that throw first, so both rejections are always consumed in this turn.
+      let operation: Promise<T>;
+      try { operation = run(ctrl.signal); } catch (err) { operation = Promise.reject(err); }
+      const value = await Promise.race([operation, cancellation]);
       remaining(); // A response observed at/past the deadline is never accepted, even if it ignored abort.
       return value;
     } finally {
