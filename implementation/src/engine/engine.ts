@@ -109,6 +109,7 @@ import type { MarketConfig } from "../config/schema.ts";
 import { isKill } from "../exec/drill.ts";
 import { chainScope, creditShows, journaledBlock, journaledLegs, preOf, withStaged } from "../exec/snapshot.ts";
 import { hlGiveUpAt } from "../exec/hl-keys.ts";
+import { engineProfiler, profilingEnabled, type EngineProfileMode, type EngineProfileOptions } from "../log/profile.ts";
 import { MIN_ORDER_USD } from "../perp/venue.ts";
 import type { Step } from "../rebalance/policy.ts";
 import { distances } from "../rebalance/policy.ts";
@@ -151,7 +152,7 @@ import {
   type TickResult,
 } from "./types.ts";
 
-export const createEngine = ((deps: EngineDeps): Engine => new EpisodeEngine(deps)) satisfies CreateEngine;
+export const createEngine = ((deps: EngineDeps, profile?: EngineProfileOptions): Engine => new EpisodeEngine(deps, profile)) satisfies CreateEngine;
 
 /** Principle 8: a plan that comes back unchanged after an episode waits this long, doubled per repeat, up to `max`. */
 export const NO_PROGRESS_BACKOFF_MS = { first: 60_000, max: 3_600_000 };
@@ -216,8 +217,10 @@ type Confirmed = Pick<LegState, "collateral" | "debt" | "short" | "margin" | "ra
 const urgentPlan = (k: EpisodePlan["kind"]) => k === "emergency" || k === "hedge";
 const pct = (x: number) => `${(x * 100).toFixed(2)}%`;
 const sameStaged = (a: Staged, b: Staged) => a.chainUsd === b.chainUsd && a.hlUsd === b.hlUsd;
+const profileMode = (ep?: EpisodeState, retrying = false): EngineProfileMode => retrying || (ep && (ep.recoveries.length > 0 || urgentPlan(ep.plan.kind))) ? "recovery" : "execution";
 
 class EpisodeEngine implements Engine {
+  private readonly profile?: ReturnType<typeof engineProfiler>;
   private readonly log: EpisodeLog;
   private readonly market: MarketConfig;
   private readonly config: Record<string, unknown>;
@@ -248,7 +251,7 @@ class EpisodeEngine implements Engine {
   private stale?: string;
   private level?: RecoveryLevel;
 
-  constructor(private readonly d: EngineDeps) {
+  constructor(private readonly d: EngineDeps, profile?: EngineProfileOptions) {
     if (configHash(d.config) !== d.configHash) throw new Error("EngineDeps.configHash is not the hash of EngineDeps.config");
     this.log = new EpisodeLog(d.journal);
     this.market = d.config.markets[d.config.strategy.market]!;
@@ -257,9 +260,14 @@ class EpisodeEngine implements Engine {
     // and the legs as our last steps left them, for a venue this process cannot read yet.
     this.minBlock = journaledBlock(d.journal, chainScope(d.config));
     this.seed = journaledLegs(d.journal, chainScope(d.config));
+    if (profilingEnabled(profile)) this.profile = engineProfiler(profile);
   }
 
-  async tick(input: Goal): Promise<TickResult> {
+  tick(input: Goal): Promise<TickResult> {
+    return this.profile ? this.profile("tick", "tick", "execution", () => this.tickOnce(input)) : this.tickOnce(input);
+  }
+
+  private async tickOnce(input: Goal): Promise<TickResult> {
     const goal = goalSchema.parse(input);
     this.tickGoal = goal;
     this.snap = undefined;
@@ -294,7 +302,7 @@ class EpisodeEngine implements Engine {
     // no outage (READS_AFTER_STEP).
     let read = await this.read(ep ?? settling);
     for (let i = 1; i < READS_AFTER_STEP && this.unreadable(read); i++) {
-      await this.d.sleep(EXECUTION.hlReadAfterWriteMs / (READS_AFTER_STEP - 1));
+      await this.pause(EXECUTION.hlReadAfterWriteMs / (READS_AFTER_STEP - 1), "read-retry", ep ?? settling);
       const again = await this.read(ep ?? settling);
       // A reading that failed as a whole after one that read a venue: that one, as read() left it.
       read = typeof again === "string" && typeof read !== "string" ? this.snap! : again;
@@ -318,6 +326,11 @@ class EpisodeEngine implements Engine {
     }
     // 4. continue the open episode, or plan the goal
     return ep ? this.continueEpisode(ep, emergency, resumed.unknown) : this.newEpisode(goal, emergency);
+  }
+
+  /** Measure the existing sleep as-is: no profiling clock is used for scheduling or engine deadlines. */
+  private pause(ms: number, operation: "read-retry" | "step-retry" | "bridge-retry", ep?: EpisodeState): Promise<void> {
+    return this.profile ? this.profile("wait", operation, profileMode(ep, true), () => this.d.sleep(ms)) : this.d.sleep(ms);
   }
 
   /**
@@ -391,7 +404,8 @@ class EpisodeEngine implements Engine {
   private async settleKey(ep: EpisodeState, o: OpenAction): Promise<Settlement> {
     const intent = ep.steps.find((s) => s.index === o.step)!.intents[o.intent]!;
     try {
-      return await this.d.actions.settle(o, this.ctx(ep, o.step, intent.target, o.attempt, intent.pre));
+      const ctx = this.ctx(ep, o.step, intent.target, o.attempt, intent.pre);
+      return await (this.profile ? this.profile("settlement", "settle-key", "recovery", () => this.d.actions.settle(o, ctx)) : this.d.actions.settle(o, ctx));
     } catch (err) {
       if (isKill(err)) throw err;
       const until = settleHorizon(o.key);
@@ -409,7 +423,7 @@ class EpisodeEngine implements Engine {
       const o = intents.get(a.id);
       if (!o) continue;
       try {
-        await this.d.actions.settle(o, POLL);
+        await (this.profile ? this.profile("settlement", "poll-transfer", "execution", () => this.d.actions.settle(o, POLL)) : this.d.actions.settle(o, POLL));
       } catch (err) {
         if (isKill(err)) throw err;
         this.d.log.warn("engine.transfer.poll", { id: a.id, error: errorLine(err) });
@@ -458,7 +472,8 @@ class EpisodeEngine implements Engine {
     this.unshown = undefined;
     try {
       const goal = ep?.goal ?? this.tickGoal;
-      const fresh = await this.d.readFresh({ ...(this.minBlock !== undefined && { minBlock: this.minBlock }), ...(hlExpect && { hlExpect }), staged: ep?.staged ?? NO_STAGED, ...(goal && { goal }), ...(this.seed && { seed: this.seed }) });
+      const options = { ...(this.minBlock !== undefined && { minBlock: this.minBlock }), ...(hlExpect && { hlExpect }), staged: ep?.staged ?? NO_STAGED, ...(goal && { goal }), ...(this.seed && { seed: this.seed }) };
+      const fresh = await (this.profile ? this.profile("read", "snapshot", profileMode(ep), () => this.d.readFresh(options)) : this.d.readFresh(options));
       if (hlExpect && fresh.down.hl) this.unshown = hlExpect;
       this.snap = this.withConfirmed(fresh);
       this.stale = undefined;
@@ -793,7 +808,7 @@ class EpisodeEngine implements Engine {
       // The reading after the step. A venue that cannot be read under a step still to run is asked again first.
       let read = await this.reread(ep.id);
       for (let i = 1; i < READS_AFTER_STEP && typeof read !== "string" && !emergency && !restoring && !manual && this.stopsOn(ep.id, read); i++) {
-        await this.d.sleep(EXECUTION.hlReadAfterWriteMs / (READS_AFTER_STEP - 1));
+        await this.pause(EXECUTION.hlReadAfterWriteMs / (READS_AFTER_STEP - 1), "read-retry", ep);
         read = await this.reread(ep.id);
       }
       if (typeof read === "string" && manual) return this.finish("halted", ep.id, manual);
@@ -943,7 +958,9 @@ class EpisodeEngine implements Engine {
     let attempt = this.nextAttempt(this.log.load(ep.id), index);
     for (let retries = 0; ; retries++, attempt++) {
       try {
-        await this.d.actions.quoteBridge({ direction: step.direction, usd: step.usd }, { fault: (p) => this.fault(ep.id, index, attempt, p) });
+        const target = { direction: step.direction, usd: step.usd };
+        const ctx = { fault: (p: FaultPoint) => this.fault(ep.id, index, attempt, p) };
+        await (this.profile ? this.profile("action", "quoteBridge", profileMode(ep, retries > 0), () => this.d.actions.quoteBridge(target, ctx)) : this.d.actions.quoteBridge(target, ctx));
         return undefined;
       } catch (err) {
         if (isKill(err)) throw err;
@@ -952,7 +969,7 @@ class EpisodeEngine implements Engine {
         const f: Failure = { cls: e.failure, error: e.message, step, preShort: 0, goal: ep.goal.kind, plan: ep.plan.kind, retries, remainders: 0, maxRetries: this.d.engine.maxRetries, staging: false, hedged: !unhedged(this.snap!.policy, this.d.policy.maxNetDeltaRatio) };
         const rung = this.budgeted(this.log.load(ep.id), f, nextRung(f));
         if (rung.level !== "L0") return rung;
-        await this.d.sleep(rung.delayMs);
+        await this.pause(rung.delayMs, "bridge-retry", ep);
       }
     }
   }
@@ -977,7 +994,7 @@ class EpisodeEngine implements Engine {
       let res: ActionResult | undefined;
       let err: ActionError | undefined;
       try {
-        res = act ? await act(ctx) : { kind: "done", observed: {}, prices: { ts: this.d.now() }, costUsd: 0 };
+        res = act ? await (this.profile ? this.profile("action", step.kind, profileMode(ep, retries > 0 || remainders > 0), () => act(ctx)) : act(ctx)) : { kind: "done", observed: {}, prices: { ts: this.d.now() }, costUsd: 0 };
       } catch (x) {
         if (isKill(x)) throw x;
         err = asActionError(x);
@@ -1025,7 +1042,7 @@ class EpisodeEngine implements Engine {
       if (rung.level !== "L0") return { kind: "failed", rung };
       if (cls === "partial") remainders++;
       else retries++;
-      if (rung.delayMs > 0) await this.d.sleep(rung.delayMs);
+      if (rung.delayMs > 0) await this.pause(rung.delayMs, "step-retry", ep);
       // Fresh state for the retry; an emergency that appeared meanwhile pre-empts the step of a plan that is not
       // urgent (a flat closes the endangered leg itself).
       const fresh = await this.read(ep);
