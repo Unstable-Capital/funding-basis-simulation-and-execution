@@ -121,6 +121,7 @@ import { planEmergency, planFlat, planGoal, planHedge, planLocal, plansArrival, 
 import { hedgeSteps, nextRung, outOfRetries, overBudget, resolveCommands, restoresHedge, rungIndex, type Failure, type Rung } from "./recover.ts";
 import { belowEmergency, breaker, exposure, handoverOf, hedgeOffSince, imageDone, inWindow, isSafe, onLots, orderOpen, sameStreak, unhedged, venueOf, waitsForKeys } from "./safe.ts";
 import { startMarginPlan } from "./start-margin.ts";
+import { FAILURE_CONTROL_KIND, failureWait, recordRepayFailure, RepayWalletShortfall } from "./failures.ts";
 import {
   ActionError,
   appliedPost,
@@ -149,6 +150,7 @@ import {
   type Settlement,
   type Staged,
   type StepIntent,
+  type StepFailed,
   type TickResult,
 } from "./types.ts";
 
@@ -199,7 +201,9 @@ type Outcome =
   /** A new emergency appeared during the step's retries: it re-plans the episode (a pre-emption, not a rung). */
   | { kind: "preempted"; emergency: EpisodePlan }
   /** The bridge send is in flight, its key pending: the step finishes once the transfer settles; the group goes on. */
-  | { kind: "pending" };
+  | { kind: "pending" }
+  /** A typed deterministic repeat stops normal work, with the ordinary hedge-first halt. */
+  | { kind: "held"; reason: string };
 type Status = TickResult["status"];
 type Unknown = { open: OpenAction; note: string };
 /**
@@ -654,6 +658,8 @@ class EpisodeEngine implements Engine {
       if (wait) return this.finish("waiting", undefined, wait);
       const capped = this.gasCapped(plan.steps);
       if (capped) return this.finish("waiting", undefined, capped);
+      const held = this.failureBackoff(plan);
+      if (held) return this.finish("waiting", undefined, held);
     }
     return this.begin(active, plan, staged);
   }
@@ -701,6 +707,14 @@ class EpisodeEngine implements Engine {
     for (let n = 0; n < MAX_STEPS_PER_TICK; n++) {
       ep = this.log.load(ep.id);
       const emergency = ep.plan.kind === "emergency";
+      const held = this.failureBackoff(ep.plan, ep);
+      if (held) {
+        const r = this.haltHedged(ep, held, restoring);
+        if (r) return r;
+        restoring = held;
+        expect = undefined;
+        continue;
+      }
       // L5 stops everything but an emergency (an emergency re-planned into a halted episode still runs) and the hedge
       // restore of a group that halted.
       if (ep.halted && !emergency && !(restoring && ep.plan.kind === "hedge")) return this.finish("halted", ep.id, ep.halted.reason);
@@ -789,6 +803,22 @@ class EpisodeEngine implements Engine {
         }
       }
       const out = await this.runStep(ep, next.index, next.step);
+      if (out.kind === "held") {
+        // As for an ordinary failed rung, restore/judge on the venues now, never the pre-attempt snapshot.
+        await this.reread(ep.id);
+        const now = this.log.load(ep.id);
+        const em = this.emergencyPlan(this.snap!);
+        if (em && this.preempts(now, em)) {
+          this.replan(now, em, `a new emergency after ${next.step.kind}: ${em.reason}`);
+          expect = undefined;
+          continue;
+        }
+        const r = this.haltHedged(now, out.reason, restoring);
+        if (r) return r;
+        restoring = out.reason;
+        expect = undefined;
+        continue;
+      }
       if (out.kind === "pending") continue;
       if (out.kind === "preempted") {
         this.replan(this.log.load(ep.id), out.emergency, `a new emergency during the retries of ${next.step.kind}: ${out.emergency.reason}`);
@@ -1013,8 +1043,19 @@ class EpisodeEngine implements Engine {
       const error = res ? (res.kind === "partial" ? "filled short of the target" : "the venue no longer shows ctx.pre: nothing was done") : err!.message;
       const observed = res?.observed ?? err?.observed;
       const costUsd = res && res.kind === "partial" ? res.costUsd : (err?.costUsd ?? 0);
-      this.log.append(ep.id, "failed", { class: cls, attempt, error, costUsd, ...(observed && { observed }) }, index);
+      const failed: StepFailed = { class: cls, attempt, error, costUsd, ...(observed && { observed }) };
+      let controlError: string | undefined;
+      if (err instanceof RepayWalletShortfall && step.kind === "repay" && !restoresHedge(ep.plan.kind)) {
+        try { recordRepayFailure(this.d.journal, ep, index, attempt, failed); }
+        catch (x) {
+          if (isKill(x)) throw x;
+          controlError = "cannot verify deterministic failure controls; normal work stopped";
+        }
+      }
+      this.log.append(ep.id, "failed", failed, index);
       ep = this.log.load(ep.id);
+      const held = controlError ?? this.failureBackoff(ep.plan, ep);
+      if (held) return { kind: "held", reason: held };
       // A burn not mined when bridgeOnce stopped following it: its key is pending (the keys table), not unknown.
       if (cls === "unknown" && step.kind === "bridge" && ep.open.some((o) => o.step === index && o.key.kind === "bridge")) return { kind: "pending" };
       // Principle 4: an attempt that failed partway on Hyperliquid (a partial fill, a diverged move) left it as its
@@ -1449,6 +1490,16 @@ class EpisodeEngine implements Engine {
     if (why) this.once("breaker", "critical", `breaker: ${why}; only emergencies and the hedge restore act (no flatten)`);
     else this.alerted.delete("breaker");
     return why;
+  }
+
+  /** A separate scoped backoff. It never changes the old breakers, keys, retry budgets or invariant plans. */
+  private failureBackoff(plan: EpisodePlan, ep?: EpisodeState): string | undefined {
+    if (restoresHedge(plan.kind) || this.d.journal.actions(FAILURE_CONTROL_KIND).length === 0) return;
+    try {
+      const planSeq = ep && this.d.journal.action(ep.id)?.steps.findLast(e => e.step === "planned" || e.step === "replanned")?.seq;
+      return failureWait(this.d.journal, this.d.config.strategy.market, plan, this.d.now(), ep?.id, planSeq);
+    }
+    catch { return "cannot verify deterministic failure controls; normal work stopped"; }
   }
 
   /**

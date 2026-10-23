@@ -55,6 +55,8 @@ export function writesJournal(command: string, args: readonly string[]): boolean
       return true;
     case "resolve":
       return has("--applied") || has("--none");
+    case "failures":
+      return has("--ack");
     default:
       return has("--execute");
   }

@@ -213,10 +213,12 @@ test("engine types: keys, config hash, faults gate, config blocks and commands",
   assert.ok(!engineConfigSchema.safeParse({ ...engine, retries: 3 }).success);
   assert.ok(!engineConfigSchema.safeParse({ ...engine, maxEpisodeCostUsd: 31 }).success);
   assert.ok(!acceptanceConfigSchema.safeParse({ ...acceptance, flattenReserveUsd: 15 }).success);
-  assert.deepEqual(Object.keys(LFA_COMMANDS), ["status", "start", "run", "rebalance", "close", "flatten", "resolve", "bridge", "deploy", "check", "demo", "acceptance"]);
+  assert.deepEqual(Object.keys(LFA_COMMANDS), ["status", "start", "run", "rebalance", "close", "flatten", "resolve", "failures", "bridge", "deploy", "check", "demo", "acceptance"]);
   // The supervisor is exempt from the lock; the operator's settlement writes the journal.
   assert.equal(LFA_COMMANDS.acceptance.lock, "supervisor");
   assert.equal(LFA_COMMANDS.resolve.lock, "writer");
+  assert.equal(LFA_COMMANDS.failures.lock, "writer");
+  assert.deepEqual(LFA_COMMANDS.failures.flags, ["--ack", "--note"]);
   assert.equal(ACCEPTANCE_STAGES.length, 11);
 });
 

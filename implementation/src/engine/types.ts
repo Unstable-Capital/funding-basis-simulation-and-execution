@@ -901,6 +901,8 @@ export const LFA_COMMANDS = {
    * beside `lfa run`. `--applied|--none <episode>:<step>:<intent> --note <why>` journals the operator's `settled`.
    */
   resolve: { lock: "writer", flags: ["--applied", "--none", "--note"] },
+  /** Lists scoped deterministic holds; --ack journals one matching retry without clearing any breaker/key. */
+  failures: { lock: "writer", flags: ["--ack", "--note"] },
   bridge: { lock: "writer", flags: ["--to", "--usd", "--all", "--execute"] },
   deploy: { lock: "writer", flags: ["--execute"] },
   check: { lock: "none", flags: [] },

@@ -36,6 +36,7 @@ const COMMANDS: Record<string, { about: string; load: () => Promise<unknown> }> 
   close: { about: "the engine's flat: the long closed first, then the short (--consolidate; rehearses; --execute)", load: () => import("./close.ts") },
   flatten: { about: "flat from any state: an open episode abandoned once its keys settle (rehearses; --execute)", load: () => import("./flatten.ts") },
   resolve: { about: "list open action keys; --applied|--none <episode>:<step>:<intent> --note <why> settles one", load: () => import("./resolve.ts") },
+  failures: { about: "inspect deterministic holds; --ack <token> --note <what was fixed> permits one scoped retry", load: () => import("./failures.ts") },
   bridge: { about: "move USDC: --to base|hl --usd N|--all (rehearses; --execute)", load: () => import("./bridge.ts") },
   deploy: { about: "deploy the executor, allow the routers, authorize it, run a $20 canary (rehearses; --execute)", load: () => import("./deploy.ts") },
   check: { about: "read-only checks A1–A6: targets, hedge, split, transfers, swaps (exit 1 on a failure)", load: () => import("./check.ts") },
@@ -68,7 +69,8 @@ const usage = () =>
 function refuseHeldJournal(command: string, args: readonly string[]): void {
   // `lfa run` refuses a held journal itself, after it has set up its alerts: refused here it would exit silently, and
   // systemd would retry every 30 s with nobody told (a lock left by an unclean shutdown, its pid reused).
-  if (command === "run" || !writesJournal(command, args)) return;
+  // failures is keyless/config-only and has no rehearsal: its Journal enforces the writer lock without loading .env.
+  if (command === "run" || command === "failures" || !writesJournal(command, args)) return;
   let path: string;
   try {
     const dir = existingDataDir(dataDir());

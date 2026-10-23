@@ -50,6 +50,7 @@ import {
   type SignedHlAction,
 } from "../engine/types.ts";
 import type { Logger } from "../log/logger.ts";
+import { RepayWalletShortfall } from "../engine/failures.ts";
 import { ORACLE_PRICE_SCALE } from "../markets/morpho/math.ts";
 import type { Call, LendingMarket } from "../markets/types.ts";
 import { HlTransportError, type HlReply, type KeyedHyperliquid, type SignedSend } from "../perp/keyed.ts";
@@ -336,7 +337,7 @@ class JournaledActions implements Actions {
         const amount = want === 0n && !all ? from - parseUnits("0.01", loan.decimals) : -delta;
         if (amount <= 0n) return this.baseDone(r);
         const owed = all ? owedAll : amount;
-        if (r.walletLoan < owed) throw new ActionError("infeasible", `repaying ${formatUnits(owed, loan.decimals)} ${loan.symbol} needs it in the wallet, which holds ${formatUnits(r.walletLoan, loan.decimals)}`);
+        if (r.walletLoan < owed) throw new RepayWalletShortfall(`repaying ${formatUnits(owed, loan.decimals)} ${loan.symbol} needs it in the wallet, which holds ${formatUnits(r.walletLoan, loan.decimals)}`);
         calls = await b.lending.prepareRepay(user, all ? "all" : amount);
       }
       this.fire(ctx, `after:${K}.quote`);
