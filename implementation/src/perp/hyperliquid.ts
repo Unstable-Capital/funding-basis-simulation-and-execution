@@ -4,6 +4,7 @@ import { getWalletAddress } from "@nktkas/hyperliquid/signing";
 import { privateKeyToAccount } from "viem/accounts";
 import { isAddressEqual, type Address, type Hex } from "viem";
 import { errorLine } from "../chain/rpc.ts";
+import { profilingEnabled, requestProfiler, type ProfileOptions } from "../log/profile.ts";
 import { signedHlActionSchema, type SignedHlAction } from "../engine/types.ts";
 import { classifyRefusal, fenceResult, HlTransportError, type HlOrderStatus, type HlReply, type HlState, type KeyedHyperliquid, type KeyedOrder, type OrderReply, type SignedSend } from "./keyed.ts";
 import { hlNonceManager } from "./nonce.ts";
@@ -11,7 +12,22 @@ import type { Fill, HyperliquidAccount, PerpMarket, PerpOrder, PerpTrader, PerpV
 
 export type HyperliquidNetwork = "mainnet" | "testnet";
 
-const transport = (network: HyperliquidNetwork) => new HttpTransport({ isTestnet: network === "testnet" });
+const transport = (network: HyperliquidNetwork) => profileHyperliquidTransport(new HttpTransport({ isTestnet: network === "testnet" }), network);
+
+/** Observe requests without changing the SDK transport, its configuration, signed payloads or abort signals. */
+export function profileHyperliquidTransport<T extends IRequestTransport>(inner: T, network: HyperliquidNetwork, o: ProfileOptions = {}): T {
+  if (!profilingEnabled(o)) return inner;
+  const profile = requestProfiler("hyperliquid", network, o);
+  const request: IRequestTransport["request"] = (endpoint, payload, signal) => {
+    let method: unknown;
+    try {
+      const p = payload as { type?: unknown; action?: { type?: unknown } } | null;
+      method = endpoint === "info" ? p?.type : p?.action?.type;
+    } catch { /* A malformed payload still belongs to the underlying transport. */ }
+    return profile(method, () => inner.request(endpoint, payload, signal));
+  };
+  return new Proxy(inner, { get: (target, key) => key === "request" ? request : Reflect.get(target, key, target) });
+}
 
 type ClearinghouseState = Awaited<ReturnType<InfoClient["clearinghouseState"]>>;
 type SpotState = Awaited<ReturnType<InfoClient["spotClearinghouseState"]>>;
@@ -162,7 +178,7 @@ export class HyperliquidTrader extends HyperliquidVenue implements PerpTrader, K
    * HTTP API of `network`) carries both the reads and, kept by a KeepingTransport, the signed actions.
    */
   static fromKey(network: HyperliquidNetwork, account: Address, key: `0x${string}`, o: { transport?: IRequestTransport } = {}): HyperliquidTrader {
-    const inner = o.transport ?? transport(network);
+    const inner = o.transport ? profileHyperliquidTransport(o.transport, network) : transport(network);
     if (inner.isTestnet !== (network === "testnet")) throw new Error(`a ${network} trader needs a ${network} transport`);
     const keeper = new KeepingTransport(inner);
     return new HyperliquidTrader(network, account, new ExchangeClient({ transport: keeper, wallet: privateKeyToAccount(key), nonceManager: hlNonceManager }), new InfoClient({ transport: inner }), keeper);
@@ -235,12 +251,12 @@ export class HyperliquidTrader extends HyperliquidVenue implements PerpTrader, K
    */
   async clockSkew(): Promise<number> {
     const base = (this.keeper?.inner as { apiUrl?: string | URL } | undefined)?.apiUrl ?? transport(this.network).apiUrl;
-    const res = await fetch(new URL("/info", base), {
+    const res = await requestProfiler("hyperliquid", this.network)("clockSkew", () => fetch(new URL("/info", base), {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ type: "userRole", user: this.account }),
       signal: AbortSignal.timeout(10_000),
-    });
+    }));
     const received = Date.now();
     await res.body?.cancel();
     const date = Date.parse(res.headers.get("date") ?? "");

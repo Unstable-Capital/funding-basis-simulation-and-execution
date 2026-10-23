@@ -2,6 +2,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { BaseError, ContractFunctionRevertedError, createPublicClient, ExecutionRevertedError, fallback, http, HttpRequestError, isHex, LimitExceededRpcError, MethodNotFoundRpcError, numberToHex, TimeoutError, type Chain, type PublicClient, type Transport } from "viem";
 import { base, mainnet } from "viem/chains";
 import { sleep as realSleep } from "../time.ts";
+import { profilingEnabled, requestProfiler, type ProfileOptions } from "../log/profile.ts";
 
 export interface EndpointHealth {
   url: string;
@@ -40,8 +41,8 @@ export const redactUrls = (text: string) => text.replace(/https?:\/\/[^\s"'`]+/g
 /** First line of an error, with URLs redacted (viem quotes RPC URLs, API keys included): for notes and logs. */
 export const errorLine = (err: unknown) => redactUrls((err instanceof Error ? err.message : String(err)).split("\n")[0]!);
 
-export async function checkEndpoint(url: string, timeoutMs = 8000): Promise<EndpointHealth> {
-  const client = createPublicClient({ transport: http(url, { timeout: timeoutMs, retryCount: 0 }) });
+export async function checkEndpoint(url: string, timeoutMs = 8000, endpoint = 1): Promise<EndpointHealth> {
+  const client = createPublicClient({ transport: profileRpcTransport(http(url, { timeout: timeoutMs, retryCount: 0 }), endpoint) });
   const started = Date.now();
   try {
     const [chainId, block] = await Promise.all([client.getChainId(), client.getBlock({ blockTag: "latest" })]);
@@ -69,7 +70,7 @@ export function selectHealthy(results: EndpointHealth[], chainId: number, maxHea
 /** Probe all endpoints, then build a client that fails over across the healthy ones in priority order. */
 export async function createChainClient(urls: string[], chainId: number, maxHeadAgeSeconds: number) {
   const chain = viemChain(chainId);
-  const endpoints = await Promise.all(urls.map((u) => checkEndpoint(u)));
+  const endpoints = await Promise.all(urls.map((u, i) => checkEndpoint(u, 8000, i + 1)));
   const healthy = selectHealthy(endpoints, chainId, maxHeadAgeSeconds);
   if (healthy.length === 0) {
     const summary = endpoints.map((e) => `${redactUrl(e.url)} — ${e.ok ? `head ${e.headAgeSeconds}s old, chain ${e.chainId}` : e.error}`);
@@ -78,9 +79,19 @@ export async function createChainClient(urls: string[], chainId: number, maxHead
   const floor = newReadFloor();
   const client = createPublicClient({
     chain,
-    transport: readYourWrites(fallback(healthy.map((e) => http(e.url, { timeout: 10_000 }))), floor),
+    transport: readYourWrites(fallback(healthy.map((e) => profileRpcTransport(http(e.url, { timeout: 10_000 }), urls.indexOf(e.url) + 1))), floor),
   }) as PublicClient;
   return { client, endpoints, healthy, floor };
+}
+
+/** Time each viem request including its existing transport retries; disabled profiling returns the original factory. */
+export function profileRpcTransport(inner: Transport, endpoint: number, o: ProfileOptions = {}): Transport {
+  if (!profilingEnabled(o)) return inner;
+  const profile = requestProfiler("rpc", endpoint, o);
+  return (config) => {
+    const t = inner(config);
+    return { ...t, request: ((args, options) => profile(args.method, () => t.request(args, options))) as typeof t.request };
+  };
 }
 
 // ---------------------------------------------------------------------------------------------------------------
@@ -285,7 +296,7 @@ export class PinnedReader {
 export function createPinnedReader(urls: string[], chainId: number, o?: PinnedReaderOptions): PinnedReader {
   const chain = viemChain(chainId);
   return new PinnedReader(
-    urls.map((url) => ({ name: redactUrl(url), client: createPublicClient({ chain, transport: http(url, { timeout: 10_000, retryCount: 1 }) }) as PublicClient })),
+    urls.map((url, i) => ({ name: redactUrl(url), client: createPublicClient({ chain, transport: profileRpcTransport(http(url, { timeout: 10_000, retryCount: 1 }), i + 1) }) as PublicClient })),
     o,
   );
 }
@@ -340,8 +351,8 @@ function passing(err: unknown): boolean {
  * answer, or is behind `minBlock`), its chain (refused), its head's age (refused past `maxHeadAgeSeconds`), and a
  * balance and a storage slot ARCHIVE_PROBE_BLOCKS behind its head (refused unless the failure is a passing one).
  */
-export async function archiveRefusal(url: string, chainId: number, o: ArchiveProbeOptions = {}): Promise<ArchiveRefusal | undefined> {
-  const client = createPublicClient({ transport: http(url, { timeout: o.timeoutMs ?? PROBE_TIMEOUT_MS, retryCount: 0 }) });
+export async function archiveRefusal(url: string, chainId: number, o: ArchiveProbeOptions = {}, endpoint = 1): Promise<ArchiveRefusal | undefined> {
+  const client = createPublicClient({ transport: profileRpcTransport(http(url, { timeout: o.timeoutMs ?? PROBE_TIMEOUT_MS, retryCount: 0 }), endpoint) });
   let id: number;
   let head: { number: bigint | null; timestamp: bigint };
   try {
@@ -375,9 +386,9 @@ export async function archiveRefusal(url: string, chainId: number, o: ArchivePro
 export async function archiveRpc(urls: readonly string[], chainId: number, o: ArchiveProbeOptions = {}): Promise<string> {
   const delays = o.retryDelaysMs ?? ARCHIVE_RETRY_DELAYS_MS;
   const chosen = new AbortController();
-  const probe = async (url: string): Promise<string | undefined> => {
+  const probe = async (url: string, i: number): Promise<string | undefined> => {
     for (let n = 0; ; n++) {
-      const r = await archiveRefusal(url, chainId, o);
+      const r = await archiveRefusal(url, chainId, o, i + 1);
       if (!r) return undefined;
       if (!r.transient || n >= delays.length || chosen.signal.aborted) return r.why;
       try {
