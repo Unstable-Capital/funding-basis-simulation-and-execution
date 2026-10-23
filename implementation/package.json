@@ -35,7 +35,7 @@
     "test:fork": "node --import tsx --import '#test-tmp' --test --test-concurrency=6 'test/fork/*.test.ts'",
     "test:fork:engine": "node --import tsx --import '#test-tmp' --test --test-concurrency=6 'test/fork/engine.*.fork.test.ts'",
     "test:fork:commands": "node --import tsx --import '#test-tmp' --test --test-concurrency=6 'test/fork/{bridge-command,close,daemon,deploy,open,rehearsal-nonce,rehearse,start-rewind,startup}.fork.test.ts'",
-    "test:fork:venues": "node --import tsx --import '#test-tmp' --test --test-concurrency=6 'test/fork/{bridge,deposits,executor,executor.base,executor.resize,long,monitor,morpho,price,snapshot,txlane}.fork.test.ts'",
+    "test:fork:venues": "node --import tsx --import '#test-tmp' --test --test-concurrency=6 'test/fork/{bridge,bridge-lane-boundary,deposits,executor,executor.base,executor.resize,long,monitor,morpho,price,snapshot,txlane}.fork.test.ts'",
     "test:testnet": "node --import tsx --import '#test-tmp' --test --test-concurrency=1 'test/testnet/*.test.ts'",
     "test:mainnet": "node --import tsx --import '#test-tmp' --test --test-concurrency=1 'test/mainnet/*.test.ts'",
     "test:acceptance:fork": "node --import tsx --import '#test-tmp' --test --test-concurrency=1 'test/fork/acceptance.*.fork.test.ts'",
