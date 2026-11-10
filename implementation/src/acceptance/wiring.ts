@@ -9,6 +9,8 @@
  * (BTC's hour, the ledger) wait up to INFO_TIMEOUT_MS: this server sometimes waits over 10 s for an answer.
  */
 import { HttpTransport, InfoClient } from "@nktkas/hyperliquid";
+import { randomBytes } from "node:crypto";
+import { join } from "node:path";
 import { formatUnits, type Address } from "viem";
 import { bridgeAddresses, CCTP_CHAINS, type EvmChain } from "../bridge/addresses.ts";
 import { runTransfer, venueTransferSteps } from "../bridge/command.ts";
@@ -24,6 +26,9 @@ import { driveDefaults, engineVenue, realSleep, startReads } from "../cli/engine
 import type { Config } from "../config/schema.ts";
 import type { ReadFresh } from "../engine/types.ts";
 import { createReadFresh, pinnedBaseReads } from "../exec/snapshot.ts";
+import { collectExecutionGaps } from "../execution-gaps/collect.ts";
+import { publicReadSources, writeGapReport } from "../execution-gaps/io.ts";
+import { candidates, journalSnapshot } from "../execution-gaps/model.ts";
 import { deriveTargets, type Targets } from "../strategy/targets.ts";
 import { liveBridge, liveTrader, type Venue, type VenueChain } from "../cli/venue.ts";
 import type { KeyedHyperliquid } from "../perp/keyed.ts";
@@ -124,6 +129,18 @@ export async function venueHarness(ctx: Context, v: Venue, o: { journal: Journal
     live: v.live,
     ...(o.timing && { timing: o.timing }),
     journal,
+    ...(v.live && !o.child && {
+      async executionGaps(record, recordDir, range) {
+        const account = ctx.env.HL_ACCOUNT_ADDRESS;
+        if (!account) throw new Error("execution evidence needs the public Hyperliquid account");
+        const snapshot = journalSnapshot(journal.path, { range });
+        const selected = await candidates(snapshot, { account, evmAccount: v.user, network: "mainnet" });
+        const rpcs = new Map(Object.values(ctx.config.chains).map(c => [c.chainId, ctx.env[c.rpcEnv] ?? []] as const));
+        const report = await collectExecutionGaps(snapshot, selected, publicReadSources(rpcs, "mainnet"), { account, evmAccount: v.user, network: "mainnet", totalMs: 30_000 });
+        const saved = writeGapReport(join(recordDir, `execution-gaps-${record.stage}-${randomBytes(6).toString("hex")}`), report);
+        return `${saved.json} (${report.summary.verifiedActions} verified, ${report.summary.unresolvedActions} unresolved)`;
+      },
+    } satisfies Partial<AcceptanceVenue>),
     command: ctx,
     maxLeverage,
     ...(o.supervisor && { supervisor: o.supervisor }),

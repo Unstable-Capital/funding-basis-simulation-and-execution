@@ -88,6 +88,7 @@ import { EpisodeLog, NO_STAGED } from "../engine/episode.ts";
 import { isSafe, startRebalances } from "../engine/safe.ts";
 import { configHash, NO_FAULTS, type AcceptanceConfig, type EngineSnapshot, type Faults, type Goal, type ReadFresh } from "../engine/types.ts";
 import { isKill } from "../exec/drill.ts";
+import type { JournalRange } from "../execution-gaps/model.ts";
 import { rebalancePolicy } from "../rebalance/policy.ts";
 import type { Journal } from "../state/journal.ts";
 import type { Targets } from "../strategy/targets.ts";
@@ -208,6 +209,8 @@ export interface AcceptanceVenue {
   /** L0's probes of the venue itself: the executor verified (its routers allowed, Morpho's authorization), the swap service's /health, Iris reachable. */
   probes(): Promise<AssertionResult[]>;
   extras(se: StageEngine, since: { at: number; block: number }): Promise<VenueExtras>;
+  /** Optional read-only sidecar, after stage recording and watcher restoration. Never changes assertions/status. */
+  executionGaps?(record: StageRecord, recordDir: string, range: JournalRange): Promise<string>;
   /** The chain's block of an arrived withdrawal's mint (its destinationTx's receipt), where it can be read: the after-read waits for it. */
   arrivalBlock?(t: Transfer): Promise<number | undefined>;
   /** What A6 allows: the routers a resize may swap through, and how its quotes may be made (`via`); `recorded`: every resize's quote is recorded. */
@@ -437,6 +440,11 @@ export async function runAcceptance(venue: AcceptanceVenue, configs: RunConfigs,
     }
     print(`\n=== ${stage.id} ${stage.title} ===`);
     const startedAt = venue.now();
+    let evidenceFromSeq: number | undefined;
+    if (venue.executionGaps) {
+      try { evidenceFromSeq = journalSeq(venue.journal); }
+      catch { print("  execution evidence scope unavailable; sidecar deferred and stage behavior unchanged"); }
+    }
     let r: StageRecord;
     const supervision: string[] = [];
     const children = watched(supervision);
@@ -484,6 +492,15 @@ export async function runAcceptance(venue: AcceptanceVenue, configs: RunConfigs,
     if (supervision.length > 0) r.supervision = supervision;
     r.record = writeRecord(dir, stage.id, r);
     print(`  record: ${r.record}`);
+    // Post-execution evidence never delays restoring the watcher or the spend-cap flatten above.
+    if (venue.executionGaps && evidenceFromSeq !== undefined) {
+      const lastRead = endedAny ? ended : snap;
+      const protectedPosition = venue.supervisor && !supervision.at(-1)?.includes("THE POSITION IS NOT WATCHED");
+      if ((lastRead && !isOpen(lastRead)) || protectedPosition) {
+        try { print(`  execution evidence: ${await venue.executionGaps(r, dir, { fromSeqExclusive: evidenceFromSeq, toSeqInclusive: journalSeq(venue.journal) })}`); }
+        catch { print("  execution evidence unavailable; stage result unchanged (use lfa execution-gaps to retry read-only)"); }
+      } else print("  execution evidence deferred: restore position supervision first");
+    }
     if (anchor.capped) {
       saveAnchor();
       break;

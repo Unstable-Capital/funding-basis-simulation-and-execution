@@ -42,7 +42,7 @@ export function assertHlIdentity(journal: Journal, identity: HlIdentity): HlIden
 }
 
 /** Recover exactly the SDK's L1 phantom-agent signature, without canonicalizing/reordering the opaque action. */
-async function ownerSigned(key: HlJournalKey, identity: HlIdentity): Promise<boolean> {
+export async function ownerSigned(key: HlJournalKey, identity: HlIdentity): Promise<boolean> {
   if (identity.account !== identity.signer || !key.signed) return false;
   const signed: SignedHlAction = key.signed;
   // Only this trader's direct-account action forms are understood. Unknown fields may carry an effective target

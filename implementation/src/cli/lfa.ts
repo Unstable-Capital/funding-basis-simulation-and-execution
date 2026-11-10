@@ -37,6 +37,7 @@ const COMMANDS: Record<string, { about: string; load: () => Promise<unknown> }> 
   flatten: { about: "flat from any state: an open episode abandoned once its keys settle (rehearses; --execute)", load: () => import("./flatten.ts") },
   resolve: { about: "list open action keys; --applied|--none <episode>:<step>:<intent> --note <why> settles one", load: () => import("./resolve.ts") },
   failures: { about: "inspect deterministic holds; --ack <token> --note <what was fixed> permits one scoped retry", load: () => import("./failures.ts") },
+  "execution-gaps": { about: "keyless block-timestamp evidence: --account ADDRESS --network mainnet|testnet --output NEW_ABSOLUTE_DIR [--episode ID]", load: () => import("./execution-gaps.ts") },
   bridge: { about: "move USDC: --to base|hl --usd N|--all (rehearses; --execute)", load: () => import("./bridge.ts") },
   deploy: { about: "deploy the executor, allow the routers, authorize it, run a $20 canary (rehearses; --execute)", load: () => import("./deploy.ts") },
   check: { about: "read-only checks A1–A6: targets, hedge, split, transfers, swaps (exit 1 on a failure)", load: () => import("./check.ts") },
