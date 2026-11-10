@@ -63,3 +63,9 @@ export interface VerifiedLedgerProjection {
   projectionHead: LedgerHead;
   projection: LedgerProjection;
 }
+
+/** A scoped historical reader, not permission to submit or a reusable verified cache. */
+export interface LedgerReplayCursor {
+  /** Exact nondecreasing prefixes only. Values are detached; full event history is intentionally omitted. */
+  at(prefix: LedgerHead): Omit<VerifiedLedgerProjection, "projection"> & { projection: Omit<LedgerProjection, "events"> };
+}

@@ -12,7 +12,7 @@ import type { Journal } from "../state/journal.ts";
 import { boundedCanonicalJson as canonicalJson, CONTRACT_LIMITS, parseContract, parseContractBytes } from "./contracts.ts";
 import { parseUtc, signedUsd, usd, usdString } from "./primitives.ts";
 import type { ActionKey, Anchor, Artifact, BudgetLedgerEvent, BudgetLedgerRecord, CostIdentity, GroupReservation, ImportedSpend, Ledger, NativeLiability, NativeReserve, ProcessIdentity, Reservation, RunManifest } from "./types.ts";
-import type { GroupProof, LedgerHead, LedgerPayload, LedgerProjection, LedgerReplayOptions, LedgerStage, ReservationProof, VerifiedCost, VerifiedLedgerProjection } from "./ledger-types.ts";
+import type { GroupProof, LedgerHead, LedgerPayload, LedgerProjection, LedgerReplayOptions, LedgerReplayCursor, LedgerStage, ReservationProof, VerifiedCost, VerifiedLedgerProjection } from "./ledger-types.ts";
 export type { LedgerPayload, LedgerProjection, LedgerReplayOptions, ReservationProof, GroupProof, VerifiedCost } from "./ledger-types.ts";
 
 type Payload<T extends LedgerPayload["type"]> = Extract<LedgerPayload, { type: T }>;
@@ -493,25 +493,48 @@ function apply(s: State, e: BudgetLedgerEvent, o: LedgerReplayOptions): void {
   }
 }
 
+function emptyState(): State {
+  return { events: [], imports: new Map(), groups: new Map(), reservations: new Map(), stages: new Map(), costs: new Map(), costSources: new Map(), requests: new Map(), recognized: 0n, high: 0n, peak: 0n, loss: null, lossStatus: "unavailable", nativeGas: null, requiredExit: 0n, native: [], reserveSet: false, violations: new Set() };
+}
+function replayEvent(s: State, raw: unknown, o: LedgerReplayOptions): void {
+  const e = clone(parseContract("budget-event", raw)), previous = s.events.at(-1);
+  check(e.eventSeq === s.events.length + 1 && e.previousEventSha256 === (previous?.eventSha256 ?? null), "truncated/reordered event chain");
+  check(ledgerEventDigest(e) === e.eventSha256, "event hash mismatch");
+  check(!previous || e.authorizationId === previous.authorizationId, "authorization identity changed");
+  check(!previous || parseUtc(e.at) >= parseUtc(previous.at), "event clock regressed");
+  check(!previous || e.journalAnchor.seq >= previous.journalAnchor.seq, "journal prefix regressed");
+  if (previous?.journalAnchor.seq === e.journalAnchor.seq) check(e.journalAnchor.prefixSha256 === previous.journalAnchor.prefixSha256, "same journal sequence changed digest");
+  anchor(e.journalAnchor, e, o); apply(s, e, o); s.events.push(e); recalculate(s);
+}
 /** Pure, fail-closed replay. Partial JSON, broken hashes, conflicting identities and unsafe releases are errors. */
-function replayState(events: readonly unknown[], o: LedgerReplayOptions): State {
-  const s: State = { events: [], imports: new Map(), groups: new Map(), reservations: new Map(), stages: new Map(), costs: new Map(), costSources: new Map(), requests: new Map(), recognized: 0n, high: 0n, peak: 0n, loss: null, lossStatus: "unavailable", nativeGas: null, requiredExit: 0n, native: [], reserveSet: false, violations: new Set() };
-  for (const raw of events) {
-    const e = clone(parseContract("budget-event", raw)), previous = s.events.at(-1);
-    check(e.eventSeq === s.events.length + 1 && e.previousEventSha256 === (previous?.eventSha256 ?? null), "truncated/reordered event chain");
-    check(ledgerEventDigest(e) === e.eventSha256, "event hash mismatch");
-    check(!previous || e.authorizationId === previous.authorizationId, "authorization identity changed");
-    check(!previous || parseUtc(e.at) >= parseUtc(previous.at), "event clock regressed");
-    check(!previous || e.journalAnchor.seq >= previous.journalAnchor.seq, "journal prefix regressed");
-    if (previous?.journalAnchor.seq === e.journalAnchor.seq) check(e.journalAnchor.prefixSha256 === previous.journalAnchor.prefixSha256, "same journal sequence changed digest");
-    anchor(e.journalAnchor, e, o); apply(s, e, o); s.events.push(e); recalculate(s);
-  }
+function replayState(events: Iterable<unknown>, o: LedgerReplayOptions): State {
+  const s = emptyState();
+  for (const raw of events) replayEvent(s, raw, o);
   return s;
+}
+function inventory(s: State): Omit<LedgerProjection, "events"> {
+  const record = project(s);
+  const unresolvedPermitEventSeqs = s.events.filter(e => e.payload.type === "submission-permitted" && !s.reservations.get(e.payload.reservationId)!.released).map(e => e.eventSeq);
+  return { projectionVersion: 2, ...(record ? { record } : {}), stages: [...s.stages.values()].map(({ binding: _b, intent: _i, ...st }) => clone(st)), violations: [...s.violations], unresolvedPermitEventSeqs };
 }
 export function replayLedger(events: readonly unknown[], o: LedgerReplayOptions = {}): LedgerProjection {
   const s = replayState(events, o);
-  const unresolvedPermitEventSeqs = s.events.filter(e => e.payload.type === "submission-permitted" && !s.reservations.get(e.payload.reservationId)!.released).map(e => e.eventSeq);
-  return { projectionVersion: 2, record: project(s), stages: [...s.stages.values()].map(({ binding: _b, intent: _i, ...st }) => clone(st)), events: clone(s.events), violations: [...s.violations], unresolvedPermitEventSeqs };
+  return { ...inventory(s), events: clone(s.events) };
+}
+function* parseEvents(raw: Buffer): Generator<BudgetLedgerEvent> {
+  check(raw.length === 0 || raw.at(-1) === 10, "truncated final ledger record; no automatic truncation permitted");
+  let start = 0;
+  for (let i = 0; i < raw.length; i++) {
+    check(i - start <= CONTRACT_LIMITS.bytes, "ledger line exceeds input limit");
+    if (raw[i] !== 10) continue;
+    check(i > start, "empty ledger record"); yield parseContractBytes("budget-event", raw.subarray(start, i)); start = i + 1;
+  }
+}
+function headSelector(value: unknown): LedgerHead {
+  const h = JSON.parse(canonicalJson(value)) as LedgerHead;
+  check(h !== null && typeof h === "object" && !Array.isArray(h) && Object.keys(h).length === 2 && Object.keys(h).every(k => k === "eventSeq" || k === "eventSha256"), "invalid ledger head selector");
+  check(Number.isSafeInteger(h.eventSeq) && h.eventSeq >= 0 && (h.eventSeq === 0 ? h.eventSha256 === null : typeof h.eventSha256 === "string" && /^[a-f0-9]{64}$/.test(h.eventSha256)), "invalid ledger head selector");
+  return h;
 }
 
 /** Must be called immediately before first broadcast; an old durable receipt alone is not current permission. */
@@ -542,6 +565,7 @@ export class BudgetLedger {
   private lock: string;
   private poisoned = false;
   private closed = false;
+  private replayActive = false;
   private raw: Buffer;
   private projection: LedgerProjection;
   private journalLockIdentity?: { dev: number; ino: number };
@@ -634,15 +658,8 @@ export class BudgetLedger {
     renameSync(temporary, path); this.syncDirectory();
   }
   private read(raw: Buffer): LedgerProjection {
-    check(raw.length === 0 || raw.at(-1) === 10, "truncated final ledger record; no automatic truncation permitted");
-    const events: BudgetLedgerEvent[] = [];
-    let start = 0;
-    for (let i = 0; i < raw.length; i++) {
-      check(i - start <= CONTRACT_LIMITS.bytes, "ledger line exceeds input limit");
-      if (raw[i] !== 10) continue;
-      check(i > start, "empty ledger record"); events.push(parseContractBytes("budget-event", raw.subarray(start, i))); start = i + 1;
-    }
-    return replayLedger(events, this.o);
+    const s = replayState(parseEvents(raw), this.o);
+    return { ...inventory(s), events: clone(s.events) };
   }
   view(): LedgerProjection { return clone(this.projection); }
   /**
@@ -673,6 +690,102 @@ export class BudgetLedger {
     check(same(marker, after), "durable ledger head changed during verification");
     this.assertStable(raw);
     return clone({ writer: this.o.writer, head, projectionHead: prefix, projection });
+  }
+  /**
+   * One synchronous read-only reconstruction operation. Cursor values are provisional until this method
+   * returns: the unrequested suffix and all artifact bytes are checked before sealing the result. The
+   * consumer must not publish a load result, repair a head, persist or submit inside the callback.
+   * No event history is copied per prefix, and evidence/proof caches never survive this operation.
+   * Full OS identity/freshness remain caller checks. File change tokens do not defeat privileged rewriting.
+   * Evidence adapters must authenticate immutable content; sequential rereads of arbitrary mutable adapters
+   * cannot establish that every external source was simultaneously unchanged at one instant.
+   */
+  withVerifiedReplay<T>(consume: (cursor: LedgerReplayCursor) => T, options: { expectedHead?: LedgerHead } = {}): T {
+    check(!this.replayActive, "reentrant ledger replay");
+    check(typeof consume === "function" && !nodeTypes.isProxy(consume), "invalid ledger replay consumer");
+    const input = JSON.parse(canonicalJson(options)) as typeof options;
+    check(input !== null && typeof input === "object" && !Array.isArray(input) && Object.keys(input).every(k => k === "expectedHead"), "invalid replay selectors");
+    const expected = input.expectedHead === undefined ? undefined : headSelector(input.expectedHead);
+    const raw = this.raw;
+    this.assertStable(raw);
+    const head = { eventSeq: this.projection.events.length, eventSha256: this.projection.events.at(-1)?.eventSha256 ?? null };
+    if (expected) check(same(expected, head), "stale expected ledger head");
+    const marker = this.readVerifiedHead(head), writer = clone(this.o.writer);
+    const paths = [this.o.path, `${this.o.path}.head`, this.lock, `${this.o.journal.path}.lock`];
+    const token = (path: string) => {
+      const x = lstatSync(path, { bigint: true });
+      check(x.isFile(), "replay file is not regular");
+      return [x.dev, x.ino, x.size, x.mtimeNs, x.ctimeNs, x.mode, x.uid, x.gid].join(":");
+    };
+    const tokens = paths.map(token);
+    const held = fstatSync(this.fd, { bigint: true });
+    let active = true, reading = false, failed = false, calls = 0;
+    const stable = () => {
+      check(!failed && !this.closed && !this.poisoned && this.raw === raw, "ledger replay changed or invalidated");
+      check(same(this.o.writer, writer), "ledger replay writer changed");
+      const current = fstatSync(this.fd, { bigint: true });
+      check(current.dev === held.dev && current.ino === held.ino && current.size === held.size, "held replay file changed");
+      check(paths.every((path, i) => token(path) === tokens[i]), "replay file changed during verification");
+    };
+    const original: LedgerReplayOptions = { readArtifact: this.o.readArtifact, verifyProof: this.o.verifyProof, verifyCost: this.o.verifyCost, verifyJournalAnchor: this.o.verifyJournalAnchor, verifyJournalIntent: this.o.verifyJournalIntent };
+    const evidence = new Map<string, Artifact>(), eventBytes = new Map<string, Uint8Array>();
+    let metadataBytes = 0, eventEvidenceBytes = 0;
+    const checked = <R>(f: () => R): R => { stable(); const result = f(); stable(); return result; };
+    const verification: LedgerReplayOptions = {
+      readArtifact: ref => {
+        const id = canonicalJson(ref), old = eventBytes.get(id);
+        if (old) return old;
+        const bytes = checked(() => bytesOf(ref, original));
+        eventEvidenceBytes += bytes.byteLength;
+        check(eventEvidenceBytes <= MAX_LEDGER_BYTES, "replay event evidence exceeds bounded storage size");
+        if (!evidence.has(id)) {
+          metadataBytes += Buffer.byteLength(id);
+          check(evidence.size < CONTRACT_LIMITS.nodes && metadataBytes <= MAX_LEDGER_BYTES, "replay evidence references exceed bound");
+          evidence.set(id, clone(ref));
+        }
+        eventBytes.set(id, bytes); return bytes;
+      },
+      ...(original.verifyProof ? { verifyProof: (request, bytes) => checked(() => original.verifyProof!(request, bytes)) } : {}),
+      ...(original.verifyCost ? { verifyCost: (cost, bytes) => checked(() => original.verifyCost!(cost, bytes)) } : {}),
+      ...(original.verifyJournalAnchor ? { verifyJournalAnchor: a => checked(() => original.verifyJournalAnchor!(a)) } : {}),
+      ...(original.verifyJournalIntent ? { verifyJournalIntent: (a, key, seq) => checked(() => original.verifyJournalIntent!(a, key, seq)) } : {}),
+    };
+    const state = emptyState(), events = parseEvents(raw);
+    let cached: Omit<LedgerProjection, "events"> | undefined;
+    const advance = (prefix: LedgerHead) => {
+      check(prefix.eventSeq >= state.events.length && prefix.eventSeq <= head.eventSeq, "replay prefix regressed or exceeds head");
+      while (state.events.length < prefix.eventSeq) {
+        const next = events.next(); check(!next.done, "missing replay event");
+        try { replayEvent(state, next.value, verification); }
+        finally { eventBytes.clear(); eventEvidenceBytes = 0; }
+        cached = undefined;
+      }
+      check(prefix.eventSha256 === (state.events.at(-1)?.eventSha256 ?? null), "ledger prefix does not match history");
+    };
+    const cursor: LedgerReplayCursor = Object.freeze({ at: (value: LedgerHead) => {
+      try {
+        check(active && !reading && !failed, "inactive or reentrant replay cursor");
+        check(++calls <= 262_144, "replay prefix request limit");
+        reading = true; stable(); const prefix = headSelector(value); advance(prefix);
+        cached ??= JSON.parse(canonicalJson(inventory(state))) as Omit<LedgerProjection, "events">; stable();
+        return clone({ writer, head, projectionHead: prefix, projection: cached });
+      } catch (error) { failed = true; throw error; }
+      finally { reading = false; }
+    } });
+    this.replayActive = true;
+    try {
+      let value: T;
+      try { value = consume(cursor); } finally { active = false; }
+      // Also rejects promises, functions, accessors, proxies and oversized expanded results.
+      const result = JSON.parse(canonicalJson(value)) as T;
+      stable(); advance(head); cached ??= JSON.parse(canonicalJson(inventory(state))) as Omit<LedgerProjection, "events">;
+      check(events.next().done, "replay history exceeds held head");
+      for (const ref of evidence.values()) checked(() => bytesOf(ref, original));
+      this.assertStable(raw);
+      check(same(marker, this.readVerifiedHead(head)), "durable ledger head changed during replay");
+      stable(); this.assertStable(raw);
+      return result;
+    } finally { active = false; this.replayActive = false; }
   }
   private readVerifiedHead(expected: LedgerHead): { dev: number; ino: number; sha256: string } {
     const path = `${this.o.path}.head`;
