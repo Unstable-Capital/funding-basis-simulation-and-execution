@@ -14,11 +14,16 @@ export type { Network, JournalRange, Selection };
 export interface Token { address: string; symbol: string; decimals: number }
 export interface Ref { action: string; seq: number; step?: number; intent?: number }
 export interface SwapSpec { direction: "buy" | "sell"; collateral: Token; stable: Token; morpho: string }
+export interface SystemWithdrawal {
+  chain: "base" | "ethereum"; fromBlock: number; hlNonce: number; amountBaseUnits: string;
+  recipient: string; mintMode: "forwarded" | "self"; maxFeeBaseUnits: string;
+  messageNonce?: string; destinationTx?: string;
+}
 export interface Transaction {
   chainId: number; hash: string; refs: Ref[]; identity: "signed-owner" | "journal-reference";
   sender?: string; destination?: string; nonce?: number; journalBlock?: number;
   role: "open" | "close" | "swap" | "approval" | "borrow" | "repay" | "bridge" | "cancellation" | "other";
-  swap?: SwapSpec; issue?: string;
+  swap?: SwapSpec; systemWithdrawal?: SystemWithdrawal; issue?: string;
 }
 export interface RunSnapshot {
   sha256: string; throughSeq: number; range?: JournalRange; episodes: string[];
@@ -75,7 +80,9 @@ export async function runSnapshot(path: string, selection: Selection, o: { accou
     const old = txs.get(id);
     if (old) {
       old.refs.push(...t.refs.filter(r => !old.refs.some(x => x.action === r.action && x.seq === r.seq)));
-      if (old.identity === "journal-reference" && t.identity === "signed-owner") txs.set(id, { ...t, refs: old.refs });
+      if (t.issue && !old.issue) old.issue = t.issue;
+      if (old.systemWithdrawal && t.systemWithdrawal && JSON.stringify(old.systemWithdrawal) !== JSON.stringify(t.systemWithdrawal)) old.issue = "system_metadata_conflict";
+      if (old.identity === "journal-reference" && t.identity === "signed-owner") txs.set(id, { ...t, refs: old.refs, ...(old.issue && { issue: old.issue }) });
     } else txs.set(id, t);
     if (txs.size > LIMITS.transactions) throw new Error("run evidence: select at most 500 transactions");
   };
@@ -145,7 +152,18 @@ export async function runSnapshot(path: string, selection: Selection, o: { accou
       for (const field of ["sourceTx", "destinationTx"]) {
         const h = r.data[field]; if (!hash(h)) continue;
         const hyper = (field === "sourceTx") === (data.direction === "fromHyperCore");
-        add({ hash: h.toLowerCase(), chainId: hyper ? addresses.hyperEvm.chainId : addresses.evm.chainId, refs: [{ action: id, seq: r.seq }], identity: "journal-reference", role: "bridge" });
+        const t: Transaction = { hash: h.toLowerCase(), chainId: hyper ? addresses.hyperEvm.chainId : addresses.evm.chainId, refs: [{ action: id, seq: r.seq }], identity: "journal-reference", role: "bridge" };
+        if (field === "sourceTx" && data.direction === "fromHyperCore") {
+          const uint = (v: unknown) => (typeof v === "string" && /^\d{1,78}$/.test(v)) || (typeof v === "number" && Number.isSafeInteger(v) && v >= 0);
+          const fromBlock = uint(data.hyperEvmFromBlock) ? Number(data.hyperEvmFromBlock) : NaN;
+          // This is only an eligibility hint. The public source call is independently checked before any proof.
+          const fixed = ["network", "chain", "direction", "recipient", "amount", "fee", "hlNonce", "hyperEvmFromBlock", "withdrawMint", "burnAmount", "sourceTx", "messageNonce", "destinationTx"];
+          const consistent = fixed.every(k => new Set(group.filter(x => x.data[k] !== undefined).map(x => String(x.data[k]).toLowerCase())).size <= 1);
+          if (consistent && Number.isSafeInteger(fromBlock) && fromBlock >= 0 && Number.isSafeInteger(data.hlNonce) && data.hlNonce >= 0 && uint(data.amount) && uint(data.burnAmount) && BigInt(data.amount) > 0n && BigInt(data.amount) === BigInt(data.burnAmount) && uint(data.fee) && BigInt(data.fee) < BigInt(data.amount) && ["forwarded", "self"].includes(data.withdrawMint) && (data.messageNonce === undefined || hash(data.messageNonce)) && (data.destinationTx === undefined || hash(data.destinationTx))) {
+            t.systemWithdrawal = { chain: data.chain, fromBlock, hlNonce: data.hlNonce, amountBaseUnits: String(data.amount), recipient: data.recipient.toLowerCase(), mintMode: data.withdrawMint, maxFeeBaseUnits: String(data.fee), ...(data.messageNonce && { messageNonce: data.messageNonce.toLowerCase() }), ...(data.destinationTx && { destinationTx: data.destinationTx.toLowerCase() }) };
+          } else t.issue = "system_metadata_unproven";
+        }
+        add(t);
       }
     }
   }

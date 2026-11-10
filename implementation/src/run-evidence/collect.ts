@@ -1,11 +1,13 @@
-/** Post-run public reads only. No signer, journal writer, exchange action or trading-path import. */
+/** Post-run public reads only. No signer, journal writer or exchange action. */
 import { decodeEventLog, erc20Abi } from "viem";
 import { createHash } from "node:crypto";
 import { decimal, units, type Candidate } from "../execution-gaps/model.ts";
+import { collectSystemExecution, type SystemEvidence } from "./system.ts";
 import { LIMITS, type Network, type RunSnapshot, type Transaction } from "./model.ts";
 
 export interface ReadSources {
-  evm(chainId: number, method: "eth_chainId" | "eth_getTransactionReceipt" | "eth_getBlockByHash", params: unknown[], signal: AbortSignal): Promise<unknown>;
+  evm(chainId: number, method: "eth_chainId" | "eth_getTransactionReceipt" | "eth_getBlockByHash" | "eth_blockNumber" | "eth_getBlockByNumber" | "eth_getSystemTxsByBlockHash", params: unknown[], signal: AbortSignal): Promise<unknown>;
+  cctp?(sourceHash: string, signal: AbortSignal): Promise<unknown>;
   info(body: { type: "orderStatus" | "userFillsByTime" | "userFunding"; [key: string]: unknown }, signal: AbortSignal): Promise<unknown>;
 }
 export interface GasEvidence {
@@ -20,6 +22,7 @@ export interface SwapFlow {
 }
 export interface EvmEvidence extends Transaction {
   coverage: "verified" | "incomplete" | "unavailable"; issue?: string; receiptStatus?: "success" | "reverted";
+  receiptAvailability?: "available" | "missing" | "unsupported-system"; systemExecution?: SystemEvidence;
   withinWindow?: boolean;
   block?: { number: number; hash: string; timeMs: number; resolutionMs: 1000 }; gas?: GasEvidence; swapFlow: SwapFlow;
 }
@@ -42,7 +45,7 @@ export interface RunEvidenceReport {
   schemaVersion: 1; generatedAt: string; network: Network; account: string; evmAccount: string;
   journal: Pick<RunSnapshot, "sha256" | "throughSeq" | "range" | "episodes" | "scope" | "window" | "omittedBridgeRecords">;
   evmTransactions: EvmEvidence[]; hyperliquid: { orders: OrderEvidence[]; funding: FundingEvidence };
-  coverage: { evm: { selected: number; verified: number; missing: number }; swaps: { selected: number; verified: number; missing: number }; orders: { selected: number; verified: number; missing: number }; funding: FundingEvidence["coverage"] };
+  coverage: { ordinaryReceipts: { selected: number; verified: number; missing: number; systemUnavailableByDesign: number }; systemExecutions: { selected: number; membershipVerified: number; attested: number; mintVerified: number; gasUnknown: number }; evm: { selected: number; verified: number; missing: number }; swaps: { selected: number; verified: number; missing: number }; orders: { selected: number; verified: number; missing: number }; funding: FundingEvidence["coverage"] };
   summary: { readCalls: number; decodedResponseBytes: number; budgetExhausted: boolean; unresolved: number; gasByNativeAsset: { nativeAsset: "ETH" | "HYPE"; payer: "evm-account"; reportedWei?: string; complete: boolean }[] };
   qualifications: string[];
 }
@@ -124,7 +127,19 @@ export async function collectRunEvidence(snapshot: RunSnapshot, sources: ReadSou
       if (t.identity === "signed-owner" && t.sender !== evmAccount) throw new Error("receipt_mismatch");
       if (numberHex(await read(`chain:${t.chainId}`, signal => sources.evm(t.chainId, "eth_chainId", [], signal))) !== t.chainId) throw new Error("wrong_chain");
       const value = await read(`receipt:${t.chainId}:${t.hash}`, signal => sources.evm(t.chainId, "eth_getTransactionReceipt", [t.hash], signal));
-      if (value === null) throw new Error("receipt_missing");
+      if (value === null) {
+        e.receiptAvailability = "missing";
+        if (t.systemWithdrawal) {
+          e.systemExecution = await collectSystemExecution(t, sources, read, { network: o.network, account, evmAccount, now });
+          if (e.systemExecution.membership === "verified") {
+            e.receiptAvailability = "unsupported-system"; e.block = e.systemExecution.block;
+            e.withinWindow = e.block!.timeMs >= snapshot.window.startTime && e.block!.timeMs <= snapshot.window.endTime;
+            e.coverage = "incomplete"; e.issue = "system_gas_unknown"; continue;
+          }
+        }
+        throw new Error("receipt_missing");
+      }
+      e.receiptAvailability = "available";
       const r = object(value);
       if (hash(r.transactionHash) !== t.hash || (t.sender && address(r.from) !== t.sender) || (t.destination && address(r.to) !== t.destination) || r.status !== "0x0" && r.status !== "0x1") throw new Error("receipt_mismatch");
       const number = numberHex(r.blockNumber); const blockHash = hash(r.blockHash);
@@ -239,7 +254,7 @@ export async function collectRunEvidence(snapshot: RunSnapshot, sources: ReadSou
   const { transactions: _, orders: __, ...journal } = snapshot;
   const swaps = evmTransactions.filter(t => t.receiptStatus !== "reverted" && (t.role === "open" || t.role === "close" || t.role === "swap"));
   const verifiedSwaps = swaps.filter(t => t.swapFlow.coverage === "verified-net-swap-flow").length;
-  return { schemaVersion: 1, generatedAt: new Date(now).toISOString(), network: o.network, account, evmAccount, journal, evmTransactions, hyperliquid: { orders, funding }, coverage: { evm: { selected: evmTransactions.length, verified: evmTransactions.length - evmMissing, missing: evmMissing }, swaps: { selected: swaps.length, verified: verifiedSwaps, missing: swaps.length - verifiedSwaps }, orders: { selected: orders.length, verified: orders.filter(e => e.coverage === "verified").length, missing: orderMissing }, funding: funding.coverage }, summary: { readCalls, decodedResponseBytes, budgetExhausted, unresolved: evmMissing + orderMissing + swaps.length - verifiedSwaps + Number(funding.coverage !== "reported-window") + snapshot.omittedBridgeRecords, gasByNativeAsset: totals }, qualifications: [
+  return { schemaVersion: 1, generatedAt: new Date(now).toISOString(), network: o.network, account, evmAccount, journal, evmTransactions, hyperliquid: { orders, funding }, coverage: { ordinaryReceipts: { selected: evmTransactions.filter(e => e.receiptAvailability !== "unsupported-system").length, verified: evmTransactions.filter(e => e.receiptStatus !== undefined).length, missing: evmTransactions.filter(e => e.receiptStatus === undefined && e.receiptAvailability !== "unsupported-system").length, systemUnavailableByDesign: evmTransactions.filter(e => e.receiptAvailability === "unsupported-system").length }, systemExecutions: { selected: evmTransactions.filter(e => e.systemWithdrawal).length, membershipVerified: evmTransactions.filter(e => e.systemExecution?.membership === "verified").length, attested: evmTransactions.filter(e => ["iris-attested", "mint-verified"].includes(e.systemExecution?.outcome ?? "")).length, mintVerified: evmTransactions.filter(e => e.systemExecution?.outcome === "mint-verified").length, gasUnknown: evmTransactions.filter(e => e.systemExecution?.gas.coverage === "unknown").length }, evm: { selected: evmTransactions.length, verified: evmTransactions.length - evmMissing, missing: evmMissing }, swaps: { selected: swaps.length, verified: verifiedSwaps, missing: swaps.length - verifiedSwaps }, orders: { selected: orders.length, verified: orders.filter(e => e.coverage === "verified").length, missing: orderMissing }, funding: funding.coverage }, summary: { readCalls, decodedResponseBytes, budgetExhausted, unresolved: evmMissing + orderMissing + swaps.length - verifiedSwaps + Number(funding.coverage !== "reported-window") + snapshot.omittedBridgeRecords, gasByNativeAsset: totals }, qualifications: [
     "Read-only evidence, not a PnL statement or a trading-time safety bound. No hot-path queries, signing or journal mutation.",
     "Gas is native wei, ETH on Base/Ethereum and HYPE on HyperEVM; no gas/USD valuation is inferred. Partial sums are labeled incomplete. External relayer gas is not account spend.",
     "Base L1 fee absent is missing, not zero. Reverted receipts still spend gas. Unsupported blob/nonzero operator fee terms leave total unknown; no unreported fee components are invented.",
@@ -249,6 +264,7 @@ export async function collectRunEvidence(snapshot: RunSnapshot, sources: ReadSou
     "Funding is +USDC received / -USDC paid for the public account window, not exclusively the selected strategy. A scanned API window does not prove historical retention; empty history does not prove zero funding.",
     "Journal selection retains full context of touched episodes/bridge actions; older transaction context may be included. Missing bridge association is counted. Read calls are logical operations; an RPC operation can try up to three endpoints under one deadline.",
     "withinWindow uses actual receipt-block/fill time; false marks earlier/later context, not observation-window spend. Gas sums exclude known outside-window receipts. Order VWAP reconciles the entire order; use withinWindow fills for window-specific economics.",
-    "Bridge service/withdrawal fees, lending interest, token USD depegs, gas USD conversion and current unrealized PnL are unsupported here, not zero. This evidence must not be substituted for the engine's monetary limits.",
+    "HyperCore system membership, Iris outcome and destination mint are separate from ordinary receipts. Declared zero gas price does not prove zero native or HyperCore withdrawal cost; system gas stays unknown. Missing system scans never prove absence.",
+    "Except separately reported source-bound CCTP feeExecuted, bridge service/withdrawal fees, lending interest, token USD depegs, gas USD conversion and current unrealized PnL are unsupported here, not zero. This evidence must not be substituted for the engine's monetary limits.",
   ] };
 }
