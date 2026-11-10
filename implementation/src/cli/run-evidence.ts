@@ -28,7 +28,8 @@ async function main() {
   installProxyFromEnv();
   const report = await collectRunEvidence(snapshot, publicReadSources(rpcs, network), { account, evmAccount, network });
   const saved = writeRunReport(values.output, report);
-  console.log(`Run evidence: ${report.coverage.evm.verified}/${report.coverage.evm.selected} receipts, ${report.coverage.orders.verified}/${report.coverage.orders.selected} orders; ${report.summary.unresolved} unresolved evidence items.`);
+  const receipts = report.coverage.ordinaryReceipts, systems = report.coverage.systemExecutions;
+  console.log(`Run evidence: ${receipts.verified}/${receipts.selected} ordinary receipts, ${systems.membershipVerified}/${systems.selected} system memberships (${systems.mintVerified} destination mints verified; ${systems.gasUnknown} system gas costs unknown), ${report.coverage.orders.verified}/${report.coverage.orders.selected} orders; ${report.summary.unresolved} unresolved or qualified evidence items.`);
   console.log(`JSON: ${saved}`);
   if (report.summary.unresolved > 0) process.exitCode = 2;
 }
