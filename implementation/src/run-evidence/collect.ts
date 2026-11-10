@@ -1,6 +1,7 @@
 /** Post-run public reads only. No signer, journal writer or exchange action. */
 import { decodeEventLog, erc20Abi } from "viem";
 import { createHash } from "node:crypto";
+import { performance } from "node:perf_hooks";
 import { decimal, units, type Candidate } from "../execution-gaps/model.ts";
 import { collectSystemExecution, type SystemEvidence } from "./system.ts";
 import { LIMITS, type Network, type RunSnapshot, type Transaction } from "./model.ts";
@@ -98,19 +99,34 @@ export async function collectRunEvidence(snapshot: RunSnapshot, sources: ReadSou
   if (snapshot.transactions.length > LIMITS.transactions || snapshot.orders.length > LIMITS.orders) throw new Error("run evidence: selection exceeds limits");
   if (!Number.isSafeInteger(now) || !Number.isSafeInteger(snapshot.window.startTime) || !Number.isSafeInteger(snapshot.window.endTime) || snapshot.window.startTime < 0 || snapshot.window.endTime < snapshot.window.startTime || snapshot.window.endTime > now || snapshot.window.endTime - snapshot.window.startTime > LIMITS.windowMs) throw new Error("run evidence: invalid or future funding window");
   const totalMs = Math.min(o.totalMs ?? LIMITS.totalMs, LIMITS.totalMs); if (!(totalMs > 0)) throw new Error("run evidence: invalid deadline");
-  const deadline = Date.now() + totalMs; let readCalls = 0; let decodedResponseBytes = 0; let budgetExhausted = false; let records = 0;
+  const deadline = performance.now() + totalMs; let readCalls = 0; let decodedResponseBytes = 0; let budgetExhausted = false; let records = 0;
   const cache = new Map<string, Promise<unknown>>();
   const read = (key: string, f: (signal: AbortSignal) => Promise<unknown>): Promise<unknown> => {
+    if (budgetExhausted || performance.now() >= deadline) { budgetExhausted = true; return Promise.reject(new Error("budget_exhausted")); }
     const old = cache.get(key); if (old) return old;
     const result = (async () => {
-      const left = deadline - Date.now(); if (left <= 0 || readCalls >= LIMITS.requests) { budgetExhausted = true; throw new Error("budget_exhausted"); }
+      const started = performance.now();
+      if (started >= deadline || readCalls >= LIMITS.requests) { budgetExhausted = true; throw new Error("budget_exhausted"); }
+      const requestDeadline = Math.min(deadline, started + LIMITS.requestMs);
+      const cappedByTotal = requestDeadline === deadline;
       readCalls++; const controller = new AbortController(); let timer: ReturnType<typeof setTimeout> | undefined;
+      const expired = () => {
+        // A total-budget timer can fire slightly early because timers truncate fractional milliseconds.
+        // Its scheduled boundary, not a rounded wall-clock reading, determines budget exhaustion.
+        if (cappedByTotal || performance.now() >= deadline) budgetExhausted = true;
+        controller.abort(); return new Error("request_timeout");
+      };
+      const checkReply = () => { if (controller.signal.aborted || performance.now() >= requestDeadline) throw expired(); };
       try {
-        const value = await Promise.race([f(controller.signal), new Promise<never>((_, reject) => { timer = setTimeout(() => { controller.abort(); if (Date.now() >= deadline) budgetExhausted = true; reject(new Error("request_timeout")); }, Math.min(left, LIMITS.requestMs)); })]);
-        const encoded = JSON.stringify(value); if (encoded === undefined) throw new Error("invalid_response");
+        const timeout = new Promise<never>((_, reject) => { timer = setTimeout(() => reject(expired()), Math.max(0, requestDeadline - performance.now())); });
+        const value = await Promise.race([Promise.resolve().then(() => { checkReply(); return f(controller.signal); }), timeout]);
+        // Promise continuations can run before an already-due timer when a transport blocks the event loop.
+        checkReply();
+        const encoded = JSON.stringify(value); checkReply();
+        if (encoded === undefined) throw new Error("invalid_response");
         const size = Buffer.byteLength(encoded);
         if (size > LIMITS.responseBytes || decodedResponseBytes + size > LIMITS.responseBudgetBytes) { budgetExhausted = true; throw new Error("budget_exhausted"); }
-        decodedResponseBytes += size;
+        checkReply(); decodedResponseBytes += size;
         return value;
       }
       finally { if (timer) clearTimeout(timer); }
