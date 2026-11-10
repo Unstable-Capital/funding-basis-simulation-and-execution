@@ -104,7 +104,7 @@
  */
 import { HL_WITHDRAW_RESERVE_USD, maxWithdrawalUsd } from "../bridge/hypercore.ts";
 import { randomUUID } from "node:crypto";
-import { diagnosticClock, observedStrategyNav } from "../log/strategy-nav.ts";
+import { diagnosticClock, navReadQualification, observedStrategyNav, type NavReadWindow } from "../log/strategy-nav.ts";
 import { BRIDGE_KIND, transferFromJournal } from "../bridge/types.ts";
 import { errorLine } from "../chain/rpc.ts";
 import type { MarketConfig } from "../config/schema.ts";
@@ -118,7 +118,8 @@ import { MIN_ORDER_USD } from "../perp/venue.ts";
 import type { Step } from "../rebalance/policy.ts";
 import { countedState, distances, equity } from "../rebalance/policy.ts";
 import { lendingDistance, perpDistance } from "../strategy/targets.ts";
-import { creditBaseline, creditInFlight, ourArrivals, ourTransfers, pendingArrival, type Arrival } from "./arrivals.ts";
+import { creditBaseline, creditInFlight, ourArrivals, pendingArrival, transfersIn, type Arrival } from "./arrivals.ts";
+import { NavCreditVisibility, navBorrowShares } from "./nav-credit.ts";
 import { endingFault, EpisodeLog, fingerprint, keyId, mayRecord, NO_STAGED, openIntents, type EpisodeState } from "./episode.ts";
 import { diverges, expectedPost, staging, stagedAfter, stagingFor, stepProgress } from "./expect.ts";
 import { planEmergency, planFlat, planGoal, planHedge, planLocal, plansArrival, type GoalContext } from "./goals.ts";
@@ -130,6 +131,7 @@ import {
   ActionError,
   appliedPost,
   configHash,
+  EPISODE_DATA,
   EXECUTION,
   goalSchema,
   keyRef,
@@ -258,6 +260,8 @@ class EpisodeEngine implements Engine {
   private tickGoal?: Goal;
   /** Observation boundary only; separate engines may represent different accounts within one process. */
   private readonly observationScopeId = randomUUID();
+  private readonly navCredits: NavCreditVisibility;
+  private navReadWindow?: NavReadWindow;
   private stale?: string;
   private level?: RecoveryLevel;
 
@@ -265,6 +269,7 @@ class EpisodeEngine implements Engine {
     if (configHash(d.config) !== d.configHash) throw new Error("EngineDeps.configHash is not the hash of EngineDeps.config");
     this.log = new EpisodeLog(d.journal);
     this.market = d.config.markets[d.config.strategy.market]!;
+    this.navCredits = new NavCreditVisibility({ collateral: this.market.collateral.decimals, loan: this.market.loan.decimals });
     this.config = JSON.parse(JSON.stringify(d.config)) as Record<string, unknown>;
     // Our last receipt's block on this chain, so a restart never plans on a reading older than what it already did;
     // and the legs as our last steps left them, for a venue this process cannot read yet.
@@ -281,6 +286,7 @@ class EpisodeEngine implements Engine {
     const goal = goalSchema.parse(input);
     this.tickGoal = goal;
     this.snap = undefined;
+    this.navReadWindow = undefined;
     this.stale = undefined;
     this.level = undefined;
 
@@ -439,9 +445,11 @@ class EpisodeEngine implements Engine {
 
   /** Advance our transfers in flight (the bridge's status() moves them on: arrival, CHECK MANUALLY). */
   private async pollTransfers(): Promise<void> {
-    const open = this.d.journal.open(BRIDGE_KIND);
+    const inventory = this.d.journal.actions();
+    this.navCredits.prepare(inventory);
+    const open = inventory.filter(a => a.kind === BRIDGE_KIND && !a.done);
     if (open.length === 0) return;
-    const intents = ourTransfers(this.d.journal);
+    const intents = transfersIn(inventory);
     for (const a of open) {
       const o = intents.get(a.id);
       if (!o) continue;
@@ -491,6 +499,7 @@ class EpisodeEngine implements Engine {
    * steps left it, the venue it failed on (Hyperliquid for an outcome unknown: a reading contradicting our step) down.
    */
   private async read(ep?: EpisodeState, navQuiescent = false): Promise<EngineSnapshot | string> {
+    this.navReadWindow = undefined;
     const hlExpect = this.hlExpect;
     this.hlExpect = undefined;
     this.unshown = undefined;
@@ -500,12 +509,19 @@ class EpisodeEngine implements Engine {
       const readStartedAtMs = diagnosticClock(() => this.d.now()), readStarted = telemetryClock();
       const fresh = await (this.profile ? this.profile("read", "snapshot", profileMode(ep), () => this.d.readFresh(options)) : this.d.readFresh(options));
       const readCompletedAtMs = diagnosticClock(() => this.d.now()), readElapsedMs = telemetryClock() - readStarted;
+      this.navReadWindow = { readStartedAtMs, readCompletedAtMs, readElapsedMs, observedAtMs: readCompletedAtMs };
       telemetry(this.d.log, "snapshot", () => {
         const p = fresh.policy;
         const d = distances(p, this.d.targets);
         const counted = countedState(p, this.d.policy.maxEquityUsd);
         const total = equity(counted);
         const t = this.d.targets;
+        const navOptions = { collateralDecimals: this.market.collateral.decimals, loanDecimals: this.market.loan.decimals,
+          quiescent: navQuiescent, creditsVisible: true, observationScopeId: this.observationScopeId, readStartedAtMs, readCompletedAtMs, readElapsedMs, observedAtMs: diagnosticClock(() => this.d.now()) };
+        const eligible = observedStrategyNav(fresh, navOptions);
+        // Only a fully eligible fresh read can advance diagnostic credit evidence. No fallback or stale read does.
+        const strategyNav = eligible.status === "observed" && !this.navCredits.observe(fresh)
+          ? observedStrategyNav(fresh, { ...navOptions, creditsVisible: false }) : eligible;
         return { context: "read", status: fresh.down.base || fresh.down.hl ? "partial" : "fresh", configHash: this.d.configHash,
           down: { base: !!fresh.down.base, hl: !!fresh.down.hl }, baseBlock: fresh.prices.block, hlAt: fresh.hlAt,
           policy: { collateral: p.collateral, debt: p.debt, short: p.short, margin: p.margin, freeMargin: p.freeMargin, wallet: p.wallet, oracle: p.oracle, mark: p.mark, mid: p.mid, ratio: p.ratio, lot: fresh.lot, walletCollateral: p.walletCollateral, perpLeverage: p.perpLeverage, entryPrice: p.entryPrice, inFlight: p.inFlight, cross: p.cross },
@@ -513,8 +529,7 @@ class EpisodeEngine implements Engine {
           leverage: total > 0 ? counted.collateral * counted.ratio * counted.mark / total : null,
           targets: { targetLtv: t.targetLtv, perpMarginRatio: t.perpMarginRatio, leverage: t.leverage, lltv: t.lltv, maintenanceMargin: t.maintenanceMargin, lending: t.lending, perp: t.perp, relever: t.relever },
           maxNetDeltaRatio: this.d.policy.maxNetDeltaRatio, minTransferUsd: this.d.policy.minTransferUsd, staged: fresh.staged, rates: fresh.rates,
-          strategyNav: observedStrategyNav(fresh, { collateralDecimals: this.market.collateral.decimals, loanDecimals: this.market.loan.decimals,
-            quiescent: navQuiescent, observationScopeId: this.observationScopeId, readStartedAtMs, readCompletedAtMs, readElapsedMs, observedAtMs: diagnosticClock(() => this.d.now()) }) };
+          strategyNav };
       }, ep ? { episode: ep.id } : {});
       if (hlExpect && fresh.down.hl) this.unshown = hlExpect;
       this.snap = this.withConfirmed(fresh);
@@ -524,6 +539,7 @@ class EpisodeEngine implements Engine {
       rethrowSubmissionDenial(err);
       if (isKill(err)) throw err;
       telemetry(this.d.log, "snapshot", () => ({ context: "read", status: "unavailable", configHash: this.d.configHash, down: { base: true, hl: true } }), ep ? { episode: ep.id } : {});
+      this.navReadWindow = undefined;
       const unknown = err instanceof ActionError && err.failure === "unknown";
       this.failure = unknown ? "unknown" : "unread";
       const why = unknown ? `outcome unknown: ${err.message}` : `cannot read the venues: ${errorLine(err)}`;
@@ -1071,7 +1087,7 @@ class EpisodeEngine implements Engine {
       let res: ActionResult | undefined;
       let err: ActionError | undefined;
       const context = { episode: ep.id, step: index, attempt, log: this.d.log, oracle: snap.policy.oracle, evmChainId: this.d.config.chains[this.market.chain]!.chainId };
-      const started = telemetryClock();
+      const started = telemetryClock(), readStartedAtMs = diagnosticClock(() => this.d.now());
       telemetry(this.d.log, "attempt", () => ({ phase: "start", operation: step.kind }), context);
       try {
         res = act ? await withTelemetry(context, () => this.profile ? this.profile("action", step.kind, profileMode(ep, retries > 0 || remainders > 0), () => act(ctx)) : act(ctx)) : { kind: "done", observed: {}, prices: { ts: this.d.now() }, costUsd: 0 };
@@ -1081,9 +1097,16 @@ class EpisodeEngine implements Engine {
       }
       telemetry(this.d.log, "attempt", () => ({ phase: "end", operation: step.kind, durationMs: telemetryClock() - started, outcome: res?.kind ?? err?.failure ?? "error" }), context);
       ep = this.log.load(ep.id);
+      const rawObserved = res?.observed ?? err?.observed;
+      const readCompletedAtMs = diagnosticClock(() => this.d.now());
+      const ownPrices = res && "prices" in res ? res.prices : undefined;
+      const ownMark = ownPrices && ownPrices.ts >= readStartedAtMs && ownPrices.ts <= readCompletedAtMs ? ownPrices.mark : undefined;
+      const readEvidence = EPISODE_DATA.done.shape.observedRead.safeParse({ readStartedAtMs, readCompletedAtMs, readElapsedMs: telemetryClock() - started,
+        ...(ownMark !== undefined && { mark: ownMark }) });
+      const observedRead = rawObserved && [rawObserved.freeMargin, rawObserved.rawMargin, rawObserved.short].every(n => typeof n === "number" && Number.isFinite(n)) && readEvidence.success ? readEvidence.data : undefined;
       if (res?.kind === "done") {
         const prices = { ...snap.prices, ...defined(res.prices) } as PriceStamp;
-        this.log.append(ep.id, "done", { observed: res.observed, prices, costUsd: res.costUsd, ...(res.transferId && { transferId: res.transferId }) }, index);
+        this.log.append(ep.id, "done", { observed: res.observed, prices, costUsd: res.costUsd, ...(observedRead && { observedRead }), ...(res.transferId && { transferId: res.transferId }) }, index);
         if (res.prices.block !== undefined) this.minBlock = Math.max(this.minBlock ?? 0, res.prices.block);
         const expect = this.stepExpect(this.log.load(ep.id), index);
         this.confirm(step, res.observed, expect);
@@ -1094,7 +1117,7 @@ class EpisodeEngine implements Engine {
       const error = res ? (res.kind === "partial" ? "filled short of the target" : "the venue no longer shows ctx.pre: nothing was done") : err!.message;
       const observed = res?.observed ?? err?.observed;
       const costUsd = res && res.kind === "partial" ? res.costUsd : (err?.costUsd ?? 0);
-      const failed: StepFailed = { class: cls, attempt, error, costUsd, ...(observed && { observed }) };
+      const failed: StepFailed = { class: cls, attempt, error, costUsd, ...(observed && { observed }), ...(observedRead && { observedRead }) };
       let controlError: string | undefined;
       if (err instanceof RepayWalletShortfall && step.kind === "repay" && !restoresHedge(ep.plan.kind)) {
         try { recordRepayFailure(this.d.journal, ep, index, attempt, failed); }
@@ -1602,6 +1625,13 @@ class EpisodeEngine implements Engine {
    */
   private ctx(ep: EpisodeState, index: number, step: Step, attempt: number, pre: LegState, slippageBps?: number, hlAt?: number): ActionContext {
     const id = ep.id;
+    const fresh = this.snap && !this.stale && this.navReadWindow && navReadQualification(this.snap, { ...this.navReadWindow, observedAtMs: diagnosticClock(() => this.d.now()) }) === undefined;
+    const borrowShares = fresh ? navBorrowShares(this.snap!, this.market.collateral.decimals, this.market.loan.decimals) : undefined;
+    const candidate = fresh ? { base: this.snap!.down.base === undefined, hl: this.snap!.down.hl === undefined, prices: { ...this.snap!.prices },
+      ...(this.snap!.down.base === undefined && Number.isFinite(this.snap!.policy.walletCollateral) && this.snap!.policy.walletCollateral! >= 0 && { walletCollateral: this.snap!.policy.walletCollateral }),
+      ...(borrowShares !== undefined && { borrowShares }) } : undefined;
+    const parsed = EPISODE_DATA.intent.shape.preRead.safeParse(candidate);
+    const preRead = parsed.success ? parsed.data : undefined;
     return {
       episode: id,
       step: index,
@@ -1615,7 +1645,7 @@ class EpisodeEngine implements Engine {
         const now = this.log.load(id);
         const s = now.steps.find((x) => x.index === index);
         if (!mayRecord(s, key)) throw new Error(`step ${index} of ${id} has an open key: ${keyId(s!.intents[openIntents(s)[0]!]!.key)}`);
-        this.log.append(id, "intent", { target: step, attempt, pre, expectedPost: expectedPost(key, pre, this.market), key, staged: stagedAfter(key, now, index, step, this.market) }, index);
+        this.log.append(id, "intent", { target: step, attempt, pre, ...(preRead && { preRead }), expectedPost: expectedPost(key, pre, this.market), key, staged: stagedAfter(key, now, index, step, this.market) }, index);
       },
       settled: (key, s) => {
         const now = this.log.load(id);

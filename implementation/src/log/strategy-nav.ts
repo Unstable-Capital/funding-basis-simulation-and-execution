@@ -9,7 +9,7 @@ const finite = z.number().finite();
 export const strategyNavSchema = z.object({
   schemaVersion: z.literal(1), basis: z.literal(NAV_BASIS), observationScopeId: z.uuid(),
   status: z.enum(["observed", "unavailable"]), usd: finite.nullable(),
-  reason: z.enum(["active-or-unresolved", "venue-unavailable", "in-flight", "unsupported-account", "invalid-clock", "stale-read", "invalid-balances"]).nullable(),
+  reason: z.enum(["active-or-unresolved", "venue-unavailable", "in-flight", "bridge-credit-unverified", "unsupported-account", "invalid-clock", "stale-read", "invalid-balances"]).nullable(),
   abstraction: z.enum(["default", "disabled", "unifiedAccount"]).nullable(),
   readWindow: z.object({ startedAtMs: finite.nullable(), completedAtMs: finite.nullable(), elapsedMs: finite.nullable(), observedAtMs: finite.nullable(), maxAgeMs: z.literal(NAV_MAX_READ_AGE_MS) }).strict(),
   components: z.object({ collateralUsd: finite.nonnegative(), debtUsd: finite.nonnegative(), walletStablesUsd: finite.nonnegative(), perpEquityUsd: finite, freeSpotUsdc: finite.nonnegative() }).strict().optional(),
@@ -30,12 +30,28 @@ export const strategyNavSchema = z.object({
 });
 export type StrategyNav = z.infer<typeof strategyNavSchema>;
 export interface NavObservation {
-  collateralDecimals: number; loanDecimals: number; quiescent: boolean; observationScopeId: string;
+  collateralDecimals: number; loanDecimals: number; quiescent: boolean; creditsVisible: boolean; observationScopeId: string;
   readStartedAtMs: number; readCompletedAtMs: number; readElapsedMs: number; observedAtMs: number;
 }
 export function diagnosticClock(now: () => number): number { try { return now(); } catch { return NaN; } }
 const nonnegative = (n: unknown): n is number => typeof n === "number" && Number.isFinite(n) && n >= 0;
 const nullable = (n: number) => Number.isFinite(n) ? n : null;
+export type NavReadWindow = Pick<NavObservation, "readStartedAtMs" | "readCompletedAtMs" | "readElapsedMs" | "observedAtMs">;
+export function localReadQualification(o: NavReadWindow): "invalid-clock" | "stale-read" | undefined {
+  if (![o.readStartedAtMs, o.readCompletedAtMs, o.readElapsedMs, o.observedAtMs].every(nonnegative) || o.readCompletedAtMs < o.readStartedAtMs || o.observedAtMs < o.readCompletedAtMs) return "invalid-clock";
+  if (o.readElapsedMs > NAV_MAX_READ_AGE_MS || o.observedAtMs - o.readStartedAtMs > NAV_MAX_READ_AGE_MS) return "stale-read";
+}
+/** A conservative bound on all actual readbacks made inside one action; mark is that result's own, when supplied. */
+export const observedActionReadSchema = z.object({ readStartedAtMs: finite.nonnegative(), readCompletedAtMs: finite.nonnegative(), readElapsedMs: finite.nonnegative(), mark: finite.positive().optional() })
+  .strict().refine(v => localReadQualification({ ...v, observedAtMs: v.readCompletedAtMs }) === undefined, "unqualified action read window");
+
+/** Shared by NAV emission and provenance captured for later credit-visibility reconstruction. */
+export function navReadQualification(s: EngineSnapshot, o: NavReadWindow): "invalid-clock" | "stale-read" | undefined {
+  const local = localReadQualification(o); if (local) return local;
+  const clocks = [o.readStartedAtMs, o.readCompletedAtMs, o.readElapsedMs, o.observedAtMs, s.hlAt, s.prices.ts];
+  if (!clocks.every(nonnegative) || o.readCompletedAtMs < o.readStartedAtMs || o.observedAtMs < o.readCompletedAtMs || s.hlAt! > o.readCompletedAtMs || s.prices.ts > o.readCompletedAtMs) return "invalid-clock";
+  if (o.readElapsedMs > NAV_MAX_READ_AGE_MS || o.observedAtMs - Math.min(o.readStartedAtMs, s.hlAt!, s.prices.ts) > NAV_MAX_READ_AGE_MS) return "stale-read";
+}
 
 export function observedStrategyNav(s: EngineSnapshot, o: NavObservation): StrategyNav {
   const account = s.balances.hyperliquid;
@@ -46,10 +62,10 @@ export function observedStrategyNav(s: EngineSnapshot, o: NavObservation): Strat
   if (!o.quiescent) return missing("active-or-unresolved");
   if (s.down.base !== undefined || s.down.hl !== undefined) return missing("venue-unavailable");
   if (s.inFlight.length || s.policy.inFlight) return missing("in-flight");
+  if (!o.creditsVisible) return missing("bridge-credit-unverified");
   if (!abstraction) return missing("unsupported-account");
-  const clocks = [o.readStartedAtMs, o.readCompletedAtMs, o.readElapsedMs, o.observedAtMs, s.hlAt, s.prices.ts];
-  if (!clocks.every(nonnegative) || o.readCompletedAtMs < o.readStartedAtMs || o.observedAtMs < o.readCompletedAtMs || s.hlAt! > o.readCompletedAtMs || s.prices.ts > o.readCompletedAtMs) return missing("invalid-clock");
-  if (o.readElapsedMs > NAV_MAX_READ_AGE_MS || o.observedAtMs - Math.min(o.readStartedAtMs, s.hlAt!, s.prices.ts) > NAV_MAX_READ_AGE_MS) return missing("stale-read");
+  const readReason = navReadQualification(s, o);
+  if (readReason) return missing(readReason);
   if (![o.collateralDecimals, o.loanDecimals].every(n => Number.isInteger(n) && n >= 0 && n <= 36)) return missing("invalid-balances");
   const raw = s.balances.lendingPosition;
   if (typeof raw.collateral !== "bigint" || raw.collateral < 0n || typeof raw.debt !== "bigint" || raw.debt < 0n) return missing("invalid-balances");

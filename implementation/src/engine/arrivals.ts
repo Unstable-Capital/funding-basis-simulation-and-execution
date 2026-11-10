@@ -20,8 +20,14 @@ export interface Arrival {
 
 /** The bridge intent that started each journaled transfer of ours (by the transferId its settlement names), with that intent's journal seq. */
 export function ourTransfers(journal: Journal): Map<string, OpenAction & { seq: number }> {
+  return transfersIn(journal.actions(EPISODE_KIND));
+}
+
+/** Same association from an inventory already folded by the caller; no journal read. */
+export function transfersIn(actions: readonly JournalAction[]): Map<string, OpenAction & { seq: number }> {
   const out = new Map<string, OpenAction & { seq: number }>();
-  for (const a of journal.actions(EPISODE_KIND)) {
+  for (const a of actions) {
+    if (a.kind !== EPISODE_KIND) continue;
     const intents = new Map<number, typeof a.steps>();
     for (const e of a.steps) {
       const name = parseEpisodeStep(e.step);

@@ -14,6 +14,7 @@
 import { createHash } from "node:crypto";
 import { keccak256, stringToHex, type Address, type Hex, type PublicClient } from "viem";
 import { z } from "zod";
+import { observedActionReadSchema } from "../log/strategy-nav.ts";
 import type { Direction, Transfer } from "../bridge/types.ts";
 import type { Config, MarketConfig } from "../config/schema.ts";
 import type { ClosePlan, OpenPlan } from "../executor/executor.ts";
@@ -326,7 +327,10 @@ export const EPISODE_DATA = {
    * or re-add takes it off, a cancel and most keys leave it). A step records its next key only once the previous one
    * settled, except a cancel (cancelOf) beside its open txs (see ActionContext.record).
    */
-  intent: z.strictObject({ target: stepSchema, attempt: count, pre: legStateSchema, expectedPost: legStateSchema, key: actionKeySchema, staged: stagedSchema }),
+  intent: z.strictObject({ target: stepSchema, attempt: count, pre: legStateSchema, expectedPost: legStateSchema, key: actionKeySchema, staged: stagedSchema,
+    /** Diagnostic provenance only. Legacy or resumed intents may have no fresh pre-read. */
+    preRead: z.strictObject({ base: z.boolean(), hl: z.boolean(), prices: priceStampSchema, walletCollateral: z.number().finite().nonnegative().optional(), borrowShares: z.string().regex(/^[1-9][0-9]{0,77}$/).optional() })
+      .refine(v => (v.base || (v.walletCollateral === undefined && v.borrowShares === undefined)) && (v.borrowShares === undefined || v.walletCollateral !== undefined), "principal/collateral provenance requires a fresh complete Base observation").optional() }),
   /**
    * The known outcome of the step's `intent`-th intent: journaled by the action as it learns it, by settle() on resume
    * (both `engine`), or by `lfa resolve --applied|--none` (`operator`). An intent without one is open.
@@ -336,9 +340,9 @@ export const EPISODE_DATA = {
     z.strictObject({ ...settledBy, ...knownSettlementSchema.options[1].shape }),
   ]),
   /** The step reached its target, its keys settled: it is closed. */
-  done: z.strictObject({ observed: legStateSchema, prices: priceStampSchema, costUsd: z.number(), transferId: z.string().optional() }),
+  done: z.strictObject({ observed: legStateSchema, prices: priceStampSchema, costUsd: z.number(), transferId: z.string().optional(), observedRead: observedActionReadSchema.optional() }),
   /** One attempt failed (a partial fill too: `done` would close the step). `costUsd`: paid anyway (a revert's gas, a partial fill's fees). */
-  failed: z.strictObject({ class: z.enum(FAILURE_CLASSES), attempt: count, error: z.string(), costUsd: z.number(), observed: legStateSchema.optional() }),
+  failed: z.strictObject({ class: z.enum(FAILURE_CLASSES), attempt: count, error: z.string(), costUsd: z.number(), observed: legStateSchema.optional(), observedRead: observedActionReadSchema.optional() }),
   /** A drill fault fired in `attempt`, journaled before it is applied (before a kill): A11 counts these; loadFaults does not re-arm them. */
   fault: z.strictObject({ attempt: count, point: faultPointSchema, kind: z.enum(FAULT_KINDS) }),
   /** Only on divergence, a new emergency or an infeasible step; `count` ≤ engine.maxReplans. */
