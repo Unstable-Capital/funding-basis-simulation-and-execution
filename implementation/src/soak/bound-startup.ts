@@ -13,7 +13,7 @@ const check = (condition: unknown, name: string) => { if (!condition) throw new 
 const keys = (value: object, expected: readonly string[]) => same(Object.keys(value).sort(), [...expected].sort());
 
 /** Input must already be detached and bounded. No file reads, ownership, event authentication or admission here. */
-export function boundStartupWindow(binding: BoundStartup, policy: LifecyclePolicy): Window {
+export function boundStartupWindow(binding: BoundStartup, policy: Omit<LifecyclePolicy, "proofMaxAgeSeconds">): Window {
   check(keys(binding, ["stageId", "manifest", "origin"]), "binding fields");
   const o = binding.origin, a = binding.manifest;
   check(keys(o, ["schemaVersion", "eventSeq", "eventSha256", "window", "manifest", "manifestIntentSha256"]), "origin fields");
