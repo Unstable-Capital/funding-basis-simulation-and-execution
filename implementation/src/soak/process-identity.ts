@@ -1,6 +1,6 @@
 /** Current Linux process identity only. Not a lock, a stale-owner reclaimer or a submission permit. */
 import { randomUUID } from "node:crypto";
-import { closeSync, constants, openSync, readSync } from "node:fs";
+import { closeSync, constants, openSync, readlinkSync, readSync } from "node:fs";
 import { boundedCanonicalJson } from "./contracts.ts";
 import type { ProcessIdentity } from "./types.ts";
 
@@ -19,15 +19,23 @@ function smallKernelFile(path: string): string {
   finally { if (fd !== undefined) closeSync(fd); }
 }
 
+function startOf(stat: string, pid: number): string {
+  // comm may contain spaces and parentheses. Field 3 starts after its final ')'; field 22 is index 19 there.
+  const end = stat.lastIndexOf(")"), fields = stat.slice(end + 1).trim().split(/\s+/);
+  const start = fields[19];
+  if (!stat.startsWith(`${pid} (`) || end < 0 || !start || !/^(0|[1-9][0-9]*)$/.test(start)) return fail();
+  return start;
+}
+
 function kernelIdentity(): ProcessIdentity {
   if (process.platform !== "linux") return fail();
   const pid = process.pid;
-  const stat = smallKernelFile(`/proc/${pid}/stat`);
-  // comm may contain spaces and parentheses. Field 3 starts after its final ')'; field 22 is index 19 there.
-  const end = stat.lastIndexOf(")"), fields = stat.slice(end + 1).trim().split(/\s+/);
-  const startIdentity = fields[19], bootId = smallKernelFile("/proc/sys/kernel/random/boot_id").trim();
-  if (!stat.startsWith(`${pid} (`) || end < 0 || !startIdentity || !/^(0|[1-9][0-9]*)$/.test(startIdentity) ||
-    !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(bootId)) return fail();
+  // A foreign proc mount can use different PID numbers; never mistake its numeric entry for this process.
+  try { if (readlinkSync("/proc/self") !== String(pid)) return fail(); } catch { return fail(); }
+  const startIdentity = startOf(smallKernelFile(`/proc/${pid}/stat`), pid);
+  if (startOf(smallKernelFile("/proc/self/stat"), pid) !== startIdentity) return fail();
+  const bootId = smallKernelFile("/proc/sys/kernel/random/boot_id").trim();
+  if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(bootId)) return fail();
   return { pid, startIdentity, bootId, processRunId };
 }
 
