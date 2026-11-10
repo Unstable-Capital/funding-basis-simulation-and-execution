@@ -5,6 +5,8 @@
  * A positive decision is an additional lifecycle gate, NOT an engine submission/budget permit.
  */
 import { canonicalJson, digest, parseUtc } from "./primitives.ts";
+import { boundedCanonicalJson } from "./contracts.ts";
+import { boundStartupWindow, type BoundStartup } from "./bound-startup.ts";
 import type { Anchor, ClockOrigin, Lease, ProcessIdentity, Proof, RunManifest, WriterState } from "./types.ts";
 
 export type LifecyclePhase = WriterState["phase"];
@@ -169,6 +171,28 @@ export class LifecycleController {
     });
   }
 
+  /** Adopt the original ledger binding; the store must recheck its CURRENT sealed stage is neither stopped nor closed. */
+  async initializeBound(lease: Lease, sample: SafetySample, binding: BoundStartup): Promise<LifecycleDecision> {
+    // Detach every caller-owned input before run() reaches its first ownership await.
+    const input = JSON.parse(boundedCanonicalJson({ lease, sample, binding })) as { lease: Lease; sample: SafetySample; binding: BoundStartup };
+    const window = boundStartupWindow(input.binding, this.d.policy);
+    return this.run(async () => {
+      if (this.current || await this.d.store.load()) throw new Error("stage already initialized; resume its durable state");
+      const c = this.now(), p = this.d.policy;
+      if (c.bootId !== this.d.writer.bootId) throw new Error("writer boot mismatch");
+      const state: LifecycleState = {
+        campaignId: p.campaignId, stageId: p.stageId, manifestSha256: p.manifestSha256, phase: "preflight", stopReasons: [], window,
+        lastAttemptAt: null, lastSuccessfulTickAt: null, lastFreshTwoVenueReadAt: input.sample.freshTwoVenueReadAt, readFailureCount: 0,
+        writer: copy(this.d.writer), supervisorLease: input.lease, updatedAt: c.utc,
+      };
+      const reasons = this.leaseReasons(input.lease, input.sample.supervisor, c, null);
+      reasons.push(...this.ordinaryReasons(state, c, input.sample, window.startupClockOrigin.bootId));
+      this.latch(state, reasons, c, input.sample.anchor);
+      await this.persist("initialize", state, c, input.binding.origin.eventSha256);
+      return this.admitted(state.phase === "preflight", input.sample);
+    });
+  }
+
   /** Reboots never resume observation. New process identities require a verified single-writer handoff. */
   resume(sample: SafetySample, handoff?: HandoffEvidence): Promise<LifecycleDecision> {
     return this.run(async () => {
@@ -318,9 +342,9 @@ export class LifecycleController {
     });
   }
 
-  private ordinaryReasons(state: LifecycleState, c: ClockOrigin, sample: SafetySample): string[] {
+  private ordinaryReasons(state: LifecycleState, c: ClockOrigin, sample: SafetySample, previousBootId = state.writer.bootId): string[] {
     anchor(sample.anchor);
-    const reasons = this.clockReasons(state, c), now = this.effectiveUtc(c, state);
+    const reasons = this.clockReasons(state, c, previousBootId), now = this.effectiveUtc(c, state);
     if (!after(sample.anchor, state.window.normalEndAnchor ?? state.window.normalStartAnchor ?? state.window.preflightAnchor)) reasons.push("journal-anchor-regressed");
     if (!ORDINARY.has(state.phase)) return reasons;
     const deadline = state.phase === "preflight" ? state.window.startupDeadlineAt : state.window.normalDeadlineAt;
@@ -335,9 +359,9 @@ export class LifecycleController {
     return unique([...reasons, ...sample.blockingReasons]);
   }
 
-  private clockReasons(state: LifecycleState, c: ClockOrigin): string[] {
+  private clockReasons(state: LifecycleState, c: ClockOrigin, previousBootId = state.writer.bootId): string[] {
     const reasons: string[] = this.invalidClock ? ["clock-invalid"] : [];
-    if (state.writer.bootId !== c.bootId) reasons.push("boot-changed");
+    if (previousBootId !== c.bootId) reasons.push("boot-changed");
     else if (BigInt(c.monotonicNs) < BigInt(state.window.lastMonotonicNs)) reasons.push("monotonic-regressed");
     if (parseUtc(c.utc) < parseUtc(state.window.lastObservedUtc) - this.d.policy.maxClockRegressionSeconds * 1000) reasons.push("utc-regressed");
     return reasons;
