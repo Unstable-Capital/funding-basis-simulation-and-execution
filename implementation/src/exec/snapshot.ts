@@ -529,6 +529,7 @@ export function createReadFresh(d: ReadFreshDeps): ReadFresh {
         debt: b.debt!,
         oracle: base.oracle,
         mark: hl.market.mark,
+        mid: hl.market.mid,
         ratio: base.ratio,
         // A perp long comes out as a negative short (the policy refuses it).
         short: p ? -p.size : 0,

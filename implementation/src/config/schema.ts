@@ -99,6 +99,8 @@ export const configSchema = z
       .strictObject({
         slippageBps: z.number().int().min(1).max(500),
         maxOracleDeviationBps: z.number().int().min(1).max(1000),
+        // Opt-in while the bounded reduction projection is validated across capital/lot sizes.
+        reductionFundingProjection: z.boolean().optional(),
         gasMultiplier: z.number().min(1).max(3),
         swapServiceUrl: z.url(),
       })

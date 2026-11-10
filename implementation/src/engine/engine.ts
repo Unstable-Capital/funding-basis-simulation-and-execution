@@ -500,7 +500,7 @@ class EpisodeEngine implements Engine {
         const t = this.d.targets;
         return { context: "read", status: fresh.down.base || fresh.down.hl ? "partial" : "fresh", configHash: this.d.configHash,
           down: { base: !!fresh.down.base, hl: !!fresh.down.hl }, baseBlock: fresh.prices.block, hlAt: fresh.hlAt,
-          policy: { collateral: p.collateral, debt: p.debt, short: p.short, margin: p.margin, freeMargin: p.freeMargin, wallet: p.wallet, oracle: p.oracle, mark: p.mark, ratio: p.ratio, lot: fresh.lot, walletCollateral: p.walletCollateral, perpLeverage: p.perpLeverage, entryPrice: p.entryPrice, inFlight: p.inFlight, cross: p.cross },
+          policy: { collateral: p.collateral, debt: p.debt, short: p.short, margin: p.margin, freeMargin: p.freeMargin, wallet: p.wallet, oracle: p.oracle, mark: p.mark, mid: p.mid, ratio: p.ratio, lot: fresh.lot, walletCollateral: p.walletCollateral, perpLeverage: p.perpLeverage, entryPrice: p.entryPrice, inFlight: p.inFlight, cross: p.cross },
           distances: { lending: Number.isFinite(d.lending) ? d.lending : null, perp: Number.isFinite(d.perp) ? d.perp : null }, equityUsd: total, countedCollateral: counted.collateral, countedWalletUsd: counted.wallet,
           leverage: total > 0 ? counted.collateral * counted.ratio * counted.mark / total : null,
           targets: { targetLtv: t.targetLtv, perpMarginRatio: t.perpMarginRatio, leverage: t.leverage, lltv: t.lltv, maintenanceMargin: t.maintenanceMargin, lending: t.lending, perp: t.perp, relever: t.relever },

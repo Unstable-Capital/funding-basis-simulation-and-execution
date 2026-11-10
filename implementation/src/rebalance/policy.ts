@@ -61,6 +61,7 @@ import { pct, usd } from "../format.ts";
 import type { Alert } from "../monitor/evaluate.ts";
 import { MIN_ORDER_USD, orderable, removalFloor, TAKER_FEE } from "../perp/venue.ts";
 import { lendingDistance, ltvFor, perpDistance, perpMarginFor, type Targets } from "../strategy/targets.ts";
+import { projectReductionFunding } from "./reduction-funding.ts";
 
 /** One reading of both legs. */
 export interface PolicyState {
@@ -72,6 +73,8 @@ export interface PolicyState {
   oracle: number;
   /** Hedge coin's Hyperliquid mark: the short's distance and value. */
   mark: number;
+  /** Live: observed mid used to bound a reduction's buyback at the configured IOC limit. */
+  mid?: number;
   /** Hedge-coin units per collateral token; the collateral's market price is mark × ratio (trades, equity). */
   ratio: number;
   /** Hedge coins shorted (S). */
@@ -168,6 +171,8 @@ export interface Policy {
    * shrinkKeeps) rather than borrowing it after; default true. False plans the separate borrow (tests compare the two).
    */
   keepOnShrink?: boolean;
+  /** Fixed-snapshot ordinary-reduction projection; absent inputs explicitly leave the legacy path unsupported. */
+  reductionBounds?: { collateralDecimals: number; loanDecimals: number; maxOracleDeviationBps: number; bridgeFee: { maxFeeUsd: number; maxFeeBps: number } };
   costs: Costs;
 }
 
@@ -229,12 +234,17 @@ export function emergencyCosts(p: Pick<Policy, "rules" | "slippageBps">): { sale
  * counts neither; a transfer must beat the bridge's fee cap, plus Hyperliquid's withdrawal fee on the way out.
  */
 export function rebalancePolicy(config: Config, targets: Targets): Policy {
+  const market = config.markets[config.strategy.market]!;
   return {
     targets,
     rules: "live",
     maxNetDeltaRatio: config.monitor.maxNetDeltaRatio,
     minTransferUsd: config.bridge.minTransferUsd,
     slippageBps: config.execution.slippageBps,
+    ...(config.execution.reductionFundingProjection && { reductionBounds: {
+      collateralDecimals: market.collateral.decimals, loanDecimals: market.loan.decimals, maxOracleDeviationBps: config.execution.maxOracleDeviationBps,
+      bridgeFee: { maxFeeUsd: config.bridge.maxFeeUsd, maxFeeBps: config.bridge.maxFeeBps },
+    } }),
     ...(config.capital.maxEquityUsd !== undefined && { maxEquityUsd: config.capital.maxEquityUsd }),
     costs: {
       resize: () => 0,
@@ -452,7 +462,7 @@ function recentre(s0: PolicyState, p: Policy, d: { lending: number; perp: number
   const why = `${fired}: re-centre on ${usd(total)} × ${t.leverage.toFixed(2)}x`;
 
   if (lendingEquity(s) >= lendingNeed) {
-    const q = capLong(notional / px, s, p);
+    let q = capLong(notional / px, s, p);
     const traded = Math.abs(q - s.collateral) * px;
     const resized = resizes(s, p, q);
     // The long after the resize: its trade and costs go on the debt (resize(), line 110).
@@ -460,15 +470,30 @@ function recentre(s0: PolicyState, p: Policy, d: { lending: number; perp: number
     const debt = resized ? s.debt + (q - s.collateral) * px + p.costs.resize(traded) : s.debt;
     // Borrowing is against what Morpho holds: without a resize, not the wallet's collateral (live).
     const onMorpho = resized ? q : s.collateral - (s.walletCollateral ?? 0);
-    const x = Math.min(collateral * px - debt - lendingNeed, t.targetLtv * onMorpho * s.oracle - debt);
+    let x = Math.min(collateral * px - debt - lendingNeed, t.targetLtv * onMorpho * s.oracle - debt);
     const send = transferable(p, x, "toHyperCore");
     // Live: a shrink that bridges keeps x in the wallet (one transaction: k ≤ x of it, by its quote), else the borrow.
-    const keeps = send && resized && shrinkKeeps(p, s, { soldUsd: (s.collateral - q) * px, x, maxDebt: t.targetLtv * q * s.oracle });
+    let keeps = send && resized && shrinkKeeps(p, s, { soldUsd: (s.collateral - q) * px, x, maxDebt: t.targetLtv * q * s.oracle });
+    let projection = "";
+    if (live && p.reductionBounds && send && resized && q < s.collateral && onGrid(s, q * s.ratio) < s.short) {
+      const funding = projectReductionFunding(s, p, q, {
+        validPair: candidate => resizes(s, p, candidate),
+        plannedTopUp: candidate => perpSteps(s, p, candidate * s.ratio, {}).steps.reduce((sum, step) => sum + (step.kind === "addMargin" ? step.usd : 0), 0),
+        minRepayUsd: MIN_KEEP_REPAY_USD, minMarginUsd: MIN_MARGIN_MOVE_USD,
+      });
+      if (funding.status === "blocked") return plan("none", undefined, [], `${why}; reduction funding blocked: ${funding.reason}`);
+      if (funding.status === "funded") {
+        q = funding.collateral;
+        x = funding.usd;
+        keeps = funding.keep;
+        projection = "; target margin funded at snapshot sale/IOC/bridge bounds";
+      } else projection = `; reduction funding projection unsupported: ${funding.reason}`;
+    }
     const chain: Step[] = resized ? [keeps ? { kind: "resizeLong", collateral: q, keep: x } : { kind: "resizeLong", collateral: q }] : [];
     if (send) chain.push(...(keeps ? [] : [{ kind: "borrow", usd: x } as Step]), { kind: "bridge", direction: "toHyperCore", usd: x });
     const perp = perpSteps(s, p, resized ? q * s.ratio : keep(s, p), {});
     const rest = perp.missing > 0 ? (send ? "; the short grows the rest of the way on arrival" : `; Hyperliquid lacks ${usd(perp.missing)} to grow the short the rest of the way`) : "";
-    return plan("recentre", cause, [...idle.steps, ...chain, ...perp.steps], `${why}, the chain holds the excess${send ? "" : " (too little to bridge)"}${rest}`);
+    return plan("recentre", cause, [...idle.steps, ...chain, ...perp.steps], `${why}, the chain holds the excess${send ? "" : " (too little to bridge)"}${projection}${rest}`);
   }
   // Live: a target notional under the legs (the targets' leverage lowered, or equity lost) shrinks both legs first,
   // the long before the short (K3): the withdrawal then leaves the smaller short at its target margin, where beside

@@ -23,7 +23,7 @@ export const telemetrySchemas = {
   snapshot: z.object({
     status: z.enum(["fresh", "partial", "unavailable"]), context: z.literal("read"), configHash: z.string().regex(/^[a-f0-9]{64}$/),
     down: z.object({ base: z.boolean(), hl: z.boolean() }).strict(), baseBlock: finite.optional(), hlAt: finite.optional(),
-    policy: z.object({ collateral: finite, debt: finite, short: finite, margin: finite, freeMargin: finite, wallet: finite, oracle: finite, mark: finite, ratio: finite, lot: finite, walletCollateral: finite.optional(), perpLeverage: finite.optional(), entryPrice: finite.optional(), inFlight: z.boolean(), cross: z.boolean().optional() }).strict().optional(),
+    policy: z.object({ collateral: finite, debt: finite, short: finite, margin: finite, freeMargin: finite, wallet: finite, oracle: finite, mark: finite, mid: finite.optional(), ratio: finite, lot: finite, walletCollateral: finite.optional(), perpLeverage: finite.optional(), entryPrice: finite.optional(), inFlight: z.boolean(), cross: z.boolean().optional() }).strict().optional(),
     distances: z.object({ lending: finite.nullable(), perp: finite.nullable() }).strict().optional(), equityUsd: finite.optional(), leverage: finite.nullable().optional(), countedCollateral: finite.optional(), countedWalletUsd: finite.optional(),
     targets: z.object({ targetLtv: finite, perpMarginRatio: finite, leverage: finite, lltv: finite, maintenanceMargin: finite, lending: side, perp: side, relever: finite }).strict().optional(),
     maxNetDeltaRatio: finite.optional(), minTransferUsd: finite.optional(), staged: z.object({ chainUsd: finite, hlUsd: finite }).strict().optional(),
