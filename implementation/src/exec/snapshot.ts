@@ -523,6 +523,7 @@ export function createReadFresh(d: ReadFreshDeps): ReadFresh {
     const inFlight = d.bridge.inFlight();
     const lot = lotOf(hl.market.szDecimals);
     return {
+      rates: { ...(!down.base && { borrowAprContinuous: base.borrowApr }), ...(!down.hl && { fundingRateHourly: hl.market.fundingRateHourly }) },
       policy: {
         collateral: b.collateral!,
         debt: b.debt!,

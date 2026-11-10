@@ -95,6 +95,7 @@ import { loadFaults } from "../exec/faults.ts";
 import { arrivedAt, createReadFresh, creditShows, creditSide, pinnedBaseReads, type BaseReads } from "../exec/snapshot.ts";
 import { longResizer } from "../executor/executor.ts";
 import type { Logger } from "../log/logger.ts";
+import { telemetry } from "../log/telemetry.ts";
 import { createAlerter, telegramFromEnv, type Alerter } from "../monitor/alerts.ts";
 import type { KeyedHyperliquid } from "../perp/keyed.ts";
 import { rebalancePolicy, type Policy } from "../rebalance/policy.ts";
@@ -340,7 +341,9 @@ export function gasPricer(ctx: Pick<Context, "perp">, now: () => number) {
   let cached: { at: number; usd: number } | undefined;
   return async (wei: bigint): Promise<number> => {
     if (!cached || now() - cached.at > ETH_PRICE_TTL_MS) cached = { at: now(), usd: (await ctx.perp.readMarket("ETH")).mark };
-    return Number(formatEther(wei)) * cached.usd;
+    const usd = Number(formatEther(wei)) * cached.usd;
+    telemetry(undefined, "gas_valuation", () => ({ nativeWei: String(wei), status: "priced", usd, ethUsd: cached!.usd, priceAtMs: cached!.at, priceSource: "hyperliquid-ETH-mark" }));
+    return usd;
   };
 }
 

@@ -50,6 +50,7 @@ import {
   type SignedHlAction,
 } from "../engine/types.ts";
 import type { Logger } from "../log/logger.ts";
+import { telemetry, withTelemetry } from "../log/telemetry.ts";
 import { RepayWalletShortfall } from "../engine/failures.ts";
 import { ORACLE_PRICE_SCALE } from "../markets/morpho/math.ts";
 import type { Call, LendingMarket } from "../markets/types.ts";
@@ -298,7 +299,7 @@ class JournaledActions implements Actions {
         if (!trades) throw new DrillError("drill: minOutBump at after:resizeLong.quote, but this resize only supplies the wallet's collateral: no swap minimum");
         calls = [...calls.slice(0, -1), bumpMinOut(calls.at(-1)!)];
       }
-      return await this.sendCalls(K, calls, ctx);
+      return await withTelemetry({ oracle: r.oracle }, () => this.sendCalls(K, calls, ctx));
     } catch (err) {
       throw this.failure(err);
     }
@@ -579,10 +580,15 @@ class JournaledActions implements Actions {
   /** Gas in USD; a pricing failure counts 0 (with a warning) and never replaces a known outcome. */
   private async gas(wei: bigint): Promise<number> {
     const f = this.d.base?.gasUsd;
-    if (!f || wei === 0n) return 0;
+    if (wei === 0n) return 0;
+    if (!f) {
+      telemetry(this.d.log, "gas_valuation", () => ({ nativeWei: String(wei), status: "unavailable" }));
+      return 0;
+    }
     try {
       return await f(wei);
     } catch (err) {
+      telemetry(this.d.log, "gas_valuation", () => ({ nativeWei: String(wei), status: "unavailable" }));
       this.d.log?.warn("actions.gasUsd", { wei: String(wei), error: errorLine(err) });
       return 0;
     }
@@ -708,7 +714,7 @@ class JournaledActions implements Actions {
     const expiresAfter = this.now() + EXECUTION.hlExpiresAfterMs;
     let key: HlOrderKey | undefined;
     this.fire(ctx, `before:${K}.intent`);
-    let reply;
+    let reply: Awaited<ReturnType<typeof hl.placeOrder>> | undefined;
     try {
       reply = await hl.placeOrder({
         asset: r.market.asset,
@@ -722,6 +728,8 @@ class JournaledActions implements Actions {
           key = { kind: "hlOrder", cloid, expiresAfter, side: o.side, size, reduceOnly: o.reduceOnly, signed };
           if (identity) recordHlKeyIdentity(this.d.journal, identity, key);
           ctx.record(key);
+          telemetry(this.d.log, "hl_order", () => ({ cloid, side: o.side, size, limitPrice, refMid: r.market.mid, refMark: r.market.mark,
+            slippageBps: ctx.slippageBps ?? this.d.config.execution.slippageBps, reduceOnly: o.reduceOnly }), { episode: ctx.episode, step: ctx.step, attempt: ctx.attempt });
           this.beforeSending(ctx, K, key);
         },
       });
@@ -731,6 +739,7 @@ class JournaledActions implements Actions {
     }
     // Principle 1: a trader that sent the order without handing over its payload left it unjournaled.
     if (!key) throw new Error(`order ${cloid} went out without its signed payload journaled: the trader must call keep() before sending`);
+    telemetry(this.d.log, "hl_response", () => ({ cloid, status: reply?.status ?? "reply-lost", ...(reply?.status === "filled" && { oid: reply.oid, filledSize: reply.size, avgPrice: reply.avgPrice }), feeBasis: "estimate-only" }), { episode: ctx.episode, step: ctx.step, attempt: ctx.attempt });
     this.fire(ctx, `after:${K}.send`);
     let filled: number;
     let avgPrice = r.market.mid;

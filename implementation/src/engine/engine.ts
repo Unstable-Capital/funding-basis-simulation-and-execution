@@ -110,9 +110,10 @@ import { isKill } from "../exec/drill.ts";
 import { chainScope, creditShows, journaledBlock, journaledLegs, preOf, withStaged } from "../exec/snapshot.ts";
 import { hlGiveUpAt } from "../exec/hl-keys.ts";
 import { engineProfiler, profilingEnabled, type EngineProfileMode, type EngineProfileOptions } from "../log/profile.ts";
+import { telemetry, telemetryClock, withTelemetry } from "../log/telemetry.ts";
 import { MIN_ORDER_USD } from "../perp/venue.ts";
 import type { Step } from "../rebalance/policy.ts";
-import { distances } from "../rebalance/policy.ts";
+import { countedState, distances, equity } from "../rebalance/policy.ts";
 import { lendingDistance, perpDistance } from "../strategy/targets.ts";
 import { creditBaseline, creditInFlight, ourArrivals, ourTransfers, pendingArrival, type Arrival } from "./arrivals.ts";
 import { endingFault, EpisodeLog, fingerprint, keyId, mayRecord, NO_STAGED, openIntents, type EpisodeState } from "./episode.ts";
@@ -268,7 +269,7 @@ class EpisodeEngine implements Engine {
   }
 
   tick(input: Goal): Promise<TickResult> {
-    return this.profile ? this.profile("tick", "tick", "execution", () => this.tickOnce(input)) : this.tickOnce(input);
+    return withTelemetry({ log: this.d.log }, () => this.profile ? this.profile("tick", "tick", "execution", () => this.tickOnce(input)) : this.tickOnce(input));
   }
 
   private async tickOnce(input: Goal): Promise<TickResult> {
@@ -333,8 +334,17 @@ class EpisodeEngine implements Engine {
   }
 
   /** Measure the existing sleep as-is: no profiling clock is used for scheduling or engine deadlines. */
-  private pause(ms: number, operation: "read-retry" | "step-retry" | "bridge-retry", ep?: EpisodeState): Promise<void> {
-    return this.profile ? this.profile("wait", operation, profileMode(ep, true), () => this.d.sleep(ms)) : this.d.sleep(ms);
+  private async pause(ms: number, operation: "read-retry" | "step-retry" | "bridge-retry", ep?: EpisodeState, step?: number, attempt?: number): Promise<void> {
+    const context = { ...(ep && { episode: ep.id }), ...(step !== undefined && { step }), ...(attempt !== undefined && { attempt }) };
+    const started = telemetryClock();
+    telemetry(this.d.log, "wait", () => ({ phase: "start", operation, requestedMs: ms }), context);
+    let outcome: "ok" | "error" = "error";
+    try {
+      await (this.profile ? this.profile("wait", operation, profileMode(ep, true), () => this.d.sleep(ms)) : this.d.sleep(ms));
+      outcome = "ok";
+    } finally {
+      telemetry(this.d.log, "wait", () => ({ phase: "end", operation, requestedMs: ms, actualMs: telemetryClock() - started, outcome }), context);
+    }
   }
 
   /**
@@ -478,12 +488,27 @@ class EpisodeEngine implements Engine {
       const goal = ep?.goal ?? this.tickGoal;
       const options = { ...(this.minBlock !== undefined && { minBlock: this.minBlock }), ...(hlExpect && { hlExpect }), staged: ep?.staged ?? NO_STAGED, ...(goal && { goal }), ...(this.seed && { seed: this.seed }) };
       const fresh = await (this.profile ? this.profile("read", "snapshot", profileMode(ep), () => this.d.readFresh(options)) : this.d.readFresh(options));
+      telemetry(this.d.log, "snapshot", () => {
+        const p = fresh.policy;
+        const d = distances(p, this.d.targets);
+        const counted = countedState(p, this.d.policy.maxEquityUsd);
+        const total = equity(counted);
+        const t = this.d.targets;
+        return { context: "read", status: fresh.down.base || fresh.down.hl ? "partial" : "fresh", configHash: this.d.configHash,
+          down: { base: !!fresh.down.base, hl: !!fresh.down.hl }, baseBlock: fresh.prices.block, hlAt: fresh.hlAt,
+          policy: { collateral: p.collateral, debt: p.debt, short: p.short, margin: p.margin, freeMargin: p.freeMargin, wallet: p.wallet, oracle: p.oracle, mark: p.mark, ratio: p.ratio, lot: fresh.lot, walletCollateral: p.walletCollateral, perpLeverage: p.perpLeverage, entryPrice: p.entryPrice, inFlight: p.inFlight, cross: p.cross },
+          distances: { lending: Number.isFinite(d.lending) ? d.lending : null, perp: Number.isFinite(d.perp) ? d.perp : null }, equityUsd: total, countedCollateral: counted.collateral, countedWalletUsd: counted.wallet,
+          leverage: total > 0 ? counted.collateral * counted.ratio * counted.mark / total : null,
+          targets: { targetLtv: t.targetLtv, perpMarginRatio: t.perpMarginRatio, leverage: t.leverage, lltv: t.lltv, maintenanceMargin: t.maintenanceMargin, lending: t.lending, perp: t.perp, relever: t.relever },
+          maxNetDeltaRatio: this.d.policy.maxNetDeltaRatio, minTransferUsd: this.d.policy.minTransferUsd, staged: fresh.staged, rates: fresh.rates };
+      }, ep ? { episode: ep.id } : {});
       if (hlExpect && fresh.down.hl) this.unshown = hlExpect;
       this.snap = this.withConfirmed(fresh);
       this.stale = undefined;
       return this.snap;
     } catch (err) {
       if (isKill(err)) throw err;
+      telemetry(this.d.log, "snapshot", () => ({ context: "read", status: "unavailable", configHash: this.d.configHash, down: { base: true, hl: true } }), ep ? { episode: ep.id } : {});
       const unknown = err instanceof ActionError && err.failure === "unknown";
       this.failure = unknown ? "unknown" : "unread";
       const why = unknown ? `outcome unknown: ${err.message}` : `cannot read the venues: ${errorLine(err)}`;
@@ -667,6 +692,7 @@ class EpisodeEngine implements Engine {
   /** A new episode of `goal` running `plan` (its planned entry, an alert), then its first group. */
   private async begin(goal: Goal, plan: EpisodePlan, staged: Staged = NO_STAGED): Promise<TickResult> {
     const id = this.log.begin({ goal, fingerprint: fingerprint(plan), plan, config: this.config, configHash: this.d.configHash, staged });
+    telemetry(this.d.log, "plan", () => ({ phase: "planned", kind: plan.kind, ...(plan.cause && { cause: plan.cause }), stepCount: plan.steps.length, configHash: this.d.configHash }), { episode: id });
     if (!sameStaged(staged, this.snap!.staged)) this.snap = withStaged(this.snap!, staged);
     // Delivery can stall independently of the venues. The journal is already durable; no plan waits for its alert.
     void this.alert(plan.kind === "emergency" ? "critical" : "info", `${goal.kind}: ${plan.kind}${plan.cause ? ` (${plan.cause})` : ""}: ${plan.reason}`);
@@ -987,19 +1013,24 @@ class EpisodeEngine implements Engine {
   private async preQuote(ep: EpisodeState, index: number, step: Extract<Step, { kind: "bridge" }>): Promise<Rung | undefined> {
     let attempt = this.nextAttempt(this.log.load(ep.id), index);
     for (let retries = 0; ; retries++, attempt++) {
+      const context = { episode: ep.id, step: index, attempt, log: this.d.log };
+      const started = telemetryClock();
+      telemetry(this.d.log, "attempt", () => ({ phase: "start", operation: "quoteBridge" }), context);
       try {
         const target = { direction: step.direction, usd: step.usd };
         const ctx = { fault: (p: FaultPoint) => this.fault(ep.id, index, attempt, p) };
-        await (this.profile ? this.profile("action", "quoteBridge", profileMode(ep, retries > 0), () => this.d.actions.quoteBridge(target, ctx)) : this.d.actions.quoteBridge(target, ctx));
+        await withTelemetry(context, () => this.profile ? this.profile("action", "quoteBridge", profileMode(ep, retries > 0), () => this.d.actions.quoteBridge(target, ctx)) : this.d.actions.quoteBridge(target, ctx));
+        telemetry(this.d.log, "attempt", () => ({ phase: "end", operation: "quoteBridge", durationMs: telemetryClock() - started, outcome: "done" }), context);
         return undefined;
       } catch (err) {
         if (isKill(err)) throw err;
         const e = asActionError(err);
+        telemetry(this.d.log, "attempt", () => ({ phase: "end", operation: "quoteBridge", durationMs: telemetryClock() - started, outcome: e.failure }), context);
         this.log.append(ep.id, "failed", { class: e.failure, attempt, error: e.message, costUsd: 0 }, index);
         const f: Failure = { cls: e.failure, error: e.message, step, preShort: 0, goal: ep.goal.kind, plan: ep.plan.kind, retries, remainders: 0, maxRetries: this.d.engine.maxRetries, staging: false, hedged: !unhedged(this.snap!.policy, this.d.policy.maxNetDeltaRatio) };
         const rung = this.budgeted(this.log.load(ep.id), f, nextRung(f));
         if (rung.level !== "L0") return rung;
-        await this.pause(rung.delayMs, "bridge-retry", ep);
+        await this.pause(rung.delayMs, "bridge-retry", ep, index, attempt);
       }
     }
   }
@@ -1023,12 +1054,16 @@ class EpisodeEngine implements Engine {
       const act = this.call(ep, index, step, snap);
       let res: ActionResult | undefined;
       let err: ActionError | undefined;
+      const context = { episode: ep.id, step: index, attempt, log: this.d.log, oracle: snap.policy.oracle, evmChainId: this.d.config.chains[this.market.chain]!.chainId };
+      const started = telemetryClock();
+      telemetry(this.d.log, "attempt", () => ({ phase: "start", operation: step.kind }), context);
       try {
-        res = act ? await (this.profile ? this.profile("action", step.kind, profileMode(ep, retries > 0 || remainders > 0), () => act(ctx)) : act(ctx)) : { kind: "done", observed: {}, prices: { ts: this.d.now() }, costUsd: 0 };
+        res = act ? await withTelemetry(context, () => this.profile ? this.profile("action", step.kind, profileMode(ep, retries > 0 || remainders > 0), () => act(ctx)) : act(ctx)) : { kind: "done", observed: {}, prices: { ts: this.d.now() }, costUsd: 0 };
       } catch (x) {
         if (isKill(x)) throw x;
         err = asActionError(x);
       }
+      telemetry(this.d.log, "attempt", () => ({ phase: "end", operation: step.kind, durationMs: telemetryClock() - started, outcome: res?.kind ?? err?.failure ?? "error" }), context);
       ep = this.log.load(ep.id);
       if (res?.kind === "done") {
         const prices = { ...snap.prices, ...defined(res.prices) } as PriceStamp;
@@ -1083,7 +1118,7 @@ class EpisodeEngine implements Engine {
       if (rung.level !== "L0") return { kind: "failed", rung };
       if (cls === "partial") remainders++;
       else retries++;
-      if (rung.delayMs > 0) await this.pause(rung.delayMs, "step-retry", ep);
+      if (rung.delayMs > 0) await this.pause(rung.delayMs, "step-retry", ep, index, attempt);
       // Fresh state for the retry; an emergency that appeared meanwhile pre-empts the step of a plan that is not
       // urgent (a flat closes the endangered leg itself).
       const fresh = await this.read(ep);
@@ -1401,6 +1436,7 @@ class EpisodeEngine implements Engine {
     const sends = (direction: "toHyperCore" | "fromHyperCore") => plan.steps.some((s) => s.kind === "bridge" && s.direction === direction);
     const staged = plan.kind === "emergency" ? NO_STAGED : ep.goal.kind === "local" ? ep.staged : { chainUsd: sends("toHyperCore") ? ep.staged.chainUsd : 0, hlUsd: sends("fromHyperCore") ? ep.staged.hlUsd : 0 };
     this.log.append(ep.id, "replanned", { plan, fingerprint: fingerprint(plan), count: ep.replans + 1, reason, staged });
+    telemetry(this.d.log, "plan", () => ({ phase: "replanned", kind: plan.kind, ...(plan.cause && { cause: plan.cause }), stepCount: plan.steps.length, configHash: this.d.configHash }), { episode: ep.id });
     if (!sameStaged(staged, this.snap!.staged)) this.snap = withStaged(this.snap!, staged);
     return this.log.load(ep.id);
   }

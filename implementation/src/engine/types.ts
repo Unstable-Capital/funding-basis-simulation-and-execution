@@ -666,6 +666,8 @@ export interface Actions {
 
 /** One fresh reading (P5b, exec/snapshot.ts). */
 export interface EngineSnapshot {
+  /** Diagnostic projection of rates already returned by these reads; never used for execution decisions. */
+  rates?: { borrowAprContinuous?: number; fundingRateHourly?: number };
   /** The policy's input, with staged USDC taken out of `wallet` and `freeMargin`. */
   policy: PolicyState;
   /** The raw venue reads: what `start` plans from (planStartup) and the low-ETH alert reads. */

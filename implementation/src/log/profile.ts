@@ -1,3 +1,4 @@
+import { profileSink } from "./telemetry.ts";
 /** Opt-in timings. Only fixed labels and endpoint ordinals leave this module, never request data or URLs. */
 export interface ProfileOptions {
   enabled?: boolean;
@@ -36,7 +37,7 @@ export function requestProfiler(venue: "rpc" | "hyperliquid", endpoint: number |
   const label = venue === "rpc" ? `rpc:${typeof endpoint === "number" && Number.isSafeInteger(endpoint) && endpoint > 0 ? endpoint : "unknown"}` : endpoint === "testnet" ? "testnet" : "mainnet";
   const methods = venue === "rpc" ? RPC_METHODS : HL_METHODS;
   const now = o.now ?? (() => performance.now());
-  const emit = o.emit ?? ((sample: ProfileSample) => console.log(JSON.stringify({ ts: new Date().toISOString(), ...sample })));
+  const emit = o.emit ?? ((sample: ProfileSample) => { if (!profileSink({ ...sample })) console.log(JSON.stringify({ ts: new Date().toISOString(), ...sample })); });
   const clock = () => { try { return now(); } catch { return NaN; } };
   return <T>(method: unknown, run: () => Promise<T>): Promise<T> => {
     if (!enabled) return run();
@@ -84,7 +85,7 @@ export interface EngineProfileOptions extends Omit<ProfileOptions, "emit"> {
 export function engineProfiler(o: EngineProfileOptions = {}) {
   const enabled = profilingEnabled(o);
   const now = o.now ?? (() => performance.now());
-  const emit = o.emit ?? ((sample: EngineProfileSample) => console.log(JSON.stringify({ ts: new Date().toISOString(), ...sample })));
+  const emit = o.emit ?? ((sample: EngineProfileSample) => { if (!profileSink({ ...sample })) console.log(JSON.stringify({ ts: new Date().toISOString(), ...sample })); });
   const clock = () => { try { return now(); } catch { return NaN; } };
   return <T>(phase: unknown, operation: unknown, mode: unknown, run: () => Promise<T>): Promise<T> => {
     if (!enabled) return run();

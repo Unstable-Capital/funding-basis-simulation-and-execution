@@ -24,6 +24,7 @@ import { PinnedReader, type ReadFloor } from "../chain/rpc.ts";
 import { baseFees, lookupNonce, TxLane, type BaseTxKey, type KeyContext } from "../chain/txlane.ts";
 import { EXECUTION } from "../engine/types.ts";
 import type { Logger } from "../log/logger.ts";
+import { receiptTelemetry, submissionTelemetry } from "../log/telemetry.ts";
 import { prepareApproval } from "../markets/approval.ts";
 import type { Call } from "../markets/types.ts";
 import { classifyRefusal, fenceResult } from "../perp/keyed.ts";
@@ -275,9 +276,10 @@ export class HyperCoreBridge implements Bridge {
     // Write-ahead: the signed transaction itself, so a restart looks it up by hash (or broadcasts it again)
     // instead of sending another.
     const tx = await this.signCall(call, (signed) => this.step(id, "sending", { tx: signed }), minNonce);
-    await wallet.sendRawTransaction({ serializedTransaction: tx.raw });
+    await submissionTelemetry(this.d.log, tx.hash, this.addresses.evm.chainId, () => wallet.sendRawTransaction({ serializedTransaction: tx.raw }));
     // Not mined in time, or replaced at its nonce: status() follows it (the transfer is in flight).
     const receipt = await client.waitForTransactionReceipt({ hash: tx.hash, timeout: BRIDGE_RECEIPT_WAIT_MS });
+    receiptTelemetry(this.d.log, receipt, this.addresses.evm.chainId);
     if (receipt.transactionHash !== tx.hash) throw new Error(`${receipt.transactionHash} took the burn's nonce ${tx.nonce}`);
     this.settleSource(this.transfer(id), receipt);
   }
@@ -293,8 +295,9 @@ export class HyperCoreBridge implements Bridge {
     let last!: SignedTx;
     for (const call of calls) {
       last = await this.signCall(call, (tx) => this.step(id, "approving", { approvalTx: tx, approvalConfirmed: false }));
-      await wallet!.sendRawTransaction({ serializedTransaction: last.raw });
+      await submissionTelemetry(this.d.log, last.hash, this.addresses.evm.chainId, () => wallet!.sendRawTransaction({ serializedTransaction: last.raw }));
       const receipt = await client.waitForTransactionReceipt({ hash: last.hash, timeout: BRIDGE_RECEIPT_WAIT_MS });
+      receiptTelemetry(this.d.log, receipt, this.addresses.evm.chainId);
       if (receipt.transactionHash !== last.hash) throw new Error(`${receipt.transactionHash} took the approval's nonce ${last.nonce}`);
       this.step(id, "approving", { approvalConfirmed: true });
       if (receipt.status !== "success") throw new Error(`the approval ${last.hash} reverted`);
@@ -330,6 +333,7 @@ export class HyperCoreBridge implements Bridge {
 
   /** A mined burn or deposit: "sent" with what it emitted, or failed if it reverted (its nonce is spent: it can never land). */
   private settleSource(t: Transfer, receipt: TransactionReceipt): void {
+    receiptTelemetry(this.d.log, receipt, this.addresses.evm.chainId);
     if (receipt.status !== "success") return this.fail(t.id, `the ${t.route === "across" ? "deposit" : "burn"} ${receipt.transactionHash} reverted; nothing was bridged`);
     this.step(t.id, "sent", this.sourceFromReceipt(t, receipt));
   }
@@ -589,9 +593,10 @@ export class HyperCoreBridge implements Bridge {
       },
       (signed) => this.step(t.id, "minting", { mintTx: signed }),
     );
-    await wallet.sendRawTransaction({ serializedTransaction: tx.raw });
+    await submissionTelemetry(this.d.log, tx.hash, this.addresses.evm.chainId, () => wallet.sendRawTransaction({ serializedTransaction: tx.raw }));
     // Not mined in time, replaced or reverted: the next check settles the journaled mint (settleTx) and acts again.
     const receipt = await client.waitForTransactionReceipt({ hash: tx.hash, timeout: BRIDGE_RECEIPT_WAIT_MS }).catch(() => undefined);
+    if (receipt) receiptTelemetry(this.d.log, receipt, this.addresses.evm.chainId);
     if (receipt?.status === "success" && receipt.transactionHash === tx.hash) this.end(t.id, "arrived", { destinationTx: tx.hash });
   }
 

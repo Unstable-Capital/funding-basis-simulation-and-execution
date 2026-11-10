@@ -19,6 +19,7 @@ import type { JournaledTx, NonceAllocator } from "./nonce.ts";
 import { errorLine, PinnedReader, type ReadFloor } from "./rpc.ts";
 import { gasForCall, type TxFees } from "./send.ts";
 import { sleep } from "../time.ts";
+import { emitQuotes, receiptTelemetry, submissionTelemetry } from "../log/telemetry.ts";
 
 /** A Base transaction's key (decision 5): its nonce, the signed bytes, their hash and the deadline. */
 export type BaseTxKey = Extract<ActionKey, { kind: "baseTx" }>;
@@ -171,6 +172,7 @@ export class TxLane {
   async send(call: Call, ctx: KeyContext & { at?: (p: TxPoint) => void | Promise<void> }): Promise<TxOutcome> {
     const { client, wallet, gasMultiplier = 1.3 } = this.d;
     await this.checkChain();
+    emitQuotes(this.d.log, call, "initial");
     // P4's re-quote of a swap belongs here, before the estimate and the signature: never after.
     let data: Hex;
     try {
@@ -194,6 +196,7 @@ export class TxLane {
       return k;
     });
     await ctx.at?.("after:intent");
+    emitQuotes(this.d.log, call, "signed", key.hash);
     this.d.log?.info("txlane.signed", { description: call.description, nonce: key.nonce, hash: key.hash, maxFeePerGas: fees.maxFeePerGas, deadline: new Date(key.deadline).toISOString() });
     await ctx.at?.("before:send");
     await this.broadcast(key.raw);
@@ -245,6 +248,7 @@ export class TxLane {
     if (seen) {
       const s = this.settlementOf(key, seen);
       ctx.settled(key, s);
+      if (seen.mined?.tx.hash === key.hash) receiptTelemetry(this.d.log, seen.mined.receipt, this.d.wallet.chain.id);
       return { settlement: s, ...(seen.mined?.tx.hash === key.hash && { receipt: seen.mined.receipt }) };
     }
     return { settlement: await this.settlePending(key, ctx) };
@@ -368,6 +372,7 @@ export class TxLane {
     const receipt = seen.mined?.receipt;
     const ours = receipt && all.some((k) => k.hash === minedHash);
     const costWei = ours ? gasCost(receipt) : 0n;
+    if (ours) receiptTelemetry(this.d.log, receipt, this.d.wallet.chain.id);
     this.d.log?.[own.status === "applied" ? "info" : "warn"]("txlane.settled", { hash: key.hash, nonce: key.nonce, status: own.status, note: own.note });
     if (minedHash === key.hash) return { status: receipt!.status === "success" ? "success" : "reverted", key, cancels, receipt: receipt!, costWei, note: own.note };
     return { status: "cancelled", key, cancels, receipt: ours ? receipt : undefined, costWei, note: own.note };
@@ -447,7 +452,7 @@ export class TxLane {
   /** Broadcast signed bytes. A refusal (already known, nonce too low, underpriced) is not an outcome: the chain settles it. */
   private async broadcast(raw: Hex): Promise<void> {
     try {
-      await this.d.client.sendRawTransaction({ serializedTransaction: raw });
+      await submissionTelemetry(this.d.log, keccak256(raw), this.d.wallet.chain.id, () => this.d.client.sendRawTransaction({ serializedTransaction: raw }));
     } catch (err) {
       this.d.log?.warn("txlane.broadcast", { hash: keccak256(raw), error: errorLine(err) });
     }
