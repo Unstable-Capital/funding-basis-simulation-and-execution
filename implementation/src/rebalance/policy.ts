@@ -529,8 +529,10 @@ export function planArrival(reading: PolicyState, p: Policy, direction: Directio
     return plan("arrival", undefined, steps, `${usd(amount)} arrived on Hyperliquid`);
   }
   const t = p.targets;
-  // Live: never more than the debt (Morpho reverts), and with the long gone only the repay (planRebalance closes a stray short).
-  const repay = live ? Math.min(amount, s.debt) : amount;
+  // An existing long's target equity includes all unstaged, cap-counted cash. Repay that pool in this same
+  // arrival, or idle cash can constrain debt capacity while inflating the growth target. Retain the explicit
+  // arrival fallback and no-long behavior; execution still checks physical affordability.
+  const repay = live ? Math.min(reading.collateral > 0 ? Math.max(amount, s.wallet) : amount, s.debt) : amount;
   const repaid = { ...s, debt: s.debt - repay + p.costs.repay, wallet: s.wallet - repay };
   const repaying: Step[] = repay > 0 ? [{ kind: "repay", usd: repay }] : [];
   const why = `${usd(amount)} on the chain: repay, then resize both legs for the total equity`;
