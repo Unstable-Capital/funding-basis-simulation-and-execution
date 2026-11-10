@@ -1,0 +1,52 @@
+import type { ActionKey, Artifact, BudgetLedgerEvent, BudgetLedgerRecord, CostIdentity, GroupReservation, Lease, Reservation } from "./types.ts";
+
+export type LedgerPayload = BudgetLedgerEvent["payload"];
+export type NativeUnused = { chainId: number; network: "mainnet" | "testnet" | "fork"; asset: "ETH" | "HYPE"; decimals: number; units: string };
+
+/** Facts established by the execution adapter from receipts/fills/journal evidence, never a file's `verified` flag. */
+export interface ReservationProof {
+  reservationId: string;
+  economicCostIdentity: string;
+  signedKey: ActionKey | null;
+  outcome: "applied" | "not-applied" | "never-submitted" | "pending" | "unknown";
+  costIds: string[];
+  recognizedUsd: string;
+  releasedUnusedUsd: string;
+  nativeUnused: NativeUnused[];
+}
+export interface GroupProof {
+  groupId: string;
+  neverBoundAllocationIds: string[];
+  retainedReservationIds: string[];
+}
+export type ProofRequest =
+  | { kind: "cost-reflection" | "reservation-release"; event: BudgetLedgerEvent; reservation: Reservation }
+  | { kind: "group-close"; event: BudgetLedgerEvent; group: GroupReservation };
+/** External receipt/fill identity is independent of the local cost ID and evidence-file encoding. */
+export type VerifiedCost = Pick<CostIdentity, "signedKey" | "component" | "nativeAsset" | "chainId" | "decimals" | "amountUnits" | "chargedUsd" | "pricingStatus"> & { externalCostId: string };
+export interface LedgerReplayOptions {
+  /** Exact bytes; SHA-256 is independently checked. Default: read the referenced local file. */
+  readArtifact?: (artifact: Artifact) => Uint8Array;
+  /** Required when an event claims settlement, reflection or unused liability. No permissive default. */
+  verifyProof?: (request: ProofRequest, bytes: Uint8Array) => ReservationProof | GroupProof;
+  verifyCost?: (cost: CostIdentity, evidence: readonly Uint8Array[]) => VerifiedCost;
+  /** Synchronous verifiers only: unresolved asynchronous verification never grants ledger authority. */
+  verifyJournalAnchor?: (anchor: BudgetLedgerEvent["journalAnchor"]) => void;
+  verifyJournalIntent?: (anchor: BudgetLedgerEvent["journalAnchor"], key: ActionKey, bindingEventSeq: number) => void;
+}
+export interface LedgerStage {
+  stageId: string;
+  manifest: Artifact;
+  lease: Lease;
+  stopped: boolean;
+  closed: boolean;
+  reasonCodes: string[];
+}
+export interface LedgerProjection {
+  /** Absent until both authorization and campaign have been recorded. */
+  record?: BudgetLedgerRecord;
+  stages: LedgerStage[];
+  events: BudgetLedgerEvent[];
+  /** Ordinary admission is blocked by accounting overruns even before the writer latches its stop. */
+  violations: string[];
+}
