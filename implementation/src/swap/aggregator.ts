@@ -1,5 +1,5 @@
 import { setTimeout as pause } from "node:timers/promises";
-import { quote as quoteInProcess, quoteViaService, type AggregatorName, type QuoteOptions, type QuoteRequest, type QuoteResult, type Route } from "aggregator-service";
+import { excludedIn, kyberswap, paraswap, quote as quoteInProcess, quoteViaService, type AggregatorName, type QuoteOptions, type QuoteRequest, type QuoteResult, type Route } from "aggregator-service";
 import { isAddressEqual, type Address } from "viem";
 import type { Config } from "../config/schema.ts";
 import { EXECUTION } from "../engine/types.ts";
@@ -117,17 +117,28 @@ export function quoteRequest(s: SwapSettings, r: SwapRequest): QuoteRequest {
  * aggregator's reason when no route qualifies.
  */
 export function selectRoute(req: QuoteRequest, result: QuoteResult): Route {
+  // A separately running service can have an older policy. Reapply the shared common policy plus static/default
+  // and caller exclusions here without fetching sources or constructing credential-dependent adapters.
+  // Kyber's live source-list additions are still enforced by the service's adapter, not reproduced by this check.
+  const sourceAllowed = (r: Route) => {
+    if (!Array.isArray(r.sources) || r.sources.length === 0) return false;
+    const sources = Array.from(r.sources); // Materialize sparse holes so they fail the same nonempty-name check.
+    if (!sources.every(s => typeof s === "string" && s.trim().length > 0)) return false;
+    const defaults = r.aggregator === "kyberswap" ? kyberswap.excludedSources : r.aggregator === "paraswap" ? paraswap.excludedSources : [];
+    // 0x's static 0x_RFQ is covered by the common rule; 1inch has no additional static defaults.
+    return excludedIn(sources, [...defaults, ...(req.excludedSources?.[r.aggregator] ?? [])]).length === 0;
+  };
   const usable = (r: Route) => {
     const router = ROUTERS[req.chainId]?.[r.aggregator];
     return (
       router !== undefined && isAddressEqual(r.router, router) && isAddressEqual(r.spender, router) && r.value === 0n &&
-      isAddressEqual(r.tokenIn, req.tokenIn) && isAddressEqual(r.tokenOut, req.tokenOut) && r.amountIn === req.amountIn
+      isAddressEqual(r.tokenIn, req.tokenIn) && isAddressEqual(r.tokenOut, req.tokenOut) && r.amountIn === req.amountIn && sourceAllowed(r)
     );
   };
   const route = result.routes.find(usable);
   if (route) return route;
   const reasons = [
-    ...result.routes.map((r) => `${r.aggregator}: route through ${r.router} not usable by the executor`),
+    ...result.routes.map((r) => `${r.aggregator}: ${sourceAllowed(r) ? `route through ${r.router} not usable by the executor` : "route source policy rejected"}`),
     ...result.skipped.map((s) => `${s.aggregator}: ${s.reason}`),
   ];
   throw new Error(`no swap route for ${req.amountIn} of ${req.tokenIn} → ${req.tokenOut} on chain ${req.chainId}${reasons.length ? `: ${reasons.join("; ")}` : ""}`);
