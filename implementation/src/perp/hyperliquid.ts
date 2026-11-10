@@ -310,7 +310,7 @@ export class HyperliquidTrader extends HyperliquidVenue implements PerpTrader, K
     try {
       res = keep
         ? await this.keeper!.keeping(async (payload) => {
-            keep(toSigned(payload));
+            await keep(toSigned(payload));
             kept = true;
           }, send)
         : await send();

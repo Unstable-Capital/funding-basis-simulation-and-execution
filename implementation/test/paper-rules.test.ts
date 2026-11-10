@@ -41,6 +41,23 @@ const filled = async (p: ReturnType<typeof ioc>) => {
 const sendOpts = (hl: PaperHyperliquid, sink: SignedHlAction[] = []) => ({ expiresAfter: hl.now() + 30_000, beforeSend: (s: SignedHlAction) => void sink.push(s) });
 const moveMargin = (hl: PaperHyperliquid, usd: number, sink?: SignedHlAction[]) => hl.sendMargin({ asset: 0, isBuy: false, usd }, sendOpts(hl, sink));
 const setLeverage = (hl: PaperHyperliquid, leverage: number, sink?: SignedHlAction[]) => hl.sendLeverage({ asset: 0, leverage }, sendOpts(hl, sink));
+
+test("paper keyed orders await persistence and remain unchanged if asynchronous persistence fails", async () => {
+  const { hl } = venue();
+  let enter!: () => void, persist!: () => void;
+  const entered = new Promise<void>((resolve) => { enter = resolve; });
+  const persisted = new Promise<void>((resolve) => { persist = resolve; });
+  const pending = ioc(hl, "sell", 0.0003, { keep: async () => { enter(); await persisted; } });
+  await entered;
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  assert.equal((await state(hl)).position, null);
+  persist();
+  assert.equal((await pending).status, "filled");
+  const before = await state(hl);
+  const refusal = new Error("durable authorization write failed");
+  await assert.rejects(ioc(hl, "sell", 0.0003, { keep: async () => { await Promise.resolve(); throw refusal; } }), (error) => error === refusal);
+  assert.deepEqual(await state(hl), before, "paper rehearsal must enforce the same no-send boundary");
+});
 /** Margin to `ratio` × notional at the mark (marginUsed, unrealized PnL included). */
 async function toRatio(hl: PaperHyperliquid, ratio: number) {
   const p = await pos(hl);

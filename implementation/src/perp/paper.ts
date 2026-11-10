@@ -309,7 +309,7 @@ export class PaperHyperliquid implements PerpTrader, KeyedHyperliquid {
 
   async placeOrder(o: KeyedOrder): Promise<OrderReply> {
     const signed = this.sign(orderAction(o), o.expiresAfter);
-    o.keep?.(structuredClone(signed));
+    await o.keep?.(structuredClone(signed));
     const r = await this.exchange(signed, true);
     return r.ok ? { status: "filled", ...r.fill! } : { status: "refused", error: r.error };
   }

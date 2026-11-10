@@ -88,7 +88,7 @@ export interface KeyedOrder {
    * order is placed at most once, and "duplicate nonce" means the first one was processed. The cloid alone does not
    * protect against a double order (cloids are not unique on Hyperliquid); only the nonce does.
    */
-  keep?: (signed: SignedHlAction) => void;
+  keep?: (signed: SignedHlAction) => void | Promise<void>;
 }
 
 export type OrderReply = { status: "filled"; size: number; avgPrice: number; oid: number } | { status: "refused"; error: string };
