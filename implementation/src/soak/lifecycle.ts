@@ -154,6 +154,7 @@ export class LifecycleController {
       const c = this.now();
       if (c.bootId !== this.d.writer.bootId) throw new Error("writer boot mismatch");
       const p = this.d.policy;
+      if (parseUtc(c.utc) < parseUtc(p.plannedStartAt)) throw new Error("initialization before planned start refused");
       const state: LifecycleState = {
         campaignId: p.campaignId, stageId: p.stageId, manifestSha256: p.manifestSha256, phase: "preflight", stopReasons: [],
         window: { plannedStartAt: p.plannedStartAt, startupStartedAt: c.utc, startupDeadlineAt: plus(p.plannedStartAt, p.startupDeadlineSeconds), startupClockOrigin: c, preflightAnchor: copy(p.preflightAnchor), readyAt: null, normalStartAnchor: null, normalDeadlineAt: null, normalClockOrigin: null, normalEndAnchor: null, cleanupStartedAt: null, cleanupDeadlineAt: null, cleanupEndAnchor: null, lastObservedUtc: c.utc, lastMonotonicNs: c.monotonicNs, clockDiscontinuities: [] },

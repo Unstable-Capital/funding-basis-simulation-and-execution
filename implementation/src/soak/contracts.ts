@@ -7,7 +7,7 @@ import stageResult from "./schemas/stage-result.schema.json" with { type: "json"
 import budgetLedger from "./schemas/budget-ledger.schema.json" with { type: "json" };
 import budgetEvent from "./schemas/budget-ledger-event.schema.json" with { type: "json" };
 import { canonicalJson, parseUtc, signedUsd, usd } from "./primitives.ts";
-import type { BudgetLedgerEvent, BudgetLedgerRecord, Ledger, RunManifest, StageResult, Window, WriterState } from "./types.ts";
+import type { Anchor, BudgetLedgerEvent, BudgetLedgerRecord, Ledger, RunManifest, StageResult, Window, WriterState } from "./types.ts";
 
 export type ContractMap = {
   manifest: RunManifest;
@@ -194,30 +194,46 @@ export function checkLedger(l: Ledger): void {
   if (l.unboundedReservationIds.length > 0) requireThat(l.accountingStatus === "incomplete" || l.accountingStatus === "stale", "unbounded-accounting-claimed-complete");
 }
 
+const atOrAfterAnchor = (at: Anchor, floor: Anchor) => at.seq > floor.seq || (at.seq === floor.seq && at.prefixSha256 === floor.prefixSha256);
+const lateStartup = (w: Window) => parseUtc(w.startupStartedAt) >= parseUtc(w.startupDeadlineAt);
+
 export function checkWindow(w: Window): void {
   requireThat(parseUtc(w.startupStartedAt) >= parseUtc(w.plannedStartAt), "startup-before-plan");
   requireThat(parseUtc(w.startupDeadlineAt) >= parseUtc(w.plannedStartAt), "startup-deadline-before-plan");
-  requireThat(parseUtc(w.startupDeadlineAt) > parseUtc(w.startupStartedAt), "startup-deadline-before-start");
   const normal = [w.readyAt, w.normalStartAnchor, w.normalDeadlineAt, w.normalClockOrigin];
   requireThat(normal.every(x => x === null) || normal.every(x => x !== null), "partial-ready-window");
+  // A late process may durably record refusal. It must never fabricate readiness or extend the deadline.
+  requireThat(!lateStartup(w) || (w.readyAt === null && w.normalEndAnchor !== null && w.cleanupStartedAt !== null && w.cleanupDeadlineAt !== null), "startup-deadline-before-start");
   if (w.readyAt !== null && w.normalDeadlineAt !== null) {
     requireThat(parseUtc(w.readyAt) >= parseUtc(w.startupStartedAt), "ready-before-startup");
-    requireThat(parseUtc(w.readyAt) <= parseUtc(w.startupDeadlineAt), "ready-after-startup-expiry");
+    requireThat(parseUtc(w.readyAt) < parseUtc(w.startupDeadlineAt), "ready-after-startup-expiry");
     requireThat(parseUtc(w.normalDeadlineAt) > parseUtc(w.readyAt), "normal-deadline-invalid");
-    requireThat(w.normalStartAnchor!.seq >= w.preflightAnchor.seq, "normal-anchor-before-preflight");
+    requireThat(atOrAfterAnchor(w.normalStartAnchor!, w.preflightAnchor), "normal-anchor-before-preflight");
   }
   requireThat((w.cleanupStartedAt === null) === (w.cleanupDeadlineAt === null), "partial-cleanup-window");
   if (w.cleanupStartedAt !== null) requireThat(parseUtc(w.cleanupDeadlineAt!) > parseUtc(w.cleanupStartedAt), "cleanup-deadline-invalid");
-  if (w.normalEndAnchor) requireThat(w.normalStartAnchor !== null && w.normalEndAnchor.seq >= w.normalStartAnchor.seq, "normal-end-before-start");
-  if (w.cleanupEndAnchor) requireThat(w.normalEndAnchor !== null && w.cleanupEndAnchor.seq >= w.normalEndAnchor.seq, "cleanup-end-before-normal");
+  if (w.normalEndAnchor) {
+    // Despite its historical name, this is the admission cutoff, including a never-ready preflight stop.
+    requireThat(w.cleanupStartedAt !== null && atOrAfterAnchor(w.normalEndAnchor, w.normalStartAnchor ?? w.preflightAnchor), "normal-end-before-start");
+  }
+  if (w.cleanupEndAnchor) requireThat(w.normalEndAnchor !== null && atOrAfterAnchor(w.cleanupEndAnchor, w.normalEndAnchor), "cleanup-end-before-normal");
+}
+
+function checkStopBoundary(w: Window, phase: WriterState["phase"], reasons: string[]): void {
+  const ordinary = phase === "preflight" || phase === "observe";
+  const boundaries = [w.normalEndAnchor, w.cleanupStartedAt, w.cleanupDeadlineAt, w.cleanupEndAnchor];
+  if (ordinary) requireThat(reasons.length === 0 && boundaries.every(x => x === null), "ordinary-with-stop-boundary");
+  else requireThat(reasons.length > 0 && w.normalEndAnchor !== null && w.cleanupStartedAt !== null && w.cleanupDeadlineAt !== null, "incomplete-stop-boundary");
+  if (lateStartup(w)) requireThat(!ordinary && w.readyAt === null && reasons.includes("startup-deadline"), "late-start-without-deadline-stop");
+  if (phase === "complete") requireThat(w.cleanupEndAnchor !== null, "complete-without-cleanup-boundary");
 }
 
 function checkWriterState(s: WriterState): void {
   checkWindow(s.window);
   checkLedger(s.ledger);
+  checkStopBoundary(s.window, s.phase, s.stopReasons);
+  if (s.phase === "preflight") requireThat(s.window.readyAt === null, "preflight-after-ready");
   if (s.phase === "observe") requireThat(s.window.readyAt !== null && s.supervisorLease !== null && s.stopReasons.length === 0, "observing-without-ready-lease");
-  if (s.phase !== "observe" && s.phase !== "preflight") requireThat(s.stopReasons.length > 0, "stopping-without-reason");
-  if (s.phase === "complete") requireThat(s.window.cleanupEndAnchor !== null, "complete-without-cleanup-boundary");
   unique(s.groups.map(x => x.groupId), "duplicate-group");
   unique(s.reservations.map(x => x.reservationId), "duplicate-reservation");
   unique(s.activePermitEventSeqs.map(String), "duplicate-permit");
@@ -226,6 +242,8 @@ function checkWriterState(s: WriterState): void {
 function checkStageResult(r: StageResult): void {
   checkWindow(r.window);
   checkLedger(r.ledger);
+  checkStopBoundary(r.window, r.terminalPhase, r.stopReasons);
+  if (r.window.readyAt === null) requireThat(/^0(?:\.0+)?$/.test(r.normalElapsedSeconds), "unready-with-normal-duration");
   requireThat(r.ledgerBoundary.eventSeq === r.ledger.eventSeq && r.ledgerBoundary.eventSha256 === r.ledger.eventChainSha256, "result-preclosure-boundary-mismatch");
   unique(r.behaviorResults.map(b => b.requirement.behaviorId), "duplicate-behavior-result");
   unique(r.numericalBoundResults.map(b => b.bound.boundId), "duplicate-bound-result");
