@@ -1,4 +1,4 @@
-import type { ActionKey, Artifact, BudgetLedgerEvent, BudgetLedgerRecord, CostIdentity, GroupReservation, Lease, ProcessIdentity, Reservation } from "./types.ts";
+import type { ActionKey, Artifact, BudgetLedgerEvent, BudgetLedgerRecord, CostIdentity, GroupReservation, Lease, ProcessIdentity, Reservation, RunManifest, Window } from "./types.ts";
 
 export type LedgerPayload = BudgetLedgerEvent["payload"];
 export type NativeUnused = { chainId: number; network: "mainnet" | "testnet" | "fork"; asset: "ETH" | "HYPE"; decimals: number; units: string };
@@ -37,6 +37,16 @@ export interface LedgerReplayOptions {
 export interface LedgerStage {
   stageId: string;
   manifest: Artifact;
+  /** Immutable first binding, verified at this exact prefix; not fresh observations or admission authority. */
+  origin: {
+    schemaVersion: 1;
+    eventSeq: number;
+    eventSha256: string;
+    window: Window;
+    /** Parsed from the exact bytes named by the outer manifest artifact when the stage was first bound. */
+    manifest: RunManifest;
+    manifestIntentSha256: string;
+  };
   lease: Lease;
   stopped: boolean;
   closed: boolean;

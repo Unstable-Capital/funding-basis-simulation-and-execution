@@ -332,8 +332,11 @@ function apply(s: State, e: BudgetLedgerEvent, o: LedgerReplayOptions): void {
       check(p.window.plannedStartAt === m.plannedStartAt && parseUtc(p.window.startupDeadlineAt) === parseUtc(m.plannedStartAt) + m.startupDeadlineSeconds * 1000, "stage reset startup window");
       validateLease(p.supervisorLease, e);
       const { coordinatorLaunchReceipt: _receipt, ...intent } = m;
-      check(p.supervisorLease.manifestIntentSha256 === digest(intent), "lease binds another manifest intent");
-      s.stages.set(p.stageId, { stageId: p.stageId, manifest: clone(p.manifest), lease: clone(p.supervisorLease), stopped: false, closed: false, reasonCodes: [], binding: clone(p), intent: m }); break;
+      const manifestIntentSha256 = digest(intent);
+      check(p.supervisorLease.manifestIntentSha256 === manifestIntentSha256, "lease binds another manifest intent");
+      s.stages.set(p.stageId, { stageId: p.stageId, manifest: clone(p.manifest),
+        origin: { schemaVersion: 1, eventSeq: e.eventSeq, eventSha256: e.eventSha256, window: clone(p.window), manifest: clone(m), manifestIntentSha256 },
+        lease: clone(p.supervisorLease), stopped: false, closed: false, reasonCodes: [], binding: clone(p), intent: m }); break;
     }
     case "lease-observed": {
       const st = stageOf(s, p.stageId, p.campaignId); validateLease(p.lease, e);
