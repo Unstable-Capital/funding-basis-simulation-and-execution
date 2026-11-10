@@ -1,4 +1,4 @@
-import type { ActionKey, Artifact, BudgetLedgerEvent, BudgetLedgerRecord, CostIdentity, GroupReservation, Lease, Reservation } from "./types.ts";
+import type { ActionKey, Artifact, BudgetLedgerEvent, BudgetLedgerRecord, CostIdentity, GroupReservation, Lease, ProcessIdentity, Reservation } from "./types.ts";
 
 export type LedgerPayload = BudgetLedgerEvent["payload"];
 export type NativeUnused = { chainId: number; network: "mainnet" | "testnet" | "fork"; asset: "ETH" | "HYPE"; decimals: number; units: string };
@@ -49,4 +49,13 @@ export interface LedgerProjection {
   events: BudgetLedgerEvent[];
   /** Ordinary admission is blocked by accounting overruns even before the writer latches its stop. */
   violations: string[];
+}
+
+export interface LedgerHead { eventSeq: number; eventSha256: string | null }
+/** Verified disk/lock consistency only; neither fresh market evidence nor permission to submit. */
+export interface VerifiedLedgerProjection {
+  writer: ProcessIdentity;
+  head: LedgerHead;
+  projectionHead: LedgerHead;
+  projection: LedgerProjection;
 }

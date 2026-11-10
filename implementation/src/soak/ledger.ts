@@ -5,14 +5,14 @@
  * verifies their identity, conservation and budget consequences independently of that adapter.
  */
 import { createHash } from "node:crypto";
-import { closeSync, constants, existsSync, fstatSync, fsyncSync, linkSync, lstatSync, mkdirSync, openSync, readFileSync, renameSync, rmdirSync, statSync, unlinkSync, writeSync } from "node:fs";
+import { closeSync, constants, existsSync, fstatSync, fsyncSync, linkSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, renameSync, rmdirSync, statSync, unlinkSync, writeSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { types as nodeTypes } from "node:util";
 import type { Journal } from "../state/journal.ts";
 import { boundedCanonicalJson as canonicalJson, CONTRACT_LIMITS, parseContract, parseContractBytes } from "./contracts.ts";
 import { parseUtc, signedUsd, usd, usdString } from "./primitives.ts";
 import type { ActionKey, Anchor, Artifact, BudgetLedgerEvent, BudgetLedgerRecord, CostIdentity, GroupReservation, ImportedSpend, Ledger, NativeLiability, NativeReserve, ProcessIdentity, Reservation, RunManifest } from "./types.ts";
-import type { GroupProof, LedgerPayload, LedgerProjection, LedgerReplayOptions, LedgerStage, ReservationProof, VerifiedCost } from "./ledger-types.ts";
+import type { GroupProof, LedgerHead, LedgerPayload, LedgerProjection, LedgerReplayOptions, LedgerStage, ReservationProof, VerifiedCost, VerifiedLedgerProjection } from "./ledger-types.ts";
 export type { LedgerPayload, LedgerProjection, LedgerReplayOptions, ReservationProof, GroupProof, VerifiedCost } from "./ledger-types.ts";
 
 type Payload<T extends LedgerPayload["type"]> = Extract<LedgerPayload, { type: T }>;
@@ -620,6 +620,58 @@ export class BudgetLedger {
     return replayLedger(events, this.o);
   }
   view(): LedgerProjection { return clone(this.projection); }
+  /**
+   * Replay a stable exact prefix with all evidence verifiers. Unlike view(), this rechecks disk and ownership.
+   * No append, repair, timestamp refresh or permit renewal occurs. Full OS process-identity verification
+   * remains the caller's responsibility in addition to this ledger's lock-token/inode checks.
+   */
+  verifiedProjection(options: { prefix?: LedgerHead; expectedHead?: LedgerHead } = {}): VerifiedLedgerProjection {
+    // Detach before callbacks; reject unsafe JSON and malformed/extraneous selectors.
+    const input = JSON.parse(canonicalJson(options)) as typeof options;
+    check(input !== null && typeof input === "object" && !Array.isArray(input) && Object.keys(input).every(k => k === "prefix" || k === "expectedHead"), "invalid projection selectors");
+    for (const value of Object.values(input)) {
+      check(value !== null && typeof value === "object" && Object.keys(value).length === 2 && Object.keys(value).every(k => k === "eventSeq" || k === "eventSha256"), "invalid ledger head selector");
+      check(Number.isSafeInteger(value.eventSeq) && value.eventSeq >= 0 && (value.eventSeq === 0 ? value.eventSha256 === null : typeof value.eventSha256 === "string" && /^[a-f0-9]{64}$/.test(value.eventSha256)), "invalid ledger head selector");
+    }
+    const raw = this.raw;
+    this.assertStable(raw);
+    const head: LedgerHead = { eventSeq: this.projection.events.length, eventSha256: this.projection.events.at(-1)?.eventSha256 ?? null };
+    if (input.expectedHead) check(same(input.expectedHead, head), "stale expected ledger head");
+    const marker = this.readVerifiedHead(head);
+    const current = this.read(raw);
+    this.assertStable(raw);
+    const prefix = input.prefix ?? head;
+    check(prefix.eventSeq <= current.events.length && prefix.eventSha256 === (prefix.eventSeq === 0 ? null : current.events[prefix.eventSeq - 1]!.eventSha256), "ledger prefix does not match history");
+    const projection = prefix.eventSeq === head.eventSeq ? current : replayLedger(current.events.slice(0, prefix.eventSeq), this.o);
+    this.assertStable(raw);
+    const after = this.readVerifiedHead(head);
+    check(same(marker, after), "durable ledger head changed during verification");
+    this.assertStable(raw);
+    return clone({ writer: this.o.writer, head, projectionHead: prefix, projection });
+  }
+  private readVerifiedHead(expected: LedgerHead): { dev: number; ino: number; sha256: string } {
+    const path = `${this.o.path}.head`;
+    const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    try {
+      const held = fstatSync(fd);
+      check(held.isFile() && held.size <= CONTRACT_LIMITS.bytes, "invalid durable ledger head file");
+      const bytes = Buffer.alloc(held.size + 1);
+      let count = 0;
+      while (count < bytes.length) {
+        const n = readSync(fd, bytes, count, bytes.length - count, count);
+        if (!n) break;
+        count += n;
+      }
+      const after = fstatSync(fd), named = lstatSync(path);
+      check(count === held.size && after.size === held.size && named.isFile() && named.dev === held.dev && named.ino === held.ino, "durable ledger head changed while reading");
+      const content = bytes.subarray(0, count);
+      let value: unknown;
+      try { value = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(content)); }
+      catch { fail("malformed durable ledger head"); }
+      check(same(value, expected), "durable ledger head does not match held history");
+      return { dev: held.dev, ino: held.ino, sha256: sha(content) };
+    } finally { closeSync(fd); }
+  }
   assertSubmissionPermit(permitId: string, at: string, journalAnchor: Anchor): BudgetLedgerEvent {
     check(!this.closed && !this.poisoned, "ledger handle closed or poisoned by an uncertain write"); this.assertWriter();
     const head = this.raw;
