@@ -107,6 +107,7 @@ import { BRIDGE_KIND, transferFromJournal } from "../bridge/types.ts";
 import { errorLine } from "../chain/rpc.ts";
 import type { MarketConfig } from "../config/schema.ts";
 import { isKill } from "../exec/drill.ts";
+import { rethrowSubmissionDenial } from "../exec/admission.ts";
 import { chainScope, creditShows, journaledBlock, journaledLegs, preOf, withStaged } from "../exec/snapshot.ts";
 import { hlGiveUpAt } from "../exec/hl-keys.ts";
 import { engineProfiler, profilingEnabled, type EngineProfileMode, type EngineProfileOptions } from "../log/profile.ts";
@@ -284,6 +285,7 @@ class EpisodeEngine implements Engine {
     try {
       resumed = await this.resume();
     } catch (err) {
+      rethrowSubmissionDenial(err);
       if (isKill(err)) throw err;
       return this.haltWithout(`cannot resume: ${errorLine(err)}`);
     }
@@ -421,6 +423,7 @@ class EpisodeEngine implements Engine {
       const ctx = this.ctx(ep, o.step, intent.target, o.attempt, intent.pre);
       return await (this.profile ? this.profile("settlement", "settle-key", "recovery", () => this.d.actions.settle(o, ctx)) : this.d.actions.settle(o, ctx));
     } catch (err) {
+      rethrowSubmissionDenial(err);
       if (isKill(err)) throw err;
       const until = settleHorizon(o.key);
       if (this.d.now() < until) return { status: "pending", note: `settling it failed (${errorLine(err)}): settled again next tick, until ${new Date(until).toISOString()}` };
@@ -439,6 +442,7 @@ class EpisodeEngine implements Engine {
       try {
         await (this.profile ? this.profile("settlement", "poll-transfer", "execution", () => this.d.actions.settle(o, POLL)) : this.d.actions.settle(o, POLL));
       } catch (err) {
+        rethrowSubmissionDenial(err);
         if (isKill(err)) throw err;
         this.d.log.warn("engine.transfer.poll", { id: a.id, error: errorLine(err) });
       }
@@ -507,6 +511,7 @@ class EpisodeEngine implements Engine {
       this.stale = undefined;
       return this.snap;
     } catch (err) {
+      rethrowSubmissionDenial(err);
       if (isKill(err)) throw err;
       telemetry(this.d.log, "snapshot", () => ({ context: "read", status: "unavailable", configHash: this.d.configHash, down: { base: true, hl: true } }), ep ? { episode: ep.id } : {});
       const unknown = err instanceof ActionError && err.failure === "unknown";
@@ -1023,6 +1028,7 @@ class EpisodeEngine implements Engine {
         telemetry(this.d.log, "attempt", () => ({ phase: "end", operation: "quoteBridge", durationMs: telemetryClock() - started, outcome: "done" }), context);
         return undefined;
       } catch (err) {
+        rethrowSubmissionDenial(err);
         if (isKill(err)) throw err;
         const e = asActionError(err);
         telemetry(this.d.log, "attempt", () => ({ phase: "end", operation: "quoteBridge", durationMs: telemetryClock() - started, outcome: e.failure }), context);
@@ -1757,6 +1763,7 @@ const configChanged = (from: string, to: string) => `the config changed under th
 
 /** Anything an action throws, as a failure class: an ActionError as is; anything else (a drill's throw, a bug) as transient. */
 function asActionError(err: unknown): ActionError {
+  rethrowSubmissionDenial(err);
   return err instanceof ActionError ? err : new ActionError("transient", `unexpected: ${errorLine(err)}`, { cause: err });
 }
 

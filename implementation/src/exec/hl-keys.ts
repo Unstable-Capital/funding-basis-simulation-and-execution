@@ -22,6 +22,7 @@ import { EXECUTION, hlSettleAt, type ActionKey, type Settlement } from "../engin
 import { HlTransportError, type HlReply, type KeyedHyperliquid } from "../perp/keyed.ts";
 import { errorLine } from "../chain/rpc.ts";
 import { fundingSlack, hlLegs, readHl, type PollDeps } from "./snapshot.ts";
+import { rethrowSubmissionDenial } from "./admission.ts";
 
 export type HlOrderKey = Extract<ActionKey, { kind: "hlOrder" }>;
 export type HlSignedKey = Extract<ActionKey, { kind: "hlMargin" | "hlLeverage" }>;
@@ -86,7 +87,8 @@ export async function settleOrder(key: HlOrderKey, d: HlKeyDeps): Promise<Settle
     let fence: "accepted" | "duplicate" | "tooLow" | undefined;
     try {
       fence = await d.hl.fence(key.signed.nonce);
-    } catch {
+    } catch (error) {
+      rethrowSubmissionDenial(error);
       // Lost or refused: the cloid and the horizon decide, as for a key without a payload.
     }
     if (fence === "accepted") return { status: "none", note: `order ${key.cloid}: fenced by a noop at its nonce ${key.signed.nonce}; it never landed and never will` };
@@ -164,6 +166,7 @@ export async function settleSigned(key: HlSignedKey, d: HlKeyDeps): Promise<Sett
     try {
       r = await d.hl.resubmit(key.signed);
     } catch (err) {
+      rethrowSubmissionDenial(err);
       if (!(err instanceof HlTransportError)) throw err;
       // Lost again: fence it below.
     }
@@ -175,6 +178,7 @@ export async function settleSigned(key: HlSignedKey, d: HlKeyDeps): Promise<Sett
   try {
     fence = await d.hl.fence(key.signed.nonce);
   } catch (err) {
+    rethrowSubmissionDenial(err);
     if (!(err instanceof HlTransportError)) throw err;
     // The fence's own outcome is unknown. Once the action can no longer land, state alone decides.
     let past = false;

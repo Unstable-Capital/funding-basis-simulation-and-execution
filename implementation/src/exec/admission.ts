@@ -49,6 +49,11 @@ export function submissionDenial(error: unknown): SubmissionDeniedError | undefi
   }
 }
 
+/** Stop before retry, settlement or recovery classification; prior transmissions remain unresolved. */
+export function rethrowSubmissionDenial(error: unknown): void {
+  const denied = submissionDenial(error); if (denied) throw denied;
+}
+
 export function submissionRequest(input: Omit<Extract<Submission, { venue: "evm" }>, "payloadSha256"> | Omit<Extract<Submission, { venue: "hyperliquid" }>, "payloadSha256">): Submission {
   if (typeof input.signedPayload !== "string" || Buffer.byteLength(input.signedPayload) > MAX_PAYLOAD_BYTES) throw new SubmissionDeniedError("invalid-request");
   if (input.venue === "evm" ? !Number.isSafeInteger(input.chainId) || input.chainId <= 0 || !/^0x(?:[0-9a-fA-F]{2})+$/.test(input.signedPayload)

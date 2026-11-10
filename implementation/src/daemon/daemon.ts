@@ -29,6 +29,7 @@ import type { Bridge } from "../bridge/types.ts";
 import type { Config } from "../config/schema.ts";
 import { EpisodeLog } from "../engine/episode.ts";
 import { isKill } from "../exec/drill.ts";
+import { rethrowSubmissionDenial } from "../exec/admission.ts";
 import { configHash, EPISODE_KIND, type Engine, type EpisodePlan, type Goal, type TickResult } from "../engine/types.ts";
 import type { Logger } from "../log/logger.ts";
 import { ALERT_REPEAT_MS, dedupeAlerts, type Alerter } from "../monitor/alerts.ts";
@@ -217,6 +218,7 @@ export class Daemon<V extends DaemonVenue> {
       return r;
     } catch (err) {
       // A drill's simulated kill (tests only: the daemon runs with no faults) is the process dying, not a failed tick.
+      rethrowSubmissionDenial(err);
       if (isKill(err)) throw err;
       const line = errorLine(err);
       this.o.log.error("daemon.tick", { error: line });
@@ -275,6 +277,7 @@ export class Daemon<V extends DaemonVenue> {
     try {
       next = this.o.reload();
     } catch (err) {
+      rethrowSubmissionDenial(err);
       void this.alert("warn", `SIGHUP: the config was not reloaded, the running one is kept: ${errorLine(err)}`);
       return false;
     }
@@ -294,6 +297,7 @@ export class Daemon<V extends DaemonVenue> {
       this.v = await this.o.build(next, this.engineAlerter);
     } catch (err) {
       // The venue could not be built (a read failed): the running engine stays, and the reload is tried again.
+      rethrowSubmissionDenial(err);
       this.reloadWanted = true;
       void this.alert("warn", `SIGHUP: the engine could not be built on the new config, the running one is kept (retried next tick): ${errorLine(err)}`);
       return false;

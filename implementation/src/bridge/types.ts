@@ -3,6 +3,7 @@ import { errorLine } from "../chain/rpc.ts";
 import type { Journal, JournalAction } from "../state/journal.ts";
 import type { AcrossDeposit } from "./across.ts";
 import type { BridgeNetwork, EvmChain } from "./addresses.ts";
+import { rethrowSubmissionDenial } from "../exec/admission.ts";
 
 /**
  * toHyperCore: from the EVM chain's wallet to HyperCore perps (every route credits the perps balance directly, so no
@@ -263,6 +264,7 @@ export async function waitForArrival(
       last = seen;
       if (t.status === "arrived" || t.status === "failed") return t;
     } catch (err) {
+      rethrowSubmissionDenial(err);
       lastError = err as Error;
       onError?.(lastError);
     }

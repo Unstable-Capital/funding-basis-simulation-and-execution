@@ -62,6 +62,7 @@ import { checkHlKeyIdentity, ensureHlIdentity, isHlJournalKey, recordHlKeyIdenti
 import { buyOracleCheck, sellOracleCheck } from "../strategy/long.ts";
 import { deriveTargets, perpDistance, type Targets } from "../strategy/targets.ts";
 import { bumpMinOut, DrillError, DrillReject, fireFault, isKill, killProcess } from "./drill.ts";
+import { rethrowSubmissionDenial } from "./admission.ts";
 import { awaitHlOrder, hlGiveUpAt, settleOrder, settleSigned, type HlKeyDeps, type HlOrderKey, type HlSignedKey } from "./hl-keys.ts";
 import { baseLegs, casMismatches, fundingPayment, fundingSlack, hlLegs, hlShows, hoursCrossed, journaledBlock, pollHl, readHl, type BaseReading, type BaseReads, type HlReading, type PollDeps } from "./snapshot.ts";
 import { sleep } from "../time.ts";
@@ -231,6 +232,7 @@ class JournaledActions implements Actions {
       try {
         t = await br.bridge.send(q.quote);
       } catch (err) {
+        rethrowSubmissionDenial(err);
         if (isKill(err)) throw err;
         if (!(err instanceof TransferInFlightError)) {
           ctx.settled(key, { status: "none", note: `nothing was bridged: ${errorLine(err)}` });
@@ -483,6 +485,7 @@ class JournaledActions implements Actions {
           try {
             s = transferSettlement(await br.bridge.status(t.id));
           } catch (err) {
+            rethrowSubmissionDenial(err);
             s = { status: "pending", note: `transfer ${t.id}: status unreadable (${errorLine(err)})` };
           }
         }
@@ -735,6 +738,7 @@ class JournaledActions implements Actions {
       });
     } catch (err) {
       // Not recorded (refused before signing) or stopped before the send (a drill, a refused record): rethrown as is.
+      rethrowSubmissionDenial(err);
       if (!(err instanceof HlTransportError) || !key) throw err;
     }
     // Principle 1: a trader that sent the order without handing over its payload left it unjournaled.
@@ -793,6 +797,7 @@ class JournaledActions implements Actions {
       try {
         return await hl.resubmit(signed);
       } catch (err) {
+        rethrowSubmissionDenial(err);
         if (!(err instanceof HlTransportError)) throw err;
         this.d.log?.warn("actions.order.resend", { nonce: signed.nonce, error: errorLine(err) });
       }
@@ -867,6 +872,7 @@ class JournaledActions implements Actions {
       });
     } catch (err) {
       // Not recorded (refused before signing) or stopped before the send: rethrown as is.
+      rethrowSubmissionDenial(err);
       if (!(err instanceof HlTransportError) || !key) throw err;
     }
     if (!key) throw new Error("a signed Hyperliquid action returned without handing over its payload");
@@ -949,6 +955,7 @@ class JournaledActions implements Actions {
         const t = await br.bridge.status(id);
         if (t.status !== "pending") return t;
       } catch (err) {
+        rethrowSubmissionDenial(err);
         this.d.log?.warn("actions.bridge.status", { id, error: errorLine(err) });
       }
       if (this.now() >= until) throw new ActionError("unknown", `bridge transfer ${id} still in flight after ${waitMs / 1000} s; its key stays open (settle() reports it pending)`);
@@ -1007,6 +1014,7 @@ class JournaledActions implements Actions {
 
   /** A drilled reject as the venue's refusal (ActionError "refused"); everything else passes through. */
   private failure(err: unknown): unknown {
+    rethrowSubmissionDenial(err);
     return err instanceof DrillReject ? new ActionError("refused", err.message, { cause: err }) : err;
   }
 }
