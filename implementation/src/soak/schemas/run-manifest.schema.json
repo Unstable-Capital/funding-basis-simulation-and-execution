@@ -881,7 +881,8 @@
         "evidence",
         "releaseProof",
         "updatedAt"
-      ]
+      ],
+      "description": "Current inventory under ledger projection v2. Only reservations of a fully discharged closed group may be omitted; pending, unknown, unpriced, native and other unresolved liabilities remain. Historical events retain all releases and costs."
     },
     "Ledger": {
       "type": "object",
@@ -2221,7 +2222,8 @@
         "allocations",
         "requiredExitReserveUsd",
         "leaseGeneration"
-      ]
+      ],
+      "description": "Current inventory under ledger projection v2: fully discharged, explicitly closed groups may be omitted together with their reservations. Complete historical identity and costs remain in the append-only ledger events; cumulative snapshot accounting never uses only these arrays."
     },
     "CostIdentity": {
       "type": "object",

@@ -252,6 +252,29 @@ function recalculate(s: State): void {
   }
 }
 
+/** Only the emitted inventory is compacted. Replay identities, costs and cumulative accounting retain history. */
+function dischargedGroups(s: State, accountingIds: ReadonlySet<string>): Set<string> {
+  const byGroup = new Map<string, Bound[]>();
+  for (const r of s.reservations.values()) {
+    const rows = byGroup.get(r.reservation.groupId) ?? [];
+    rows.push(r); byGroup.set(r.reservation.groupId, rows);
+  }
+  const discharged = new Set<string>();
+  for (const [id, g] of s.groups) {
+    const rows = byGroup.get(id);
+    if (!g.closed || !rows?.length) continue;
+    if (rows.every(r => {
+      const x = r.reservation;
+      if (accountingIds.has(x.reservationId) || x.outstandingUsd === null || usd(x.outstandingUsd) !== 0n || x.nativeLiabilities.some(n => nativeOutstanding(r, nativeKey(n)) > 0n)) return false;
+      if (r.released) return x.releaseProof !== null && (r.binding ? x.actionOutcome === "applied" || x.actionOutcome === "not-applied" : x.actionOutcome === "never-submitted");
+      // Binding consumes a parent's allowance but does not release the parent. A closed group prevents any
+      // future binding; only its completely consumed, never-submitted zero-valued parent may be omitted.
+      return !r.binding && !r.permit && x.signedKey === null && x.journalIntentAnchor === null && x.actionOutcome === "never-submitted" && x.ceilingUsd !== null && usd(x.ceilingUsd) === 0n && usd(x.recognizedCostUsd) === 0n && r.costs.length === 0 && x.nativeLiabilities.every(n => n.ceilingUnits === "0" && n.recognizedUnits === "0");
+    })) discharged.add(id);
+  }
+  return discharged;
+}
+
 function project(s: State): BudgetLedgerRecord | undefined {
   if (!s.auth || !s.campaign) return undefined;
   const last = s.events.at(-1)!;
@@ -269,10 +292,11 @@ function project(s: State): BudgetLedgerRecord | undefined {
     availableForOrdinaryUsd: usdString(available(s)), accountingStatus: unbounded.length || s.violations.size ? "incomplete" : s.lossStatus === "stale" ? "stale" : estimated ? "estimated-conservative" : "complete",
     observedAt: last.at, sourceJournal: clone(last.journalAnchor), nativeReserves: clone(s.native),
   };
+  const discharged = dischargedGroups(s, new Set([...unpriced, ...unbounded]));
   return parseContract("budget-ledger", {
     schemaVersion: 1, kind: "soak-budget-ledger.v1", authorizationId: s.auth.authorizationId, identity: clone(s.campaign.identity), totalCapUsd: s.auth.totalCapUsd,
     campaignCapUsd: s.campaign.campaignCapUsd, historicalFloorUsd: s.auth.historicalFloorUsd, importedRuns: [...s.imports.values()].map(clone), campaignId: s.campaign.campaignId,
-    snapshot, groups: [...s.groups.values()].map((g) => clone(g.value)), reservations: rs, lastEventSha256: last.eventSha256, updatedAt: last.at,
+    snapshot, groups: [...s.groups.values()].filter(g => !discharged.has(g.value.groupId)).map(g => clone(g.value)), reservations: rs.filter(r => !discharged.has(r.groupId)), lastEventSha256: last.eventSha256, updatedAt: last.at,
   });
 }
 
@@ -486,7 +510,8 @@ function replayState(events: readonly unknown[], o: LedgerReplayOptions): State 
 }
 export function replayLedger(events: readonly unknown[], o: LedgerReplayOptions = {}): LedgerProjection {
   const s = replayState(events, o);
-  return { record: project(s), stages: [...s.stages.values()].map(({ binding: _b, intent: _i, ...st }) => clone(st)), events: clone(s.events), violations: [...s.violations] };
+  const unresolvedPermitEventSeqs = s.events.filter(e => e.payload.type === "submission-permitted" && !s.reservations.get(e.payload.reservationId)!.released).map(e => e.eventSeq);
+  return { projectionVersion: 2, record: project(s), stages: [...s.stages.values()].map(({ binding: _b, intent: _i, ...st }) => clone(st)), events: clone(s.events), violations: [...s.violations], unresolvedPermitEventSeqs };
 }
 
 /** Must be called immediately before first broadcast; an old durable receipt alone is not current permission. */

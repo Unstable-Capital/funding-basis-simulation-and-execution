@@ -43,12 +43,16 @@ export interface LedgerStage {
   reasonCodes: string[];
 }
 export interface LedgerProjection {
+  /** v2 omits only fully discharged closed groups from emitted inventory; event history is complete. */
+  projectionVersion: 2;
   /** Absent until both authorization and campaign have been recorded. */
   record?: BudgetLedgerRecord;
   stages: LedgerStage[];
   events: BudgetLedgerEvent[];
   /** Ordinary admission is blocked by accounting overruns even before the writer latches its stop. */
   violations: string[];
+  /** Recorded permits without a verified final release; expiry/stop never removes an unresolved obligation. */
+  unresolvedPermitEventSeqs: number[];
 }
 
 export interface LedgerHead { eventSeq: number; eventSha256: string | null }

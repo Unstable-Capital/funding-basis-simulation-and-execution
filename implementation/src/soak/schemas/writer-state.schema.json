@@ -91,7 +91,8 @@
         "minimum": 0,
         "maximum": 9007199254740991
       },
-      "minItems": 0
+      "minItems": 0,
+      "description": "Unresolved recorded submission-permitted event sequence numbers at the exact ledger prefix, including expired and stopped/older-stage permits. Removed only after verified final reservation release. This inventory grants no current submission authority."
     },
     "lastAttemptAt": {
       "anyOf": [
@@ -821,7 +822,8 @@
         "evidence",
         "releaseProof",
         "updatedAt"
-      ]
+      ],
+      "description": "Current inventory under ledger projection v2. Only reservations of a fully discharged closed group may be omitted; pending, unknown, unpriced, native and other unresolved liabilities remain. Historical events retain all releases and costs."
     },
     "Ledger": {
       "type": "object",
@@ -2161,7 +2163,8 @@
         "allocations",
         "requiredExitReserveUsd",
         "leaseGeneration"
-      ]
+      ],
+      "description": "Current inventory under ledger projection v2: fully discharged, explicitly closed groups may be omitted together with their reservations. Complete historical identity and costs remain in the append-only ledger events; cumulative snapshot accounting never uses only these arrays."
     },
     "CostIdentity": {
       "type": "object",
