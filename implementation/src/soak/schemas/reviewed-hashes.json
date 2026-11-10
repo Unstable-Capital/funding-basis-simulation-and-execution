@@ -1,0 +1,7 @@
+{
+  "run-manifest.schema.json": "36cfb9f5a05ebf95ecd1438cc59dc3841c364c18823139fa360acffa2717e01d",
+  "writer-state.schema.json": "66d48f2df7cd9fa5ff262f8cdac6ec37cfdf2c78654c826394b278cca729c8b4",
+  "stage-result.schema.json": "1fa6131ca5670635a25c3f54828e990af3f447cbc32a426588eb81c2d44e9ee3",
+  "budget-ledger.schema.json": "2c8b19a1794e24268654841217cd2581654878ee6152a6993a9eb5052032df7d",
+  "budget-ledger-event.schema.json": "88f646c51f93b4d5148aa989e1bc0d0fc8bfbfa7a15288a2e4393683f9f0cbcb"
+}

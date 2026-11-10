@@ -1,0 +1,2771 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:lfa:soak:stage-result:v1",
+  "title": "DRAFT stage-result wire v1, design revision3 closure-hash clarification",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "schemaVersion": {
+      "enum": [
+        1
+      ]
+    },
+    "kind": {
+      "enum": [
+        "soak-stage-result.v1"
+      ]
+    },
+    "campaignId": {
+      "type": "string",
+      "pattern": "^[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,127}$"
+    },
+    "stageId": {
+      "type": "string",
+      "pattern": "^[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,127}$"
+    },
+    "parentStageId": {
+      "anyOf": [
+        {
+          "type": "string",
+          "pattern": "^[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,127}$"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "parentRunIds": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "pattern": "^[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,127}$"
+      },
+      "minItems": 0
+    },
+    "manifest": {
+      "$ref": "#/$defs/Artifact"
+    },
+    "previousStageResult": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/Artifact"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "build": {
+      "$ref": "#/$defs/Build"
+    },
+    "identity": {
+      "$ref": "#/$defs/Identity"
+    },
+    "window": {
+      "$ref": "#/$defs/Window"
+    },
+    "normalElapsedSeconds": {
+      "type": "string",
+      "pattern": "^(0|[1-9][0-9]*)(\\.[0-9]+)?$",
+      "maxLength": 96
+    },
+    "cleanupElapsedSeconds": {
+      "type": "string",
+      "pattern": "^(0|[1-9][0-9]*)(\\.[0-9]+)?$",
+      "maxLength": 96
+    },
+    "terminalPhase": {
+      "enum": [
+        "complete",
+        "protected-hold",
+        "blocked"
+      ]
+    },
+    "stopReasons": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "pattern": "^[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,127}$"
+      },
+      "minItems": 0
+    },
+    "status": {
+      "enum": [
+        "PASS",
+        "FAIL",
+        "UNKNOWN",
+        "NOT_EXERCISED"
+      ]
+    },
+    "behaviorResults": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/BehaviorResult"
+      },
+      "minItems": 1
+    },
+    "numericalBoundResults": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/BoundResult"
+      },
+      "minItems": 1
+    },
+    "ledger": {
+      "$ref": "#/$defs/Ledger"
+    },
+    "finalProof": {
+      "$ref": "#/$defs/Proof"
+    },
+    "unresolvedReservations": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/Reservation"
+      },
+      "minItems": 0
+    },
+    "evidenceCoverage": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "metrics": {
+          "enum": [
+            "complete",
+            "partial",
+            "missing",
+            "unsupported"
+          ]
+        },
+        "publicEvidence": {
+          "enum": [
+            "complete",
+            "partial",
+            "missing",
+            "unsupported"
+          ]
+        },
+        "accounting": {
+          "enum": [
+            "complete",
+            "estimated-conservative",
+            "incomplete",
+            "stale"
+          ]
+        },
+        "gaps": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,127}$"
+          },
+          "minItems": 0
+        },
+        "artifacts": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Artifact"
+          },
+          "minItems": 0
+        }
+      },
+      "required": [
+        "metrics",
+        "publicEvidence",
+        "accounting",
+        "gaps",
+        "artifacts"
+      ]
+    },
+    "blockers": {
+      "type": "array",
+      "items": {
+        "type": "string",
+        "pattern": "^[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,127}$"
+      },
+      "minItems": 0
+    },
+    "advancementEligible": {
+      "type": "boolean"
+    },
+    "reviewReceipts": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/Reviewer"
+      },
+      "minItems": 1
+    },
+    "createdAt": {
+      "type": "string",
+      "format": "date-time",
+      "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\\.[0-9]{3}Z$"
+    },
+    "ledgerBoundary": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "kind": {
+          "const": "pre-closure-settled"
+        },
+        "eventSeq": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "eventSha256": {
+          "$ref": "#/$defs/Sha256"
+        }
+      },
+      "required": [
+        "kind",
+        "eventSeq",
+        "eventSha256"
+      ]
+    }
+  },
+  "required": [
+    "schemaVersion",
+    "kind",
+    "campaignId",
+    "stageId",
+    "parentStageId",
+    "parentRunIds",
+    "manifest",
+    "previousStageResult",
+    "build",
+    "identity",
+    "window",
+    "normalElapsedSeconds",
+    "cleanupElapsedSeconds",
+    "terminalPhase",
+    "stopReasons",
+    "status",
+    "behaviorResults",
+    "numericalBoundResults",
+    "ledger",
+    "finalProof",
+    "unresolvedReservations",
+    "evidenceCoverage",
+    "blockers",
+    "advancementEligible",
+    "reviewReceipts",
+    "createdAt",
+    "ledgerBoundary"
+  ],
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "advancementEligible": {
+            "const": true
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "status": {
+            "const": "PASS"
+          },
+          "terminalPhase": {
+            "const": "complete"
+          },
+          "blockers": {
+            "maxItems": 0
+          },
+          "unresolvedReservations": {
+            "items": {
+              "properties": {
+                "actionOutcome": {
+                  "enum": [
+                    "applied",
+                    "not-applied"
+                  ]
+                },
+                "ceilingUsd": {
+                  "type": "string"
+                },
+                "outstandingUsd": {
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "finalProof": {
+            "properties": {
+              "status": {
+                "const": "flat"
+              },
+              "base": {
+                "properties": {
+                  "status": {
+                    "const": "known"
+                  },
+                  "state": {
+                    "type": "object"
+                  }
+                }
+              },
+              "hl": {
+                "properties": {
+                  "status": {
+                    "const": "known"
+                  },
+                  "state": {
+                    "type": "object"
+                  }
+                }
+              },
+              "unsettledActionKeys": {
+                "type": "array",
+                "maxItems": 0
+              },
+              "unknownActionKeys": {
+                "type": "array",
+                "maxItems": 0
+              },
+              "openBridgeIds": {
+                "type": "array",
+                "maxItems": 0
+              },
+              "pendingArrivalIds": {
+                "type": "array",
+                "maxItems": 0
+              }
+            }
+          }
+        }
+      }
+    }
+  ],
+  "$defs": {
+    "Id": {
+      "type": "string",
+      "pattern": "^[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,127}$"
+    },
+    "Usd": {
+      "type": "string",
+      "pattern": "^(0|[1-9][0-9]*)(\\.[0-9]+)?$",
+      "maxLength": 96
+    },
+    "SignedUsd": {
+      "type": "string",
+      "pattern": "^-?(0|[1-9][0-9]*)(\\.[0-9]+)?$",
+      "maxLength": 96
+    },
+    "Sha256": {
+      "type": "string",
+      "pattern": "^[0-9a-f]{64}$"
+    },
+    "Artifact": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "path": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 512
+        },
+        "sha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "kind": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 512
+        }
+      },
+      "required": [
+        "path",
+        "sha256",
+        "kind"
+      ]
+    },
+    "Build": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "gitRevision": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{40}$"
+        },
+        "binarySha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "configSha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "configArtifact": {
+          "$ref": "#/$defs/Artifact"
+        },
+        "dirty": {
+          "enum": [
+            false
+          ]
+        }
+      },
+      "required": [
+        "gitRevision",
+        "binarySha256",
+        "configSha256",
+        "configArtifact",
+        "dirty"
+      ]
+    },
+    "Identity": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "network": {
+          "enum": [
+            "mainnet",
+            "testnet",
+            "fork"
+          ]
+        },
+        "chainId": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "evmAccount": {
+          "type": "string",
+          "pattern": "^0x[0-9a-fA-F]{40}$"
+        },
+        "hlAccount": {
+          "type": "string",
+          "pattern": "^0x[0-9a-fA-F]{40}$"
+        },
+        "hlSigner": {
+          "type": "string",
+          "pattern": "^0x[0-9a-fA-F]{40}$"
+        },
+        "marketId": {
+          "type": "string",
+          "pattern": "^0x[0-9a-fA-F]{64}$"
+        },
+        "hedgeCoin": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 512
+        },
+        "journalIdentitySha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        }
+      },
+      "required": [
+        "network",
+        "chainId",
+        "evmAccount",
+        "hlAccount",
+        "hlSigner",
+        "marketId",
+        "hedgeCoin",
+        "journalIdentitySha256"
+      ]
+    },
+    "Anchor": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "seq": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "prefixSha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "observedAt": {
+          "type": "string",
+          "format": "date-time",
+          "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\\.[0-9]{3}Z$"
+        }
+      },
+      "required": [
+        "seq",
+        "prefixSha256",
+        "observedAt"
+      ]
+    },
+    "NativeReserve": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "chainId": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        },
+        "network": {
+          "enum": [
+            "mainnet",
+            "testnet",
+            "fork"
+          ]
+        },
+        "asset": {
+          "enum": [
+            "ETH",
+            "HYPE"
+          ]
+        },
+        "decimals": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 36
+        },
+        "balanceUnits": {
+          "anyOf": [
+            {
+              "type": "string",
+              "pattern": "^(0|[1-9][0-9]*)$"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "balanceObservedAt": {
+          "anyOf": [
+            {
+              "type": "string",
+              "format": "date-time",
+              "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\\.[0-9]{3}Z$"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "balanceEvidence": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Artifact"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "requiredExitUnits": {
+          "type": "string",
+          "pattern": "^(0|[1-9][0-9]*)$"
+        },
+        "allocatedExitUnits": {
+          "type": "string",
+          "pattern": "^(0|[1-9][0-9]*)$"
+        },
+        "minimumBalanceUnits": {
+          "type": "string",
+          "pattern": "^(0|[1-9][0-9]*)$"
+        },
+        "fxCeilingUsdPerToken": {
+          "anyOf": [
+            {
+              "type": "string",
+              "pattern": "^(0|[1-9][0-9]*)(\\.[0-9]+)?$",
+              "maxLength": 96
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "valuationObservedAt": {
+          "anyOf": [
+            {
+              "type": "string",
+              "format": "date-time",
+              "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\\.[0-9]{3}Z$"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "valuationExpiresAt": {
+          "anyOf": [
+            {
+              "type": "string",
+              "format": "date-time",
+              "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\\.[0-9]{3}Z$"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "valuationEvidence": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Artifact"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "chainId",
+        "network",
+        "asset",
+        "decimals",
+        "balanceUnits",
+        "balanceObservedAt",
+        "balanceEvidence",
+        "requiredExitUnits",
+        "allocatedExitUnits",
+        "minimumBalanceUnits",
+        "fxCeilingUsdPerToken",
+        "valuationObservedAt",
+        "valuationExpiresAt",
+        "valuationEvidence"
+      ]
+    },
+    "ImportedSpend": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "sourceRunId": {
+          "type": "string",
+          "pattern": "^[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,127}$"
+        },
+        "sourceArtifact": {
+          "$ref": "#/$defs/Artifact"
+        },
+        "spentUsd": {
+          "type": "string",
+          "pattern": "^(0|[1-9][0-9]*)(\\.[0-9]+)?$"
+        },
+        "journalEnd": {
+          "$ref": "#/$defs/Anchor"
+        }
+      },
+      "required": [
+        "sourceRunId",
+        "sourceArtifact",
+        "spentUsd",
+        "journalEnd"
+      ]
+    },
+    "Budget": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "authorizationId": {
+          "type": "string",
+          "pattern": "^[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,127}$"
+        },
+        "authorizationEvidence": {
+          "$ref": "#/$defs/Artifact"
+        },
+        "totalCapUsd": {
+          "type": "string",
+          "pattern": "^(0|[1-9][0-9]*)(\\.[0-9]+)?$"
+        },
+        "campaignCapUsd": {
+          "type": "string",
+          "pattern": "^(0|[1-9][0-9]*)(\\.[0-9]+)?$"
+        },
+        "historicalFloorUsd": {
+          "type": "string",
+          "pattern": "^(0|[1-9][0-9]*)(\\.[0-9]+)?$"
+        },
+        "importedRuns": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ImportedSpend"
+          }
+        },
+        "minimumExitReserveUsd": {
+          "type": "string",
+          "pattern": "^(0|[1-9][0-9]*)(\\.[0-9]+)?$"
+        },
+        "nativeReservePolicyArtifact": {
+          "$ref": "#/$defs/Artifact"
+        },
+        "ordinaryAdmissionPolicyArtifact": {
+          "$ref": "#/$defs/Artifact"
+        },
+        "allowBudgetIncrease": {
+          "enum": [
+            false
+          ]
+        },
+        "allowExternalCashFlows": {
+          "enum": [
+            false
+          ]
+        },
+        "initialLedgerAnchor": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "eventSeq": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 9007199254740991
+            },
+            "eventChainSha256": {
+              "type": "string",
+              "pattern": "^[0-9a-f]{64}$"
+            }
+          },
+          "required": [
+            "eventSeq",
+            "eventChainSha256"
+          ]
+        },
+        "reservePolicyVersion": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        }
+      },
+      "required": [
+        "authorizationId",
+        "authorizationEvidence",
+        "totalCapUsd",
+        "campaignCapUsd",
+        "historicalFloorUsd",
+        "importedRuns",
+        "minimumExitReserveUsd",
+        "nativeReservePolicyArtifact",
+        "ordinaryAdmissionPolicyArtifact",
+        "allowBudgetIncrease",
+        "allowExternalCashFlows",
+        "initialLedgerAnchor",
+        "reservePolicyVersion"
+      ]
+    },
+    "BehaviorRequirement": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "behaviorId": {
+          "type": "string",
+          "pattern": "^[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,127}$"
+        },
+        "required": {
+          "type": "boolean"
+        },
+        "evidenceKind": {
+          "enum": [
+            "live",
+            "fork",
+            "offline"
+          ]
+        },
+        "scope": {
+          "enum": [
+            "current-stage",
+            "current-build-campaign"
+          ]
+        },
+        "minimumOccurrences": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        },
+        "predicateVersion": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        },
+        "predicateArtifact": {
+          "$ref": "#/$defs/Artifact"
+        }
+      },
+      "required": [
+        "behaviorId",
+        "required",
+        "evidenceKind",
+        "scope",
+        "minimumOccurrences",
+        "predicateVersion",
+        "predicateArtifact"
+      ]
+    },
+    "Reservation": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "reservationId": {
+          "type": "string",
+          "pattern": "^[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,127}$"
+        },
+        "groupId": {
+          "type": "string",
+          "pattern": "^[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,127}$"
+        },
+        "allocationId": {
+          "type": "string",
+          "pattern": "^[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,127}$"
+        },
+        "economicCostIdentity": {
+          "type": "string",
+          "pattern": "^[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,127}$"
+        },
+        "stageId": {
+          "type": "string",
+          "pattern": "^[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,127}$"
+        },
+        "episodeId": {
+          "anyOf": [
+            {
+              "type": "string",
+              "pattern": "^[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,127}$"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "stepIndex": {
+          "anyOf": [
+            {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 9007199254740991
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "attempt": {
+          "anyOf": [
+            {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 9007199254740991
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "signedKey": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ActionKey"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "actionOutcome": {
+          "enum": [
+            "never-submitted",
+            "pending",
+            "unknown",
+            "applied",
+            "not-applied"
+          ]
+        },
+        "bindingEventSeq": {
+          "anyOf": [
+            {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 9007199254740991
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "journalIntentAnchor": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Anchor"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "status": {
+          "enum": [
+            "allocated",
+            "key-bound",
+            "permitted",
+            "pending",
+            "unpriced",
+            "settled",
+            "released-not-applied"
+          ]
+        },
+        "ceilingUsd": {
+          "anyOf": [
+            {
+              "type": "string",
+              "pattern": "^(0|[1-9][0-9]*)(\\.[0-9]+)?$",
+              "maxLength": 96
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "recognizedCostUsd": {
+          "type": "string",
+          "pattern": "^(0|[1-9][0-9]*)(\\.[0-9]+)?$",
+          "maxLength": 96
+        },
+        "outstandingUsd": {
+          "anyOf": [
+            {
+              "type": "string",
+              "pattern": "^(0|[1-9][0-9]*)(\\.[0-9]+)?$",
+              "maxLength": 96
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "nativeLiabilities": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/NativeLiability"
+          },
+          "minItems": 0
+        },
+        "evidence": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Artifact"
+          },
+          "minItems": 0
+        },
+        "releaseProof": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Artifact"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\\.[0-9]{3}Z$"
+        }
+      },
+      "required": [
+        "reservationId",
+        "groupId",
+        "allocationId",
+        "economicCostIdentity",
+        "stageId",
+        "episodeId",
+        "stepIndex",
+        "attempt",
+        "signedKey",
+        "actionOutcome",
+        "bindingEventSeq",
+        "journalIntentAnchor",
+        "status",
+        "ceilingUsd",
+        "recognizedCostUsd",
+        "outstandingUsd",
+        "nativeLiabilities",
+        "evidence",
+        "releaseProof",
+        "updatedAt"
+      ]
+    },
+    "Ledger": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "eventSeq": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "eventChainSha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "importedPriorUsd": {
+          "type": "string",
+          "pattern": "^(0|[1-9][0-9]*)(\\.[0-9]+)?$",
+          "maxLength": 96
+        },
+        "recognizedActionCostUsd": {
+          "type": "string",
+          "pattern": "^(0|[1-9][0-9]*)(\\.[0-9]+)?$",
+          "maxLength": 96
+        },
+        "finalizedActionCostUsd": {
+          "type": "string",
+          "pattern": "^(0|[1-9][0-9]*)(\\.[0-9]+)?$",
+          "maxLength": 96
+        },
+        "lossCrossCheckUsd": {
+          "anyOf": [
+            {
+              "type": "string",
+              "pattern": "^-?(0|[1-9][0-9]*)(\\.[0-9]+)?$",
+              "maxLength": 96
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "lossCrossCheckStatus": {
+          "enum": [
+            "valid",
+            "unavailable",
+            "stale"
+          ]
+        },
+        "nativeGasUsd": {
+          "anyOf": [
+            {
+              "type": "string",
+              "pattern": "^(0|[1-9][0-9]*)(\\.[0-9]+)?$",
+              "maxLength": 96
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "newSpendHighWaterUsd": {
+          "type": "string",
+          "pattern": "^(0|[1-9][0-9]*)(\\.[0-9]+)?$",
+          "maxLength": 96
+        },
+        "outstandingReservationUsd": {
+          "type": "string",
+          "pattern": "^(0|[1-9][0-9]*)(\\.[0-9]+)?$",
+          "maxLength": 96
+        },
+        "unpricedReservationIds": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,127}$"
+          },
+          "minItems": 0
+        },
+        "unboundedReservationIds": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,127}$"
+          },
+          "minItems": 0
+        },
+        "campaignCommittedUsd": {
+          "type": "string",
+          "pattern": "^(0|[1-9][0-9]*)(\\.[0-9]+)?$",
+          "maxLength": 96
+        },
+        "totalCommittedUsd": {
+          "type": "string",
+          "pattern": "^(0|[1-9][0-9]*)(\\.[0-9]+)?$",
+          "maxLength": 96
+        },
+        "commitmentPeakUsd": {
+          "type": "string",
+          "pattern": "^(0|[1-9][0-9]*)(\\.[0-9]+)?$",
+          "maxLength": 96
+        },
+        "requiredExitReserveUsd": {
+          "type": "string",
+          "pattern": "^(0|[1-9][0-9]*)(\\.[0-9]+)?$",
+          "maxLength": 96
+        },
+        "allocatedExitReservationUsd": {
+          "type": "string",
+          "pattern": "^(0|[1-9][0-9]*)(\\.[0-9]+)?$",
+          "maxLength": 96
+        },
+        "dynamicExitReserveUsd": {
+          "type": "string",
+          "pattern": "^(0|[1-9][0-9]*)(\\.[0-9]+)?$",
+          "maxLength": 96
+        },
+        "nextUnreservedGroupUsd": {
+          "type": "string",
+          "pattern": "^(0|[1-9][0-9]*)(\\.[0-9]+)?$",
+          "maxLength": 96
+        },
+        "availableForOrdinaryUsd": {
+          "type": "string",
+          "pattern": "^-?(0|[1-9][0-9]*)(\\.[0-9]+)?$",
+          "maxLength": 96
+        },
+        "accountingStatus": {
+          "enum": [
+            "complete",
+            "estimated-conservative",
+            "incomplete",
+            "stale"
+          ]
+        },
+        "observedAt": {
+          "type": "string",
+          "format": "date-time",
+          "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\\.[0-9]{3}Z$"
+        },
+        "sourceJournal": {
+          "$ref": "#/$defs/Anchor"
+        },
+        "nativeReserves": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/NativeReserve"
+          },
+          "minItems": 0
+        }
+      },
+      "required": [
+        "eventSeq",
+        "eventChainSha256",
+        "importedPriorUsd",
+        "recognizedActionCostUsd",
+        "finalizedActionCostUsd",
+        "lossCrossCheckUsd",
+        "lossCrossCheckStatus",
+        "nativeGasUsd",
+        "newSpendHighWaterUsd",
+        "outstandingReservationUsd",
+        "unpricedReservationIds",
+        "unboundedReservationIds",
+        "campaignCommittedUsd",
+        "totalCommittedUsd",
+        "commitmentPeakUsd",
+        "requiredExitReserveUsd",
+        "allocatedExitReservationUsd",
+        "dynamicExitReserveUsd",
+        "nextUnreservedGroupUsd",
+        "availableForOrdinaryUsd",
+        "accountingStatus",
+        "observedAt",
+        "sourceJournal",
+        "nativeReserves"
+      ]
+    },
+    "Window": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "plannedStartAt": {
+          "type": "string",
+          "format": "date-time",
+          "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\\.[0-9]{3}Z$"
+        },
+        "startupStartedAt": {
+          "type": "string",
+          "format": "date-time",
+          "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\\.[0-9]{3}Z$"
+        },
+        "startupDeadlineAt": {
+          "type": "string",
+          "format": "date-time",
+          "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\\.[0-9]{3}Z$"
+        },
+        "startupClockOrigin": {
+          "$ref": "#/$defs/ClockOrigin"
+        },
+        "preflightAnchor": {
+          "$ref": "#/$defs/Anchor"
+        },
+        "readyAt": {
+          "anyOf": [
+            {
+              "type": "string",
+              "format": "date-time",
+              "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\\.[0-9]{3}Z$"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "normalStartAnchor": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Anchor"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "normalDeadlineAt": {
+          "anyOf": [
+            {
+              "type": "string",
+              "format": "date-time",
+              "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\\.[0-9]{3}Z$"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "normalClockOrigin": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/ClockOrigin"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "normalEndAnchor": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Anchor"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "cleanupStartedAt": {
+          "anyOf": [
+            {
+              "type": "string",
+              "format": "date-time",
+              "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\\.[0-9]{3}Z$"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "cleanupDeadlineAt": {
+          "anyOf": [
+            {
+              "type": "string",
+              "format": "date-time",
+              "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\\.[0-9]{3}Z$"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "cleanupEndAnchor": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Anchor"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "lastObservedUtc": {
+          "type": "string",
+          "format": "date-time",
+          "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\\.[0-9]{3}Z$"
+        },
+        "lastMonotonicNs": {
+          "type": "string",
+          "pattern": "^(0|[1-9][0-9]*)$"
+        },
+        "clockDiscontinuities": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Artifact"
+          },
+          "minItems": 0
+        }
+      },
+      "required": [
+        "plannedStartAt",
+        "startupStartedAt",
+        "startupDeadlineAt",
+        "startupClockOrigin",
+        "preflightAnchor",
+        "readyAt",
+        "normalStartAnchor",
+        "normalDeadlineAt",
+        "normalClockOrigin",
+        "normalEndAnchor",
+        "cleanupStartedAt",
+        "cleanupDeadlineAt",
+        "cleanupEndAnchor",
+        "lastObservedUtc",
+        "lastMonotonicNs",
+        "clockDiscontinuities"
+      ]
+    },
+    "BehaviorResult": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "requirement": {
+          "$ref": "#/$defs/BehaviorRequirement"
+        },
+        "exercised": {
+          "type": "boolean"
+        },
+        "counts": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "exercised": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 9007199254740991
+            },
+            "passed": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 9007199254740991
+            },
+            "failed": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 9007199254740991
+            },
+            "unknown": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 9007199254740991
+            }
+          },
+          "required": [
+            "exercised",
+            "passed",
+            "failed",
+            "unknown"
+          ]
+        },
+        "status": {
+          "enum": [
+            "PASS",
+            "FAIL",
+            "UNKNOWN",
+            "NOT_EXERCISED"
+          ]
+        },
+        "sourceJournalStart": {
+          "$ref": "#/$defs/Anchor"
+        },
+        "sourceJournalEnd": {
+          "$ref": "#/$defs/Anchor"
+        },
+        "parentResultDigests": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^[0-9a-f]{64}$"
+          },
+          "minItems": 0
+        },
+        "evidence": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Artifact"
+          },
+          "minItems": 0
+        },
+        "reasonCodes": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,127}$"
+          },
+          "minItems": 0
+        }
+      },
+      "required": [
+        "requirement",
+        "exercised",
+        "counts",
+        "status",
+        "sourceJournalStart",
+        "sourceJournalEnd",
+        "parentResultDigests",
+        "evidence",
+        "reasonCodes"
+      ]
+    },
+    "Proof": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "status": {
+          "enum": [
+            "flat",
+            "protected-hold",
+            "unproven"
+          ]
+        },
+        "observedAt": {
+          "type": "string",
+          "format": "date-time",
+          "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\\.[0-9]{3}Z$"
+        },
+        "journal": {
+          "$ref": "#/$defs/Anchor"
+        },
+        "base": {
+          "$ref": "#/$defs/BaseProof"
+        },
+        "hl": {
+          "$ref": "#/$defs/HlProof"
+        },
+        "unsettledActionKeys": {
+          "anyOf": [
+            {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "pattern": "^[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,127}$"
+              },
+              "minItems": 0
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "unknownActionKeys": {
+          "anyOf": [
+            {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "pattern": "^[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,127}$"
+              },
+              "minItems": 0
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "openBridgeIds": {
+          "anyOf": [
+            {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "pattern": "^[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,127}$"
+              },
+              "minItems": 0
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "pendingArrivalIds": {
+          "anyOf": [
+            {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "pattern": "^[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,127}$"
+              },
+              "minItems": 0
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "inclusionFloors": {
+          "$ref": "#/$defs/InclusionFloors"
+        },
+        "protection": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Protection"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "evidence": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Artifact"
+          },
+          "minItems": 0
+        }
+      },
+      "required": [
+        "status",
+        "observedAt",
+        "journal",
+        "base",
+        "hl",
+        "unsettledActionKeys",
+        "unknownActionKeys",
+        "openBridgeIds",
+        "pendingArrivalIds",
+        "inclusionFloors",
+        "protection",
+        "evidence"
+      ]
+    },
+    "Reviewer": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "reviewerId": {
+          "type": "string",
+          "pattern": "^[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,127}$"
+        },
+        "verdict": {
+          "enum": [
+            "approved",
+            "hold",
+            "rejected"
+          ]
+        },
+        "reviewedArtifactSha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "receipt": {
+          "$ref": "#/$defs/Artifact"
+        }
+      },
+      "required": [
+        "reviewerId",
+        "verdict",
+        "reviewedArtifactSha256",
+        "receipt"
+      ]
+    },
+    "ProcessIdentity": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "pid": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        },
+        "startIdentity": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 512
+        },
+        "bootId": {
+          "type": "string",
+          "pattern": "^[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,127}$"
+        },
+        "processRunId": {
+          "type": "string",
+          "pattern": "^[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,127}$"
+        }
+      },
+      "required": [
+        "pid",
+        "startIdentity",
+        "bootId",
+        "processRunId"
+      ]
+    },
+    "Lease": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "leaseId": {
+          "type": "string",
+          "pattern": "^[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,127}$"
+        },
+        "generation": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        },
+        "supervisor": {
+          "$ref": "#/$defs/ProcessIdentity"
+        },
+        "manifestIntentSha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "issuedAt": {
+          "type": "string",
+          "format": "date-time",
+          "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\\.[0-9]{3}Z$"
+        },
+        "renewedAt": {
+          "type": "string",
+          "format": "date-time",
+          "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\\.[0-9]{3}Z$"
+        },
+        "expiresAt": {
+          "type": "string",
+          "format": "date-time",
+          "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\\.[0-9]{3}Z$"
+        },
+        "renewEverySeconds": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        },
+        "fenceEventSeq": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "previousLeaseSha256": {
+          "anyOf": [
+            {
+              "type": "string",
+              "pattern": "^[0-9a-f]{64}$"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      },
+      "required": [
+        "leaseId",
+        "generation",
+        "supervisor",
+        "manifestIntentSha256",
+        "issuedAt",
+        "renewedAt",
+        "expiresAt",
+        "renewEverySeconds",
+        "fenceEventSeq",
+        "previousLeaseSha256"
+      ]
+    },
+    "ClockOrigin": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "bootId": {
+          "type": "string",
+          "pattern": "^[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,127}$"
+        },
+        "utc": {
+          "type": "string",
+          "format": "date-time",
+          "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\\.[0-9]{3}Z$"
+        },
+        "monotonicNs": {
+          "type": "string",
+          "pattern": "^(0|[1-9][0-9]*)$"
+        }
+      },
+      "required": [
+        "bootId",
+        "utc",
+        "monotonicNs"
+      ]
+    },
+    "EvidenceDirectory": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "directoryId": {
+          "type": "string",
+          "pattern": "^[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,127}$"
+        },
+        "canonicalPathSha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        }
+      },
+      "required": [
+        "directoryId",
+        "canonicalPathSha256"
+      ]
+    },
+    "NumericalBound": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "boundId": {
+          "type": "string",
+          "pattern": "^[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,127}$"
+        },
+        "metric": {
+          "type": "string",
+          "pattern": "^[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,127}$"
+        },
+        "unit": {
+          "enum": [
+            "usd",
+            "coin",
+            "fraction",
+            "seconds",
+            "milliseconds",
+            "count",
+            "native-units"
+          ]
+        },
+        "comparison": {
+          "enum": [
+            "lte",
+            "gte",
+            "eq"
+          ]
+        },
+        "limit": {
+          "type": "string",
+          "pattern": "^-?(0|[1-9][0-9]*)(\\.[0-9]+)?$",
+          "maxLength": 96
+        },
+        "maximumEvidenceAgeSeconds": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        },
+        "maximumSampleGapSeconds": {
+          "anyOf": [
+            {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 9007199254740991
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "required": {
+          "type": "boolean"
+        },
+        "predicateVersion": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        }
+      },
+      "required": [
+        "boundId",
+        "metric",
+        "unit",
+        "comparison",
+        "limit",
+        "maximumEvidenceAgeSeconds",
+        "maximumSampleGapSeconds",
+        "required",
+        "predicateVersion"
+      ]
+    },
+    "BoundResult": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "bound": {
+          "$ref": "#/$defs/NumericalBound"
+        },
+        "observedValue": {
+          "anyOf": [
+            {
+              "type": "string",
+              "pattern": "^-?(0|[1-9][0-9]*)(\\.[0-9]+)?$",
+              "maxLength": 96
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "status": {
+          "enum": [
+            "PASS",
+            "FAIL",
+            "UNKNOWN",
+            "NOT_EXERCISED"
+          ]
+        },
+        "coverage": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "expected": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 9007199254740991
+            },
+            "observed": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 9007199254740991
+            },
+            "unknown": {
+              "type": "integer",
+              "minimum": 0,
+              "maximum": 9007199254740991
+            },
+            "coveredSeconds": {
+              "type": "string",
+              "pattern": "^(0|[1-9][0-9]*)(\\.[0-9]+)?$",
+              "maxLength": 96
+            },
+            "unknownSeconds": {
+              "type": "string",
+              "pattern": "^(0|[1-9][0-9]*)(\\.[0-9]+)?$",
+              "maxLength": 96
+            }
+          },
+          "required": [
+            "expected",
+            "observed",
+            "unknown",
+            "coveredSeconds",
+            "unknownSeconds"
+          ]
+        },
+        "windowStart": {
+          "anyOf": [
+            {
+              "type": "string",
+              "format": "date-time",
+              "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\\.[0-9]{3}Z$"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "windowEnd": {
+          "anyOf": [
+            {
+              "type": "string",
+              "format": "date-time",
+              "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\\.[0-9]{3}Z$"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "evidence": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Artifact"
+          },
+          "minItems": 0
+        },
+        "reasonCodes": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,127}$"
+          },
+          "minItems": 0
+        }
+      },
+      "required": [
+        "bound",
+        "observedValue",
+        "status",
+        "coverage",
+        "windowStart",
+        "windowEnd",
+        "evidence",
+        "reasonCodes"
+      ]
+    },
+    "NativeLiability": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "chainId": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        },
+        "network": {
+          "enum": [
+            "mainnet",
+            "testnet",
+            "fork"
+          ]
+        },
+        "asset": {
+          "enum": [
+            "ETH",
+            "HYPE"
+          ]
+        },
+        "decimals": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 36
+        },
+        "ceilingUnits": {
+          "type": "string",
+          "pattern": "^(0|[1-9][0-9]*)$"
+        },
+        "recognizedUnits": {
+          "type": "string",
+          "pattern": "^(0|[1-9][0-9]*)$"
+        },
+        "fxCeilingUsdPerToken": {
+          "anyOf": [
+            {
+              "type": "string",
+              "pattern": "^(0|[1-9][0-9]*)(\\.[0-9]+)?$",
+              "maxLength": 96
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "valuationObservedAt": {
+          "anyOf": [
+            {
+              "type": "string",
+              "format": "date-time",
+              "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\\.[0-9]{3}Z$"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "valuationExpiresAt": {
+          "anyOf": [
+            {
+              "type": "string",
+              "format": "date-time",
+              "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\\.[0-9]{3}Z$"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "valuationEvidence": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Artifact"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "status": {
+          "enum": [
+            "bounded",
+            "unpriced",
+            "settled"
+          ]
+        }
+      },
+      "required": [
+        "chainId",
+        "network",
+        "asset",
+        "decimals",
+        "ceilingUnits",
+        "recognizedUnits",
+        "fxCeilingUsdPerToken",
+        "valuationObservedAt",
+        "valuationExpiresAt",
+        "valuationEvidence",
+        "status"
+      ]
+    },
+    "ActionKey": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "enum": [
+                "evm"
+              ]
+            },
+            "chainId": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 9007199254740991
+            },
+            "account": {
+              "type": "string",
+              "pattern": "^0x[0-9a-fA-F]{40}$"
+            },
+            "nonce": {
+              "type": "string",
+              "pattern": "^(0|[1-9][0-9]*)$"
+            },
+            "transactionHash": {
+              "type": "string",
+              "pattern": "^0x[0-9a-fA-F]{64}$"
+            }
+          },
+          "required": [
+            "kind",
+            "chainId",
+            "account",
+            "nonce",
+            "transactionHash"
+          ]
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "enum": [
+                "hl-order"
+              ]
+            },
+            "network": {
+              "enum": [
+                "mainnet",
+                "testnet"
+              ]
+            },
+            "account": {
+              "type": "string",
+              "pattern": "^0x[0-9a-fA-F]{40}$"
+            },
+            "cloid": {
+              "type": "string",
+              "pattern": "^0x[0-9a-fA-F]{32}$"
+            },
+            "nonce": {
+              "type": "string",
+              "pattern": "^(0|[1-9][0-9]*)$"
+            },
+            "expiresAt": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "format": "date-time",
+                  "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\\.[0-9]{3}Z$"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          "required": [
+            "kind",
+            "network",
+            "account",
+            "cloid",
+            "nonce",
+            "expiresAt"
+          ]
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "enum": [
+                "hl-action"
+              ]
+            },
+            "network": {
+              "enum": [
+                "mainnet",
+                "testnet"
+              ]
+            },
+            "account": {
+              "type": "string",
+              "pattern": "^0x[0-9a-fA-F]{40}$"
+            },
+            "actionKind": {
+              "type": "string",
+              "pattern": "^[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,127}$"
+            },
+            "nonce": {
+              "type": "string",
+              "pattern": "^(0|[1-9][0-9]*)$"
+            },
+            "expiresAt": {
+              "anyOf": [
+                {
+                  "type": "string",
+                  "format": "date-time",
+                  "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\\.[0-9]{3}Z$"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
+          },
+          "required": [
+            "kind",
+            "network",
+            "account",
+            "actionKind",
+            "nonce",
+            "expiresAt"
+          ]
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "kind": {
+              "enum": [
+                "bridge"
+              ]
+            },
+            "network": {
+              "enum": [
+                "mainnet",
+                "testnet",
+                "fork"
+              ]
+            },
+            "transferId": {
+              "type": "string",
+              "pattern": "^[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,127}$"
+            },
+            "direction": {
+              "enum": [
+                "toHyperCore",
+                "fromHyperCore"
+              ]
+            }
+          },
+          "required": [
+            "kind",
+            "network",
+            "transferId",
+            "direction"
+          ]
+        }
+      ]
+    },
+    "ChildAllocation": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "allocationId": {
+          "type": "string",
+          "pattern": "^[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,127}$"
+        },
+        "role": {
+          "enum": [
+            "long-resize",
+            "short-resize",
+            "repay",
+            "borrow",
+            "margin",
+            "bridge-route",
+            "withdrawal-fee",
+            "approval",
+            "native-gas",
+            "cancel",
+            "recovery"
+          ]
+        },
+        "dependsOnAllocationIds": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,127}$"
+          },
+          "minItems": 0
+        },
+        "maximumAttempts": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        },
+        "ceilingUsd": {
+          "anyOf": [
+            {
+              "type": "string",
+              "pattern": "^(0|[1-9][0-9]*)(\\.[0-9]+)?$",
+              "maxLength": 96
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "nativeLiabilities": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/NativeLiability"
+          },
+          "minItems": 0
+        },
+        "boundEvidence": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Artifact"
+          },
+          "minItems": 1
+        }
+      },
+      "required": [
+        "allocationId",
+        "role",
+        "dependsOnAllocationIds",
+        "maximumAttempts",
+        "ceilingUsd",
+        "nativeLiabilities",
+        "boundEvidence"
+      ]
+    },
+    "GroupReservation": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "groupId": {
+          "type": "string",
+          "pattern": "^[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,127}$"
+        },
+        "campaignId": {
+          "type": "string",
+          "pattern": "^[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,127}$"
+        },
+        "stageId": {
+          "type": "string",
+          "pattern": "^[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,127}$"
+        },
+        "purpose": {
+          "enum": [
+            "ordinary",
+            "hedge-completion",
+            "emergency",
+            "cleanup"
+          ]
+        },
+        "planFingerprint": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "configSha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "stateAnchor": {
+          "$ref": "#/$defs/Anchor"
+        },
+        "reservedAt": {
+          "type": "string",
+          "format": "date-time",
+          "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\\.[0-9]{3}Z$"
+        },
+        "expiresAt": {
+          "type": "string",
+          "format": "date-time",
+          "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\\.[0-9]{3}Z$"
+        },
+        "ceilingUsd": {
+          "anyOf": [
+            {
+              "type": "string",
+              "pattern": "^(0|[1-9][0-9]*)(\\.[0-9]+)?$",
+              "maxLength": 96
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "allocations": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/ChildAllocation"
+          },
+          "minItems": 1
+        },
+        "requiredExitReserveUsd": {
+          "type": "string",
+          "pattern": "^(0|[1-9][0-9]*)(\\.[0-9]+)?$",
+          "maxLength": 96
+        },
+        "leaseGeneration": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        }
+      },
+      "required": [
+        "groupId",
+        "campaignId",
+        "stageId",
+        "purpose",
+        "planFingerprint",
+        "configSha256",
+        "stateAnchor",
+        "reservedAt",
+        "expiresAt",
+        "ceilingUsd",
+        "allocations",
+        "requiredExitReserveUsd",
+        "leaseGeneration"
+      ]
+    },
+    "CostIdentity": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "costId": {
+          "type": "string",
+          "pattern": "^[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,127}$"
+        },
+        "reservationId": {
+          "type": "string",
+          "pattern": "^[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,127}$"
+        },
+        "groupId": {
+          "type": "string",
+          "pattern": "^[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,127}$"
+        },
+        "allocationId": {
+          "type": "string",
+          "pattern": "^[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,127}$"
+        },
+        "signedKey": {
+          "$ref": "#/$defs/ActionKey"
+        },
+        "component": {
+          "enum": [
+            "execution-gas",
+            "l1-data-gas",
+            "hl-fill-fee",
+            "swap-loss-bound",
+            "bridge-route",
+            "hl-withdrawal",
+            "other-reviewed"
+          ]
+        },
+        "nativeAsset": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 512
+        },
+        "chainId": {
+          "anyOf": [
+            {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 9007199254740991
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "decimals": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 36
+        },
+        "amountUnits": {
+          "type": "string",
+          "pattern": "^(0|[1-9][0-9]*)$"
+        },
+        "chargedUsd": {
+          "type": "string",
+          "pattern": "^(0|[1-9][0-9]*)(\\.[0-9]+)?$",
+          "maxLength": 96
+        },
+        "pricingStatus": {
+          "enum": [
+            "measured",
+            "conservative-bounded",
+            "unpriced"
+          ]
+        },
+        "evidence": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Artifact"
+          },
+          "minItems": 1
+        }
+      },
+      "required": [
+        "costId",
+        "reservationId",
+        "groupId",
+        "allocationId",
+        "signedKey",
+        "component",
+        "nativeAsset",
+        "chainId",
+        "decimals",
+        "amountUnits",
+        "chargedUsd",
+        "pricingStatus",
+        "evidence"
+      ]
+    },
+    "BaseState": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "blockNumber": {
+          "type": "string",
+          "pattern": "^(0|[1-9][0-9]*)$"
+        },
+        "blockHash": {
+          "type": "string",
+          "pattern": "^0x[0-9a-fA-F]{64}$"
+        },
+        "suppliedCollateralUnits": {
+          "type": "string",
+          "pattern": "^(0|[1-9][0-9]*)$"
+        },
+        "walletCollateralUnits": {
+          "type": "string",
+          "pattern": "^(0|[1-9][0-9]*)$"
+        },
+        "collateralDecimals": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 36
+        },
+        "debtUnits": {
+          "type": "string",
+          "pattern": "^(0|[1-9][0-9]*)$"
+        },
+        "debtDecimals": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 36
+        }
+      },
+      "required": [
+        "blockNumber",
+        "blockHash",
+        "suppliedCollateralUnits",
+        "walletCollateralUnits",
+        "collateralDecimals",
+        "debtUnits",
+        "debtDecimals"
+      ]
+    },
+    "HlState": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "sourceObservedAt": {
+          "type": "string",
+          "format": "date-time",
+          "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\\.[0-9]{3}Z$"
+        },
+        "coin": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 512
+        },
+        "signedPositionCoins": {
+          "type": "string",
+          "pattern": "^-?(0|[1-9][0-9]*)(\\.[0-9]+)?$",
+          "maxLength": 96
+        },
+        "openOrderIds": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,127}$"
+          },
+          "minItems": 0
+        },
+        "positionMarginUsd": {
+          "type": "string",
+          "pattern": "^-?(0|[1-9][0-9]*)(\\.[0-9]+)?$",
+          "maxLength": 96
+        },
+        "freeCashUsd": {
+          "type": "string",
+          "pattern": "^-?(0|[1-9][0-9]*)(\\.[0-9]+)?$",
+          "maxLength": 96
+        }
+      },
+      "required": [
+        "sourceObservedAt",
+        "coin",
+        "signedPositionCoins",
+        "openOrderIds",
+        "positionMarginUsd",
+        "freeCashUsd"
+      ]
+    },
+    "BaseProof": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "status": {
+          "enum": [
+            "known",
+            "unavailable",
+            "stale"
+          ]
+        },
+        "observedAt": {
+          "anyOf": [
+            {
+              "type": "string",
+              "format": "date-time",
+              "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\\.[0-9]{3}Z$"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "source": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Artifact"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "state": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/BaseState"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "reasonCodes": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,127}$"
+          },
+          "minItems": 0
+        }
+      },
+      "required": [
+        "status",
+        "observedAt",
+        "source",
+        "state",
+        "reasonCodes"
+      ]
+    },
+    "HlProof": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "status": {
+          "enum": [
+            "known",
+            "unavailable",
+            "stale"
+          ]
+        },
+        "observedAt": {
+          "anyOf": [
+            {
+              "type": "string",
+              "format": "date-time",
+              "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\\.[0-9]{3}Z$"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "source": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Artifact"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "state": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/HlState"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "reasonCodes": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,127}$"
+          },
+          "minItems": 0
+        }
+      },
+      "required": [
+        "status",
+        "observedAt",
+        "source",
+        "state",
+        "reasonCodes"
+      ]
+    },
+    "InclusionFloors": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "baseBlockNumber": {
+          "anyOf": [
+            {
+              "type": "string",
+              "pattern": "^(0|[1-9][0-9]*)$"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "baseBlockHash": {
+          "anyOf": [
+            {
+              "type": "string",
+              "pattern": "^0x[0-9a-fA-F]{64}$"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "hlNotBefore": {
+          "anyOf": [
+            {
+              "type": "string",
+              "format": "date-time",
+              "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\\.[0-9]{3}Z$"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "lastExecutionEvidence": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Artifact"
+          },
+          "minItems": 0
+        }
+      },
+      "required": [
+        "baseBlockNumber",
+        "baseBlockHash",
+        "hlNotBefore",
+        "lastExecutionEvidence"
+      ]
+    },
+    "Protection": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "writer": {
+          "$ref": "#/$defs/ProcessIdentity"
+        },
+        "watchdog": {
+          "$ref": "#/$defs/ProcessIdentity"
+        },
+        "manifestSha256": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "lease": {
+          "$ref": "#/$defs/Lease"
+        },
+        "lastSuccessfulHeartbeatAt": {
+          "type": "string",
+          "format": "date-time",
+          "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\\.[0-9]{3}Z$"
+        },
+        "lastFreshRiskProof": {
+          "$ref": "#/$defs/Artifact"
+        },
+        "nativeReserveProof": {
+          "$ref": "#/$defs/Artifact"
+        },
+        "evidence": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/Artifact"
+          },
+          "minItems": 1
+        }
+      },
+      "required": [
+        "writer",
+        "watchdog",
+        "manifestSha256",
+        "lease",
+        "lastSuccessfulHeartbeatAt",
+        "lastFreshRiskProof",
+        "nativeReserveProof",
+        "evidence"
+      ]
+    },
+    "WatchdogPolicy": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "watchdogId": {
+          "type": "string",
+          "pattern": "^[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,127}$"
+        },
+        "expectedIdentityArtifact": {
+          "$ref": "#/$defs/Artifact"
+        },
+        "heartbeatEverySeconds": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        },
+        "silenceAlarmSeconds": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        },
+        "leaseDurationSeconds": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 9007199254740991
+        },
+        "recoveryPolicyArtifact": {
+          "$ref": "#/$defs/Artifact"
+        }
+      },
+      "required": [
+        "watchdogId",
+        "expectedIdentityArtifact",
+        "heartbeatEverySeconds",
+        "silenceAlarmSeconds",
+        "leaseDurationSeconds",
+        "recoveryPolicyArtifact"
+      ]
+    }
+  }
+}
