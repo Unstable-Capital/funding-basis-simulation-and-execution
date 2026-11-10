@@ -50,6 +50,8 @@ import { feeCap, type BridgeConfig, type BridgeEnv } from "./config.ts";
 import { checkOwnKey, findWithdrawalBurn, SELF_MINT_HOOK, sendWithdrawal, withdrawalInLedger } from "./hypercore.ts";
 import { BRIDGE_KIND, errorLine, isStandIn, journaledTransfers, resumeAll, transferFromJournal, TransferInFlightError, transferOf, type Bridge, type BridgeQuote, type Direction, type Transfer } from "./types.ts";
 import { sleep } from "../time.ts";
+import type { RawSender } from "../chain/admitted-send.ts";
+import { submissionDenial } from "../exec/admission.ts";
 
 export interface HyperCoreBridgeDeps {
   network: BridgeNetwork;
@@ -66,6 +68,8 @@ export interface HyperCoreBridgeDeps {
     client: PublicClient;
     account: Address;
     wallet?: WalletClient<Transport, Chain, Account>;
+    /** Optional finite-run sender shared by source, approval, mint, replay and cancellation paths. */
+    sendRaw?: RawSender;
     gasMultiplier?: number;
     nonces?: NonceAllocator;
     /**
@@ -170,6 +174,7 @@ export class HyperCoreBridge implements Bridge {
     this.evmReader = d.evm.reader ?? new PinnedReader([{ name: d.chain, client: d.evm.client }], { waitMs: 0 });
     if (d.evm.wallet) this.evmLane = new TxLane({
       client: d.evm.client, wallet: d.evm.wallet, nonces: this.nonces, reader: this.evmReader,
+      sendRaw: d.evm.sendRaw,
       gasMultiplier: d.evm.gasMultiplier, floor: d.evm.floor, sleep: d.sleep, now: d.now, log: d.log,
     });
     this.transfers = journaledTransfers(d.journal, (a) => transferOf(a, d.chain, d.network));
@@ -251,6 +256,7 @@ export class HyperCoreBridge implements Bridge {
         if (fromHyperCore) await this.sendFromHyperCore(id, q);
         else await this.sendFromEvm(id, q);
       } catch (err) {
+        const denied = submissionDenial(err); if (denied) throw denied;
         const a = this.d.journal.action(id);
         if (a && !a.done) {
           // A pending approval also owns its nonce: keep following it before allowing another transfer.
@@ -276,12 +282,22 @@ export class HyperCoreBridge implements Bridge {
     // Write-ahead: the signed transaction itself, so a restart looks it up by hash (or broadcasts it again)
     // instead of sending another.
     const tx = await this.signCall(call, (signed) => this.step(id, "sending", { tx: signed }), minNonce);
-    await submissionTelemetry(this.d.log, tx.hash, this.addresses.evm.chainId, () => wallet.sendRawTransaction({ serializedTransaction: tx.raw }));
+    await this.broadcast(tx);
     // Not mined in time, or replaced at its nonce: status() follows it (the transfer is in flight).
     const receipt = await client.waitForTransactionReceipt({ hash: tx.hash, timeout: BRIDGE_RECEIPT_WAIT_MS });
     receiptTelemetry(this.d.log, receipt, this.addresses.evm.chainId);
     if (receipt.transactionHash !== tx.hash) throw new Error(`${receipt.transactionHash} took the burn's nonce ${tx.nonce}`);
     this.settleSource(this.transfer(id), receipt);
+  }
+
+  /** All direct EVM bridge writes share the same optional physical-send barrier as its recovery lane. */
+  private async broadcast(tx: SignedTx): Promise<Hex> {
+    try {
+      return await submissionTelemetry(this.d.log, tx.hash, this.addresses.evm.chainId,
+        () => this.d.evm.sendRaw ? this.d.evm.sendRaw(tx.raw) : this.d.evm.wallet!.sendRawTransaction({ serializedTransaction: tx.raw }));
+    } catch (error) {
+      throw submissionDenial(error) ?? error;
+    }
   }
 
   /**
@@ -291,11 +307,11 @@ export class HyperCoreBridge implements Bridge {
    * approval's, the lowest the burn may be signed at whichever node answers. Throws, nothing more sent, after ~60 s.
    */
   private async approve(id: string, calls: Call[], spender: Address, amount: bigint): Promise<number> {
-    const { client, wallet, account } = this.d.evm;
+    const { client, account } = this.d.evm;
     let last!: SignedTx;
     for (const call of calls) {
       last = await this.signCall(call, (tx) => this.step(id, "approving", { approvalTx: tx, approvalConfirmed: false }));
-      await submissionTelemetry(this.d.log, last.hash, this.addresses.evm.chainId, () => wallet!.sendRawTransaction({ serializedTransaction: last.raw }));
+      await this.broadcast(last);
       const receipt = await client.waitForTransactionReceipt({ hash: last.hash, timeout: BRIDGE_RECEIPT_WAIT_MS });
       receiptTelemetry(this.d.log, receipt, this.addresses.evm.chainId);
       if (receipt.transactionHash !== last.hash) throw new Error(`${receipt.transactionHash} took the approval's nonce ${last.nonce}`);
@@ -522,6 +538,7 @@ export class HyperCoreBridge implements Bridge {
       await exchange.noop({ nonce });
       fence = "accepted";
     } catch (err) {
+      const denied = submissionDenial(err); if (denied) throw denied;
       if (!(err instanceof ApiRequestError)) return this.note(t.id, `fencing the withdrawal at its nonce ${nonce} failed (${errorLine(err)}); tried again at the next check`);
       fence = fenceResult(classifyRefusal(err.message));
     }
@@ -593,7 +610,7 @@ export class HyperCoreBridge implements Bridge {
       },
       (signed) => this.step(t.id, "minting", { mintTx: signed }),
     );
-    await submissionTelemetry(this.d.log, tx.hash, this.addresses.evm.chainId, () => wallet.sendRawTransaction({ serializedTransaction: tx.raw }));
+    await this.broadcast(tx);
     // Not mined in time, replaced or reverted: the next check settles the journaled mint (settleTx) and acts again.
     const receipt = await client.waitForTransactionReceipt({ hash: tx.hash, timeout: BRIDGE_RECEIPT_WAIT_MS }).catch(() => undefined);
     if (receipt) receiptTelemetry(this.d.log, receipt, this.addresses.evm.chainId);

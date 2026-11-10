@@ -20,6 +20,8 @@ import { errorLine, PinnedReader, type ReadFloor } from "./rpc.ts";
 import { gasForCall, type TxFees } from "./send.ts";
 import { sleep } from "../time.ts";
 import { emitQuotes, receiptTelemetry, submissionTelemetry } from "../log/telemetry.ts";
+import type { RawSender } from "./admitted-send.ts";
+import { submissionDenial } from "../exec/admission.ts";
 
 /** A Base transaction's key (decision 5): its nonce, the signed bytes, their hash and the deadline. */
 export type BaseTxKey = Extract<ActionKey, { kind: "baseTx" }>;
@@ -36,6 +38,8 @@ export type TxPoint = `${"before" | "after"}:${"intent" | "send" | "confirmed"}`
 export interface TxLaneDeps {
   /** Reads, receipts and the broadcast. */
   client: PublicClient;
+  /** Optional finite-run sender; owns and authorizes each physical attempt, including RPC fallback. */
+  sendRaw?: RawSender;
   /** Signs locally (a private-key account): a transaction is journaled before it is broadcast. */
   wallet: WalletClient<Transport, Chain, Account>;
   /** The account's one allocator, shared with the bridge (chain/nonce.ts). */
@@ -452,8 +456,10 @@ export class TxLane {
   /** Broadcast signed bytes. A refusal (already known, nonce too low, underpriced) is not an outcome: the chain settles it. */
   private async broadcast(raw: Hex): Promise<void> {
     try {
-      await submissionTelemetry(this.d.log, keccak256(raw), this.d.wallet.chain.id, () => this.d.client.sendRawTransaction({ serializedTransaction: raw }));
+      await submissionTelemetry(this.d.log, keccak256(raw), this.d.wallet.chain.id, () => this.d.sendRaw ? this.d.sendRaw(raw) : this.d.client.sendRawTransaction({ serializedTransaction: raw }));
     } catch (err) {
+      // A denied attempt is terminal for this invocation, not proof that any earlier broadcast did not land.
+      const denied = submissionDenial(err); if (denied) throw denied;
       this.d.log?.warn("txlane.broadcast", { hash: keccak256(raw), error: errorLine(err) });
     }
   }
