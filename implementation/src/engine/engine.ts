@@ -103,6 +103,8 @@
  * (haltHedged); 8 noProgress() (a hedge restore that keeps failing too, on a shorter back-off).
  */
 import { HL_WITHDRAW_RESERVE_USD, maxWithdrawalUsd } from "../bridge/hypercore.ts";
+import { randomUUID } from "node:crypto";
+import { diagnosticClock, observedStrategyNav } from "../log/strategy-nav.ts";
 import { BRIDGE_KIND, transferFromJournal } from "../bridge/types.ts";
 import { errorLine } from "../chain/rpc.ts";
 import type { MarketConfig } from "../config/schema.ts";
@@ -254,6 +256,8 @@ class EpisodeEngine implements Engine {
   private snap?: EngineSnapshot;
   /** This tick's goal: what a reading outside an episode is for (FreshOptions.goal). */
   private tickGoal?: Goal;
+  /** Observation boundary only; separate engines may represent different accounts within one process. */
+  private readonly observationScopeId = randomUUID();
   private stale?: string;
   private level?: RecoveryLevel;
 
@@ -290,6 +294,8 @@ class EpisodeEngine implements Engine {
       return this.haltWithout(`cannot resume: ${errorLine(err)}`);
     }
     let ep = resumed.ep;
+    // Use the original resume result: retiring the newest episode does not prove older keys have settled.
+    const navQuiescent = resumed.ep === undefined && resumed.unknown === undefined;
     // An episode runs only under its journaled config: under another one it is aborted to local once none of its keys
     // is open; until then only an emergency acts (as its own episode, under this config).
     let settling: EpisodeState | undefined;
@@ -307,10 +313,10 @@ class EpisodeEngine implements Engine {
 
     // 2. a fresh reading; one that cannot read a venue (and shows no emergency) is taken again first: a slow read is
     // no outage (READS_AFTER_STEP).
-    let read = await this.read(ep ?? settling);
+    let read = await this.read(ep ?? settling, navQuiescent);
     for (let i = 1; i < READS_AFTER_STEP && this.unreadable(read); i++) {
       await this.pause(EXECUTION.hlReadAfterWriteMs / (READS_AFTER_STEP - 1), "read-retry", ep ?? settling);
-      const again = await this.read(ep ?? settling);
+      const again = await this.read(ep ?? settling, navQuiescent);
       // A reading that failed as a whole after one that read a venue: that one, as read() left it.
       read = typeof again === "string" && typeof read !== "string" ? this.snap! : again;
     }
@@ -484,14 +490,16 @@ class EpisodeEngine implements Engine {
    * left, which the reading shows (withConfirmed). A reading that failed leaves this tick's last one, each venue as our
    * steps left it, the venue it failed on (Hyperliquid for an outcome unknown: a reading contradicting our step) down.
    */
-  private async read(ep?: EpisodeState): Promise<EngineSnapshot | string> {
+  private async read(ep?: EpisodeState, navQuiescent = false): Promise<EngineSnapshot | string> {
     const hlExpect = this.hlExpect;
     this.hlExpect = undefined;
     this.unshown = undefined;
     try {
       const goal = ep?.goal ?? this.tickGoal;
       const options = { ...(this.minBlock !== undefined && { minBlock: this.minBlock }), ...(hlExpect && { hlExpect }), staged: ep?.staged ?? NO_STAGED, ...(goal && { goal }), ...(this.seed && { seed: this.seed }) };
+      const readStartedAtMs = diagnosticClock(() => this.d.now()), readStarted = telemetryClock();
       const fresh = await (this.profile ? this.profile("read", "snapshot", profileMode(ep), () => this.d.readFresh(options)) : this.d.readFresh(options));
+      const readCompletedAtMs = diagnosticClock(() => this.d.now()), readElapsedMs = telemetryClock() - readStarted;
       telemetry(this.d.log, "snapshot", () => {
         const p = fresh.policy;
         const d = distances(p, this.d.targets);
@@ -504,7 +512,9 @@ class EpisodeEngine implements Engine {
           distances: { lending: Number.isFinite(d.lending) ? d.lending : null, perp: Number.isFinite(d.perp) ? d.perp : null }, equityUsd: total, countedCollateral: counted.collateral, countedWalletUsd: counted.wallet,
           leverage: total > 0 ? counted.collateral * counted.ratio * counted.mark / total : null,
           targets: { targetLtv: t.targetLtv, perpMarginRatio: t.perpMarginRatio, leverage: t.leverage, lltv: t.lltv, maintenanceMargin: t.maintenanceMargin, lending: t.lending, perp: t.perp, relever: t.relever },
-          maxNetDeltaRatio: this.d.policy.maxNetDeltaRatio, minTransferUsd: this.d.policy.minTransferUsd, staged: fresh.staged, rates: fresh.rates };
+          maxNetDeltaRatio: this.d.policy.maxNetDeltaRatio, minTransferUsd: this.d.policy.minTransferUsd, staged: fresh.staged, rates: fresh.rates,
+          strategyNav: observedStrategyNav(fresh, { collateralDecimals: this.market.collateral.decimals, loanDecimals: this.market.loan.decimals,
+            quiescent: navQuiescent, observationScopeId: this.observationScopeId, readStartedAtMs, readCompletedAtMs, readElapsedMs, observedAtMs: diagnosticClock(() => this.d.now()) }) };
       }, ep ? { episode: ep.id } : {});
       if (hlExpect && fresh.down.hl) this.unshown = hlExpect;
       this.snap = this.withConfirmed(fresh);

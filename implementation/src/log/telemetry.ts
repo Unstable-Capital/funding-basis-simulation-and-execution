@@ -4,6 +4,7 @@ import { randomUUID } from "node:crypto";
 import { z } from "zod";
 import type { Logger } from "./logger.ts";
 import type { TransactionReceipt } from "viem";
+import { strategyNavSchema } from "./strategy-nav.ts";
 
 const finite = z.number().finite();
 const uint = z.string().regex(/^\d+$/);
@@ -28,6 +29,7 @@ export const telemetrySchemas = {
     targets: z.object({ targetLtv: finite, perpMarginRatio: finite, leverage: finite, lltv: finite, maintenanceMargin: finite, lending: side, perp: side, relever: finite }).strict().optional(),
     maxNetDeltaRatio: finite.optional(), minTransferUsd: finite.optional(), staged: z.object({ chainUsd: finite, hlUsd: finite }).strict().optional(),
     rates: z.object({ borrowAprContinuous: finite.optional(), fundingRateHourly: finite.optional() }).strict().optional(),
+    strategyNav: strategyNavSchema.optional(),
   }).strict(),
   plan: z.object({ phase: z.enum(["planned", "replanned"]), kind: z.enum(["none", "emergency", "recentre", "arrival", "hedge", "start", "flat", "image"]), cause: z.enum(["lending", "perp", "both", "leverage", "hedge"]).optional(), stepCount: z.number().int().nonnegative(), configHash: z.string().regex(/^[a-f0-9]{64}$/) }).strict(),
   attempt: z.object({ phase: z.enum(["start", "end"]), operation, durationMs: finite.nonnegative().optional(), outcome: z.enum(["done", "partial", "stale", "transient", "refused", "reverted", "unknown", "infeasible", "diverged", "error"]).optional() }).strict(),

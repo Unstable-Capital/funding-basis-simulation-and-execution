@@ -2,6 +2,7 @@ import { array, bridgesOf, decimal, episodesOf, exposureOf, label, number, objec
 import { decodeTelemetry, intervalHasTelemetryBreak } from "./telemetry.ts";
 import { createHash } from "node:crypto";
 import { auditEvidenceCoverage } from "./evidence-coverage.ts";
+import { navOf } from "./nav.ts";
 
 const FIELDS = new Set(("schemaVersion observedAtMs eventSeq processRunId episode step attempt event status phase operation outcome durationMs requestedMs actualMs stage txHash submissionId oracle quotes aggregator via tokenIn tokenOut tokenInDecimals tokenOutDecimals amountIn amountOut minAmountOut slippageBps gasEstimate cloid side size limitPrice refMid refMark reduceOnly oid filledSize avgPrice feeBasis chainId blockNumber blockHash gasUsed effectiveGasPrice l1FeeWei nativeCostWei nativeSymbol source nativeWei usd ethUsd priceAtMs priceSource nativeCostIsComplete").split(" "));
 /** Retain structured execution diagnostics only, never arbitrary log messages or nested signed envelopes. */
@@ -128,6 +129,7 @@ export function buildHealthReport(input: ReportInputs) {
   const events = rows.filter(r => r.schemaVersion === 1 && r.event !== "telemetry.snapshot" && String(r.event).startsWith("telemetry.") && (number(r.observedAtMs) ?? timestamp(r.ts)!) >= window.since).map(diagnostic);
   const runCoverage = new Map(decoded.coverage.runs.map(r => [r.processRunId, r]));
   const exposure = exposureOf(samples, window, maxSampleGapMs, (a, b) => a.eventSeq !== undefined && b.eventSeq !== undefined && !intervalHasTelemetryBreak(runCoverage.get(a.processRunId!), a.eventSeq, b.eventSeq));
+  const strategyNav = navOf(samples, window, maxSampleGapMs, (a, b) => a.eventSeq !== undefined && b.eventSeq !== undefined && !intervalHasTelemetryBreak(runCoverage.get(a.processRunId!), a.eventSeq, b.eventSeq));
   const spans = decoded.spans.filter(s => (s.startAtMs ?? s.endAtMs!) <= window.until && (s.endAtMs ?? s.startAtMs!) >= window.since).map(s => ({ ...s, entirelyWithinWindow: s.startAtMs !== undefined && s.endAtMs !== undefined && s.startAtMs >= window.since && s.endAtMs <= window.until }));
   const timings: Record<string, ReturnType<typeof statistics>> = {};
   const durationValues = new Map<string, number[]>();
@@ -246,7 +248,7 @@ export function buildHealthReport(input: ReportInputs) {
     summary: { verdict: findings.some(f => f.severity === "attention") ? "attention" : "observed; accounting remains qualified", episodes: episodes.length, completedEpisodes: episodes.filter(e => e.outcome === "completed").length,
       failureEvents: episodes.reduce((n, e) => n + e.failureEvents, 0), unresolvedKeys: episodes.reduce((n, e) => n + e.unresolvedKeys, 0), bridges: bridges.length, arrivedBridges: bridges.filter(b => b.status === "arrived").length,
       journalCostEstimateUsd: episodes.reduce((n, e) => n + e.journalCostEstimateUsd, 0) },
-    coverage, findings, exposure, timings, requestTimings, waits, spans, accounting, receiptCosts, quotes, blockIntervals: intervals, episodes,
+    coverage, findings, exposure, strategyNav, timings, requestTimings, waits, spans, accounting, receiptCosts, quotes, blockIntervals: intervals, episodes,
     bridges: bridges.map(b => ({ ...b, precedingSnapshot: samples.findLast(s => s.readable && s.atMs <= b.startMs && s.atMs >= b.startMs - 30_000) })),
     samples: samples.filter(s => s.atMs >= window.since), executionEvents: events, economics,
     qualifications: [
@@ -271,6 +273,10 @@ export function healthMarkdown(r: HealthReport): string {
     `Sample-covered time: ${fixed(r.exposure.coveredMs / 1000)} seconds; unobserved time: ${fixed(r.exposure.unobservedMs / 1000)} seconds.`, "",
     `Sample-estimated time beyond hedge tolerance: ${fixed(r.exposure.outsideToleranceMs / 1000)} seconds; absolute exposure integral: ${fixed(r.exposure.absoluteUsdSeconds)} USD-seconds; largest sampled absolute delta: $${fixed(r.exposure.maxAbsoluteDeltaUsd)}. These are sampling estimates, not continuous on-chain exposure.`, "",
     `Observed counted-equity change: $${fixed(r.exposure.equityChangeUsd)}; maximum sampled drawdown: $${fixed(r.exposure.maxObservedDrawdownUsd)}. Neither is cash-flow-adjusted profit or loss.`, "",
+    `Uncapped account NAV: ${r.strategyNav.observedSamples}/${r.strategyNav.totalSamples} qualifying observations on a restricted asset basis. Includes wallet stables, marked lending collateral less debt, entire perp-account equity and free spot USDC; excludes native gas assets and held standard-account spot USDC.`, "",
+    ...r.strategyNav.scopes.map(s => `- Scope ${s.observationScopeId}: $${fixed(s.firstUsd)} at ${new Date(s.firstAtMs).toISOString()} → $${fixed(s.lastUsd)} at ${new Date(s.lastAtMs).toISOString()}; endpoint change $${fixed(s.endpointChangeUsd)}; missing intervals ${s.missingIntervals.length}${s.endpointChangeCensored ? " (censored path)" : ""}; contiguous sampled drawdown $${fixed(s.sampledDrawdownUsd)}.`),
+    ...(r.strategyNav.scopes.length ? [] : ["Uncapped NAV change: unavailable (no qualifying metric observations)."]), "",
+    r.strategyNav.qualification, "",
     "## Execution time", "", "Local inclusive action durations; receipts, API polling and readback can be included. Block intervals are separate.", "",
     "| Action | Samples | Median ms | p95 ms | Maximum ms |", "|---|---:|---:|---:|---:|"];
   for (const [name, s] of Object.entries(r.timings)) lines.push(`| ${cell(name)} | ${s.count} | ${fixed(s.p50)} | ${fixed(s.p95)} | ${fixed(s.max)} |`);

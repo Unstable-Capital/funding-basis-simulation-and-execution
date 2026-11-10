@@ -85,6 +85,8 @@ function semantics(kind: TelemetryKind, p: Row): boolean {
   if (kind === "gas_valuation") return p.status !== "priced" || (typeof p.ethUsd === "number" && p.ethUsd > 0 && p.usd !== undefined && p.priceAtMs !== undefined && p.priceSource !== undefined);
   if (kind === "snapshot") {
     const down = p.down as { base: boolean; hl: boolean };
+    const nav = p.strategyNav as { status: string } | undefined;
+    if (nav?.status === "observed" && (p.status !== "fresh" || (p.policy as { inFlight?: boolean } | undefined)?.inFlight !== false)) return false;
     return p.status === "unavailable" ? p.policy === undefined && p.equityUsd === undefined : p.policy !== undefined && p.targets !== undefined && p.distances !== undefined && p.equityUsd !== undefined && (p.status === "partial" ? down.base || down.hl : !down.base && !down.hl);
   }
   return true;

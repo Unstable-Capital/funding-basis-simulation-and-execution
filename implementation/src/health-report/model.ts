@@ -1,6 +1,7 @@
 /** Offline health projection. Source journals remain private; signed payloads never enter the report. */
 import { createHash } from "node:crypto";
 import { readFileSync, statSync } from "node:fs";
+import { strategyNavSchema, type StrategyNav } from "../log/strategy-nav.ts";
 
 export type Row = Record<string, unknown>;
 export const object = (x: unknown): Row => x !== null && typeof x === "object" && !Array.isArray(x) ? x as Row : {};
@@ -46,6 +47,7 @@ export interface Sample {
   netDeltaCoins?: number; netDeltaUsd?: number; toleranceUsd?: number;
   lendingEquityUsd?: number; lendingTargetEquityUsd?: number; allocationGapUsd?: number;
   baseBlock?: number; sourceAtMs?: number; borrowAprContinuous?: number; fundingRateHourly?: number;
+  strategyNav?: StrategyNav;
 }
 export interface Attempt { step: number; attempt: number; operation?: string; firstIntentAtMs?: number; outcomeAtMs?: number; outcome: string; costEstimateUsd: number; intents: number; failureClass?: string; retryGapObservedMs?: number }
 export interface Episode {
@@ -78,8 +80,10 @@ export function sampleOf(row: Row): Sample | undefined {
   const tolerance = number(row.hedgeToleranceUsd) ?? (Q !== undefined && S !== undefined && ratio !== undefined && mark !== undefined && maxRatio !== undefined && number(p.lot) !== undefined ? Math.max(maxRatio * Math.max(Q * ratio, S) * mark, 10 + Number(p.lot) * mark) : undefined);
   const baseDown = down.base === true || row.baseDown === true;
   const hlDown = down.hl === true || row.hlDown === true;
+  const nav = strategyNavSchema.safeParse(row.strategyNav);
   return {
     atMs, eventSeq: number(row.eventSeq), processRunId: label(row.processRunId), episode: label(row.episode), configHash: label(row.configHash),
+    ...(nav.success && { strategyNav: nav.data }),
     readable: row.status !== "unavailable" && row.status !== "partial" && !baseDown && !hlDown && Q !== undefined && S !== undefined && mark !== undefined,
     baseDown, hlDown, collateral: Q, suppliedCollateral: rawQ, countedCollateral: countedQ, short: S, debtUsd: debt, mark, oracle: number(p.oracle), ratio, lotCoins: number(p.lot),
     walletUsd: number(row.countedWalletUsd) ?? number(p.wallet), marginUsd: number(p.margin), freeMarginUsd: number(p.freeMargin), inFlight: typeof p.inFlight === "boolean" ? p.inFlight : undefined,
