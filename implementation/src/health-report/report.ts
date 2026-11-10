@@ -38,8 +38,18 @@ function economicProjection(raw: unknown) {
   const r = object(raw), hl = object(r.hyperliquid);
   const transactions = array(r.evmTransactions).map(x => {
     const t = object(x), gas = object(t.gas), flow = object(t.swapFlow);
+    const system = object(t.systemExecution), scan = object(system.scan), systemBlock = object(system.block), systemGas = object(system.gas), cctp = object(system.cctp);
     return {
       hash: label(t.hash), chainId: number(t.chainId), nativeAsset: label(t.nativeAsset) ?? label(gas.nativeAsset), receiptStatus: label(t.receiptStatus), coverage: label(t.coverage),
+      receiptAvailability: label(t.receiptAvailability),
+      systemExecution: t.systemExecution === undefined ? undefined : {
+        membership: label(system.membership), outcome: label(system.outcome), issue: label(system.issue), outcomeIssue: label(system.outcomeIssue),
+        scan: { fromBlock: number(scan.fromBlock), maxBlocks: number(scan.maxBlocks), scanned: number(scan.scanned) },
+        canonicalSourceHash: label(system.canonicalSourceHash), systemRpcHash: label(system.systemRpcHash),
+        block: { number: number(systemBlock.number), hash: label(systemBlock.hash), timeMs: number(systemBlock.timeMs), resolutionMs: number(systemBlock.resolutionMs) },
+        gas: { coverage: label(systemGas.coverage), nativeAsset: label(systemGas.nativeAsset), declaredGasLimit: label(systemGas.declaredGasLimit), declaredGasPriceWei: label(systemGas.declaredGasPriceWei) },
+        cctp: { nonce: label(cctp.nonce), feeExecutedBaseUnits: label(cctp.feeExecutedBaseUnits), maxFeeBaseUnits: label(cctp.maxFeeBaseUnits), source: label(cctp.source), destinationMint: label(cctp.destinationMint) },
+      },
       blockTime: number(object(t.block).timeMs), blockNumber: number(object(t.block).number), blockHash: label(object(t.block).hash), blockResolutionMs: number(object(t.block).resolutionMs), role: label(t.role), issue: label(t.issue),
       refs: array(t.refs).map(x => { const ref = object(x); return { action: label(ref.action), step: number(ref.step), intent: number(ref.intent), seq: number(ref.seq) }; }),
       gas: { executionWei: label(gas.executionWei), l1DataWei: label(object(gas.l1DataFee).wei), l1Status: label(object(gas.l1DataFee).status), totalWei: label(gas.totalWei), coverage: label(gas.coverage), payer: label(gas.payer) },
@@ -56,13 +66,21 @@ function economicProjection(raw: unknown) {
   const coverage = object(r.coverage), summary = object(r.summary);
   return { available: r.schemaVersion === 1, network: label(r.network), account: label(r.account), evmAccount: label(r.evmAccount), generatedAt: label(r.generatedAt), journalSha256: label(object(r.journal).sha256), throughSeq: number(object(r.journal).throughSeq), unresolved: number(summary.unresolved), budgetExhausted: summary.budgetExhausted === true, omittedBridgeRecords: number(object(r.journal).omittedBridgeRecords),
     coverage: Object.fromEntries(["evm", "swaps", "orders"].map(k => { const c = object(coverage[k]); return [k, { selected: number(c.selected), verified: number(c.verified), missing: number(c.missing) }]; })),
+    ordinaryReceiptCoverage: Object.fromEntries(["selected", "verified", "missing", "systemUnavailableByDesign"].map(k => [k, number(object(coverage.ordinaryReceipts)[k])])),
+    systemCoverage: Object.fromEntries(["selected", "membershipVerified", "attested", "mintVerified", "gasUnknown"].map(k => [k, number(object(coverage.systemExecutions)[k])])),
     transactions, orders, funding: { coverage: label(funding.coverage), start: number(funding.startTime), end: number(funding.endTime), apiWindowComplete: funding.apiWindowComplete === true, historicalRetention: label(funding.historicalRetention), attribution: label(funding.attribution), issue: label(funding.issue), entries: fundingRows } };
+}
+
+function hasSystemMembership(t: ReturnType<typeof economicProjection>["transactions"][number]) {
+  const block = t.systemExecution?.block;
+  return t.receiptAvailability === "unsupported-system" && (t.chainId === 999 || t.chainId === 998) && t.systemExecution?.membership === "verified" && t.hash !== undefined && /^0x[0-9a-f]{64}$/i.test(t.hash) && t.systemExecution.canonicalSourceHash?.toLowerCase() === t.hash.toLowerCase() && Number.isSafeInteger(block?.number) && block!.number! >= 0 && /^0x[0-9a-f]{64}$/i.test(block?.hash ?? "") && Number.isSafeInteger(block?.timeMs) && block!.timeMs! >= 0;
 }
 
 function economicsSummary(e: ReturnType<typeof economicProjection>) {
   const gasByAsset: Record<string, { knownWei: string; receiptsWithTotal: number; incompleteReceipts: number }> = {};
-  let thirdPartyGasReceipts = 0, unscopedGasReceipts = 0;
+  let thirdPartyGasReceipts = 0, unscopedGasReceipts = 0, systemExecutionsWithUnknownGas = 0;
   for (const t of e.transactions) {
+    if (hasSystemMembership(t)) { systemExecutionsWithUnknownGas++; continue; }
     if (t.gas.payer === "other") { thirdPartyGasReceipts++; continue; }
     const asset = t.nativeAsset ?? (t.chainId === 999 || t.chainId === 998 ? "HYPE" : t.chainId === 1 || t.chainId === 8453 ? "ETH" : "unknown");
     const total = t.gas.totalWei;
@@ -81,7 +99,7 @@ function economicsSummary(e: ReturnType<typeof economicProjection>) {
     if (f.fee !== undefined && f.feeToken) feesByToken[f.feeToken] = (feesByToken[f.feeToken] ?? 0) + f.fee;
     else missingFeeFills++;
   }
-  return { gasByAsset, thirdPartyGasReceipts, unscopedGasReceipts, knownFillFeesByToken: feesByToken, missingFeeFills, duplicateFillsExcluded: duplicates,
+  return { gasByAsset, thirdPartyGasReceipts, unscopedGasReceipts, systemExecutionsWithUnknownGas, knownFillFeesByToken: feesByToken, missingFeeFills, duplicateFillsExcluded: duplicates,
     observedFundingCashUsd: e.funding.entries.length && e.funding.entries.every(f => f.usdc !== undefined) ? e.funding.entries.reduce((n, f) => n + f.usdc!, 0) : !e.funding.entries.length && e.funding.apiWindowComplete && e.funding.coverage === "reported-window" ? 0 : undefined,
     fundingCoverage: e.funding.coverage ?? "unavailable",
     totalNetPnlUsd: null, totalNetPnlUnavailableReason: "External cash flows, accrued borrow interest, complete gas valuation and inventory marks are not all reconciled. Fill closedPnl alone is not strategy P&L." };
@@ -136,11 +154,11 @@ export function buildHealthReport(input: ReportInputs) {
     .filter(i => i.fromTimestampMs !== undefined ? i.fromTimestampMs <= window.until && (i.lastCounterpartTimestampMs ?? i.fromTimestampMs) >= window.since : episodes.some(e => e.id === i.episode));
   const economics = economicProjection(economicsMatch ? input.economics : undefined);
   // Cash accounting is time-window scoped. Missing timestamps remain explicit, never included in measured totals.
-  economics.transactions = economics.transactions.filter(t => t.blockTime === undefined || (t.blockTime >= window.since && t.blockTime <= window.until));
+  economics.transactions = economics.transactions.filter(t => { const at = t.blockTime ?? (hasSystemMembership(t) ? t.systemExecution?.block.timeMs : undefined); return at === undefined || (at >= window.since && at <= window.until); });
   economics.orders = economics.orders.map(o => ({ ...o, quantityComplete: o.quantityComplete && o.fills.every(f => f.time !== undefined && f.time >= window.since && f.time <= window.until && !f.issues.length), fills: o.fills.filter(f => f.time === undefined || (f.time >= window.since && f.time <= window.until)) }));
   economics.funding.entries = economics.funding.entries.filter(f => f.time !== undefined && f.time >= window.since && f.time <= window.until);
   const accounting = economicsSummary(economics);
-  const receiptCosts = economics.transactions.map(tx => {
+  const receiptCosts = economics.transactions.filter(tx => !hasSystemMembership(tx)).map(tx => {
     const receipt = events.find(e => e.event === "telemetry.evm_receipt" && e.txHash === tx.hash && e.chainId === tx.chainId);
     const valuations = receipt?.episode ? events.filter(e => e.event === "telemetry.gas_valuation" && e.status === "priced" && e.episode === receipt.episode && e.step === receipt.step && e.attempt === receipt.attempt && number(e.ethUsd) !== undefined && Number(e.ethUsd) > 0) : [];
     const prices = new Set(valuations.map(e => e.ethUsd));
@@ -191,7 +209,8 @@ export function buildHealthReport(input: ReportInputs) {
   const attention = (code: string, message: string) => findings.push({ severity: "attention", code, message });
   if (decoded.coverage.reasons.some(r => r.code !== "legacy_uncorrelated" && r.count > 0)) attention("telemetry_coverage_incomplete", "Supplied log files contain unsupported, malformed, missing, conflicting or censored telemetry. Coverage counters describe all supplied files; inspect the selected-window spans and source identities before a stage gate.");
   if (spans.some(s => s.status !== "complete" || !s.entirelyWithinWindow)) attention("censored_action_spans", "Some action/wait/submission spans lack trustworthy endpoints or cross the selected time boundary. They are retained and excluded from complete action-duration statistics.");
-  if (evidenceCoverage.economics.missing || evidenceCoverage.economics.unresolved) attention("economic_action_coverage_gap", "Some expected journal transaction/order identities are absent or unresolved in the supplied economics artifact. Matching its journal hash does not establish complete action coverage.");
+  if (evidenceCoverage.economics.missing || evidenceCoverage.economics.unresolved) attention("economic_action_coverage_gap", "Some expected journal transaction/order identities lack complete economic evidence: an identity may be absent, its outcome unproven, or its cost qualified. Inspect the inventory; a matching journal hash alone does not establish complete coverage.");
+  if (accounting.systemExecutionsWithUnknownGas) attention("system_transaction_gas_unknown", "Verified HyperCore system calls have no ordinary RPC receipt. Their inclusion, CCTP outcome and gas-cost coverage are separate; declared zero gas price is not a measured zero cost.");
   if (evidenceCoverage.executionGaps.missing || evidenceCoverage.executionGaps.unresolved || evidenceCoverage.executionGaps.declaredUnresolved || evidenceCoverage.executionGaps.declaredBudgetExhausted) attention("block_action_coverage_gap", "Expected resize identities are absent or unresolved in block evidence, or collection was incomplete. A verified interval cannot establish coverage for omitted actions.");
   if (evidenceCoverage.attempts.missing || evidenceCoverage.attempts.incomplete) attention("attempt_coverage_gap", "Journaled action attempts have missing or incomplete matching telemetry spans, including attempts with both endpoints absent.");
   if (evidenceCoverage.unclassified.length) attention("unclassified_journal_evidence", "Some journal identities or transaction methods could not be classified safely. Their evidence coverage remains unknown.");
@@ -275,6 +294,11 @@ export function healthMarkdown(r: HealthReport): string {
   for (const [asset, g] of Object.entries(r.accounting.gasByAsset)) lines.push(`| ${cell(asset)} | ${g.knownWei} | ${g.receiptsWithTotal} | ${g.incompleteReceipts} |`);
   lines.push("", `Third-party/relayer gas receipts excluded from strategy gas totals: ${r.accounting.thirdPartyGasReceipts}.`, "", "| Receipt | Native asset / payer | Native cost | USD valuation | Complete |", "|---|---|---:|---:|---|");
   for (const c of r.receiptCosts.slice(-50)) lines.push(`| ${cell(c.hash)} | ${cell(c.nativeAsset)} / ${cell(c.payer)} | ${fixed(c.nativeCost, 10)} | ${fixed(c.usd, 6)} | ${c.complete} |`);
+  if (r.economics.transactions.some(t => t.systemExecution)) {
+    lines.push("", "| HyperCore system transaction | Membership / outcome | Source block | Ordinary receipt | Actual HYPE gas cost |", "|---|---|---:|---|---|");
+    for (const t of r.economics.transactions.filter(t => t.systemExecution).slice(-50)) lines.push(`| ${cell(t.hash)} | ${cell(t.systemExecution?.membership)} / ${cell(t.systemExecution?.outcome)} | ${cell(t.systemExecution?.block.number)} | ${cell(t.receiptAvailability)} | unknown |`);
+    lines.push("", "System membership is not an execution receipt. A verified destination mint is separate outcome evidence; protocol/withdrawal fees must still be reconciled. Declared gas limit and gas price remain in JSON and are not multiplied into an invented actual gas charge.");
+  }
   lines.push("", `Known actual fill fees by token: ${cell(JSON.stringify(r.accounting.knownFillFeesByToken))}. Missing-fee fills: ${r.accounting.missingFeeFills}.`, "",
     "**Net strategy P&L: unavailable until reconciled.** Funding receipts, borrowing interest, actual trading/bridge/gas costs, external cash flows and marked inventory must be accounted for without double counting.", "",
     "## Quotes and fills", "", "| Episode | Quoted price | Swap executed price | Output shortfall bps | HL fill VWAP | Collateral / hedge quantity |", "|---|---:|---:|---:|---:|---|");
