@@ -47,25 +47,34 @@ export async function collectExecutionGaps(snapshot: Snapshot, selected: readonl
   const now = o.now ?? Date.now();
   const totalMs = Math.min(o.totalMs ?? LIMITS.totalMs, LIMITS.totalMs);
   if (!(totalMs > 0)) throw new Error("execution gaps: invalid collection deadline");
-  const expires = Date.now() + totalMs;
+  const expires = performance.now() + totalMs;
   let requests = 0;
   let totalFills = 0;
   let budgetExhausted = false;
   const cache = new Map<string, Promise<unknown>>();
   const read = <T>(key: string, f: (signal: AbortSignal) => Promise<T>): Promise<T> => {
+    if (budgetExhausted || performance.now() >= expires) { budgetExhausted = true; return Promise.reject(new Error("budget_exhausted")); }
     const cached = cache.get(key); if (cached) return cached as Promise<T>;
     const result = (async () => {
-      const left = expires - Date.now();
-      if (left <= 0 || requests >= LIMITS.requests) { budgetExhausted = true; throw new Error("budget_exhausted"); }
+      const started = performance.now();
+      if (started >= expires || requests >= LIMITS.requests) { budgetExhausted = true; throw new Error("budget_exhausted"); }
       requests++;
       const controller = new AbortController();
-      const timeoutMs = Math.min(LIMITS.requestMs, left);
+      const requestDeadline = Math.min(expires, started + LIMITS.requestMs);
+      const cappedByTotal = requestDeadline === expires;
       let timer: ReturnType<typeof setTimeout> | undefined;
+      const expired = () => {
+        // Latch the scheduled total-budget boundary even if timer rounding fires slightly before the clock.
+        if (cappedByTotal || performance.now() >= expires) budgetExhausted = true;
+        controller.abort(); return new Error("request_timeout");
+      };
+      const checkReply = () => { if (controller.signal.aborted || performance.now() >= requestDeadline) throw expired(); };
       try {
-        return await Promise.race([
-          f(controller.signal),
-          new Promise<never>((_, reject) => { timer = setTimeout(() => { controller.abort(); reject(new Error("request_timeout")); }, timeoutMs); }),
-        ]);
+        const timeout = new Promise<never>((_, reject) => { timer = setTimeout(() => reject(expired()), Math.max(0, requestDeadline - performance.now())); });
+        const value = await Promise.race([Promise.resolve().then(() => { checkReply(); return f(controller.signal); }), timeout]);
+        // A synchronous transport can return after the deadline before the due timer gets its turn.
+        checkReply();
+        return value;
       } finally { if (timer) clearTimeout(timer); }
     })();
     cache.set(key, result); return result;
@@ -172,7 +181,7 @@ export async function collectExecutionGaps(snapshot: Snapshot, selected: readonl
     journal: { sha256: snapshot.sha256, throughSeq: snapshot.throughSeq, episodes: snapshot.episodes.map(e => e.state.id), ...(snapshot.range && { range: snapshot.range }), scope: snapshot.range ? "full-history-of-episodes-touched-in-range" : "selected-episodes" }, metric: "paired-resize-execution-intervals",
     qualifications: ["Intervals pair consecutive resize steps within an episode; they do not reconstruct total net-delta exposure or prove a full hedge.", "Base/Ethereum block timestamps have one-second resolution; HyperCore block timestamps have millisecond resolution. Cross-chain clocks are independent.", "First/all fill times refer to all matched, quantity-reconciled fills of the paired step, including partial orders; they are not local receipt/readback times.", "Unknown, failed, missing and unpaired actions remain explicit. No local/fill timestamp is substituted for a missing block timestamp.", "Only original executor open/close and short orders are paired. Debt-only, margin, approval, cancellation and bridge actions do not change the paired leg quantity.", "Hyperliquid fill history is retention-limited; exact quantity reconciliation is required even when a response page is short.", "Short-order account association currently supports direct-owner L1 proof only. API-wallet, unsigned or vault histories remain unverified, including metadata-bound API wallets.", ...(snapshot.range ? [`Journal scope is (${snapshot.range.fromSeqExclusive}, ${snapshot.range.toSeqInclusive}]: all episodes touched from before stage settlement through final cleanup/watcher restoration. Their earlier history is included as context; per-action rangeContext describes journal intent/settlement records, not when execution occurred.`] : [])],
     actions, intervals,
-    summary: { verifiedActions: actions.filter(a => a.status === "verified").length, unresolvedActions: actions.filter(a => a.status === "incomplete" || a.status === "unverified" || a.status === "unsettled").length, verifiedIntervals: intervals.filter(i => i.status === "verified").length, ...(gaps.length > 0 && { largestNonnegativePairedGapMs: Math.max(...gaps) }), requests, budgetExhausted: budgetExhausted || Date.now() >= expires },
+    summary: { verifiedActions: actions.filter(a => a.status === "verified").length, unresolvedActions: actions.filter(a => a.status === "incomplete" || a.status === "unverified" || a.status === "unsettled").length, verifiedIntervals: intervals.filter(i => i.status === "verified").length, ...(gaps.length > 0 && { largestNonnegativePairedGapMs: Math.max(...gaps) }), requests, budgetExhausted: budgetExhausted || performance.now() >= expires },
   };
 }
 
