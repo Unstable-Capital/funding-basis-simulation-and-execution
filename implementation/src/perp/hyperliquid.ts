@@ -9,6 +9,8 @@ import { signedHlActionSchema, type SignedHlAction } from "../engine/types.ts";
 import { classifyRefusal, fenceResult, HlTransportError, type HlOrderStatus, type HlReply, type HlState, type KeyedHyperliquid, type KeyedOrder, type OrderReply, type SignedSend } from "./keyed.ts";
 import { hlNonceManager } from "./nonce.ts";
 import type { Fill, HyperliquidAccount, PerpMarket, PerpOrder, PerpTrader, PerpVenue } from "./venue.ts";
+import { AdmittedHyperliquidTransport, type AdmittedHyperliquidOptions } from "./admitted-transport.ts";
+import { submissionDenial, SubmissionDeniedError } from "../exec/admission.ts";
 
 export type HyperliquidNetwork = "mainnet" | "testnet";
 
@@ -132,8 +134,11 @@ export class KeepingTransport implements IRequestTransport {
 
   async request<T>(endpoint: "info" | "exchange", payload: unknown, signal?: AbortSignal): Promise<T> {
     const hook = endpoint === "exchange" ? this.hooks.getStore() : undefined;
-    if (hook) await hook(structuredClone(payload) as Record<string, unknown>);
-    return this.inner.request<T>(endpoint, payload, signal);
+    // Snapshot before persistence can await. The journal and the dispatcher must see the same signed request,
+    // even if the caller changes its object while the durable write is pending.
+    const fixed = endpoint === "exchange" ? structuredClone(payload) : payload;
+    if (hook) await hook(structuredClone(fixed) as Record<string, unknown>);
+    return this.inner.request<T>(endpoint, fixed, signal);
   }
 
   /** Run `f`, its exchange payloads handed to `hook` before they go out. */
@@ -181,8 +186,10 @@ export class HyperliquidTrader extends HyperliquidVenue implements PerpTrader, K
    * Signed with `key`, its nonces from the process's one allocator (perp/nonce.ts). `transport` (default: Hyperliquid's
    * HTTP API of `network`) carries both the reads and, kept by a KeepingTransport, the signed actions.
    */
-  static fromKey(network: HyperliquidNetwork, account: Address, key: `0x${string}`, o: { transport?: IRequestTransport } = {}): HyperliquidTrader {
-    const inner = o.transport ? profileHyperliquidTransport(o.transport, network) : transport(network);
+  static fromKey(network: HyperliquidNetwork, account: Address, key: `0x${string}`, o: { transport?: IRequestTransport; admission?: Omit<AdmittedHyperliquidOptions, "network"> } = {}): HyperliquidTrader {
+    if (o.transport && o.admission) throw new SubmissionDeniedError("invalid-request");
+    const inner = o.admission ? profileHyperliquidTransport(new AdmittedHyperliquidTransport({ ...o.admission, network }), network)
+      : o.transport ? profileHyperliquidTransport(o.transport, network) : transport(network);
     if (inner.isTestnet !== (network === "testnet")) throw new Error(`a ${network} trader needs a ${network} transport`);
     const keeper = new KeepingTransport(inner);
     return new HyperliquidTrader(network, account, new ExchangeClient({ transport: keeper, wallet: privateKeyToAccount(key), nonceManager: hlNonceManager }), new InfoClient({ transport: inner }), keeper);
@@ -315,6 +322,7 @@ export class HyperliquidTrader extends HyperliquidVenue implements PerpTrader, K
           }, send)
         : await send();
     } catch (err) {
+      const denied = submissionDenial(err); if (denied) throw denied;
       if (!kept) throw err;
       if (err instanceof ApiRequestError) return { status: "refused", error: err.message };
       if (err instanceof ValidationError) throw err;
@@ -339,6 +347,7 @@ export class HyperliquidTrader extends HyperliquidVenue implements PerpTrader, K
     try {
       r = await this.keeping().resend(signed);
     } catch (err) {
+      const denied = submissionDenial(err); if (denied) throw denied;
       throw new HlTransportError(`re-submitting nonce ${signed.nonce}: ${errorLine(err)}`, { cause: err });
     }
     return replyOf(r);
@@ -349,6 +358,7 @@ export class HyperliquidTrader extends HyperliquidVenue implements PerpTrader, K
       await this.exchange.noop({ nonce });
       return "accepted";
     } catch (err) {
+      const denied = submissionDenial(err); if (denied) throw denied;
       if (err instanceof ApiRequestError) return fenceResult(classifyRefusal(err.message));
       throw new HlTransportError(`noop fence at nonce ${nonce}: ${errorLine(err)}`, { cause: err });
     }
@@ -372,6 +382,7 @@ export class HyperliquidTrader extends HyperliquidVenue implements PerpTrader, K
       );
       return { status: "ok" };
     } catch (err) {
+      const denied = submissionDenial(err); if (denied) throw denied;
       // beforeSend refused it, or the SDK did before signing: nothing went out.
       if (!sent) throw err;
       if (err instanceof ApiRequestError) return classifyRefusal(err.message);
