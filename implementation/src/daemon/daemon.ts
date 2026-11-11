@@ -29,7 +29,7 @@ import type { Bridge } from "../bridge/types.ts";
 import type { Config } from "../config/schema.ts";
 import { EpisodeLog } from "../engine/episode.ts";
 import { isKill } from "../exec/drill.ts";
-import { rethrowSubmissionDenial } from "../exec/admission.ts";
+import { rethrowSubmissionDenial, submissionDenial } from "../exec/admission.ts";
 import { configHash, EPISODE_KIND, type Engine, type EpisodePlan, type Goal, type TickResult } from "../engine/types.ts";
 import type { Logger } from "../log/logger.ts";
 import { ALERT_REPEAT_MS, dedupeAlerts, type Alerter } from "../monitor/alerts.ts";
@@ -75,6 +75,10 @@ export interface DaemonOptions<V extends DaemonVenue> {
   clockSamples?: number;
   now?: () => number;
   sleep?: (ms: number) => Promise<void>;
+  /** Awaited before entering the engine. A rejection terminates the loop; stop during this await skips the engine. */
+  beforeTick?: (v: V) => void | Promise<void>;
+  /** Always awaited after a control attempt, including refusal/failure. A returned result alone does not prove freshness or safety. */
+  tickFinished?: (outcome: { attempted: boolean; result: TickResult | null }, v: V) => void | Promise<void>;
   /** Each tick's result, with the venue it ran on (lfa run prints the progress from the journal here). */
   onTick?: (r: TickResult, v: V) => void | Promise<void>;
   /** Stop once this holds after a tick (lfa demo's phases, tests). */
@@ -127,9 +131,13 @@ export class Daemon<V extends DaemonVenue> {
   private failing?: { key: string; toldAt: number; since: number; critical: boolean };
   /** What `build` gives the engine: the daemon's alerter, deduplicated. */
   private readonly engineAlerter: Alerter;
+  private readonly beforeTick: DaemonOptions<V>["beforeTick"];
+  private readonly tickFinished: DaemonOptions<V>["tickFinished"];
 
   constructor(private readonly o: DaemonOptions<V>) {
     this.goal = daemonGoal(o.goal);
+    this.beforeTick = o.beforeTick?.bind(o);
+    this.tickFinished = o.tickFinished?.bind(o);
     this.now = o.now ?? Date.now;
     this.sleep = o.sleep ?? sleep;
     this.engineAlerter = dedupeAlerts(o.alerter, { now: this.now, log: o.log });
@@ -187,17 +195,42 @@ export class Daemon<V extends DaemonVenue> {
       if (await this.maybeReload()) reloads++;
       this.maybeCheckClock();
       const v = this.v!;
-      const r = await this.tick(v);
-      ticks++;
+      const { attempted, result: r } = await this.controlledTick(v);
+      if (attempted) ticks++;
       if (r) {
         last = r;
         await this.watch(r, v);
         await o.onTick?.(r, v);
-        if (o.until?.(r, v)) return { ticks, last, stopped: "until", reloads };
       }
+      if (this.stopping) return { ticks, last, stopped: "signal", reloads };
+      if (r && o.until?.(r, v)) return { ticks, last, stopped: "until", reloads };
       if (o.maxTicks !== undefined && ticks >= o.maxTicks) return { ticks, last, stopped: "maxTicks", reloads };
       const busy = r !== undefined && (r.status === "ran" || r.status === "ended");
       await this.pause(busy ? (o.busyMs ?? 1_000) : (o.intervalMs ?? v.config.monitor.intervalSeconds * 1_000));
+    }
+  }
+
+  /** Lifecycle hooks surround the real engine call, rather than only its successful onTick report. */
+  private async controlledTick(v: V): Promise<{ attempted: boolean; result?: TickResult }> {
+    let attempted = false, result: TickResult | undefined, failed = false, failure: unknown;
+    try {
+      const returned = await this.beforeTick?.(v);
+      if (returned !== undefined) throw new Error("daemon:before-tick-must-return-void");
+      if (this.stopping) return { attempted: false };
+      attempted = true;
+      result = await this.tick(v);
+      return { attempted, result };
+    } catch (error) { failed = true; failure = error; throw error; }
+    finally {
+      try {
+        // Detach the result so a lifecycle/report callback cannot rewrite the daemon's own outcome.
+        const returned = await this.tickFinished?.({ attempted, result: result ? structuredClone(result) : null }, v);
+        if (returned !== undefined) throw new Error("daemon:tick-finished-must-return-void");
+      } catch (error) {
+        if (failed) throw new AggregateError([failure, error], "daemon:tick-control-and-finalization-failed",
+          { cause: submissionDenial(failure) ?? submissionDenial(error) ?? failure });
+        throw error;
+      }
     }
   }
 
