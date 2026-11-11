@@ -1,6 +1,6 @@
 /** Private durable lifecycle data. Existing owner locks ALWAYS refuse; stale-owner recovery is not implemented. */
 import { constants, closeSync, fstatSync, fsyncSync, lstatSync, mkdirSync, openSync, readSync, renameSync, unlinkSync, writeSync, type BigIntStats } from "node:fs";
-import { basename, dirname, resolve, sep } from "node:path";
+import { basename, dirname, join as joinPath, resolve, sep } from "node:path";
 import { randomUUID } from "node:crypto";
 import { boundedCanonicalJson } from "./contracts.ts";
 import type { BudgetLedger } from "./ledger.ts";
@@ -9,6 +9,9 @@ import type { LifecycleEvent, LifecycleSnapshot, LifecycleState, LifecycleStore,
 import { createLifecycleRecord, encodeLifecycleRecord, LIFECYCLE_RECORD_MAX_BYTES, verifyLifecycleRecord, type LifecyclePrefixView, type LifecycleRecord, type ReconstructedLifecycle } from "./lifecycle-record.ts";
 import { assertCurrentProcessIdentity, currentProcessIdentity } from "./process-identity.ts";
 import type { ProcessIdentity } from "./types.ts";
+import { assertFiniteSession, type FiniteStorageSession } from "./finite-storage.ts";
+import { fileFloor } from "./finite-storage-io.ts";
+const FINITE_ACCESS = Symbol("finite-lifecycle-factory");
 
 export interface StoreBinding { authorizationId: string; campaignId: string; stageId: string; manifestSha256: string }
 export interface LifecycleWitness { receipt: StateReceipt; commitSha256: string }
@@ -82,9 +85,9 @@ function readExact(fd: number, size: number, position = 0): Buffer {
   while (offset < size) { const n = readSync(fd, bytes, offset, size - offset, position + offset); check(n > 0, "short-read"); offset += n; }
   return bytes;
 }
-function writeComplete(fd: number, bytes: Buffer) {
+function writeComplete(fd: number, bytes: Buffer, owned?: () => void) {
   let offset = 0;
-  while (offset < bytes.length) { const n = writeSync(fd, bytes, offset, bytes.length - offset); check(n > 0 && n <= bytes.length - offset, "short-write"); offset += n; }
+  while (offset < bytes.length) { owned?.(); const n = writeSync(fd, bytes, offset, bytes.length - offset); check(n > 0 && n <= bytes.length - offset, "short-write"); offset += n; }
 }
 
 export class FileLifecycleStore implements LifecycleStore {
@@ -111,13 +114,20 @@ export class FileLifecycleStore implements LifecycleStore {
   private busy = false;
   private poisoned = false;
   private closed = false;
+  private finite?: FiniteStorageSession;
 
   static create(options: FileLifecycleStoreOptions): FileLifecycleStore { try { return new FileLifecycleStore(options, true); } catch (error) { throw safeError(error); } }
   static reopen(options: FileLifecycleStoreOptions): FileLifecycleStore { try { return new FileLifecycleStore(options, false); } catch (error) { throw safeError(error); } }
+  static openFinite(owner: FiniteStorageSession, ledger: BudgetLedger): FileLifecycleStore {
+    assertFiniteSession(owner);
+    try { return new FileLifecycleStore({ directory: owner.paths().lifecycle, binding: owner.binding(), ledger }, false, { key: FINITE_ACCESS, owner }); }
+    catch (error) { owner.poison(); throw safeError(error); }
+  }
 
-  private constructor(o: FileLifecycleStoreOptions, create: boolean) {
+  private constructor(o: FileLifecycleStoreOptions, create: boolean, access?: { key: typeof FINITE_ACCESS; owner: FiniteStorageSession }) {
     this.path = resolve(o.directory); this.binding = copy(o.binding); validateBinding(this.binding);
     this.owner = currentProcessIdentity(); this.ledger = o.ledger;
+    if (access) { check(access.key === FINITE_ACCESS && !create, "invalid-finite-factory"); this.finite = access.owner; this.finite.register("lifecycle", this, this.path); this.finite.assertResource("ledger", this.ledger, false); }
     this.minimum = o.minimumWitness === undefined ? undefined : copy(o.minimumWitness); if (this.minimum) validateWitness(this.minimum);
     check(!create || !this.minimum, "new-store-cannot-satisfy-witness");
     this.limits = copy(o.limits ?? DEFAULT_LIMITS);
@@ -135,18 +145,20 @@ export class FileLifecycleStore implements LifecycleStore {
       this.logToken = privateFile(this.log, this.name("events.ndjson"));
       check(this.logToken.size <= BigInt(l.totalBytes), "history-byte-limit");
       if (!create) this.readHead();
-      this.lock = openSync(this.name("owner.json"), constants.O_RDWR | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600);
-      this.lockBytes = line({ schemaVersion: 1, kind: "soak-lifecycle-owner.v1", writer: this.owner });
-      writeComplete(this.lock, this.lockBytes); fsyncSync(this.lock); this.lockToken = privateFile(this.lock, this.name("owner.json"));
+      if (!this.finite) {
+        this.lock = openSync(this.name("owner.json"), constants.O_RDWR | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600);
+        this.lockBytes = line({ schemaVersion: 1, kind: "soak-lifecycle-owner.v1", writer: this.owner });
+        writeComplete(this.lock, this.lockBytes); fsyncSync(this.lock); this.lockToken = privateFile(this.lock, this.name("owner.json"));
+      }
       if (create) {
         this.sealedCurrent(); this.assertOwned(); this.assertLog(); fsyncSync(this.log);
         this.publishHead(undefined, true);
       } else {
         const next = this.replay(true);
-        this.assertStable(); fsyncSync(this.log); fsyncSync(this.lock);
-        this.publishHead(next.current); this.current = next.current; this.count = next.count; this.bytes = next.bytes;
+        this.assertStable(); if (!this.finite) { fsyncSync(this.log); fsyncSync(this.lock); this.publishHead(next.current); }
+        this.current = next.current; this.count = next.count; this.bytes = next.bytes;
       }
-      fsyncSync(this.dir); fsyncSync(this.parent); this.assertStable();
+      if (!this.finite) { fsyncSync(this.dir); fsyncSync(this.parent); } this.assertStable();
     } catch (error) {
       // A failed initialization is never a reset. Release only our complete, still-matching lock, if known.
       try { this.close(); } catch { /* Preserve the original refusal; uncertain artifacts remain for inspection. */ }
@@ -168,6 +180,7 @@ export class FileLifecycleStore implements LifecycleStore {
   }
   private assertOwned() {
     this.assertDirectory();
+    if (this.finite) { this.finite.assertResource("lifecycle", this, false); this.finite.assertResource("ledger", this.ledger, false); return; }
     check(equalToken(privateFile(this.lock, this.name("owner.json")), this.lockToken) &&
       readExact(this.lock, Number(this.lockToken.size)).equals(this.lockBytes) &&
       equalToken(privateFile(this.lock, this.name("owner.json")), this.lockToken), "owner-lock-changed");
@@ -215,7 +228,8 @@ export class FileLifecycleStore implements LifecycleStore {
           const raw = pending.subarray(0, end + 1); pending = pending.subarray(end + 1);
           const r = parseBytes(raw) as LifecycleRecord, p = cursor.at(r.ledgerPrefix);
           captured ??= p.head; lastPrefix = p.projectionHead; this.bound(p);
-          current = verifyLifecycleRecord(r, p, current);
+          const before = current; current = verifyLifecycleRecord(r, p, current);
+          if (before && !same(before.state.writer, current.state.writer)) this.finite?.verifyRecordedHandoff(current.record.event.evidenceSha256, before.state.writer, current.state.writer, current.record.receipt.revision);
           check(raw.equals(Buffer.from(encodeLifecycleRecord(current.record))), "noncanonical-record-bytes");
           if (head.witness && current.record.receipt.revision === head.witness.receipt.revision) { check(same(witness(current), head.witness), "head-history-conflict"); headSeen = true; }
           if (this.minimum && current.record.receipt.revision === this.minimum.receipt.revision) { check(same(witness(current), this.minimum), "minimum-witness-conflict"); minimumSeen = true; }
@@ -232,19 +246,20 @@ export class FileLifecycleStore implements LifecycleStore {
     });
   }
   private publishHead(next?: ReconstructedLifecycle, initial = false) {
+    this.finite?.assertHeadWrite("lifecycle", this);
     const bytes = line({ schemaVersion: 1, kind: "soak-lifecycle-head.v1", binding: this.binding, witness: witness(next) } satisfies Head);
     const temporary = this.name(`head.${randomUUID()}.tmp`);
     const fd = openSync(temporary, constants.O_RDWR | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600);
     let renamed = false;
     try {
-      writeComplete(fd, bytes); fsyncSync(fd); const expected = privateFile(fd, temporary);
+      writeComplete(fd, bytes, () => this.finite?.assertHeadWrite("lifecycle", this)); this.finite?.assertHeadWrite("lifecycle", this); fsyncSync(fd); const expected = privateFile(fd, temporary);
       this.assertOwned(); if (!initial) this.readHead();
       if (initial) {
         // Directory was created exclusively. Refuse unexpected head creation before rename.
         try { lstatSync(this.name("head.json")); fail("unexpected-initial-head"); }
         catch (error) { if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error; }
       }
-      renameSync(temporary, this.name("head.json")); renamed = true; fsyncSync(this.dir);
+      this.finite?.assertHeadWrite("lifecycle", this); renameSync(temporary, this.name("head.json")); renamed = true; this.finite?.assertHeadWrite("lifecycle", this); fsyncSync(this.dir);
       const actual = privateFile(fd, this.name("head.json"));
       check(inode(actual, expected) && actual.size === BigInt(bytes.length) && readExact(fd, bytes.length).equals(bytes), "published-head-changed");
       this.assertOwned(); this.headToken = actual; this.headBytes = bytes;
@@ -261,10 +276,11 @@ export class FileLifecycleStore implements LifecycleStore {
       const result = this.replay(false); this.assertStable();
       this.current = result.current; this.count = result.count; this.bytes = result.bytes;
       return result.current ? copy({ receipt: result.current.record.receipt, state: result.current.record.control }) : null;
-    } catch (error) { this.poisoned = true; throw safeError(error); }
+    } catch (error) { this.poisoned = true; this.finite?.poison(); throw safeError(error); }
     finally { this.busy = false; }
   }
   async append(expected: StateReceipt | null, event: LifecycleEvent, next: LifecycleState): Promise<StateReceipt> {
+    this.finite?.assertResource("lifecycle", this, true);
     this.enter(); let mutating = false;
     try {
       const input = copy({ expected, event, next });
@@ -273,36 +289,48 @@ export class FileLifecycleStore implements LifecycleStore {
       const sealed = this.ledger.withVerifiedReplay(cursor => {
         const first = cursor.at(ZERO), p = cursor.at(first.head); this.bound(p);
         check(same(input.next.writer, this.owner), "append-writer-mismatch");
-        return createLifecycleRecord({ event: input.event, control: input.next, ledgerPrefix: p.projectionHead }, p, this.current);
+        const record = createLifecycleRecord({ event: input.event, control: input.next, ledgerPrefix: p.projectionHead }, p, this.current);
+        if (this.current && !same(this.current.state.writer, record.state.writer)) this.finite?.verifyRecordedHandoff(record.record.event.evidenceSha256, this.current.state.writer, record.state.writer, record.record.receipt.revision);
+        return record;
       });
       const bytes = Buffer.from(encodeLifecycleRecord(sealed.record)), ordinary = ["preflight", "observe"].includes(sealed.state.phase);
       const l = this.limits;
       check(this.count + 1 <= (ordinary ? l.ordinaryRecords : l.totalRecords) && this.bytes + bytes.length <= l.totalBytes - (ordinary ? l.cleanupBytes : 0), "capacity-exhausted");
       // Replay's seal has returned. There are no awaits or user callbacks through publication.
       try { this.assertStable(); } catch (error) { this.poisoned = true; throw safeError(error); }
-      mutating = true; writeComplete(this.log, bytes); fsyncSync(this.log);
+      mutating = true; writeComplete(this.log, bytes, () => this.finite?.assertResource("lifecycle", this, true)); this.finite?.assertResource("lifecycle", this, true); fsyncSync(this.log);
       const after = privateFile(this.log, this.name("events.ndjson"));
       check(inode(after, this.logToken) && after.size === BigInt(this.bytes + bytes.length) && readExact(this.log, bytes.length, this.bytes).equals(bytes), "appended-history-changed");
       this.publishHead(sealed); this.assertOwned();
       check(equalToken(privateFile(this.log, this.name("events.ndjson")), after), "history-changed-during-publication"); this.readHead();
       this.logToken = after; this.current = sealed; this.count++; this.bytes += bytes.length;
       return copy(sealed.record.receipt);
-    } catch (error) { if (mutating) this.poisoned = true; throw safeError(error); }
+    } catch (error) { if (mutating || this.poisoned) { this.poisoned = true; this.finite?.poison(); } throw safeError(error); }
     finally { this.busy = false; }
   }
   capacity(): { records: number; bytes: number; ordinaryRecordsRemaining: number; ordinaryBytesRemaining: number; limits: StoreLimits } {
     this.enter();
     try { this.assertStable(); return { records: this.count, bytes: this.bytes, ordinaryRecordsRemaining: Math.max(0, this.limits.ordinaryRecords - this.count), ordinaryBytesRemaining: Math.max(0, this.limits.totalBytes - this.limits.cleanupBytes - this.bytes), limits: copy(this.limits) }; }
-    catch (error) { this.poisoned = true; throw safeError(error); }
+    catch (error) { this.poisoned = true; this.finite?.poison(); throw safeError(error); }
     finally { this.busy = false; }
   }
   close(): void {
     if (this.closed) return;
-    check(!this.busy, "reentrant-close"); this.closed = true;
+    this.finite?.childClosed("lifecycle", this); check(this.finite || !this.busy, "reentrant-close"); this.closed = true;
     let error: unknown;
-    try { if (this.lock >= 0 && this.lockToken) { this.assertOwned(); unlinkSync(this.name("owner.json")); fsyncSync(this.dir); } }
+    try { if (!this.finite && this.lock >= 0 && this.lockToken) { this.assertOwned(); unlinkSync(this.name("owner.json")); fsyncSync(this.dir); } }
     catch (e) { error = e; }
     for (const fd of [this.lock, this.log, this.dir, this.parent]) if (fd >= 0) { try { closeSync(fd); } catch (e) { error ??= e; } }
+    this.finite?.childClosed("lifecycle", this);
     if (error) throw safeError(error);
+  }
+  finiteSnapshot(owner: FiniteStorageSession) {
+    check(owner === this.finite && !this.closed && !this.poisoned, "finite-owner-mismatch"); owner.assertResource("lifecycle", this, false);
+    const next = this.replay(owner.isOpening()), floor = fileFloor(joinPath(this.path, "events.ndjson"), this.limits.totalBytes);
+    check(floor.bytes === next.bytes, "history-changed-after-replay"); owner.assertResource("lifecycle", this, false);
+    return { floor, witness: witness(next.current), writer: next.current?.state.writer ?? null };
+  }
+  finitePromote(owner: FiniteStorageSession): void {
+    check(owner === this.finite, "finite-owner-mismatch"); owner.assertPromotion("lifecycle", this); this.publishHead(this.current);
   }
 }

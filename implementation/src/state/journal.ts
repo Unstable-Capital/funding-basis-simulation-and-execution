@@ -1,7 +1,15 @@
-import { closeSync, existsSync, fstatSync, fsyncSync, ftruncateSync, linkSync, mkdirSync, openSync, readFileSync, unlinkSync, writeFileSync, writeSync } from "node:fs";
+import { constants, closeSync, existsSync, fstatSync, fsyncSync, ftruncateSync, linkSync, mkdirSync, openSync, readFileSync, unlinkSync, writeFileSync, writeSync } from "node:fs";
 import { dirname } from "node:path";
 import { randomBytes } from "node:crypto";
 import { toJson } from "../log/logger.ts";
+import { assertFiniteSession, type FiniteStorageSession } from "../soak/finite-storage.ts";
+import { byteHash, fileFloor, finiteError, readExactFile } from "../soak/finite-storage-io.ts";
+
+const FINITE_ACCESS = Symbol("finite-journal-factory");
+function validateFiniteEntry(r: JournalEntry, seq: number): void {
+  if (!r || r.seq !== seq || typeof r.at !== "string" || !Number.isFinite(Date.parse(r.at)) || typeof r.id !== "string" || typeof r.kind !== "string" || typeof r.step !== "string" ||
+    (r.final !== undefined && r.final !== true) || !r.data || typeof r.data !== "object" || Array.isArray(r.data)) throw new Error("finite journal: invalid entry");
+}
 
 /** One recorded step of a multi-step action. `data` is JSON (bigints are written as decimal strings). */
 export interface JournalEntry {
@@ -54,14 +62,27 @@ export class Journal {
   private size = 0;
   /** The clock entries are stamped with (`at`): the engine's breakers read episode times from it. */
   private readonly now: () => number;
+  private finite?: FiniteStorageSession;
+  private finiteClosed = false;
+  private finiteRaw: Buffer = Buffer.alloc(0);
+  private finiteBusy = false;
+
+  static openFinite(owner: FiniteStorageSession, now: () => number = Date.now): Journal {
+    assertFiniteSession(owner);
+    return new Journal(owner.paths().journal, { now }, { key: FINITE_ACCESS, owner });
+  }
 
   constructor(
     readonly path: string,
     { readOnly = false, now = Date.now }: { readOnly?: boolean; now?: () => number } = {},
+    access?: { key: typeof FINITE_ACCESS; owner: FiniteStorageSession },
   ) {
     this.readOnly = readOnly;
     this.now = now;
-    if (!readOnly) this.lock = acquireLock(path);
+    if (access) {
+      if (access.key !== FINITE_ACCESS || readOnly) throw new Error("finite journal: invalid factory");
+      assertFiniteSession(access.owner); this.finite = access.owner; this.finite.register("journal", this, path);
+    } else if (!readOnly) this.lock = acquireLock(path);
     try {
       this.load();
     } catch (err) {
@@ -72,6 +93,27 @@ export class Journal {
 
   private load(): void {
     const path = this.path;
+    if (this.finite) {
+      this.finite.assertResource("journal", this, false);
+      const raw = readExactFile(path, 64 << 20);
+      if (raw.length && raw.at(-1) !== 10) throw new Error("finite journal: torn history");
+      let offset = 0; const actions = new Map<string, { kind: string; done: boolean }>();
+      while (offset < raw.length) {
+        const end = raw.indexOf(10, offset) + 1;
+        if (end - offset > 1 << 20) throw new Error("finite journal: record size limit");
+        let r: JournalEntry;
+        try { r = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(raw.subarray(offset, end - 1))) as JournalEntry; }
+        catch { throw new Error("finite journal: invalid encoding"); } offset = end;
+        if (this.entries.length >= 500_000) throw new Error("finite journal: history capacity"); validateFiniteEntry(r, this.entries.length + 1);
+        const prior = actions.get(r.id);
+        if (prior?.done || prior && prior.kind !== r.kind) throw new Error("finite journal: conflicting history");
+        actions.set(r.id, { kind: r.kind, done: r.final === true });
+        this.entries.push(r);
+      }
+      this.finiteRaw = raw; this.size = raw.length;
+      this.finite.validateJournalHead(this, raw, this.entries.length);
+      this.finite.assertResource("journal", this, false); return;
+    }
     if (!existsSync(path)) return;
     const raw = readFileSync(path);
     // A crash mid-append leaves a last line without its newline: cut it off so the next append starts clean.
@@ -113,6 +155,7 @@ export class Journal {
 
   /** Release the writer lock (also released when the process exits). */
   close(): void {
+    if (this.finite) { if (!this.finiteClosed) { this.finiteClosed = true; this.finite.childClosed("journal", this); } return; }
     if (!this.lock) return;
     releaseLock(this.lock);
     this.lock = undefined;
@@ -120,7 +163,19 @@ export class Journal {
 
   /** Record a step durably (fsync) and return it. Refuses steps for an action that already ended. */
   append(id: string, kind: string, step: string, data: Record<string, unknown> = {}, final = false): JournalEntry {
-    if (!this.lock) throw new Error(`journal ${this.path} is ${this.readOnly ? "open read-only" : "closed"}`);
+    if (!this.finite) return this.appendOwned(id, kind, step, data, final);
+    if (this.finiteBusy) { this.finite.poison(); throw new Error("finite journal: reentrant append"); }
+    this.finiteBusy = true;
+    try { return this.appendOwned(id, kind, step, data, final); }
+    catch (e) { this.finite.poison(); throw finiteError(e); }
+    finally { this.finiteBusy = false; }
+  }
+  private appendOwned(id: string, kind: string, step: string, data: Record<string, unknown>, final: boolean): JournalEntry {
+    if (this.finite) {
+      if (this.finiteClosed) throw new Error("finite journal: closed");
+      this.finite.assertResource("journal", this, true);
+      if ([id, kind, step].some(x => typeof x !== "string") || typeof final !== "boolean") throw new Error("finite journal: primitive action identity required");
+    } else if (!this.lock) throw new Error(`journal ${this.path} is ${this.readOnly ? "open read-only" : "closed"}`);
     const existing = this.action(id);
     if (existing?.done) throw new Error(`journal action ${id} already ended with "${existing.step}"`);
     if (existing && existing.kind !== kind) throw new Error(`journal action ${id} is a "${existing.kind}", not a "${kind}"`);
@@ -128,19 +183,30 @@ export class Journal {
     // Round-trip through JSON so the in-memory copy matches what a reload would see (bigints as strings).
     const line = toJson(entry);
     const buf = Buffer.from(`${line}\n`);
-    const fd = openSync(this.path, "a");
+    if (this.finite) validateFiniteEntry(JSON.parse(line) as JournalEntry, this.entries.length + 1);
+    if (this.finite && (this.size + buf.length > 64 << 20 || buf.length > 1 << 20 || this.entries.length >= 500_000)) throw new Error("finite journal: capacity");
+    if (this.finite) this.finiteSnapshot(this.finite);
+    this.finite?.assertResource("journal", this, true);
+    const fd = openSync(this.path, this.finite ? constants.O_WRONLY | constants.O_APPEND | constants.O_NOFOLLOW : "a");
     try {
+      this.finite?.assertResourceFd("journal", this, fd);
       const size = fstatSync(fd).size;
       if (size !== this.size) throw new Error(`journal ${this.path} is ${size} bytes, expected ${this.size}: written by someone else`);
       try {
         // writeSync may write only part of the buffer (e.g. a full disk) without throwing.
         for (let off = 0; off < buf.length; ) {
+          this.finite?.assertResource("journal", this, true);
           const n = writeSync(fd, buf, off, buf.length - off);
           if (n <= 0) throw new Error(`journal ${this.path}: short write`);
           off += n;
         }
-        fsyncSync(fd);
+        this.finite?.assertResource("journal", this, true); fsyncSync(fd); this.finite?.assertResource("journal", this, true);
+        if (this.finite) {
+          const raw = Buffer.concat([this.finiteRaw, buf]);
+          this.finite.publishJournalHead(this, { seq: entry.seq, bytes: raw.length, sha256: byteHash(raw) }); this.finiteRaw = raw;
+        }
       } catch (err) {
+        if (this.finite) { this.finite.poison(); throw err; }
         // Leave no partial line: the next append would turn it into a corrupt line mid-file. If even this fails,
         // the size check above refuses further appends.
         try {
@@ -158,6 +224,15 @@ export class Journal {
     const stored = JSON.parse(line) as JournalEntry;
     this.entries.push(stored);
     return stored;
+  }
+
+  /** Exact complete history receipt for shared replay; never a submission permit. */
+  finiteSnapshot(owner: FiniteStorageSession) {
+    if (owner !== this.finite || this.finiteClosed) throw new Error("finite journal: owner mismatch");
+    owner.assertResource("journal", this, false);
+    const floor = fileFloor(this.path, 64 << 20);
+    if (floor.bytes !== this.size || floor.sha256 !== byteHash(this.finiteRaw)) { owner.poison(); throw new Error("finite journal: history changed"); }
+    owner.assertResource("journal", this, false); return { floor, seq: this.entries.length };
   }
 
   /** Record an action's final step. */

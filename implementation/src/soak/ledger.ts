@@ -6,7 +6,7 @@
  */
 import { createHash } from "node:crypto";
 import { closeSync, constants, existsSync, fstatSync, fsyncSync, linkSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, renameSync, rmdirSync, statSync, unlinkSync, writeSync } from "node:fs";
-import { dirname, resolve } from "node:path";
+import { basename, dirname, resolve } from "node:path";
 import { types as nodeTypes } from "node:util";
 import type { Journal } from "../state/journal.ts";
 import { boundedCanonicalJson as canonicalJson, CONTRACT_LIMITS, parseContract, parseContractBytes } from "./contracts.ts";
@@ -14,6 +14,9 @@ import { parseUtc, signedUsd, usd, usdString } from "./primitives.ts";
 import type { ActionKey, Anchor, Artifact, BudgetLedgerEvent, BudgetLedgerRecord, CostIdentity, GroupReservation, ImportedSpend, Ledger, NativeLiability, NativeReserve, ProcessIdentity, Reservation, RunManifest } from "./types.ts";
 import type { GroupProof, LedgerHead, LedgerPayload, LedgerProjection, LedgerReplayOptions, LedgerReplayCursor, LedgerStage, ReservationProof, VerifiedCost, VerifiedLedgerProjection } from "./ledger-types.ts";
 export type { LedgerPayload, LedgerProjection, LedgerReplayOptions, ReservationProof, GroupProof, VerifiedCost } from "./ledger-types.ts";
+import { assertFiniteSession, type FiniteStorageSession } from "./finite-storage.ts";
+import { fileFloor, publishJson, type FileFloor } from "./finite-storage-io.ts";
+const FINITE_ACCESS = Symbol("finite-ledger-factory");
 
 type Payload<T extends LedgerPayload["type"]> = Extract<LedgerPayload, { type: T }>;
 type Bound = { reservation: Reservation; binding?: Payload<"allocation-bound">; permit?: Payload<"submission-permitted">; costs: CostIdentity[]; released: boolean; nativeReflected: Map<string, bigint> };
@@ -573,18 +576,27 @@ export class BudgetLedger {
   private projection: LedgerProjection;
   private journalLockIdentity?: { dev: number; ino: number };
   private ledgerLockIdentity?: { dev: number; ino: number };
-  constructor(private readonly o: BudgetLedgerOptions) {
+  private finite?: FiniteStorageSession;
+  private finiteHead?: FileFloor;
+  static openFinite(owner: FiniteStorageSession, journal: Journal, adapters: LedgerReplayOptions): BudgetLedger {
+    assertFiniteSession(owner);
+    check(typeof adapters.verifyJournalAnchor === "function", "finite ledger requires journal anchor verifier");
+    return new BudgetLedger({ path: owner.paths().ledger, journal, writer: owner.writer(), authorizationId: owner.binding().authorizationId,
+      readArtifact: adapters.readArtifact, verifyProof: adapters.verifyProof, verifyCost: adapters.verifyCost, verifyJournalIntent: adapters.verifyJournalIntent, verifyJournalAnchor: adapters.verifyJournalAnchor! }, { key: FINITE_ACCESS, owner });
+  }
+  constructor(private readonly o: BudgetLedgerOptions, access?: { key: typeof FINITE_ACCESS; owner: FiniteStorageSession }) {
+    if (access) { check(access.key === FINITE_ACCESS && !o.create, "invalid finite ledger factory"); assertFiniteSession(access.owner); this.finite = access.owner; this.finite.register("ledger", this, o.path); }
     this.assertWriter();
     this.lock = `${resolve(o.path)}.lock`;
-    this.acquireLock();
+    if (!this.finite) this.acquireLock();
     let opened: number | undefined;
     try {
-      this.syncDirectory();
+      if (!this.finite) this.syncDirectory();
       const existed = existsSync(o.path);
       check(existed || o.create, "missing authorization ledger");
       this.fd = openSync(o.path, constants.O_RDWR | constants.O_APPEND | constants.O_NOFOLLOW | (o.create ? constants.O_CREAT : 0), 0o600);
       opened = this.fd;
-      fsyncSync(this.fd); this.syncDirectory();
+      if (!this.finite) { fsyncSync(this.fd); this.syncDirectory(); }
       this.raw = readBounded(o.path, MAX_LEDGER_BYTES);
       this.projection = this.read(this.raw);
       check(!this.projection.events.length || this.projection.events[0]!.authorizationId === o.authorizationId, "wrong authorization ledger");
@@ -596,10 +608,12 @@ export class BudgetLedger {
         check(n >= 0 && n <= this.projection.events.length && (n === 0 ? head.eventSha256 === null : this.projection.events[n - 1]!.eventSha256 === head.eventSha256), "ledger was truncated below durable head");
       } else check(!existed || (o.create && this.raw.length === 0), "missing durable ledger head");
       // A crash may leave a complete fsynced event ahead of the marker: replay it, never discard its liability.
-      this.assertWriter(); this.assertDataFile(this.raw); this.persistHead(this.projection.events.at(-1)); this.assertWriter();
+      if (this.finite) this.finiteHead = fileFloor(marker, 4096);
+      this.assertWriter(); this.assertDataFile(this.raw); if (!this.finite) this.persistHead(this.projection.events.at(-1)); this.assertWriter();
     } catch (err) {
       if (opened !== undefined) closeSync(opened);
-      try { this.assertLedgerLock(); unlinkSync(this.lock); } catch { /* Never remove another or unidentifiable owner. */ }
+      if (this.finite) { this.closed = true; this.finite.poison(); }
+      else try { this.assertLedgerLock(); unlinkSync(this.lock); } catch { /* Never remove another or unidentifiable owner. */ }
       throw err;
     }
   }
@@ -628,6 +642,12 @@ export class BudgetLedger {
     } finally { if (existsSync(temporary)) unlinkSync(temporary); rmdirSync(gate); this.syncDirectory(); }
   }
   private assertWriter(): void {
+    if (this.finite) {
+      this.finite.assertResource("ledger", this, false); this.finite.assertResource("journal", this.o.journal, false);
+      try { if (this.finiteHead) check(same(fileFloor(`${this.o.path}.head`, 4096), this.finiteHead), "finite ledger head changed"); }
+      catch (e) { this.finite.poison(); throw e; }
+      check(same(this.o.writer, this.finite.writer()), "finite writer identity changed"); return;
+    }
     check(!this.o.journal.readOnly, "read-only journal cannot own ledger");
     const stat = lstatSync(`${this.o.journal.path}.lock`);
     check(stat.isFile(), "journal lock is not a regular file");
@@ -655,6 +675,11 @@ export class BudgetLedger {
   }
   private syncDirectory(): void { const fd = openSync(dirname(resolve(this.o.path)), constants.O_RDONLY | constants.O_DIRECTORY); try { fsyncSync(fd); } finally { closeSync(fd); } }
   private persistHead(event?: BudgetLedgerEvent): void {
+    if (this.finite) {
+      this.assertWriter();
+      publishJson(dirname(resolve(this.o.path)), `${basename(this.o.path)}.head`, { eventSeq: event?.eventSeq ?? 0, eventSha256: event?.eventSha256 ?? null }, false,
+        () => this.finite!.assertHeadWrite("ledger", this)); this.finiteHead = fileFloor(`${this.o.path}.head`, 4096); return;
+    }
     const path = `${this.o.path}.head`, temporary = `${path}.${process.pid}.tmp`;
     const fd = openSync(temporary, constants.O_WRONLY | constants.O_CREAT | constants.O_TRUNC | constants.O_NOFOLLOW, 0o600);
     try { writeSync(fd, `${canonicalJson({ eventSeq: event?.eventSeq ?? 0, eventSha256: event?.eventSha256 ?? null })}\n`); fsyncSync(fd); } finally { closeSync(fd); }
@@ -664,7 +689,7 @@ export class BudgetLedger {
     const s = replayState(parseEvents(raw), this.o);
     return { ...inventory(s), events: clone(s.events) };
   }
-  view(): LedgerProjection { return clone(this.projection); }
+  view(): LedgerProjection { this.finite?.assertResource("ledger", this, false); return clone(this.projection); }
   /**
    * Replay a stable exact prefix with all evidence verifiers. Unlike view(), this rechecks disk and ownership.
    * No append, repair, timestamp refresh or permit renewal occurs. Full OS process-identity verification
@@ -714,7 +739,8 @@ export class BudgetLedger {
     const head = { eventSeq: this.projection.events.length, eventSha256: this.projection.events.at(-1)?.eventSha256 ?? null };
     if (expected) check(same(expected, head), "stale expected ledger head");
     const marker = this.readVerifiedHead(head), writer = clone(this.o.writer);
-    const paths = [this.o.path, `${this.o.path}.head`, this.lock, `${this.o.journal.path}.lock`];
+    const journalHead = this.finite ? this.o.journal.finiteSnapshot(this.finite) : undefined;
+    const paths = [this.o.path, `${this.o.path}.head`, ...(this.finite ? [] : [this.lock, `${this.o.journal.path}.lock`])];
     const token = (path: string) => {
       const x = lstatSync(path, { bigint: true });
       check(x.isFile(), "replay file is not regular");
@@ -724,6 +750,8 @@ export class BudgetLedger {
     const held = fstatSync(this.fd, { bigint: true });
     let active = true, reading = false, failed = false, calls = 0;
     const stable = () => {
+      this.finite?.assertResource("ledger", this, false); this.finite?.assertResource("journal", this.o.journal, false);
+      if (this.finite && !same(journalHead, this.o.journal.finiteSnapshot(this.finite))) { this.finite.poison(); fail("journal changed during verified replay"); }
       check(!failed && !this.closed && !this.poisoned && this.raw === raw, "ledger replay changed or invalidated");
       check(same(this.o.writer, writer), "ledger replay writer changed");
       const current = fstatSync(this.fd, { bigint: true });
@@ -809,11 +837,15 @@ export class BudgetLedger {
       let value: unknown;
       try { value = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(content)); }
       catch { fail("malformed durable ledger head"); }
-      check(same(value, expected), "durable ledger head does not match held history");
+      if (this.finite?.isOpening()) {
+        const v = value as LedgerHead;
+        check(v && Object.keys(v).length === 2 && Number.isSafeInteger(v.eventSeq) && v.eventSeq >= 0 && v.eventSeq <= expected.eventSeq && v.eventSha256 === (v.eventSeq === 0 ? null : this.projection.events[v.eventSeq - 1]?.eventSha256), "durable ledger head does not match verified prefix");
+      } else check(same(value, expected), "durable ledger head does not match held history");
       return { dev: held.dev, ino: held.ino, sha256: sha(content) };
     } finally { closeSync(fd); }
   }
   assertSubmissionPermit(permitId: string, at: string, journalAnchor: Anchor): BudgetLedgerEvent {
+    this.finite?.assertResource("ledger", this, true);
     check(!this.closed && !this.poisoned, "ledger handle closed or poisoned by an uncertain write"); this.assertWriter();
     const head = this.raw;
     this.assertStable(head);
@@ -821,6 +853,7 @@ export class BudgetLedger {
     this.assertStable(head); return receipt;
   }
   append(payload: LedgerPayload, at: string, journalAnchor: Anchor): BudgetLedgerEvent {
+    this.finite?.assertResource("ledger", this, true);
     check(!this.closed && !this.poisoned, "ledger handle closed or poisoned by an uncertain write"); this.assertWriter();
     payload = JSON.parse(canonicalJson(payload)) as LedgerPayload;
     const held = fstatSync(this.fd), named = lstatSync(this.o.path);
@@ -847,16 +880,28 @@ export class BudgetLedger {
       this.o.durabilityHook?.("before-write");
       this.assertStable(head);
       let offset = 0;
-      while (offset < encoded.length) { const n = writeSync(this.fd, encoded, offset, encoded.length - offset); check(n > 0, "short ledger write"); offset += n; }
-      this.o.durabilityHook?.("after-write"); fsyncSync(this.fd); this.o.durabilityHook?.("after-fsync");
+      while (offset < encoded.length) { this.finite?.assertResource("ledger", this, true); const n = writeSync(this.fd, encoded, offset, encoded.length - offset); check(n > 0, "short ledger write"); offset += n; }
+      this.o.durabilityHook?.("after-write"); this.finite?.assertResource("ledger", this, true); fsyncSync(this.fd); this.o.durabilityHook?.("after-fsync");
       this.assertWriter(); this.assertDataFile(Buffer.concat([this.raw, encoded])); this.persistHead(event); this.assertWriter();
-    } catch (err) { this.poisoned = true; throw err; }
+    } catch (err) { this.poisoned = true; this.finite?.poison(); throw err; }
     this.raw = Buffer.concat([this.raw, encoded]); this.projection = next; return clone(event);
   }
   close(): void {
     if (this.closed) return;
-    this.closed = true; closeSync(this.fd);
+    this.closed = true;
+    if (this.finite) { this.finite.childClosed("ledger", this); if (typeof this.fd === "number") closeSync(this.fd); return; }
+    if (typeof this.fd === "number") closeSync(this.fd);
     this.assertLedgerLock();
     unlinkSync(this.lock); this.syncDirectory();
+  }
+  finiteSnapshot(owner: FiniteStorageSession) {
+    check(owner === this.finite, "finite ledger owner mismatch"); owner.assertResource("ledger", this, false);
+    const p = this.verifiedProjection(); const floor = fileFloor(this.o.path, MAX_LEDGER_BYTES);
+    check(floor.sha256 === sha(this.raw), "finite ledger history changed"); owner.assertResource("ledger", this, false);
+    return { floor, head: p.head, identity: p.projection.record?.identity };
+  }
+  finitePromote(owner: FiniteStorageSession): void {
+    check(owner === this.finite, "finite ledger owner mismatch"); owner.assertPromotion("ledger", this);
+    this.persistHead(this.projection.events.at(-1));
   }
 }
