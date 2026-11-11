@@ -117,11 +117,15 @@ export interface HlReading {
   /** Local acquisition bounds, not a venue timestamp or atomic block snapshot. Absent on seeds/legacy values. */
   acquisition?: { clockId: string; startedAtUtcMs: number; completedAtUtcMs: number;
     startedAtMonotonicNs: string; completedAtMonotonicNs: string };
+  /** Reference only. A concrete source must authenticate the full reading; this is never a verified flag. */
+  source?: { kind: "hl-account-source.v1"; sourceId: string; policySha256: string; observationSha256: string };
 }
 
 const hlReadClockId = randomUUID();
 /** The account, the coin's position and setting, and its market, in one reading. */
 export async function readHl(hl: KeyedHyperliquid, coin: string, now: () => number): Promise<HlReading> {
+  // The combined source owns its original acquisition window. Do not wrap it in newer local timestamps.
+  if (hl.readForPreparation) return hl.readForPreparation(coin);
   const at = now(), startedAtMonotonicNs = String(process.hrtime.bigint());
   const [state, market] = await Promise.all([hl.readState(coin), hl.readMarket(coin)]);
   return { state, market, at, acquisition: { clockId: hlReadClockId, startedAtUtcMs: at, completedAtUtcMs: now(),

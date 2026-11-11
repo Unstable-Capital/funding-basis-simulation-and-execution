@@ -13,6 +13,7 @@ const acquisition = z.strictObject({ clockId: z.string().uuid(), startedAtUtcMs:
   startedAtMonotonicNs: z.string().regex(/^(0|[1-9][0-9]{0,29})$/), completedAtMonotonicNs: z.string().regex(/^(0|[1-9][0-9]{0,29})$/) });
 const reading = z.strictObject({
   at: count, acquisition: acquisition.optional(),
+  source: z.strictObject({ kind: z.literal("hl-account-source.v1"), sourceId: z.string().uuid(), policySha256: z.string().regex(/^[a-f0-9]{64}$/), observationSha256: z.string().regex(/^[a-f0-9]{64}$/) }).optional(),
   market: z.strictObject({ coin: z.string().min(1).max(64), asset: count.max(100000), mid: positive, mark: positive,
     fundingRateHourly: number, maxLeverage: positive.int().max(1000), szDecimals: count.max(8) }),
   state: z.strictObject({

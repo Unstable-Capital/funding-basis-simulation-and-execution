@@ -13,6 +13,7 @@ import type { Fill, HyperliquidAccount, PerpMarket, PerpOrder, PerpTrader, PerpV
 import { AdmittedHyperliquidTransport, type AdmittedHyperliquidOptions } from "./admitted-transport.ts";
 import { submissionDenial, SubmissionDeniedError } from "../exec/admission.ts";
 import type { HlActionSizing } from "../exec/hl-sizing.ts";
+import type { HlReading } from "../exec/snapshot.ts";
 
 export type HyperliquidNetwork = "mainnet" | "testnet";
 
@@ -186,6 +187,7 @@ export class HyperliquidTrader extends HyperliquidVenue implements PerpTrader, K
     /** The exchange client's transport, for the keyed calls (fromKey makes one). */
     private readonly keeper?: KeepingTransport,
     private readonly preparation?: PreparedHlSigner,
+    readonly readForPreparation?: (coin: string) => Promise<HlReading>,
   ) {
     super(network, info);
   }
@@ -194,7 +196,7 @@ export class HyperliquidTrader extends HyperliquidVenue implements PerpTrader, K
    * Signed with `key`, its nonces from the process's one allocator (perp/nonce.ts). `transport` (default: Hyperliquid's
    * HTTP API of `network`) carries both the reads and, kept by a KeepingTransport, the signed actions.
    */
-  static fromKey(network: HyperliquidNetwork, account: Address, key: `0x${string}`, o: { transport?: IRequestTransport; admission?: Omit<AdmittedHyperliquidOptions, "network">; prepare?: HlPreparation } = {}): HyperliquidTrader {
+  static fromKey(network: HyperliquidNetwork, account: Address, key: `0x${string}`, o: { transport?: IRequestTransport; admission?: Omit<AdmittedHyperliquidOptions, "network">; prepare?: HlPreparation; readForPreparation?: (coin: string) => Promise<HlReading> } = {}): HyperliquidTrader {
     if (o.transport && o.admission) throw new SubmissionDeniedError("invalid-request");
     const inner = o.admission ? profileHyperliquidTransport(new AdmittedHyperliquidTransport({ ...o.admission, network }), network)
       : o.transport ? profileHyperliquidTransport(o.transport, network) : transport(network);
@@ -202,7 +204,7 @@ export class HyperliquidTrader extends HyperliquidVenue implements PerpTrader, K
     const wallet = privateKeyToAccount(key);
     const preparation = o.prepare ? new PreparedHlSigner(network, account, wallet, o.prepare) : undefined;
     const keeper = new KeepingTransport(inner, preparation);
-    return new HyperliquidTrader(network, account, new ExchangeClient({ transport: keeper, wallet: preparation?.wallet ?? wallet, nonceManager: preparation?.nonceManager ?? hlNonceManager }), new InfoClient({ transport: inner }), keeper, preparation);
+    return new HyperliquidTrader(network, account, new ExchangeClient({ transport: keeper, wallet: preparation?.wallet ?? wallet, nonceManager: preparation?.nonceManager ?? hlNonceManager }), new InfoClient({ transport: inner }), keeper, preparation, o.readForPreparation?.bind(o));
   }
 
   /** Orders are placed for the address that signs them, or for its master when the signer is an API wallet. */

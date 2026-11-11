@@ -16,6 +16,7 @@
  */
 import type { HlPreparationOrigin } from "./preparation.ts";
 import type { HlActionSizing } from "../exec/hl-sizing.ts";
+import type { HlReading } from "../exec/snapshot.ts";
 import type { Address, Hex } from "viem";
 import type { SignedHlAction } from "../engine/types.ts";
 import type { HyperliquidAccount, PerpTrader } from "./venue.ts";
@@ -121,6 +122,8 @@ export interface HlIdentity {
 }
 
 export interface KeyedHyperliquid extends PerpTrader {
+  /** Optional combined owned reading for the finite profile. Its source reference still needs registrar verification. */
+  readForPreparation?(coin: string): Promise<HlReading>;
   /** Real traders expose this local identity. Paper/test stand-ins have no remote account or signing credentials. */
   journalIdentity?(): Promise<HlIdentity>;
   readState(coin: string): Promise<HlState>;
