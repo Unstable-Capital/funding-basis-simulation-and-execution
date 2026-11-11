@@ -412,9 +412,18 @@ export class FiniteHlRegistrar {
   }
   #historical(c: Certificate) {
     this.#owned(); fileFloor(this.#o.session.paths().journal, 64 << 20, c.journal.floor);
-    const p = this.#o.session.ledger.verifiedProjection({ prefix: c.ledger });
-    check(p.projection.events.some(e => e.eventSeq === c.bindingEventSeq && e.payload.type === "allocation-bound" && e.payload.reservationId === c.reservationId) &&
-      p.projection.events.some(e => e.payload.type === "submission-permitted" && e.payload.permitId === c.permitId && e.payload.reservationId === c.reservationId));
+    const head = structuredClone(c.ledger);
+    check(head && typeof head === "object" && !Array.isArray(head) && Object.keys(head).sort().join(",") === "eventSeq,eventSha256" &&
+      Number.isSafeInteger(head.eventSeq) && head.eventSeq >= 0 &&
+      (head.eventSeq === 0 ? head.eventSha256 === null : typeof head.eventSha256 === "string" && /^[a-f0-9]{64}$/.test(head.eventSha256)));
+    const p = this.#o.session.ledger.verifiedProjection(), events = p.projection.events;
+    // This predicate needs historical event membership, not an historical financial projection.
+    // Full current replay still authenticates every suffix event/artifact; authenticate the exact
+    // certificate prefix and constrain BOTH memberships to it instead of replaying that prefix again.
+    check(head.eventSeq <= events.length);
+    check(head.eventSha256 === (head.eventSeq === 0 ? null : events[head.eventSeq - 1]!.eventSha256));
+    check(events.some(e => e.eventSeq <= head.eventSeq && e.eventSeq === c.bindingEventSeq && e.payload.type === "allocation-bound" && e.payload.reservationId === c.reservationId) &&
+      events.some(e => e.eventSeq <= head.eventSeq && e.payload.type === "submission-permitted" && e.payload.permitId === c.permitId && e.payload.reservationId === c.reservationId));
   }
   async #recordReply(e: Readonly<HlExchangeObservation>, signal: AbortSignal) {
     const frame = this.#frames.getStore(), c = frame?.certificate; check(frame && c && frame.reserved && !frame.closed && !frame.recorded && !signal.aborted);
