@@ -34,6 +34,8 @@ export const finiteGroupPolicySchema = z.strictObject({
 export type FiniteGroupPolicy = z.infer<typeof finiteGroupPolicySchema>;
 const fail = (): never => { throw new SubmissionDeniedError("verification-failed"); };
 const branded = new WeakSet<object>();
+/** All facades sharing one genuine live session share irreversible ordinary revocation. */
+const ordinaryRevoked = new WeakSet<FiniteStorageSession>();
 const check = (ok: unknown): void => { if (!ok) fail(); };
 const evmKinds = new Set(["resizeLong", "borrow", "repay"]);
 const freeze = <T>(x: T): T => { if (x && typeof x === "object") { Object.values(x).forEach(freeze); Object.freeze(x); } return x; };
@@ -75,6 +77,7 @@ export class FinitePlanReservations {
   readonly #nativePolicyArtifact!: Artifact;
   readonly #directoryIdentity!: { dev: string; ino: string };
   #busy = false;
+  #stopping = false;
   #revoked = false;
   #latestAdmission?: GroupAdmissionRequest;
   readonly #input!: FinitePlanReservationOptions;
@@ -89,13 +92,16 @@ export class FinitePlanReservations {
       this.#journal = options.session.journal; this.#ledger = options.session.ledger; this.#storeHandle = options.session.store;
       const binding = options.session.binding();
       const stage = this.#ledger.verifiedProjection().projection.stages.find(s => s.stageId === binding.stageId);
-      check(stage && !stage.closed && !stage.stopped && stage.manifest.sha256 === binding.manifestSha256);
+      check(stage && !stage.closed && stage.manifest.sha256 === binding.manifestSha256);
       this.#manifest = freeze(structuredClone(stage!.origin.manifest));
       check(this.#manifest.normalDurationSeconds === 600 && this.#manifest.identity.chainId === 8453 && ["mainnet", "fork"].includes(this.#manifest.identity.network));
       check(this.#manifest.identity.hlAccount.toLowerCase() === this.#manifest.identity.hlSigner.toLowerCase() &&
         this.#manifest.entryPolicy === "start-from-flat" && this.#manifest.exitPolicy === "flatten-no-consolidation");
       options.lifecycle.assertDispatchBinding(this.#storeHandle, options.session.writer(), this.#manifest,
         binding.manifestSha256, stage!.origin.manifestIntentSha256);
+      // A stopped owner may reconstruct the stop record, but never ordinary entitlement.
+      this.#revoked = ordinaryRevoked.has(options.session) || stage!.stopped || !["preflight", "observe"].includes(options.lifecycle.snapshot().state.phase);
+      if (this.#revoked) ordinaryRevoked.add(options.session);
       this.#policyArtifact = this.#manifest.budget.ordinaryAdmissionPolicyArtifact;
       const raw = readExactFile(this.#policyArtifact.path, 64 << 10);
       check(byteHash(raw) === this.#policyArtifact.sha256);
@@ -126,17 +132,66 @@ export class FinitePlanReservations {
     if (input) check(input === this.#input && captured?.sample === this.#sampleCallable &&
       captured.rpc.url === this.#options.rpc.url && (captured.rpc.dispatch ?? fetch) === this.#options.rpc.dispatch &&
       equal(captured.nativePolicy, this.#options.nativePolicy));
-    this.#assertOwned(); check(!this.#revoked);
+    this.#assertOwned(); this.#assertOrdinary();
   }
   /** Latest successfully sealed request only. Metadata, not authority: resolve and validate the durable group separately. */
   admittedRequest(episode: string, step: number, attempt: number): GroupAdmissionRequest {
-    this.#assertOwned(); check(!this.#revoked);
+    this.#assertOwned(); this.#assertOrdinary();
     const r = this.#latestAdmission;
     check(r && r.episode.id === episode && r.next.index === step && r.next.attempt === attempt);
     return r!;
   }
   /** Immediate in-memory revocation. The owning runtime must also durably latch the ledger/lifecycle stop. */
-  revoke(): void { this.#revoked = true; }
+  revoke(): void { this.#revoked = true; ordinaryRevoked.add(this.#options.session); }
+  #assertOrdinary(): void { check(!this.#revoked && !ordinaryRevoked.has(this.#options.session)); }
+
+  /**
+   * Revoke synchronously, then make lifecycle -> ledger stop durable under the same owner.
+   * Reopen can complete a missing ledger stop using the original lifecycle window. A ledger-only
+   * stop cannot acquire a newer window. The returned evidence grants no cleanup or send authority.
+   */
+  async stopOrdinary(reason: string) {
+    this.revoke();
+    if (this.#stopping) return fail(); this.#stopping = true;
+    try {
+      check(typeof reason === "string" && /^[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,127}$/.test(reason));
+      const { session, lifecycle } = this.#options;
+      const before = this.#stopView(), ordinary = ["preflight", "observe"].includes(before.control.state.phase);
+      check(!before.stage.stopped || !ordinary);
+      if (ordinary) await lifecycle.stop(reason, { seq: before.journal.seq, prefixSha256: before.journal.floor.sha256,
+        observedAt: new Date(this.#now()).toISOString() });
+      const stopped = this.#stopView(), window = stopped.control.state.window;
+      check(!["preflight", "observe"].includes(stopped.control.state.phase) && window.normalEndAnchor && window.cleanupStartedAt && window.cleanupDeadlineAt);
+      if (!ordinary) check(equal(window.normalEndAnchor, before.control.state.window.normalEndAnchor) &&
+        window.cleanupStartedAt === before.control.state.window.cleanupStartedAt && window.cleanupDeadlineAt === before.control.state.window.cleanupDeadlineAt);
+      if (!stopped.stage.stopped) {
+        const at = new Date(this.#now()).toISOString(), current = this.#anchor();
+        this.#ledger.append({ type: "stop-latched", campaignId: this.#manifest.campaignId, stageId: this.#manifest.stageId,
+          phase: "stop-normal", reasonCodes: stopped.control.state.stopReasons, anchor: window.normalEndAnchor! }, at, current);
+      }
+      const final = this.#stopView(), first = final.ledger.projection.events.find(e => e.payload.type === "stop-latched" &&
+        e.payload.stageId === this.#manifest.stageId && e.payload.campaignId === this.#manifest.campaignId);
+      check(final.stage.stopped && first?.payload.type === "stop-latched" &&
+        first.payload.anchor.seq === window.normalEndAnchor!.seq && first.payload.anchor.prefixSha256 === window.normalEndAnchor!.prefixSha256 &&
+        parseUtc(first.at) >= parseUtc(window.cleanupStartedAt!) && equal(final.control, stopped.control));
+      return freeze(structuredClone({ lifecycle: final.control, ledgerStop: { eventSeq: first!.eventSeq, eventSha256: first!.eventSha256 },
+        stopAnchor: window.normalEndAnchor!, cleanupStartedAt: window.cleanupStartedAt!, cleanupDeadlineAt: window.cleanupDeadlineAt! }));
+    } catch { return fail(); }
+    finally { this.#stopping = false; }
+  }
+
+  #stopView() {
+    this.#assertOwned();
+    const { session, lifecycle } = this.#options, journal = this.#journal.finiteSnapshot(session), control = lifecycle.snapshot();
+    const ledger = this.#ledger.verifiedProjection(), stage = ledger.projection.stages.find(s => s.stageId === this.#manifest.stageId);
+    check(stage && !stage.closed && stage.manifest.sha256 === session.binding().manifestSha256 &&
+      equal(control, this.#storeHandle.verifiedCurrent(session)));
+    lifecycle.assertDispatchBinding(this.#storeHandle, session.writer(), this.#manifest, session.binding().manifestSha256, stage!.origin.manifestIntentSha256);
+    check(equal(control, lifecycle.snapshot()));
+    this.#storeHandle.assertCurrent(session, control); this.#ledger.assertCurrentHead(session, ledger.head);
+    check(equal(journal, this.#journal.finiteSnapshot(session))); this.#assertOwned();
+    return { journal, control, ledger, stage: stage! };
+  }
   #sample(): SafetySample {
     try {
       const value = this.#options.sample();
@@ -173,7 +228,7 @@ export class FinitePlanReservations {
     return { id: `group-${fingerprint}`, fingerprint };
   }
   #validate(r: GroupAdmissionRequest): void {
-    this.#assertOwned(); check(!this.#revoked);
+    this.#assertOwned(); this.#assertOrdinary();
     const { requestSha256, ...body } = r;
     check(r.schemaVersion === 1 && r.kind === "engine-group-admission.v1" && configHash(body) === requestSha256);
     const anchor = this.#anchor(), entries = this.#journal.action(r.episode.id)?.steps;
@@ -305,7 +360,7 @@ export class FinitePlanReservations {
   /** Resolve the same original plan after journal progress. This supplies no signing or send authority. */
   resolve(episode: string, step: number): { ledger: ReturnType<FiniteStorageSession["ledger"]["verifiedProjection"]>; group: GroupReservation; allocation: ChildAllocation; episode: EpisodeState; saved: ReservedPlan; original: GroupAdmissionRequest; evidence: Artifact } {
     try {
-      this.#assertOwned(); check(!this.#revoked);
+      this.#assertOwned(); this.#assertOrdinary();
       const { session, lifecycle } = this.#options;
       const journal = this.#journal.finiteSnapshot(session), control = lifecycle.snapshot();
       const verified = this.#ledger.verifiedProjection(), p = verified.projection;
