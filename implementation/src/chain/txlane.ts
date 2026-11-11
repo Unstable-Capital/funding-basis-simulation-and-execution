@@ -1,3 +1,5 @@
+import { SubmissionDeniedError } from "../exec/admission.ts";
+import { executionTermsFor, type BuilderExecutionTerms } from "../markets/execution-terms.ts";
 import {
   formatEther,
   keccak256,
@@ -189,6 +191,8 @@ export class TxLane {
     }
     const finalCall = Object.freeze({ to: call.to, data, description: call.description,
       ...(call.gasHeadroom !== undefined && { gasHeadroom: call.gasHeadroom }) });
+    let builder: BuilderExecutionTerms | null = null;
+    if (this.d.prepare) { try { builder = executionTermsFor(call, finalCall); } catch { throw new SubmissionDeniedError("verification-failed"); } }
     let estimate: bigint;
     try {
       estimate = await client.estimateGas({ account: wallet.account, to: finalCall.to, data: finalCall.data });
@@ -198,7 +202,7 @@ export class TxLane {
     const gas = gasForCall(estimate, gasMultiplier, finalCall);
     const fees = await this.affordable(finalCall, gas, await baseFees(client, ctx.urgent, this.d.tip), ctx.urgent);
     const key = await this.d.nonces.withNonce(async (nonce) => {
-      const prepared = await this.prepareKey({ to: finalCall.to, data: finalCall.data, gas, nonce, ...fees }, ctx, ctx.urgent);
+      const prepared = await this.prepareKey({ to: finalCall.to, data: finalCall.data, gas, nonce, ...fees }, ctx, ctx.urgent, undefined, builder);
       const k = prepared.key;
       await ctx.at?.("before:intent");
       prepared.assertCurrent?.();
@@ -465,13 +469,13 @@ export class TxLane {
     return wallet.account.signTransaction!({ ...tx, type: "eip1559", chainId: wallet.chain.id, value: 0n }, { serializer: wallet.chain.serializers?.transaction });
   }
 
-  private async prepareKey(tx: Parameters<TxLane["sign"]>[0], ctx: KeyContext, urgent: boolean, cancelOf?: Hex) {
+  private async prepareKey(tx: Parameters<TxLane["sign"]>[0], ctx: KeyContext, urgent: boolean, cancelOf?: Hex, builder: BuilderExecutionTerms | null = null) {
     // Snapshot after refresh, estimate, gas/fee selection and nonce allocation. Never sign a mutable Call.
     const held = Object.freeze({ ...tx }), deadline = this.now() + deadlineMs(urgent);
     const prepared = this.d.prepare ? await prepareEvm(this.d.prepare, {
       origin: ctx.preparationOrigin!, chainId: this.d.wallet.chain.id, account: this.account,
       to: held.to, data: held.data, value: "0", nonce: held.nonce, gas: String(held.gas),
-      maxFeePerGas: String(held.maxFeePerGas), maxPriorityFeePerGas: String(held.maxPriorityFeePerGas), deadline, cancelOf: cancelOf ?? null,
+      maxFeePerGas: String(held.maxFeePerGas), maxPriorityFeePerGas: String(held.maxPriorityFeePerGas), deadline, cancelOf: cancelOf ?? null, builder,
     }, () => this.now()) : undefined;
     prepared?.assertCurrent();
     const raw = await this.sign(held);

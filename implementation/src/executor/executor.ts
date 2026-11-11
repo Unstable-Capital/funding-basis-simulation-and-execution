@@ -1,3 +1,4 @@
+import { marketExecutionTerms, setExecutionTerms, withExecutionTerms, type ExecutionTerms } from "../markets/execution-terms.ts";
 import { encodeFunctionData, type Account, type Address, type Chain, type Hex, type PublicClient, type Transport, type WalletClient } from "viem";
 import type { TxFees } from "../chain/send.ts";
 import type { MarketConfig } from "../config/schema.ts";
@@ -55,11 +56,11 @@ export async function prepareAuthorization(client: PublicClient, user: Address, 
   const authorized = await client.readContract({ address: MORPHO_BLUE, abi: morphoBlueAbi, functionName: "isAuthorized", args: [user, executor] });
   if (authorized) return [];
   return [
-    {
+    withExecutionTerms({
       to: MORPHO_BLUE,
       data: encodeFunctionData({ abi: morphoBlueAbi, functionName: "setAuthorization", args: [executor, true] }),
       description: `authorize executor ${executor} on Morpho`,
-    },
+    }, { kind: "morpho-authorization", owner: user, executor, authorized: true }),
   ];
 }
 
@@ -71,7 +72,7 @@ export const toSwap = (q: SwapQuote) => ({ router: q.router, tokenIn: q.tokenIn,
  * under the same checks. A fresh quote with issues refuses the call; an accepted one goes to `accepted`, which updates
  * the plan, so that once the call is sent the plan describes it as signed.
  */
-function requotedCall<Q extends { data: Hex; issues: string[] }>(executor: Address, description: string, data: Hex, quote: () => Promise<Q>, accepted: (q: Q) => void, accrues = false, evidence?: () => SwapQuoteEvidence[]): Call {
+function requotedCall<Q extends { data: Hex; issues: string[] }>(executor: Address, description: string, data: Hex, quote: () => Promise<Q>, accepted: (q: Q) => void, accrues = false, evidence?: () => SwapQuoteEvidence[], execution?: { initial: ExecutionTerms; refreshed(q: Q): ExecutionTerms }): Call {
   const call: Call = {
     to: executor,
     data,
@@ -80,10 +81,13 @@ function requotedCall<Q extends { data: Hex; issues: string[] }>(executor: Addre
     refresh: async () => {
       const q = await quote();
       if (q.issues.length) throw new Error(`re-quoted ${description} refused: ${q.issues.join("; ")}; not sent`);
+      const terms = execution?.refreshed(q);
       accepted(q);
+      if (terms) setExecutionTerms(call, executor, q.data, terms);
       return q.data;
     },
   };
+  if (execution) setExecutionTerms(call, executor, data, execution.initial);
   if (evidence) attachQuotes(call, evidence);
   return call;
 }
@@ -92,6 +96,11 @@ function requotedCall<Q extends { data: Hex; issues: string[] }>(executor: Addre
 function quoteEvidence(q: SwapQuote, tokenInDecimals: number, tokenOutDecimals: number, slippageBps: number): SwapQuoteEvidence {
   return { aggregator: q.aggregator, via: q.via, tokenIn: q.tokenIn, tokenOut: q.tokenOut, tokenInDecimals, tokenOutDecimals,
     amountIn: String(q.amountIn), amountOut: String(q.amountOut), minAmountOut: String(q.minAmountOut), gasEstimate: String(q.gasEstimate), slippageBps };
+}
+
+function swapExecutionTerms(q: SwapQuote, tokenInDecimals: number, tokenOutDecimals: number) {
+  return { router: q.router, spender: q.spender, tokenIn: { address: q.tokenIn, decimals: tokenInDecimals }, tokenOut: { address: q.tokenOut, decimals: tokenOutDecimals },
+    amountIn: String(q.amountIn), quotedAmountOut: String(q.amountOut), minAmountOut: String(q.minAmountOut) };
 }
 
 /** Updated by the re-quote right before the open is sent (see requotedCall): once sent, it describes the signed open. */
@@ -122,29 +131,36 @@ export async function prepareOpen(p: {
   swap: SwapSettings;
   check?: (minCollateral: bigint) => string[];
 }): Promise<OpenPlan> {
+  p = { ...p, market: structuredClone(p.market), equityToken: structuredClone(p.equityToken), swap: { ...p.swap } };
   const [params, chainId] = await Promise.all([readMarketParams(p.client, p.market.marketId as Hex), p.client.getChainId()]);
   const loan = { address: params.loanToken, decimals: p.market.loan.decimals };
   const collateral = { address: params.collateralToken, decimals: p.market.collateral.decimals };
   const swap = (tokenIn: SwapToken, amountIn: bigint) => quoteSwap(p.swap, { chainId, tokenIn, tokenOut: collateral, amountIn, executor: p.executor });
+  const execution = (q: { quotes: SwapQuote[]; minCollateral: bigint }): ExecutionTerms => ({ kind: "executor-open", market: marketExecutionTerms(p.market, params),
+    owner: p.user, equityToken: { address: p.equityToken.address, decimals: p.equityToken.decimals }, equity: String(p.equity), debt: String(p.debt),
+    minCollateral: String(q.minCollateral), swaps: q.quotes.map(x => swapExecutionTerms(x, x.tokenIn.toLowerCase() === loan.address.toLowerCase() ? loan.decimals : p.equityToken.decimals, collateral.decimals)) });
   const quoteOpen = async () => {
-    const quotes = await Promise.all([swap(loan, p.debt), ...(p.equity > 0n ? [swap(p.equityToken, p.equity)] : [])]);
+    const quotes = structuredClone(await Promise.all([swap(loan, p.debt), ...(p.equity > 0n ? [swap(p.equityToken, p.equity)] : [])]));
     const minCollateral = quotes.reduce((s, q) => s + q.minAmountOut, 0n);
     const data = encodeFunctionData({
       abi: leverageExecutorAbi,
       functionName: "open",
       args: [params, p.equityToken.address, p.equity, p.debt, quotes.map(toSwap), minCollateral],
     });
-    return { quotes, expectedCollateral: quotes.reduce((s, q) => s + q.amountOut, 0n), minCollateral, issues: p.check?.(minCollateral) ?? [], data };
+    const builder = execution({ quotes, minCollateral });
+    return { quotes, expectedCollateral: quotes.reduce((s, q) => s + q.amountOut, 0n), minCollateral, builder, issues: p.check?.(minCollateral) ?? [], data };
   };
-  const { data, ...first } = await quoteOpen();
+  const { data, builder, ...first } = await quoteOpen();
   const plan: OpenPlan = { calls: [], ...first };
+
   plan.calls = [
     ...(await prepareAuthorization(p.client, p.user, p.executor)),
     ...(await prepareApproval(p.client, p.equityToken.address, p.user, p.executor, p.equity, "equity")),
-    requotedCall(p.executor, `open long: ${p.equity} equity + ${p.debt} flash-borrowed ${p.market.loan.symbol} → ${p.market.collateral.symbol}`, data, quoteOpen, (q) =>
+    requotedCall<Awaited<ReturnType<typeof quoteOpen>>>(p.executor, `open long: ${p.equity} equity + ${p.debt} flash-borrowed ${p.market.loan.symbol} → ${p.market.collateral.symbol}`, data, quoteOpen, (q) =>
       Object.assign(plan, { quotes: q.quotes, expectedCollateral: q.expectedCollateral, minCollateral: q.minCollateral }),
       true,
       () => plan.quotes.map(q => quoteEvidence(q, q.tokenIn.toLowerCase() === loan.address.toLowerCase() ? loan.decimals : p.equityToken.decimals, collateral.decimals, p.swap.slippageBps)),
+      { initial: builder, refreshed: q => q.builder },
     ),
   ];
   return plan;
@@ -193,32 +209,40 @@ async function prepareCloseCall(p: {
   terms: (q: SwapQuote) => CloseTerms & { issues: string[] };
   describe: (t: CloseTerms & Pick<ClosePlan, "kept">) => string;
 }): Promise<ClosePlan> {
+  p = { ...p, market: structuredClone(p.market), swap: { ...p.swap } };
   const [params, chainId] = await Promise.all([readMarketParams(p.client, p.market.marketId as Hex), p.client.getChainId()]);
+  const execution = (q: CloseTerms & { quote: SwapQuote; kept: bigint }): ExecutionTerms => ({ kind: "executor-close", market: marketExecutionTerms(p.market, params), owner: p.user,
+    collateral: String(p.collateral), flash: String(q.flash), repayAssets: String(q.repayAssets), repayShares: String(q.repayShares),
+    minLoanOut: String(q.quote.minAmountOut), guaranteedKeep: String(q.kept), swaps: [swapExecutionTerms(q.quote, p.market.collateral.decimals, p.market.loan.decimals)] });
   const quoteClose = async () => {
-    const quote = await quoteSwap(p.swap, {
+    const quoted = await quoteSwap(p.swap, {
       chainId,
       tokenIn: { address: params.collateralToken, decimals: p.market.collateral.decimals },
       tokenOut: { address: params.loanToken, decimals: p.market.loan.decimals },
       amountIn: p.collateral,
       executor: p.executor,
     });
-    const { issues: wrong, ...terms } = p.terms(quote);
-    const issues = [...wrong, ...(p.check?.(quote) ?? [])];
+    const quote = structuredClone(quoted);
+    const { issues: wrong, ...terms } = p.terms(structuredClone(quote));
+    const issues = [...wrong, ...(p.check?.(structuredClone(quote)) ?? [])];
     // minLoanOut is the quote's minimum for every close (a keeping shrink's too: keepTerms).
     const data = encodeFunctionData({
       abi: leverageExecutorAbi,
       functionName: "close",
       args: [params, terms.flash, terms.repayAssets, terms.repayShares, p.collateral, [toSwap(quote)], quote.minAmountOut],
     });
-    return { planned: { quote, ...terms, kept: closeKeeps(terms.flash, quote.minAmountOut) }, issues, data };
+    const planned = { quote, ...terms, kept: closeKeeps(terms.flash, quote.minAmountOut) };
+    return { planned, builder: execution(planned), issues, data };
   };
   const first = await quoteClose();
   if (first.issues.length) throw new Error(`${first.issues.join("; ")}; nothing sent`);
   const plan: ClosePlan = { calls: [], ...first.planned };
+
   plan.calls = [
     ...(await prepareAuthorization(p.client, p.user, p.executor)),
     requotedCall(p.executor, p.describe(first.planned), first.data, quoteClose, (q) => Object.assign(plan, q.planned), true,
-      () => [quoteEvidence(plan.quote, p.market.collateral.decimals, p.market.loan.decimals, p.swap.slippageBps)]),
+      () => [quoteEvidence(plan.quote, p.market.collateral.decimals, p.market.loan.decimals, p.swap.slippageBps)],
+      { initial: first.builder, refreshed: q => q.builder }),
   ];
   return plan;
 }

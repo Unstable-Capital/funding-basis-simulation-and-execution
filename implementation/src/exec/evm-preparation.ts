@@ -1,3 +1,4 @@
+import { validateExecutionTerms, type BuilderExecutionTerms } from "../markets/execution-terms.ts";
 /** Private prepared-call boundary. Exact transaction bytes are never telemetry. Not a standalone spend permit. */
 import { keccak256, parseTransaction, recoverTransactionAddress, type Hex, type TransactionSerialized } from "viem";
 import { configHash } from "../engine/types.ts";
@@ -28,6 +29,8 @@ export interface PreparedEvmRequest {
   maxPriorityFeePerGas: string;
   deadline: number;
   cancelOf: Hex | null;
+  /** Exact builder result for this calldata. Missing means unsupported; cancellations have no economic builder. */
+  builder: BuilderExecutionTerms | null;
   requestSha256: string;
 }
 export interface EvmPreparationReceipt {
@@ -56,7 +59,9 @@ export async function prepareEvm(admit: EvmPreparation, input: Omit<PreparedEvmR
       ![body.gas, body.maxFeePerGas, body.maxPriorityFeePerGas].every(s => /^(0|[1-9][0-9]*)$/.test(s)) ||
       BigInt(body.gas) <= 0n || BigInt(body.maxFeePerGas) <= 0n || BigInt(body.maxPriorityFeePerGas) > BigInt(body.maxFeePerGas) ||
       body.cancelOf !== null && !/^0x[0-9a-fA-F]{64}$/.test(body.cancelOf)) deny();
-    Object.freeze(body.origin);
+    if (body.builder !== null) validateExecutionTerms(body.builder, body);
+    const freeze = (x: unknown): void => { if (x && typeof x === "object") { for (const value of Object.values(x)) freeze(value); Object.freeze(x); } };
+    freeze(body);
     const request = Object.freeze({ ...body, requestSha256: configHash(body) });
     const receipt = await admit(request);
     const receiptDigest = receipt?.requestSha256, receiptDeadline = receipt?.notAfterUtcMs;

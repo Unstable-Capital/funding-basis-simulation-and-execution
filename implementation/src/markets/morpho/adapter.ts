@@ -1,3 +1,4 @@
+import { marketExecutionTerms, withExecutionTerms, type ExecutionTerms } from "../execution-terms.ts";
 import { encodeFunctionData, erc20Abi, getAddress, parseUnits, zeroAddress, type Address, type Hex, type PublicClient } from "viem";
 import type { MarketConfig } from "../../config/schema.ts";
 import { prepareApproval } from "../approval.ts";
@@ -126,8 +127,8 @@ export class MorphoBlueMarket implements LendingMarket {
     return positionOf(position!, totals, price, params.lltv);
   }
 
-  private call(description: string, data: Hex, accrues = false): Call {
-    return { to: MORPHO_BLUE, data, description, ...(accrues && { gasHeadroom: MORPHO_ACCRUAL_GAS_HEADROOM }) };
+  private call(description: string, data: Hex, terms: ExecutionTerms, accrues = false): Call {
+    return withExecutionTerms({ to: MORPHO_BLUE, data, description, ...(accrues && { gasHeadroom: MORPHO_ACCRUAL_GAS_HEADROOM }) }, terms);
   }
 
   async prepareSupplyCollateral(user: Address, amount: bigint): Promise<Call[]> {
@@ -138,6 +139,7 @@ export class MorphoBlueMarket implements LendingMarket {
       this.call(
         `supply ${amount} ${collateral.symbol} base units as collateral`,
         encodeFunctionData({ abi: morphoBlueAbi, functionName: "supplyCollateral", args: [p, amount, user, "0x"] }),
+        { kind: "morpho", method: "supplyCollateral", market: marketExecutionTerms(this.config, p), owner: user, receiver: user, assets: String(amount), shares: "0", pullAllowance: String(amount), observedDebt: null },
       ),
     ];
   }
@@ -148,6 +150,7 @@ export class MorphoBlueMarket implements LendingMarket {
       this.call(
         `withdraw ${amount} ${this.config.collateral.symbol} base units of collateral`,
         encodeFunctionData({ abi: morphoBlueAbi, functionName: "withdrawCollateral", args: [p, amount, user, receiver] }),
+        { kind: "morpho", method: "withdrawCollateral", market: marketExecutionTerms(this.config, p), owner: user, receiver: receiver, assets: String(amount), shares: "0", pullAllowance: null, observedDebt: null },
         true,
       ),
     ];
@@ -159,6 +162,7 @@ export class MorphoBlueMarket implements LendingMarket {
       this.call(
         `borrow ${amount} ${this.config.loan.symbol} base units`,
         encodeFunctionData({ abi: morphoBlueAbi, functionName: "borrow", args: [p, amount, 0n, user, receiver] }),
+        { kind: "morpho", method: "borrow", market: marketExecutionTerms(this.config, p), owner: user, receiver: receiver, assets: String(amount), shares: "0", pullAllowance: null, observedDebt: null },
         true,
       ),
     ];
@@ -170,10 +174,12 @@ export class MorphoBlueMarket implements LendingMarket {
     let assets = 0n;
     let shares = 0n;
     let pull: bigint;
+    let observedDebt: string | null = null;
     if (amount === "all") {
       // Repaying by shares clears the debt exactly, whatever interest accrues before the call is included.
       const pos = await this.readPosition(user);
       shares = pos.borrowShares;
+      observedDebt = String(pos.debt);
       pull = withInterestBuffer(pos.debt);
     } else {
       assets = amount;
@@ -185,6 +191,7 @@ export class MorphoBlueMarket implements LendingMarket {
       this.call(
         amount === "all" ? `repay all ${loan.symbol} debt (${shares} shares)` : `repay ${assets} ${loan.symbol} base units`,
         encodeFunctionData({ abi: morphoBlueAbi, functionName: "repay", args: [p, assets, shares, user, "0x"] }),
+        { kind: "morpho", method: "repay", market: marketExecutionTerms(this.config, p), owner: user, receiver: user, assets: String(assets), shares: String(shares), pullAllowance: String(pull), observedDebt: observedDebt },
         true,
       ),
     ];
