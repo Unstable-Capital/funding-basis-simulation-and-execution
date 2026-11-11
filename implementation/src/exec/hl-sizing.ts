@@ -69,7 +69,7 @@ export class HlSizingTrace {
   }
 }
 
-/** Reproduce the numeric outputs; this is deliberately not independent authentication of the input readings. */
+/** Reproduce each required next decision, including skipped setup branches; inputs still require independent authentication. */
 export function validateHlSizing(input: HlActionSizing): HlActionSizing {
   const v = hlSizingSchema.parse(input), initial = v.initial;
   const held = hlLegs(initial).short!, lot = lotOf(initial.market.szDecimals);
@@ -102,33 +102,31 @@ export function validateHlSizing(input: HlActionSizing): HlActionSizing {
     const mark = initial.market.mark;
     const need = (lev: number) => size * ((mark * (1 + ADVERSE_MOVE)) / lev + Math.max(0, mark - r.market.mid) + mark * GROWTH_FILL_ALLOWANCE);
     const lacks = (lev: number) => need(lev) - hlLegs(r).freeMargin! > 1e-6;
-    let rank: number;
-    if (d.kind === "order") {
-      rank = 3;
-      check(i === v.decisions.length - 1 && d.side === (shrinking ? "buy" : "sell") && d.reduceOnly === shrinking && d.size === size);
-      check(!shrinking || v.decisions.length === 1);
-    } else if (d.kind === "leverage" && d.purpose === "initial-isolation") {
-      rank = 0;
-      const expected = v.context.pre.perpLeverage ?? v.targets.openingLeverage;
-      check(!shrinking && i === 0 && !initial.state.position && d.leverage === expected &&
-        (r.state.leverage.type !== "isolated" || r.state.leverage.value !== expected));
-    } else if (d.kind === "margin") {
-      rank = 1;
-      check(!shrinking && d.purpose === "growth-release" && r.state.position && lacks(r.state.leverage.value));
+    // Resume after the previous branch. Actions never revisits release after raising leverage,
+    // or re-releases margin if a readback's price/free balance has changed.
+    let rank = 3, expected: Decision = { kind: "order", side: shrinking ? "buy" : "sell", size, reduceOnly: shrinking };
+    const openingLeverage = v.context.pre.perpLeverage ?? v.targets.openingLeverage;
+    if (!shrinking && previousRank < 0 && !r.state.position &&
+        (r.state.leverage.type !== "isolated" || r.state.leverage.value !== openingLeverage)) {
+      rank = 0; expected = { kind: "leverage", purpose: "initial-isolation", leverage: openingLeverage };
+    }
+    if (!shrinking && rank === 3 && previousRank < 1 && r.state.position && lacks(r.state.leverage.value)) {
       const move = microUp(Math.min(removable(r), need(r.state.leverage.value) - hlLegs(r).freeMargin!));
-      check(move >= .01 && d.usd === -move);
-    } else {
-      rank = 2;
-      check(!shrinking && lacks(r.state.leverage.value));
+      if (move >= .01) { rank = 1; expected = { kind: "margin", purpose: "growth-release", usd: -move }; }
+    }
+    if (!shrinking && rank === 3 && previousRank < 2 && lacks(r.state.leverage.value)) {
       let chosen: number | undefined;
       for (let lev = r.state.leverage.value + 1; lev <= r.market.maxLeverage; lev++) {
         const margin = (r.state.position?.margin ?? 0) + size * mark / lev - size * mark * TAKER_FEE;
         if (perpDistance(margin / ((held + size) * mark), v.targets.maintenanceMargin) < v.targets.perpTrigger) break;
         if (!lacks(lev)) { chosen = lev; break; }
       }
-      check(chosen !== undefined && d.leverage === chosen);
+      // No feasible setting deliberately falls through to an IOC, which may only fill partially.
+      if (chosen !== undefined) { rank = 2; expected = { kind: "leverage", purpose: "growth-leverage", leverage: chosen }; }
     }
-    check(rank > previousRank); previousRank = rank;
+    check(same(d, expected) && rank > previousRank);
+    if (rank === 3) check(i === v.decisions.length - 1 && (!shrinking || v.decisions.length === 1));
+    previousRank = rank;
     // Readbacks prove no effect by themselves; later registration must bind each earlier signed key/settlement.
     check(before.every(x => x.decision.kind !== "order"));
   }
