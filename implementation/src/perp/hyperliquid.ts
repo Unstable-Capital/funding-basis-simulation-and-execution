@@ -1,3 +1,4 @@
+import { PreparedHlSigner, type HlPreparation, type HlPreparationOrigin } from "./preparation.ts";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { ApiRequestError, ExchangeClient, HttpRequestError, HttpTransport, InfoClient, ValidationError, type IRequestTransport } from "@nktkas/hyperliquid";
 import { getWalletAddress } from "@nktkas/hyperliquid/signing";
@@ -128,7 +129,7 @@ export class KeepingTransport implements IRequestTransport {
   readonly isTestnet: boolean;
   private readonly hooks = new AsyncLocalStorage<Hook>();
 
-  constructor(readonly inner: IRequestTransport) {
+  constructor(readonly inner: IRequestTransport, private readonly preparation?: PreparedHlSigner) {
     this.isTestnet = inner.isTestnet;
   }
 
@@ -137,7 +138,12 @@ export class KeepingTransport implements IRequestTransport {
     // Snapshot before persistence can await. The journal and the dispatcher must see the same signed request,
     // even if the caller changes its object while the durable write is pending.
     const fixed = endpoint === "exchange" ? structuredClone(payload) : payload;
+    if (endpoint === "exchange" && this.preparation) {
+      if (!hook) throw new SubmissionDeniedError("verification-failed");
+      this.preparation.beforeRecord(fixed as Record<string, unknown>);
+    }
     if (hook) await hook(structuredClone(fixed) as Record<string, unknown>);
+    if (endpoint === "exchange" && this.preparation) await this.preparation.recorded(fixed as Record<string, unknown>);
     return this.inner.request<T>(endpoint, fixed, signal);
   }
 
@@ -178,6 +184,7 @@ export class HyperliquidTrader extends HyperliquidVenue implements PerpTrader, K
     info?: InfoClient,
     /** The exchange client's transport, for the keyed calls (fromKey makes one). */
     private readonly keeper?: KeepingTransport,
+    private readonly preparation?: PreparedHlSigner,
   ) {
     super(network, info);
   }
@@ -186,13 +193,15 @@ export class HyperliquidTrader extends HyperliquidVenue implements PerpTrader, K
    * Signed with `key`, its nonces from the process's one allocator (perp/nonce.ts). `transport` (default: Hyperliquid's
    * HTTP API of `network`) carries both the reads and, kept by a KeepingTransport, the signed actions.
    */
-  static fromKey(network: HyperliquidNetwork, account: Address, key: `0x${string}`, o: { transport?: IRequestTransport; admission?: Omit<AdmittedHyperliquidOptions, "network"> } = {}): HyperliquidTrader {
+  static fromKey(network: HyperliquidNetwork, account: Address, key: `0x${string}`, o: { transport?: IRequestTransport; admission?: Omit<AdmittedHyperliquidOptions, "network">; prepare?: HlPreparation } = {}): HyperliquidTrader {
     if (o.transport && o.admission) throw new SubmissionDeniedError("invalid-request");
     const inner = o.admission ? profileHyperliquidTransport(new AdmittedHyperliquidTransport({ ...o.admission, network }), network)
       : o.transport ? profileHyperliquidTransport(o.transport, network) : transport(network);
     if (inner.isTestnet !== (network === "testnet")) throw new Error(`a ${network} trader needs a ${network} transport`);
-    const keeper = new KeepingTransport(inner);
-    return new HyperliquidTrader(network, account, new ExchangeClient({ transport: keeper, wallet: privateKeyToAccount(key), nonceManager: hlNonceManager }), new InfoClient({ transport: inner }), keeper);
+    const wallet = privateKeyToAccount(key);
+    const preparation = o.prepare ? new PreparedHlSigner(network, account, wallet, o.prepare) : undefined;
+    const keeper = new KeepingTransport(inner, preparation);
+    return new HyperliquidTrader(network, account, new ExchangeClient({ transport: keeper, wallet: preparation?.wallet ?? wallet, nonceManager: preparation?.nonceManager ?? hlNonceManager }), new InfoClient({ transport: inner }), keeper, preparation);
   }
 
   /** Orders are placed for the address that signs them, or for its master when the signer is an API wallet. */
@@ -304,12 +313,12 @@ export class HyperliquidTrader extends HyperliquidVenue implements PerpTrader, K
   }
 
   async placeOrder(o: KeyedOrder): Promise<OrderReply> {
+    if (this.preparation && typeof o.keep !== "function") throw new SubmissionDeniedError("verification-failed");
     let res;
-    const send = () =>
-      this.exchange.order(
-        { orders: [{ a: o.asset, b: o.side === "buy", p: o.limitPrice, s: o.size, r: o.reduceOnly, t: { limit: { tif: "Ioc" } }, c: o.cloid }], grouping: "na" },
-        { expiresAfter: o.expiresAfter },
-      );
+    const params = { orders: [{ a: o.asset, b: o.side === "buy", p: o.limitPrice, s: o.size, r: o.reduceOnly, t: { limit: { tif: "Ioc" as const } }, c: o.cloid }], grouping: "na" as const };
+    const expiresAfter = o.expiresAfter;
+    const origin = o.preparationOrigin && structuredClone(o.preparationOrigin);
+    const send = () => this.prepared({ type: "order", ...params }, origin, expiresAfter, () => this.exchange.order(params, { expiresAfter }));
     // The signed payload goes to `keep` (the caller journals it, for a re-send byte for byte) before it can reach the
     // venue. Without a keeping transport there is nothing to hand over: an order whose payload must be kept is refused.
     if (o.keep && !this.keeper) throw new Error(`order ${o.cloid}: its signed payload must be kept, and this trader has no keeping transport (build it with HyperliquidTrader.fromKey); nothing was sent`);
@@ -336,11 +345,13 @@ export class HyperliquidTrader extends HyperliquidVenue implements PerpTrader, K
   }
 
   sendMargin(p: { asset: number; isBuy: boolean; usd: number }, o: SignedSend): Promise<HlReply> {
-    return this.keyed(o, (opts) => this.exchange.updateIsolatedMargin({ asset: p.asset, isBuy: p.isBuy, ntli: Math.round(p.usd * 1e6) }, opts));
+    const params = { asset: p.asset, isBuy: p.isBuy, ntli: Math.round(p.usd * 1e6) };
+    return this.keyed(o, { type: "updateIsolatedMargin", ...params }, opts => this.exchange.updateIsolatedMargin(params, opts));
   }
 
   sendLeverage(p: { asset: number; leverage: number }, o: SignedSend): Promise<HlReply> {
-    return this.keyed(o, (opts) => this.exchange.updateLeverage({ asset: p.asset, isCross: false, leverage: p.leverage }, opts));
+    const params = { asset: p.asset, isCross: false, leverage: p.leverage };
+    return this.keyed(o, { type: "updateLeverage", ...params }, opts => this.exchange.updateLeverage(params, opts));
   }
 
   async resubmit(signed: SignedHlAction): Promise<HlReply> {
@@ -355,6 +366,7 @@ export class HyperliquidTrader extends HyperliquidVenue implements PerpTrader, K
   }
 
   async fence(nonce: number): Promise<"accepted" | "duplicate" | "tooLow"> {
+    if (this.preparation) throw new SubmissionDeniedError("verification-failed");
     try {
       await this.exchange.noop({ nonce });
       return "accepted";
@@ -365,21 +377,27 @@ export class HyperliquidTrader extends HyperliquidVenue implements PerpTrader, K
     }
   }
 
+  private prepared<T>(action: SignedHlAction["action"], origin: HlPreparationOrigin | undefined, expiresAfter: number, call: () => Promise<T>): Promise<T> {
+    return this.preparation ? this.preparation.run(action, origin, expiresAfter, call) : call();
+  }
+
   private keeping(): KeepingTransport {
     if (!this.keeper) throw new Error("this Hyperliquid trader has no keeping transport: build it with HyperliquidTrader.fromKey");
     return this.keeper;
   }
 
   /** One signed action: its payload goes to beforeSend, then out; a refusal is a reply, a lost request HlTransportError. */
-  private async keyed(o: SignedSend, call: (opts: { expiresAfter: number }) => Promise<unknown>): Promise<HlReply> {
+  private async keyed(o: SignedSend, action: SignedHlAction["action"], call: (opts: { expiresAfter: number }) => Promise<unknown>): Promise<HlReply> {
+    if (this.preparation && typeof o.beforeSend !== "function") throw new SubmissionDeniedError("verification-failed");
+    const beforeSend = o.beforeSend.bind(o), expiresAfter = o.expiresAfter, origin = o.preparationOrigin && structuredClone(o.preparationOrigin);
     let sent = false;
     try {
       await this.keeping().keeping(
         async (payload) => {
-          await o.beforeSend(toSigned(payload));
+          await beforeSend(toSigned(payload));
           sent = true;
         },
-        () => call({ expiresAfter: o.expiresAfter }),
+        () => this.prepared(action, origin, expiresAfter, () => call({ expiresAfter })),
       );
       return { status: "ok" };
     } catch (err) {

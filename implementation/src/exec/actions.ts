@@ -728,6 +728,7 @@ class JournaledActions implements Actions {
     let reply: Awaited<ReturnType<typeof hl.placeOrder>> | undefined;
     try {
       reply = await hl.placeOrder({
+        preparationOrigin: { episode: ctx.episode, step: ctx.step, attempt: ctx.attempt, operation: K },
         asset: r.market.asset,
         side: o.side,
         size,
@@ -870,6 +871,7 @@ class JournaledActions implements Actions {
     let reply: HlReply | undefined;
     try {
       reply = await send({
+        preparationOrigin: { episode: ctx.episode, step: ctx.step, attempt: ctx.attempt, operation: K },
         expiresAfter: this.now() + EXECUTION.hlExpiresAfterMs,
         beforeSend: (signed) => {
           key = { ...base, signed } as HlSignedKey;

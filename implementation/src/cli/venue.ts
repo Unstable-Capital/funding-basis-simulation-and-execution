@@ -1,4 +1,5 @@
 import { generatePrivateKey as generateDisposableKey, privateKeyToAccount as disposableAccountFromKey } from "viem/accounts";
+import type { HlPreparation } from "../perp/preparation.ts";
 import { ExchangeClient, HttpTransport, InfoClient } from "@nktkas/hyperliquid";
 import { createWalletClient, fallback, formatUnits, http, isAddressEqual, parseEther, parseUnits, zeroAddress, type Account, type Address, type Chain, type PublicClient, type TransactionReceipt, type Transport, type WalletClient } from "viem";
 import { privateKeyToAccount, toAccount, type LocalAccount, type PrivateKeyAccount } from "viem/accounts";
@@ -407,6 +408,7 @@ export function liveVenue(ctx: Context, signer: PrivateKeyAccount, o: { executor
 
 /** One admission callback for every physical write in a live engine venue, including bridge continuation. */
 export interface LiveSubmissionOptions {
+  prepareHyperliquid?: HlPreparation;
   admit: SubmissionAdmission;
   clock?: AdmissionClock;
   evmTimeoutMs?: number;
@@ -415,7 +417,7 @@ export interface LiveSubmissionOptions {
   dispatch?: typeof fetch;
   hyperliquidApiUrl?: string;
 }
-interface LiveSubmissionBoundary { sendRaw: RawSender; hyperliquid: Omit<AdmittedHyperliquidOptions, "network"> }
+interface LiveSubmissionBoundary { prepareHyperliquid?: HlPreparation; sendRaw: RawSender; hyperliquid: Omit<AdmittedHyperliquidOptions, "network"> }
 
 /**
  * Mandatory guarded construction: an absent/invalid callback refuses rather than falling back to liveVenue.
@@ -431,13 +433,13 @@ export function admittedLiveVenue(ctx: Context, signer: PrivateKeyAccount, o: { 
   new AdmittedHyperliquidTransport({ ...hyperliquid, network: "mainnet" });
   const sendRaw = admittedRawSender({ chainId: ctx.chainCfg.chainId, endpoints: ctx.chain.healthy.map(e => e.url), admit,
     ...(clock && { clock }), ...(submission.dispatch && { dispatch: submission.dispatch }), ...(submission.evmTimeoutMs !== undefined && { timeoutMs: submission.evmTimeoutMs }) });
-  return buildLiveVenue(ctx, signer, o, { sendRaw, hyperliquid });
+  return buildLiveVenue(ctx, signer, o, { sendRaw, hyperliquid, ...(submission.prepareHyperliquid && { prepareHyperliquid: submission.prepareHyperliquid }) });
 }
 
 function buildLiveVenue(ctx: Context, signer: PrivateKeyAccount, o: { executor: Address; executorBlock?: bigint }, submission?: LiveSubmissionBoundary): Venue {
   if (ctx.config.mode !== "live") throw new Error('the live venue needs mode "live"');
   const wallet = liveWallet(ctx, signer);
-  const trader = once(async (): Promise<KeyedHyperliquid> => makeLiveTrader(ctx, submission?.hyperliquid));
+  const trader = once(async (): Promise<KeyedHyperliquid> => makeLiveTrader(ctx, submission?.hyperliquid, submission?.prepareHyperliquid));
   return {
     live: true,
     client: ctx.chain.client,
@@ -555,11 +557,11 @@ function makeLiveBridge(ctx: Context, journal: Journal, nonces?: NonceAllocator,
 export function liveTrader(ctx: Context): HyperliquidTrader {
   return makeLiveTrader(ctx);
 }
-function makeLiveTrader(ctx: Context, admission?: Omit<AdmittedHyperliquidOptions, "network">): HyperliquidTrader {
+function makeLiveTrader(ctx: Context, admission?: Omit<AdmittedHyperliquidOptions, "network">, prepare?: HlPreparation): HyperliquidTrader {
   const { HL_ACCOUNT_ADDRESS: account, HL_SIGNER_PRIVATE_KEY: key } = ctx.env;
   if (ctx.config.mode !== "live") throw new Error('trading on Hyperliquid mainnet needs mode "live"');
   if (!account || !key) throw new Error("live trading needs HL_ACCOUNT_ADDRESS and HL_SIGNER_PRIVATE_KEY");
-  return HyperliquidTrader.fromKey("mainnet", account, key, admission ? { admission } : {});
+  return HyperliquidTrader.fromKey("mainnet", account, key, { ...(admission && { admission }), ...(prepare && { prepare }) });
 }
 
 /**
