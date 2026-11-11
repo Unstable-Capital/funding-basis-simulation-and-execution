@@ -3,7 +3,7 @@ import { encodeExecutionJson, decodeExecutionJson } from "./finite-execution-jso
 import type { Config } from "../config/schema.ts";
 import { existsSync } from "node:fs";
 import { join } from "node:path";
-import { keccak256, parseTransaction, recoverTransactionAddress, serializeTransaction, parseUnits, erc20Abi, type Hex, type TransactionSerialized } from "viem";
+import { keccak256, parseTransaction, recoverTransactionAddress, serializeTransaction, parseUnits, erc20Abi, zeroAddress, type Hex, type TransactionSerialized } from "viem";
 import { fold } from "../engine/episode.ts";
 import { configHash, episodeEntrySchema, type EpisodeEntry } from "../engine/types.ts";
 import type { GroupAdmission, GroupAdmissionRequest } from "../engine/group-admission.ts";
@@ -11,9 +11,10 @@ import type { BaseTxKey } from "../chain/txlane.ts";
 import type { EvmPreparation, EvmPreparationReceipt, PreparedEvmRequest } from "../exec/evm-preparation.ts";
 import { SubmissionDeniedError } from "../exec/admission.ts";
 import { leverageExecutorAbi } from "../executor/artifact.ts";
-import { morphoBlueAbi, oracleAbi } from "../markets/morpho/abi.ts";
-import { MORPHO_BLUE } from "../markets/morpho/adapter.ts";
-import { FinitePlanReservations, assertFinitePlanReservations } from "./finite-stage-groups.ts";
+import { morphoBlueAbi, oracleAbi, irmAbi } from "../markets/morpho/abi.ts";
+import { accrue, toAssetsUp } from "../markets/morpho/math.ts";
+import { MORPHO_BLUE, withInterestBuffer } from "../markets/morpho/adapter.ts";
+import { FinitePlanReservations, assertFinitePlanReservationsOwnership } from "./finite-stage-groups.ts";
 import { BaseNativeCostSource, preparedEvmEncoding, type BaseNativeQuote } from "./base-native-costs.ts";
 import { BaseFundingStateSource, type BaseFundingPolicy, type BaseFundingState } from "./base-funding-state.ts";
 import { BaseReceiptCostSource, type BaseReceiptCostObservation } from "./base-receipt-costs.ts";
@@ -21,7 +22,8 @@ import { readPinnedBaseExposure, type BaseExposureObservation } from "./base-exp
 import { nativeCostClient } from "./native-cost-rpc.ts";
 import { byteHash, equal, jsonLine, publishJson, readExactFile } from "./finite-storage-io.ts";
 import { checkBaseFunding, checkBaseRequest, preparedBasePolicySchema, type PreparedBasePolicy } from "./prepared-base-checks.ts";
-import { checkPreparedPlan } from "./prepared-plan-checks.ts";
+import { checkPreparedPlan, checkPreparedCleanupPlan } from "./prepared-plan-checks.ts";
+import { checkBaseCleanupRequest, checkBaseCleanupFunding } from "./prepared-base-cleanup.ts";
 import { parseUtc, usd, usdString } from "./primitives.ts";
 import type { Anchor, Artifact, ChildAllocation, GroupReservation, NativeLiability } from "./types.ts";
 import type { FiniteStorageSession } from "./finite-storage.ts";
@@ -31,13 +33,18 @@ type Options = ConstructorParameters<typeof FinitePlanReservations>[0];
 interface Preparation {
   schemaVersion: 1; kind: "finite-prepared-base.v1"; groupId: string; allocationId: string;
   request: PreparedEvmRequest; admissionJson: string; planEvidence: Artifact; policy: Artifact;
+  /** Absent only for legacy ordinary preparations. Both immutable cleanup references are required together. */
+  cleanup?: { programEvidence: Artifact; admissionEvidence: Artifact };
   native: BaseNativeQuote; funding: BaseFundingState;
-  originalSizing: null | { block: { number: string; hash: Hex; timestampSeconds: string }; positionCollateral: string; walletCollateral: string; oraclePrice: string };
+  originalSizing: null | { block: { number: string; hash: Hex; timestampSeconds: string }; positionCollateral: string; walletCollateral: string; oraclePrice: string;
+    borrowShares?: string; debt?: string; walletLoan?: string };
   executor: { blockHash: Hex; codeHash: Hex; owner: string; morpho: string; routers: string[] };
   predecessors: { prepared: Artifact; key: BaseTxKey; receipt: BaseReceiptCostObservation }[];
   notAfterUtcMs: number; freshnessBootId: string; freshnessUntilMonotonicNs: string; economicUsd: string; ceilingUsd: string; nativeLiabilities: NativeLiability[];
 }
 type Indexed = { ref: Artifact; value: Preparation; seq: number };
+type Held = Pick<ReturnType<FinitePlanReservations["resolve"]>, "ledger" | "group" | "allocation" | "episode" | "original" | "evidence"> &
+  { purpose: "ordinary" | "cleanup"; saved: { nativeEnvelope: BaseNativeQuote } };
 const KIND = "finite-prepared-base", branded = new WeakSet<object>();
 const fail = (): never => { throw new SubmissionDeniedError("verification-failed"); };
 const check = (x: unknown): void => { if (!x) fail(); };
@@ -48,11 +55,16 @@ const freshness = (a: GroupAdmissionRequest, maxAge: number) => {
   return Math.min(a.readWindow!.startedAtMs, a.snapshot.prices.ts, a.snapshot.hlAt!) + maxAge;
 };
 const attempt = (r: PreparedEvmRequest) => `${r.origin.episode}/${r.origin.step}/${r.origin.attempt}`;
+const cleanupOrigin = (r: PreparedEvmRequest) => ({ episode: r.origin.episode, step: r.origin.step, attempt: r.origin.attempt });
 const signedKey = (r: PreparedEvmRequest, k: BaseTxKey) => ({ kind: "evm" as const, chainId: r.chainId, account: r.account, nonce: String(k.nonce), transactionHash: k.hash });
 
 /** Gate integration accepts only a constructed, same-owner registrar; callers cannot supply a verification flag. */
 export function assertFiniteEvmRegistrar(value: FiniteEvmRegistrar, session: FiniteStorageSession, lifecycle: LifecycleController): void {
   check(branded.has(value) && Object.getPrototypeOf(value) === FiniteEvmRegistrar.prototype); value.assertBinding(session, lifecycle);
+}
+/** Identity-only gate composition. Every physical request still resolves its original purpose and permit. */
+export function assertFiniteEvmRegistrarOwnership(value: FiniteEvmRegistrar, session: FiniteStorageSession, lifecycle: LifecycleController): void {
+  check(branded.has(value) && Object.getPrototypeOf(value) === FiniteEvmRegistrar.prototype); value.assertOwnershipBinding(session, lifecycle);
 }
 export class FiniteEvmRegistrar {
   readonly groupAdmission!: GroupAdmission;
@@ -74,7 +86,7 @@ export class FiniteEvmRegistrar {
       evidenceDirectory: input.evidenceDirectory, sample: input.sample,
       rpc: Object.freeze({ url: rpc.url, dispatch: rpc.dispatch ?? fetch }), nativePolicy: freeze(structuredClone(input.nativePolicy)) });
     this.#groups = reservations ?? new FinitePlanReservations(input);
-    assertFinitePlanReservations(this.#groups, input, captured);
+    assertFinitePlanReservationsOwnership(this.#groups, input, captured);
     this.#o = Object.freeze({ ...captured, sample: captured.sample.bind(input) });
     this.#journal = this.#o.session.journal; this.#ledger = this.#o.session.ledger; this.#store = this.#o.session.store;
     const ref = this.#groups.policy.preparedEvmPolicyArtifact; check(ref); this.#policyRef = freeze(structuredClone(ref!));
@@ -96,6 +108,35 @@ export class FiniteEvmRegistrar {
     try { check(session === this.#o.session && lifecycle === this.#o.lifecycle); this.#groups.assertBinding(session, lifecycle, this.#o.evidenceDirectory);
     check(byteHash(readExactFile(this.#policyRef.path, 64 << 10)) === this.#policyRef.sha256); } catch { fail(); }
   }
+  assertOwnershipBinding(session: FiniteStorageSession, lifecycle: LifecycleController): void {
+    try { check(session === this.#o.session && lifecycle === this.#o.lifecycle); this.#groups.assertOwnershipBinding(session, lifecycle, this.#o.evidenceDirectory);
+      check(byteHash(readExactFile(this.#policyRef.path, 64 << 10)) === this.#policyRef.sha256); } catch { fail(); }
+  }
+  #assertPurpose(cleanup: boolean): void {
+    if (cleanup) this.assertOwnershipBinding(this.#o.session, this.#o.lifecycle);
+    else this.assertBinding(this.#o.session, this.#o.lifecycle);
+  }
+  #resolve(r: PreparedEvmRequest, cleanup?: Preparation["cleanup"]): Held {
+    if (cleanup) {
+      const held = this.#groups.resolveCleanup(cleanupOrigin(r), cleanup.admissionEvidence);
+      check(held.allocation.allocationId === "base-flat" && equal(cleanup.programEvidence, held.programEvidence));
+      return { ...held, original: held.admission, evidence: held.programEvidence, saved: { nativeEnvelope: held.program.nativeEnvelope } };
+    }
+    return { ...this.#groups.resolve(r.origin.episode, r.origin.step), purpose: "ordinary" as const };
+  }
+  #checkPlan(r: PreparedEvmRequest, admission: GroupAdmissionRequest, entries: readonly EpisodeEntry[], cleanup: boolean, key?: BaseTxKey): void {
+    (cleanup ? checkPreparedCleanupPlan : checkPreparedPlan)(r, admission, entries, key);
+    if (cleanup) checkBaseCleanupRequest(r, this.#policy, (admission.episode.config as Config).execution);
+    else checkBaseRequest(r, this.#policy);
+  }
+  #economics(r: PreparedEvmRequest, funding: BaseFundingState, a: GroupAdmissionRequest, cleanup: boolean) {
+    return cleanup ? checkBaseCleanupFunding(r, funding, this.#policy, this.#groups.policy, (a.episode.config as Config).execution)
+      : checkBaseFunding(r, funding, this.#policy, this.#groups.policy);
+  }
+  #prior(group: GroupReservation, episode: string) {
+    const entries = group.purpose === "cleanup" ? this.#journal.actions("episode").flatMap(a => a.steps.map(e => episodeEntrySchema.parse(e))) : this.#entries(episode);
+    return entries.filter(e => e.phase === "intent" && e.seq > group.stateAnchor.seq).sort((a, b) => a.seq - b.seq);
+  }
   revoke(): void { this.#groups.revoke(); }
   #now(): number { return parseUtc(this.#o.lifecycle.dispatchClock().utc); }
   #anchor(): Anchor { const s = this.#journal.finiteSnapshot(this.#o.session); return { seq: s.seq, prefixSha256: s.floor.sha256, observedAt: new Date(this.#now()).toISOString() }; }
@@ -107,12 +148,18 @@ export class FiniteEvmRegistrar {
       const bytes = readExactFile(ref.path, 2 << 20); check(byteHash(bytes) === ref.sha256);
       const value = JSON.parse(bytes.toString("utf8")) as Preparation;
       check(value.schemaVersion === 1 && value.kind === ref.kind && equal(value.policy, this.#policyRef));
+      if (value.cleanup) {
+        const admission = value.cleanup.admissionEvidence, raw = readExactFile(admission.path, 3 << 20), saved = JSON.parse(raw.toString("utf8"));
+        check(admission.kind === "finite-cleanup-admission.v1" && byteHash(raw) === admission.sha256 && saved.schemaVersion === 1 && saved.kind === admission.kind &&
+          saved.allocationId === "base-flat" && saved.engineRequestJson === value.admissionJson && equal(saved.programEvidence, value.cleanup.programEvidence) &&
+          equal(value.planEvidence, value.cleanup.programEvidence) && value.allocationId === "base-flat");
+      }
       return { ref, value: freeze(value), seq: e.seq };
     });
   }
   #publish(value: Preparation): Artifact {
     const bytes = jsonLine(value), sha256 = byteHash(bytes), name = `prepared-${sha256}.json`, path = join(this.#o.evidenceDirectory, name);
-    if (!existsSync(path)) publishJson(this.#o.evidenceDirectory, name, value, true, () => this.assertBinding(this.#o.session, this.#o.lifecycle));
+    if (!existsSync(path)) publishJson(this.#o.evidenceDirectory, name, value, true, () => this.#assertPurpose(!!value.cleanup));
     check(readExactFile(path, 2 << 20).equals(bytes)); return { path, sha256, kind: value.kind };
   }
   /** All indexed preparations consume slots and economic/native envelopes, even if signing never happened. */
@@ -120,18 +167,26 @@ export class FiniteEvmRegistrar {
     check(values.length <= allocation.maximumAttempts);
     check(values.reduce((n, v) => n + usd(v.ceilingUsd), 0n) <= usd(allocation.ceilingUsd!));
     const op = values[0]?.request.origin.operation; check(op && op !== "settlement"); if (!op || op === "settlement") throw new Error();
-    check(values.reduce((n, v) => n + usd(v.economicUsd), 0n) <= usd(this.#groups.policy.operations[op].economicCeilingUsd));
+    const cap = group.purpose === "cleanup" ? this.#groups.policy.cleanup.program?.base : this.#groups.policy.operations[op];
+    check(cap && (group.purpose !== "cleanup" || allocation.allocationId === "base-flat" && values.every(v => v.cleanup && v.request.origin.operation === "resizeLong")));
+    check(values.reduce((n, v) => n + usd(v.economicUsd), 0n) <= usd(cap!.economicCeilingUsd));
+    // Do not consume the last slot on authorization when the known close would then have no slot.
+    if (group.purpose === "cleanup") for (const v of values) {
+      const remaining = v.request.origin.total! - v.request.origin.ordinal! - 1;
+      const later = values.filter(x => attempt(x.request) === attempt(v.request) && x.request.origin.ordinal! > v.request.origin.ordinal!).length;
+      check(values.length + Math.max(0, remaining - later) <= allocation.maximumAttempts);
+    }
     check(values.reduce((n, v) => n + BigInt(v.nativeLiabilities[0]!.ceilingUnits), 0n) <= BigInt(allocation.nativeLiabilities[0]!.ceilingUnits));
     const indexed = new Set(values.map(v => v.request.requestSha256));
     const bound = events.filter(e => e.payload.type === "allocation-bound" && e.payload.groupId === group.groupId && e.payload.allocationId === allocation.allocationId);
     check(bound.every(e => e.payload.type === "allocation-bound" && e.payload.attemptId.startsWith("prepared-") && indexed.has(e.payload.attemptId.slice(9))));
   }
-  #seal(value: Preparation, ref?: Artifact): ReturnType<FinitePlanReservations["resolve"]> {
-    this.assertBinding(this.#o.session, this.#o.lifecycle);
+  #seal(value: Preparation, ref?: Artifact): Held {
+    this.#assertPurpose(!!value.cleanup);
     const { session, lifecycle } = this.#o, before = this.#journal.finiteSnapshot(session), control = lifecycle.snapshot();
     const supplied = this.#o.sample(); if (supplied instanceof Promise) { void supplied.catch(() => {}); return fail(); }
     const sample = structuredClone(supplied);
-    const held = this.#groups.resolve(value.request.origin.episode, value.request.origin.step), p = held.ledger;
+    const held = this.#resolve(value.request, value.cleanup), p = held.ledger;
     check(value.groupId === held.group.groupId && value.allocationId === held.allocation.allocationId && equal(value.planEvidence, held.evidence));
     const clock = lifecycle.dispatchClock();
     check(clock.bootId === value.freshnessBootId && BigInt(clock.monotonicNs) < BigInt(value.freshnessUntilMonotonicNs));
@@ -149,28 +204,29 @@ export class FiniteEvmRegistrar {
     this.#validate(value, held, indices);
     // resolve just verified the durable lifecycle. No callback ran during the pure semantic checks above.
     check(equal(control, lifecycle.snapshot()));
-    lifecycle.assertDispatch("ordinary", structuredClone(sample), new Date(value.notAfterUtcMs).toISOString());
+    lifecycle.assertDispatch(held.purpose, structuredClone(sample), new Date(value.notAfterUtcMs).toISOString());
     const stage = p.projection.stages.find(s => s.stageId === session.binding().stageId)!;
     lifecycle.assertDispatchBinding(this.#store, session.writer(), stage.origin.manifest, stage.manifest.sha256, stage.origin.manifestIntentSha256);
     check(equal(lifecycle.snapshot(), control)); this.#store.assertCurrent(session, control); this.#ledger.assertCurrentHead(session, p.head);
-    check(equal(before, this.#journal.finiteSnapshot(session))); this.assertBinding(session, lifecycle);
+    check(equal(before, this.#journal.finiteSnapshot(session))); this.#assertPurpose(!!value.cleanup);
     const endClock = lifecycle.dispatchClock();
     check(this.#now() < value.notAfterUtcMs && endClock.bootId === value.freshnessBootId && BigInt(endClock.monotonicNs) < BigInt(value.freshnessUntilMonotonicNs));
     return held;
   }
-  #validate(v: Preparation, held: ReturnType<FinitePlanReservations["resolve"]>, indices: Indexed[]): void {
+  #validate(v: Preparation, held: Held, indices: Indexed[]): void {
     const { group, allocation, episode } = held;
     const r = v.request, a = decodeExecutionJson<GroupAdmissionRequest>(v.admissionJson) as GroupAdmissionRequest, entries = this.#entries(r.origin.episode);
     const cfg = a.episode.config as Config, market = cfg.markets[cfg.strategy.market]!, policy = this.#policy.funding;
     check(sameAddress(market.loan.address, policy.loan.address) && market.loan.decimals === policy.loan.decimals &&
       sameAddress(market.collateral.address, policy.collateral.address) && market.collateral.decimals === policy.collateral.decimals &&
       policy.lltvWad === String(parseUnits(String(market.lltv), 18)) && BigInt(this.#policy.maxLtvWad) <= parseUnits((market.lltv * (1 - market.rebalance.lending.emergency)).toFixed(18), 18));
-    preparedEvmEncoding(r); checkBaseRequest(r, this.#policy); checkPreparedPlan(r, a, entries);
+    check(held.purpose === (v.cleanup ? "cleanup" : "ordinary") && (!v.cleanup || configHash(a) === configHash(held.original)));
+    preparedEvmEncoding(r); this.#checkPlan(r, a, entries, !!v.cleanup);
     const { sha256: qh, ...qb } = v.native, { sha256: fh, ...fb } = v.funding;
     check(configHash(qb) === qh && configHash(fb) === fh && v.native.requestSha256 === r.requestSha256 && v.native.policySha256 === this.#groups.policy.nativePolicySha256 &&
       v.funding.requestSha256 === r.requestSha256 && v.funding.nativeQuoteSha256 === qh && v.funding.policySha256 === configHash(this.#funding.policy) && equal(v.native.block, v.funding.block));
     check(v.notAfterUtcMs <= Math.min(r.deadline, v.native.notAfterUtcMs, v.funding.notAfterUtcMs, parseUtc(group.expiresAt), freshness(a, this.#groups.groupAdmission.maxSnapshotAgeMs)));
-    const calculated = checkBaseFunding(r, v.funding, this.#policy, this.#groups.policy);
+    const calculated = this.#economics(r, v.funding, a, !!v.cleanup);
     check(calculated.economicUsd === v.economicUsd && v.nativeLiabilities.length === 1);
     const n = v.nativeLiabilities[0]!, parent = allocation.nativeLiabilities[0]!;
     check(equal({ ...n, ceilingUnits: parent.ceilingUnits }, parent) && n.ceilingUnits === v.native.allowance.totalWei &&
@@ -180,7 +236,7 @@ export class FiniteEvmRegistrar {
     check(BigInt(r.gas) <= BigInt(cap.gas) && BigInt(r.maxFeePerGas) <= BigInt(cap.maxFeePerGas) && BigInt(r.maxPriorityFeePerGas) <= BigInt(cap.maxPriorityFeePerGas) && (r.data.length - 2) / 2 <= cap.calldataBytes);
     check(v.executor.blockHash === v.funding.block.hash && v.executor.codeHash === this.#policy.executorCodeHash && sameAddress(v.executor.owner, this.#policy.funding.owner) &&
       sameAddress(v.executor.morpho, MORPHO_BLUE) && equal(v.executor.routers, this.#policy.routers));
-    const prior = entries.filter(e => e.phase === "intent" && e.seq > group.stateAnchor.seq && (e.data.key.kind !== "baseTx" || e.data.key.hash !== this.#keyFor(v)?.hash));
+    const prior = this.#prior(group, r.origin.episode).filter(e => e.phase === "intent" && (e.data.key.kind !== "baseTx" || e.data.key.hash !== this.#keyFor(v)?.hash));
     check(prior.length === v.predecessors.length);
     for (let i = 0; i < prior.length; i++) {
       const e = prior[i]!, proof = v.predecessors[i]!, receipt = proof.receipt, { sha256, ...body } = receipt;
@@ -188,11 +244,22 @@ export class FiniteEvmRegistrar {
         configHash(body) === sha256 && ["verified", "incomplete"].includes(receipt.status) && receipt.block && receipt.block.confirmations >= 1 && receipt.receipt &&
         BigInt(v.funding.block.number) >= BigInt(receipt.block!.number) && (v.funding.block.number !== receipt.block!.number || v.funding.block.hash === receipt.block!.hash));
       if (e.phase !== "intent") throw new Error();
-      const step = episode.steps.find(s => s.index === e.index)!;
+      const step = fold(this.#entries(e.id)).steps.find(s => s.index === e.index)!;
       const ordinal = step.intents.findIndex(x => x.key.kind === "baseTx" && x.key.hash === proof.key.hash), settled = step.settled.find(x => x.intent === ordinal);
       check(settled && (settled.status === "applied" ? receipt.receipt!.outcome === "success" : receipt.receipt!.outcome === "reverted"));
-      const indexed = indices.find(x => equal(x.ref, proof.prepared)); check(indexed && indexed.value.request.requestSha256 === receipt.requestSha256);
-      checkPreparedPlan(indexed!.value.request, decodeExecutionJson<GroupAdmissionRequest>(indexed!.value.admissionJson), entries, proof.key);
+      const indexed = indices.find(x => equal(x.ref, proof.prepared)); check(indexed && indexed.value.request.requestSha256 === receipt.requestSha256 && indexed.value.groupId === group.groupId);
+      this.#checkPlan(indexed!.value.request, decodeExecutionJson<GroupAdmissionRequest>(indexed!.value.admissionJson), this.#entries(e.id), !!indexed!.value.cleanup, proof.key);
+      if (v.cleanup) {
+        const previous = indexed!.value, rid = `prepared-${previous.request.requestSha256}`, events = held.ledger.projection.events;
+        const bindings = events.filter(x => x.payload.type === "allocation-bound" && x.payload.reservationId === rid);
+        const permits = events.filter(x => x.payload.type === "submission-permitted" && x.payload.reservationId === rid);
+        check(previous.cleanup && equal(previous.cleanup.programEvidence, v.cleanup.programEvidence) && bindings.length === 1 && permits.length === 1);
+        const b = bindings[0]!, p = permits[0]!;
+        check(b.payload.type === "allocation-bound" && p.payload.type === "submission-permitted" && p.payload.purpose === "cleanup" &&
+          b.payload.groupId === group.groupId && b.payload.allocationId === "base-flat" && p.payload.bindingEventSeq === b.eventSeq &&
+          equal(b.payload.signedKey, signedKey(previous.request, proof.key)) && equal(p.payload.signedKey, b.payload.signedKey) &&
+          p.payload.journalIntentAnchor.seq >= e.seq && p.payload.notAfter === new Date(previous.notAfterUtcMs).toISOString());
+      }
     }
     const sizing = r.builder!.sizing!;
     if (sizing.kind === "long-sizing.v1") {
@@ -208,10 +275,24 @@ export class FiniteEvmRegistrar {
         BigInt(sizing.walletCollateral) - supplied === BigInt(v.funding.tokens.collateral.walletUnits));
       check(BigInt(sizing.targetCollateral) * BigInt(v.funding.oraclePrice) / 10n ** 36n <= usd(this.#groups.policy.maxNotionalUsd) / 10n ** 12n);
     }
-    if (sizing.kind !== "long-sizing.v1") check(v.originalSizing === null);
+    if (v.cleanup) {
+      check(sizing.kind === "base-flat-sizing.v1"); if (sizing.kind !== "base-flat-sizing.v1") return fail();
+      const original = v.originalSizing;
+      check(original && original.block.number === String(sizing.sourceBlock) && BigInt(original.block.number) <= BigInt(v.funding.block.number) &&
+        (original.block.number !== v.funding.block.number || original.block.hash === v.funding.block.hash) &&
+        original.positionCollateral === sizing.positionCollateral && original.walletCollateral === "0" && original.walletLoan === sizing.walletLoan &&
+        original.oraclePrice === sizing.oraclePrice && original.borrowShares === sizing.borrowShares && original.debt === sizing.debt &&
+        v.funding.position.suppliedCollateralUnits === sizing.positionCollateral && v.funding.position.borrowShares === sizing.borrowShares &&
+        v.funding.tokens.collateral.walletUnits === "0" && BigInt(v.funding.position.debtAtBlockUnits) > 0n &&
+        BigInt(v.funding.position.debtAtBlockUnits) <= withInterestBuffer(BigInt(sizing.debt)));
+      if (r.builder!.terms.kind === "morpho-authorization") check(!v.funding.executorAuthorized);
+      const own = this.#keyFor(v);
+      check(this.#journal.actions("episode").every(ep => fold(ep.steps.map(e => episodeEntrySchema.parse(e))).open.every(o => own && o.key.kind === "baseTx" && o.key.hash === own.hash)));
+    } else if (sizing.kind !== "long-sizing.v1") check(v.originalSizing === null);
     const sameAttempt = v.predecessors.map(p => indices.find(i => equal(i.ref, p.prepared))!).filter(i => attempt(i.value.request) === attempt(r));
     check(sameAttempt.length === r.origin.ordinal && sameAttempt.every((x, i) => x.value.request.origin.ordinal === i && x.value.request.origin.total === r.origin.total &&
       equal(x.value.request.builder?.sizing, r.builder?.sizing) && (v.originalSizing === null || BigInt(v.originalSizing.block.number) < BigInt(v.predecessors.find(p => equal(p.prepared, x.ref))!.receipt.block!.number)) && x.value.admissionJson === v.admissionJson && v.predecessors.find(p => equal(p.prepared, x.ref))!.receipt.receipt?.outcome === "success"));
+    if (v.cleanup) check(sameAttempt.every(x => x.value.request.builder!.terms.kind === "morpho-authorization"));
     for (const id of allocation.dependsOnAllocationIds) {
       const index = Number(id.slice(5)), record = episode.steps.find(s => s.index === index);
       check(id === `step-${index}` && record?.done && record.intents.length > 0 && record.intents.every(i => { const k = i.key; return k.kind === "baseTx" && v.predecessors.some(p => p.key.hash === k.hash && p.receipt.receipt !== null); }));
@@ -250,7 +331,7 @@ export class FiniteEvmRegistrar {
     } finally { parent.removeEventListener("abort", cancel); clearTimeout(timer); controller.abort(); }
   }
   async #sizingAt(r: PreparedEvmRequest, funding: BaseFundingState, until: number, parent: AbortSignal): Promise<Preparation["originalSizing"]> {
-    const sizing = r.builder!.sizing!; if (sizing.kind !== "long-sizing.v1") return null;
+    const sizing = r.builder!.sizing!; if (sizing.kind !== "long-sizing.v1" && sizing.kind !== "base-flat-sizing.v1") return null;
     const controller = new AbortController(), started = this.#now(), mono = performance.now(), end = Math.min(until, started + this.#policy.funding.maxAcquisitionMs);
     const cancel = () => controller.abort(); parent.addEventListener("abort", cancel, { once: true }); if (parent.aborted) cancel();
     const current = () => check(!controller.signal.aborted && this.#now() >= started && this.#now() < end && performance.now() - mono < end - started);
@@ -262,36 +343,54 @@ export class FiniteEvmRegistrar {
         check(block.number === BigInt(sizing.sourceBlock) && block.number <= BigInt(funding.block.number) && block.hash && block.timestamp > 0n &&
           Number(block.timestamp * 1000n) <= this.#now() && this.#now() - Number(block.timestamp * 1000n) < this.#policy.funding.maxBlockAgeMs);
         const pin = { blockHash: block.hash!, requireCanonical: true } as const;
-        const [position, wallet, price] = await Promise.all([
+        const [position, wallet, price, loan, raw] = await Promise.all([
           client.readContract({ address: MORPHO_BLUE, abi: morphoBlueAbi, functionName: "position", args: [p.marketId as Hex, p.owner as Hex], ...pin }),
           client.readContract({ address: p.collateral.address as Hex, abi: erc20Abi, functionName: "balanceOf", args: [p.owner as Hex], ...pin }),
           client.readContract({ address: funding.params.oracle as Hex, abi: oracleAbi, functionName: "price", ...pin }),
+          sizing.kind === "base-flat-sizing.v1" ? client.readContract({ address: p.loan.address as Hex, abi: erc20Abi, functionName: "balanceOf", args: [p.owner as Hex], ...pin }) : Promise.resolve(null),
+          sizing.kind === "base-flat-sizing.v1" ? client.readContract({ address: MORPHO_BLUE, abi: morphoBlueAbi, functionName: "market", args: [p.marketId as Hex], ...pin }) : Promise.resolve(null),
         ]); current();
+        let cleanup: { borrowShares: string; debt: string; walletLoan: string } | undefined;
+        if (sizing.kind === "base-flat-sizing.v1") {
+          check(raw && loan !== null); if (!raw || loan === null) return fail();
+          const [totalSupplyAssets, totalSupplyShares, totalBorrowAssets, totalBorrowShares, lastUpdate, fee] = raw;
+          check([...raw, ...position, loan, price, wallet].every(x => x >= 0n && x < 2n ** 256n) && lastUpdate > 0n && lastUpdate <= block.timestamp &&
+            totalBorrowAssets <= totalSupplyAssets && position[1] <= totalBorrowShares && fee <= 10n ** 18n);
+          const market = { totalSupplyAssets, totalSupplyShares, totalBorrowAssets, totalBorrowShares, lastUpdate, fee }, params = funding.params;
+          const rate = sameAddress(params.irm, zeroAddress) ? 0n : await client.readContract({ address: params.irm as Hex, abi: irmAbi, functionName: "borrowRateView",
+            args: [{ loanToken: params.loanToken as Hex, collateralToken: params.collateralToken as Hex, oracle: params.oracle as Hex, irm: params.irm as Hex, lltv: BigInt(params.lltv) }, market], ...pin }); current();
+          check(rate >= 0n && rate < 2n ** 256n);
+          const accrued = accrue(market, rate, block.timestamp), debt = toAssetsUp(position[1], accrued.totalBorrowAssets, accrued.totalBorrowShares);
+          check(String(position[1]) === sizing.borrowShares && String(debt) === sizing.debt && String(loan) === sizing.walletLoan);
+          cleanup = { borrowShares: String(position[1]), debt: String(debt), walletLoan: String(loan) };
+        }
         const [named, chain] = await Promise.all([client.getBlock({ blockNumber: block.number! }), client.getChainId()]); current();
         check(chain === 8453 && named.hash === block.hash && named.number === block.number && named.timestamp === block.timestamp &&
           String(position[2]) === sizing.positionCollateral && String(wallet) === sizing.walletCollateral && String(price) === sizing.oraclePrice);
-        return { block: { number: String(block.number), hash: block.hash!, timestampSeconds: String(block.timestamp) }, positionCollateral: String(position[2]), walletCollateral: String(wallet), oraclePrice: String(price) };
+        return { block: { number: String(block.number), hash: block.hash!, timestampSeconds: String(block.timestamp) }, positionCollateral: String(position[2]), walletCollateral: String(wallet), oraclePrice: String(price), ...cleanup };
       })(), abort]);
     } finally { parent.removeEventListener("abort", cancel); clearTimeout(timer); controller.abort(); }
   }
   async #prepare(input: PreparedEvmRequest): Promise<EvmPreparationReceipt> {
     const r = freeze(structuredClone(input)), prior = this.#indices().filter(i => i.value.request.requestSha256 === r.requestSha256);
     if (prior.length) { check(prior.length === 1); this.#seal(prior[0]!.value, prior[0]!.ref); return this.#receipt(prior[0]!.value, prior[0]!.ref); }
-    const a = this.#groups.admittedRequest(r.origin.episode, r.origin.step, r.origin.attempt);
-    const held = this.#groups.resolve(r.origin.episode, r.origin.step), entries = this.#entries(r.origin.episode);
-    checkBaseRequest(r, this.#policy); checkPreparedPlan(r, a!, entries); check(held.episode.open.length === 0);
+    const meta = r.builder?.sizing?.kind === "base-flat-sizing.v1" ? this.#groups.admittedCleanupRequest(cleanupOrigin(r)) : undefined;
+    const cleanup = meta && { programEvidence: this.#groups.resolveCleanup(cleanupOrigin(r), meta.admissionEvidence).programEvidence, admissionEvidence: meta.admissionEvidence };
+    const a = meta?.request ?? this.#groups.admittedRequest(r.origin.episode, r.origin.step, r.origin.attempt);
+    const held = this.#resolve(r, cleanup), entries = this.#entries(r.origin.episode);
+    this.#checkPlan(r, a, entries, !!cleanup); check(held.episode.open.length === 0);
     const initial = this.#journal.finiteSnapshot(this.#o.session), ledger = held.ledger.head;
     const until = Math.min(r.deadline, parseUtc(held.group.expiresAt), freshness(a!, this.#groups.groupAdmission.maxSnapshotAgeMs));
     const boot = this.#o.lifecycle.dispatchClock(), sourceUntil = freshness(a!, this.#groups.groupAdmission.maxSnapshotAgeMs);
     const sourceMonoUntil = a!.readWindow!.startedMonotonicMs + sourceUntil - a!.readWindow!.startedAtMs;
     const freshnessUntilMonotonicNs = String(BigInt(boot.monotonicNs) + BigInt(Math.floor(Math.min(until - this.#now(), sourceMonoUntil - performance.now()) * 1e6)));
     const started = this.#now(), mono = performance.now(), controller = new AbortController();
-    const current = () => { check(!controller.signal.aborted && this.#now() >= started && this.#now() < until && performance.now() < sourceMonoUntil && performance.now() - mono < until - started); this.assertBinding(this.#o.session, this.#o.lifecycle); };
+    const current = () => { check(!controller.signal.aborted && this.#now() >= started && this.#now() < until && performance.now() < sourceMonoUntil && performance.now() - mono < until - started); this.#assertPurpose(!!cleanup); };
     current(); const timer = setTimeout(() => controller.abort(), Math.max(1, Math.min(until - started, sourceMonoUntil - performance.now())));
     try {
     const predecessors: Preparation["predecessors"] = [];
     let floor = BigInt(Math.max(r.builder!.sizing!.sourceBlock, a!.snapshot.prices.block!));
-    for (const e of entries.filter(e => e.phase === "intent" && e.seq > held.group.stateAnchor.seq)) {
+    for (const e of this.#prior(held.group, r.origin.episode)) {
       if (e.phase !== "intent" || e.data.key.kind !== "baseTx") throw new Error(); const key = e.data.key;
       const indexed = this.#indices().filter(i => this.#keyFor(i.value)?.hash === key.hash); check(indexed.length === 1);
       const item = indexed[0]!, receipt = await this.#receipts.observe(item.value.request, key, { minimumConfirmations: 1, signal: controller.signal }); current();
@@ -300,9 +399,10 @@ export class FiniteEvmRegistrar {
       predecessors.push({ prepared: item.ref, key, receipt });
     }
     current(); const native = await this.#native.quote(r, { minimumBlock: floor, notAfterUtcMs: until, signal: controller.signal }); current();
-    const funding = await this.#funding.observe(r, { nativeQuote: native, notAfterUtcMs: until, signal: controller.signal }); current();
+    const funding = await (cleanup ? this.#funding.observeCleanup(r, { nativeQuote: native, notAfterUtcMs: until, signal: controller.signal }) :
+      this.#funding.observe(r, { nativeQuote: native, notAfterUtcMs: until, signal: controller.signal })); current();
     const [executor, originalSizing] = await Promise.all([this.#executorAt(funding, until, controller.signal), this.#sizingAt(r, funding, until, controller.signal)]); current();
-    const economic = checkBaseFunding(r, funding, this.#policy, this.#groups.policy);
+    const economic = this.#economics(r, funding, a, !!cleanup);
     check(BigInt(native.allowance.totalWei) <= BigInt(held.saved.nativeEnvelope.allowance.totalWei));
     const nativeLiabilities = [{ ...held.allocation.nativeLiabilities[0]!, ceilingUnits: native.allowance.totalWei }];
     const nativeUsd = (BigInt(native.allowance.totalWei) * usd(nativeLiabilities[0]!.fxCeilingUsdPerToken!) + 10n ** 18n - 1n) / 10n ** 18n;
@@ -310,7 +410,7 @@ export class FiniteEvmRegistrar {
     const tightenedMono = BigInt(boot.monotonicNs) + BigInt(notAfterUtcMs - parseUtc(boot.utc)) * 1_000_000n;
     const finalMono = tightenedMono < BigInt(freshnessUntilMonotonicNs) ? tightenedMono : BigInt(freshnessUntilMonotonicNs);
     const value: Preparation = freeze({ schemaVersion: 1, kind: "finite-prepared-base.v1", groupId: held.group.groupId, allocationId: held.allocation.allocationId,
-      request: r, admissionJson: encodeExecutionJson(a), planEvidence: held.evidence, policy: this.#policyRef, native, funding, originalSizing, executor, predecessors,
+      request: r, admissionJson: encodeExecutionJson(a), planEvidence: held.evidence, ...(cleanup && { cleanup }), policy: this.#policyRef, native, funding, originalSizing, executor, predecessors,
       notAfterUtcMs, freshnessBootId: boot.bootId, freshnessUntilMonotonicNs: String(finalMono), economicUsd: economic.economicUsd, ceilingUsd: usdString(nativeUsd + usd(economic.economicUsd)), nativeLiabilities });
     check(equal(initial, this.#journal.finiteSnapshot(this.#o.session))); this.#ledger.assertCurrentHead(this.#o.session, ledger);
     this.#seal(value); const ref = this.#publish(value); this.#seal(value);
@@ -326,7 +426,7 @@ export class FiniteEvmRegistrar {
     check(key.kind === "baseTx" && key.hash === keccak256(key.raw) && key.nonce === r.nonce && key.deadline === r.deadline && !key.cancelOf &&
       serializeTransaction(unsigned) === encoding.unsigned && sameAddress(await recoverTransactionAddress({ serializedTransaction: key.raw as TransactionSerialized }), r.account));
     const held = this.#seal(v, ref); check(this.#keyFor(v) && equal(this.#keyFor(v), key));
-    checkPreparedPlan(r, decodeExecutionJson<GroupAdmissionRequest>(v.admissionJson), this.#entries(r.origin.episode), key);
+    this.#checkPlan(r, decodeExecutionJson<GroupAdmissionRequest>(v.admissionJson), this.#entries(r.origin.episode), !!v.cleanup, key);
     const index = this.#indices().find(i => equal(i.ref, ref))!;
     const intent = this.#entries(r.origin.episode).find(e => e.phase === "intent" && e.data.key.kind === "baseTx" && e.data.key.hash === key.hash)!;
     check(index.seq < intent.seq && held.episode.open.some(o => o.key.kind === "baseTx" && o.key.hash === key.hash));
@@ -339,9 +439,9 @@ export class FiniteEvmRegistrar {
     const afterBinding = this.#seal(v, ref), group = afterBinding.group;
     const permits = afterBinding.ledger.projection.events.filter(e => e.payload.type === "submission-permitted" && e.payload.permitId === permitId);
     check(permits.length <= 1);
-    if (permits.length) { const p = permits[0]!.payload; check(p.type === "submission-permitted" && p.reservationId === reservationId && p.bindingEventSeq === b.eventSeq && equal(p.signedKey, k) && p.notAfter === new Date(v.notAfterUtcMs).toISOString()); }
+    if (permits.length) { const p = permits[0]!.payload; check(p.type === "submission-permitted" && p.reservationId === reservationId && p.bindingEventSeq === b.eventSeq && equal(p.signedKey, k) && p.purpose === group.purpose && p.notAfter === new Date(v.notAfterUtcMs).toISOString()); }
     else { this.#ledger.append({ type: "submission-permitted", permitId, reservationId, bindingEventSeq: b.eventSeq,
-      journalIntentAnchor: this.#anchor(), signedKey: k, purpose: "ordinary", leaseGeneration: group.leaseGeneration, notAfter: new Date(v.notAfterUtcMs).toISOString() }, new Date(this.#now()).toISOString(), this.#anchor()); }
+      journalIntentAnchor: this.#anchor(), signedKey: k, purpose: group.purpose, leaseGeneration: group.leaseGeneration, notAfter: new Date(v.notAfterUtcMs).toISOString() }, new Date(this.#now()).toISOString(), this.#anchor()); }
     this.#seal(v, ref);
   }
   /** Crash after key fsync: reuse only the indexed preparation and original signed key/deadline. Never sign here. */
@@ -449,7 +549,7 @@ export class FiniteEvmRegistrar {
     try {
       const items = this.#indices().filter(i => this.#keyFor(i.value)?.raw === raw); check(items.length === 1); const i = items[0]!, v = i.value;
       check(v.groupId === group.groupId && v.allocationId === allocation.allocationId); const held = this.#seal(v, i.ref);
-      const key = this.#keyFor(v)!; checkPreparedPlan(v.request, decodeExecutionJson<GroupAdmissionRequest>(v.admissionJson), this.#entries(v.request.origin.episode), key);
+      const key = this.#keyFor(v)!; this.#checkPlan(v.request, decodeExecutionJson<GroupAdmissionRequest>(v.admissionJson), this.#entries(v.request.origin.episode), !!v.cleanup, key);
       const event = held.ledger.projection.events.find(e => e.payload.type === "allocation-bound" && e.payload.reservationId === `prepared-${v.request.requestSha256}`);
       check(event?.payload.type === "allocation-bound"); if (event?.payload.type !== "allocation-bound") throw new Error();
       check(equal(event.payload.signedKey, signedKey(v.request, key)) && event.payload.ceilingUsd === v.ceilingUsd && equal(event.payload.nativeLiabilities, v.nativeLiabilities));

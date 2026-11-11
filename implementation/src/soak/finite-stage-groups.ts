@@ -80,6 +80,12 @@ export function assertFinitePlanReservations(value: FinitePlanReservations, inpu
   value.assertBinding(captured.session, captured.lifecycle, captured.evidenceDirectory, input, captured);
 }
 
+/** Identity-only composition for explicitly purpose-checked registrars. Never restores ordinary admission. */
+export function assertFinitePlanReservationsOwnership(value: FinitePlanReservations, input: FinitePlanReservationOptions, captured: FinitePlanReservationOptions = input): void {
+  check(branded.has(value) && Object.getPrototypeOf(value) === FinitePlanReservations.prototype);
+  value.assertOwnershipBinding(captured.session, captured.lifecycle, captured.evidenceDirectory, input, captured);
+}
+
 export class FinitePlanReservations {
   readonly groupAdmission!: GroupAdmission;
   readonly policy!: Readonly<FiniteGroupPolicy>;

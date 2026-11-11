@@ -8,7 +8,7 @@ import { byteHash, equal, readExactFile } from "./finite-storage-io.ts";
 import { LifecycleController, type SafetySample } from "./lifecycle.ts";
 import { parseUtc } from "./primitives.ts";
 import { verifyRepaymentIntent } from "./engine-evm-semantics.ts";
-import { assertFiniteEvmRegistrar, type FiniteEvmRegistrar } from "./finite-evm-registrar.ts";
+import { assertFiniteEvmRegistrarOwnership, type FiniteEvmRegistrar } from "./finite-evm-registrar.ts";
 import type { Anchor } from "./types.ts";
 
 const check = (ok: unknown): void => { if (!ok) throw new SubmissionDeniedError("verification-failed"); };
@@ -25,7 +25,7 @@ export function finiteEngineEvmAdmission(options: {
   const { session, lifecycle } = options, sample = options.sample.bind(options);
   assertFiniteSession(session); check(lifecycle instanceof LifecycleController);
   const registrar = options.registrar;
-  if (registrar) assertFiniteEvmRegistrar(registrar, session, lifecycle);
+  if (registrar) assertFiniteEvmRegistrarOwnership(registrar, session, lifecycle);
   const verifyPrepared = registrar?.verifyPhysical.bind(registrar);
   const journal = session.journal, ledger = session.ledger, store = session.store, binding = session.binding();
   const readClock = () => { try { return lifecycle.dispatchClock(); } catch { throw new SubmissionDeniedError("verification-failed"); } };

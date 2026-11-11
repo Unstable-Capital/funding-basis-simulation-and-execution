@@ -11,6 +11,13 @@ import type { BaseTxKey } from "../chain/txlane.ts";
 const check = (x: unknown): void => { if (!x) throw Error("finite-base:plan-mismatch"); };
 const same = (a: unknown, b: unknown) => configHash(a) === configHash(b);
 export function checkPreparedPlan(r: PreparedEvmRequest, admission: GroupAdmissionRequest, entries: readonly EpisodeEntry[], key?: BaseTxKey): void {
+  checkPlan(r, admission, entries, key, false);
+}
+/** Narrow full-loan close only; calldata/funding, original source and execution authority are checked separately. */
+export function checkPreparedCleanupPlan(r: PreparedEvmRequest, admission: GroupAdmissionRequest, entries: readonly EpisodeEntry[], key?: BaseTxKey): void {
+  checkPlan(r, admission, entries, key, true);
+}
+function checkPlan(r: PreparedEvmRequest, admission: GroupAdmissionRequest, entries: readonly EpisodeEntry[], key: BaseTxKey | undefined, cleanup: boolean): void {
   const { requestSha256, ...body } = admission; check(configHash(body) === requestSha256);
   const ep = admission.episode, o = r.origin, next = admission.next;
   check(o.episode === ep.id && o.step === next.index && o.attempt === next.attempt && o.operation === next.step.kind &&
@@ -24,7 +31,18 @@ export function checkPreparedPlan(r: PreparedEvmRequest, admission: GroupAdmissi
   const L = m.lltv * (1 - m.rebalance.lending.target), sizing = r.builder?.sizing, step = next.step, done = stepProgress(existing);
   const u = (x: number, d: number) => { check(Number.isFinite(x) && x >= 0); return String(parseUnits(x.toFixed(d), d)); };
   check(sizing && sizing.sourceBlock >= admission.snapshot.prices.block! && !admission.snapshot.down.base && !admission.snapshot.down.hl);
-  if (sizing?.kind === "long-sizing.v1") {
+  if (cleanup) {
+    check(ep.goal.kind === "flat" && ep.goal.consolidate !== true && ep.plan.kind === "flat" && step.kind === "resizeLong" && step.collateral === 0 &&
+      !done.swapped && ep.staged.chainUsd === 0 && ep.staged.hlUsd === 0 && sizing?.kind === "base-flat-sizing.v1");
+    if (sizing?.kind !== "base-flat-sizing.v1") throw Error("finite-base:plan-mismatch");
+    const raw = admission.snapshot.balances.lendingPosition, terms = r.builder!.terms;
+    check(raw && typeof raw.collateral === "bigint" && typeof raw.debt === "bigint" && typeof raw.borrowShares === "bigint" &&
+      raw.collateral > 0n && raw.debt > 0n && raw.borrowShares > 0n && s.walletCollateral === 0 &&
+      sizing.positionCollateral === String(raw.collateral) && sizing.borrowShares === String(raw.borrowShares) && BigInt(sizing.debt) > 0n &&
+      sizing.walletCollateral === "0" && sizing.walletSale === "0" && sizing.fullRepaymentRequired === null &&
+      (o.total === 1 || o.total === 2) &&
+      (terms.kind === "morpho-authorization" ? o.ordinal === 0 && o.total === 2 : terms.kind === "executor-close" && o.ordinal === o.total! - 1));
+  } else if (sizing?.kind === "long-sizing.v1") {
     check(step.kind === "resizeLong" && !done.swapped); if (step.kind !== "resizeLong") throw Error();
     const equity = ep.goal.kind === "start" ? Math.max(0, Math.min((pre.wallet ?? 0) - ep.staged.chainUsd, (step.collateral - s.collateral) * s.oracle * (1 - L))) : 0;
     check(sizing.targetCollateral === u(step.collateral, m.collateral.decimals) && sizing.targetEquity === u(equity, m.loan.decimals));
