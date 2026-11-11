@@ -1,4 +1,5 @@
 /** Owned finite Base preparation -> durable engine intent -> allocation binding -> physical permit. */
+import { encodeExecutionJson, decodeExecutionJson } from "./finite-execution-json.ts";
 import type { Config } from "../config/schema.ts";
 import { existsSync } from "node:fs";
 import { join } from "node:path";
@@ -159,7 +160,7 @@ export class FiniteEvmRegistrar {
   }
   #validate(v: Preparation, held: ReturnType<FinitePlanReservations["resolve"]>, indices: Indexed[]): void {
     const { group, allocation, episode } = held;
-    const r = v.request, a = JSON.parse(v.admissionJson) as GroupAdmissionRequest, entries = this.#entries(r.origin.episode);
+    const r = v.request, a = decodeExecutionJson<GroupAdmissionRequest>(v.admissionJson) as GroupAdmissionRequest, entries = this.#entries(r.origin.episode);
     const cfg = a.episode.config as Config, market = cfg.markets[cfg.strategy.market]!, policy = this.#policy.funding;
     check(sameAddress(market.loan.address, policy.loan.address) && market.loan.decimals === policy.loan.decimals &&
       sameAddress(market.collateral.address, policy.collateral.address) && market.collateral.decimals === policy.collateral.decimals &&
@@ -191,7 +192,7 @@ export class FiniteEvmRegistrar {
       const ordinal = step.intents.findIndex(x => x.key.kind === "baseTx" && x.key.hash === proof.key.hash), settled = step.settled.find(x => x.intent === ordinal);
       check(settled && (settled.status === "applied" ? receipt.receipt!.outcome === "success" : receipt.receipt!.outcome === "reverted"));
       const indexed = indices.find(x => equal(x.ref, proof.prepared)); check(indexed && indexed.value.request.requestSha256 === receipt.requestSha256);
-      checkPreparedPlan(indexed!.value.request, JSON.parse(indexed!.value.admissionJson), entries, proof.key);
+      checkPreparedPlan(indexed!.value.request, decodeExecutionJson<GroupAdmissionRequest>(indexed!.value.admissionJson), entries, proof.key);
     }
     const sizing = r.builder!.sizing!;
     if (sizing.kind === "long-sizing.v1") {
@@ -309,7 +310,7 @@ export class FiniteEvmRegistrar {
     const tightenedMono = BigInt(boot.monotonicNs) + BigInt(notAfterUtcMs - parseUtc(boot.utc)) * 1_000_000n;
     const finalMono = tightenedMono < BigInt(freshnessUntilMonotonicNs) ? tightenedMono : BigInt(freshnessUntilMonotonicNs);
     const value: Preparation = freeze({ schemaVersion: 1, kind: "finite-prepared-base.v1", groupId: held.group.groupId, allocationId: held.allocation.allocationId,
-      request: r, admissionJson: JSON.stringify(a), planEvidence: held.evidence, policy: this.#policyRef, native, funding, originalSizing, executor, predecessors,
+      request: r, admissionJson: encodeExecutionJson(a), planEvidence: held.evidence, policy: this.#policyRef, native, funding, originalSizing, executor, predecessors,
       notAfterUtcMs, freshnessBootId: boot.bootId, freshnessUntilMonotonicNs: String(finalMono), economicUsd: economic.economicUsd, ceilingUsd: usdString(nativeUsd + usd(economic.economicUsd)), nativeLiabilities });
     check(equal(initial, this.#journal.finiteSnapshot(this.#o.session))); this.#ledger.assertCurrentHead(this.#o.session, ledger);
     this.#seal(value); const ref = this.#publish(value); this.#seal(value);
@@ -325,7 +326,7 @@ export class FiniteEvmRegistrar {
     check(key.kind === "baseTx" && key.hash === keccak256(key.raw) && key.nonce === r.nonce && key.deadline === r.deadline && !key.cancelOf &&
       serializeTransaction(unsigned) === encoding.unsigned && sameAddress(await recoverTransactionAddress({ serializedTransaction: key.raw as TransactionSerialized }), r.account));
     const held = this.#seal(v, ref); check(this.#keyFor(v) && equal(this.#keyFor(v), key));
-    checkPreparedPlan(r, JSON.parse(v.admissionJson), this.#entries(r.origin.episode), key);
+    checkPreparedPlan(r, decodeExecutionJson<GroupAdmissionRequest>(v.admissionJson), this.#entries(r.origin.episode), key);
     const index = this.#indices().find(i => equal(i.ref, ref))!;
     const intent = this.#entries(r.origin.episode).find(e => e.phase === "intent" && e.data.key.kind === "baseTx" && e.data.key.hash === key.hash)!;
     check(index.seq < intent.seq && held.episode.open.some(o => o.key.kind === "baseTx" && o.key.hash === key.hash));
@@ -395,7 +396,7 @@ export class FiniteEvmRegistrar {
           const i = indexed[0]!, v = i.value, r = v.request, reservationId = `prepared-${r.requestSha256}`, permitId = `permit-${r.requestSha256}`;
           check(i.seq < e.seq && v.groupId === held.group.groupId && equal(v.planEvidence, held.evidence) && v.allocationId === `step-${e.index}` && r.origin.episode === origin.episode);
           const { requestSha256, ...body } = r; check(configHash(body) === requestSha256);
-          checkBaseRequest(r, this.#policy); checkPreparedPlan(r, JSON.parse(v.admissionJson), entries, key);
+          checkBaseRequest(r, this.#policy); checkPreparedPlan(r, decodeExecutionJson<GroupAdmissionRequest>(v.admissionJson), entries, key);
           const bound = held.ledger.projection.events.filter(x => x.payload.type === "allocation-bound" && x.payload.reservationId === reservationId);
           const permits = held.ledger.projection.events.filter(x => x.payload.type === "submission-permitted" && x.payload.permitId === permitId);
           check(bound.length === 1 && permits.length === 1);
@@ -448,7 +449,7 @@ export class FiniteEvmRegistrar {
     try {
       const items = this.#indices().filter(i => this.#keyFor(i.value)?.raw === raw); check(items.length === 1); const i = items[0]!, v = i.value;
       check(v.groupId === group.groupId && v.allocationId === allocation.allocationId); const held = this.#seal(v, i.ref);
-      const key = this.#keyFor(v)!; checkPreparedPlan(v.request, JSON.parse(v.admissionJson), this.#entries(v.request.origin.episode), key);
+      const key = this.#keyFor(v)!; checkPreparedPlan(v.request, decodeExecutionJson<GroupAdmissionRequest>(v.admissionJson), this.#entries(v.request.origin.episode), key);
       const event = held.ledger.projection.events.find(e => e.payload.type === "allocation-bound" && e.payload.reservationId === `prepared-${v.request.requestSha256}`);
       check(event?.payload.type === "allocation-bound"); if (event?.payload.type !== "allocation-bound") throw new Error();
       check(equal(event.payload.signedKey, signedKey(v.request, key)) && event.payload.ceilingUsd === v.ceilingUsd && equal(event.payload.nativeLiabilities, v.nativeLiabilities));

@@ -1,4 +1,5 @@
 /** Concrete reservation issuer for the first prefunded, no-bridge stage. No signing or physical submission authority. */
+import { encodeExecutionJson, decodeExecutionJson } from "./finite-execution-json.ts";
 import { join } from "node:path";
 import { existsSync, lstatSync } from "node:fs";
 import { z } from "zod";
@@ -240,7 +241,7 @@ export class FinitePlanReservations {
       const expiry = new Date(Math.min(quote.notAfterUtcMs, requestedUntil)).toISOString();
       lifecycle.assertDispatch("ordinary", this.#sample(), expiry);
       const evidence = this.#store({ schemaVersion: 1, kind: "finite-reserved-plan.v1", groupId: id, planFingerprint: fingerprint,
-        engineRequestJson: JSON.stringify(r), policySha256: this.#policyArtifact.sha256, nativeEnvelope: quote as BaseNativeQuote, syntheticPricing: shape });
+        engineRequestJson: encodeExecutionJson(r), policySha256: this.#policyArtifact.sha256, nativeEnvelope: quote as BaseNativeQuote, syntheticPricing: shape });
       const nativeUsd = (count: number) => usd(quote.allowance.totalUsd) * BigInt(count);
       const cleanup = this.policy.cleanup;
       const requiredExit = usd(cleanup.economicCeilingUsd) + nativeUsd(cleanup.maximumEvmRequests);
@@ -283,7 +284,7 @@ export class FinitePlanReservations {
     const saved = JSON.parse(bytes.toString("utf8")) as ReservedPlan;
     check(saved.schemaVersion === 1 && saved.kind === "finite-reserved-plan.v1" && saved.groupId === group.groupId &&
       saved.policySha256 === this.#policyArtifact.sha256 && saved.planFingerprint === group.planFingerprint);
-    const original = JSON.parse(saved.engineRequestJson) as GroupAdmissionRequest;
+    const original = decodeExecutionJson<GroupAdmissionRequest>(saved.engineRequestJson);
     const { requestSha256, ...body } = original; check(requestSha256 === configHash(body));
     check(this.#identity(original).id === group.groupId && this.#identity(current).id === group.groupId &&
       this.#identity(original).fingerprint === group.planFingerprint && original.journalSequence === group.stateAnchor.seq);

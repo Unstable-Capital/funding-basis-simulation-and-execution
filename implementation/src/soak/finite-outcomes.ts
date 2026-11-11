@@ -1,4 +1,5 @@
 /** Stage-wide, read-only execution collection and conservative cost booking. No send or release authority. */
+import { decodeExecutionJson } from "./finite-execution-json.ts";
 import { lstatSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import { keccak256, parseTransaction, recoverTransactionAddress, serializeTransaction, type TransactionSerialized } from "viem";
@@ -157,7 +158,7 @@ export class FiniteOutcomeCollector {
     const row = rows[0]!; check(row.kind === (base ? "finite-prepared-base" : ref.kind) && row.step === (base ? "prepared" : "indexed") &&
       equal(row.data.artifact, ref) && ref.path === join(this.#o.evidenceDirectory, id + ".json"));
     let v = JSON.parse(this.#artifact(ref).toString("utf8"));
-    if (hl) { check(v.schemaVersion === 1 && v.kind === ref.kind && equal(v.policy, this.#groupPolicy.preparedHlPolicyArtifact) && typeof v.valueJson === "string"); v = JSON.parse(v.valueJson); }
+    if (hl) { check(v.schemaVersion === 1 && v.kind === ref.kind && equal(v.policy, this.#groupPolicy.preparedHlPolicyArtifact) && typeof v.valueJson === "string"); v = decodeExecutionJson<any>(v.valueJson); }
     check(equal(v.policy, base ? this.#groupPolicy.preparedEvmPolicyArtifact : this.#groupPolicy.preparedHlPolicyArtifact));
     const r = v.request as PreparedEvmRequest | PreparedHlRequest, { requestSha256, ...body } = r; check(configHash(body) === requestSha256);
     const intents = this.#rows.filter(e => e.id === r.origin.episode).map(e => episodeEntrySchema.parse(e)).filter(e =>
@@ -359,7 +360,7 @@ export class FiniteOutcomeCollector {
         const retained = [...this.#captured.values()].filter(c => c.value.bindingEventSeq === binding.eventSeq).sort((a, z) => a.seq - z.seq);
         for (const c of retained) { entry.newCostIds.push(...await this.#book(c, binding)); entry.observation = c.ref; }
         const ref = this.#rows.flatMap(e => (e.kind === "finite-prepared-base" || e.kind === "finite-hl-prepared.v1") ? [e.data.artifact as Artifact] : [])
-          .find(r => { let v = JSON.parse(this.#artifact(r).toString("utf8")); if (typeof v.valueJson === "string") v = JSON.parse(v.valueJson); return `prepared-${v.request?.requestSha256}` === b.reservationId; });
+          .find(r => { let v = JSON.parse(this.#artifact(r).toString("utf8")); if (typeof v.valueJson === "string") v = decodeExecutionJson<any>(v.valueJson); return `prepared-${v.request?.requestSha256}` === b.reservationId; });
         check(ref); const prepared = await this.#prepared(ref!); check(same(this.#budgetKey(prepared), b.signedKey) && prepared.groupId === b.groupId && prepared.allocationId === b.allocationId);
         this.#owned(); const before = this.#session!.journal.finiteSnapshot(this.#session!), ledgerBefore = this.#session!.ledger.verifiedProjection().head;
         let observation: Outcome["observation"];

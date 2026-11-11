@@ -1,4 +1,5 @@
 /** Ordinary finite HL owner. Exact preparation, durable permit, physical send and private reply evidence. */
+import { encodeExecutionJson, decodeExecutionJson } from "./finite-execution-json.ts";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { lstatSync, readdirSync } from "node:fs";
 import { join } from "node:path";
@@ -138,11 +139,11 @@ export class FiniteHlRegistrar {
       const bytes = readExactFile(ref.path, MAX_ARTIFACT); check(byteHash(bytes) === ref.sha256);
       const outer = JSON.parse(bytes.toString("utf8"));
       check(outer.schemaVersion === 1 && outer.kind === kind && equal(outer.policy, this.#policyRef) && typeof outer.valueJson === "string");
-      return { ref, value: freeze(JSON.parse(outer.valueJson)) as T, seq: a.steps[0]!.seq };
+      return { ref, value: freeze(decodeExecutionJson<T>(outer.valueJson)), seq: a.steps[0]!.seq };
     });
   }
   #publish<T>(kind: string, value: T): Artifact {
-    const outer = { schemaVersion: 1, kind, policy: this.#policyRef, valueJson: JSON.stringify(value) }, bytes = jsonLine(outer);
+    const outer = { schemaVersion: 1, kind, policy: this.#policyRef, valueJson: encodeExecutionJson(value) }, bytes = jsonLine(outer);
     check(bytes.length <= MAX_ARTIFACT); this.#room(bytes.length, kind === REPLY);
     const sha256 = byteHash(bytes), id = `finite-hl-${sha256}`, ref = { path: join(this.#o.evidenceDirectory, `${id}.json`), sha256, kind };
     // Never adopt an unindexed orphan, even if its bytes match. Only an existing durable index is reusable.
