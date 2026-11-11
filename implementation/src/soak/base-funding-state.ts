@@ -52,9 +52,13 @@ export class BaseFundingStateSource {
     } catch { throw new Error("base-funding:invalid-policy"); }
   }
   async observe(request: PreparedEvmRequest, options: { nativeQuote: Readonly<BaseNativeQuote>; notAfterUtcMs: number; signal?: AbortSignal }): Promise<Readonly<BaseFundingState>> {
-    try { return await this.acquire(request, options); } catch { throw new Error("base-funding:observation-unavailable"); }
+    try { return await this.acquire(request, options, false); } catch { throw new Error("base-funding:observation-unavailable"); }
   }
-  private async acquire(request: PreparedEvmRequest, options: { nativeQuote: Readonly<BaseNativeQuote>; notAfterUtcMs: number; signal?: AbortSignal }): Promise<Readonly<BaseFundingState>> {
+  /** Read-only cleanup facts. This does not relax ordinary observation or any finite registrar/send gate. */
+  async observeCleanup(request: PreparedEvmRequest, options: { nativeQuote: Readonly<BaseNativeQuote>; notAfterUtcMs: number; signal?: AbortSignal }): Promise<Readonly<BaseFundingState>> {
+    try { return await this.acquire(request, options, true); } catch { throw new Error("base-funding:observation-unavailable"); }
+  }
+  private async acquire(request: PreparedEvmRequest, options: { nativeQuote: Readonly<BaseNativeQuote>; notAfterUtcMs: number; signal?: AbortSignal }, cleanup: boolean): Promise<Readonly<BaseFundingState>> {
     const r = freeze(structuredClone(request)), q = freeze(structuredClone(options.nativeQuote)), p = this.policy;
     const { sha256: quoteHash, ...quoteBody } = q;
     check(quoteHash === digest(quoteBody) && q.schemaVersion === 1 && q.kind === "base-native-cost-quote.v1" &&
@@ -66,7 +70,9 @@ export class BaseFundingStateSource {
     check(r.builder && sameAddress(r.account, p.owner) && r.cancelOf === null);
     validateExecutionTerms(r.builder!, r);
     const terms = r.builder!.terms;
-    if (terms.kind === "executor-swap" || r.builder!.sizing?.kind === "base-flat-sizing.v1") throw Error("base-funding:cleanup-not-supported");
+    if (cleanup) check(r.builder!.sizing?.kind === "base-flat-sizing.v1" && r.origin.operation === "resizeLong" &&
+      ["erc20-approval", "morpho-authorization", "executor-close", "executor-swap", "morpho"].includes(terms.kind));
+    else if (terms.kind === "executor-swap" || r.builder!.sizing?.kind === "base-flat-sizing.v1") throw Error("base-funding:cleanup-not-supported");
     let allowance: { token: Address; spender: Address } | null = null;
     const tokens = [p.loan.address, p.collateral.address];
     if (terms.kind === "erc20-approval") {
@@ -75,6 +81,12 @@ export class BaseFundingStateSource {
       allowance = { token: terms.token as Address, spender: terms.spender as Address };
     } else if (terms.kind === "morpho-authorization") {
       check(sameAddress(r.to, MORPHO_BLUE) && sameAddress(terms.owner, p.owner) && sameAddress(terms.executor, p.executor));
+    } else if (terms.kind === "executor-swap") {
+      check(cleanup && sameAddress(r.to, p.executor) && sameAddress(terms.owner, p.owner) && terms.swaps.length === 1 &&
+        sameAddress(terms.tokenOut.address, p.loan.address) && terms.tokenOut.decimals === p.loan.decimals &&
+        sameAddress(terms.swaps[0]!.tokenIn.address, p.collateral.address) && terms.swaps[0]!.tokenIn.decimals === p.collateral.decimals &&
+        sameAddress(terms.swaps[0]!.tokenOut.address, p.loan.address) && terms.swaps[0]!.tokenOut.decimals === p.loan.decimals);
+      allowance = { token: p.collateral.address as Address, spender: p.executor as Address };
     } else {
       check(sameAddress(terms.owner, p.owner) && terms.market.marketId.toLowerCase() === p.marketId.toLowerCase() &&
         sameAddress(terms.market.loan.address, p.loan.address) && sameAddress(terms.market.collateral.address, p.collateral.address) &&
@@ -82,8 +94,8 @@ export class BaseFundingStateSource {
       check(sameAddress(r.to, terms.kind === "morpho" ? MORPHO_BLUE : p.executor));
       if (terms.kind === "morpho") {
         check(sameAddress(terms.receiver, p.owner));
-        // This source does not establish an enforced maximum wallet pull for repayment by shares.
-        check(terms.method !== "repay" || terms.shares === "0");
+        // A share-repayment observation reports the actual allowance; the separate cleanup checker bounds it.
+        check(cleanup ? ["repay", "withdrawCollateral"].includes(terms.method) : terms.method !== "repay" || terms.shares === "0");
         if (terms.method === "repay") allowance = { token: p.loan.address as Address, spender: MORPHO_BLUE };
         if (terms.method === "supplyCollateral") allowance = { token: p.collateral.address as Address, spender: MORPHO_BLUE };
       } else if (terms.kind === "executor-open") {
