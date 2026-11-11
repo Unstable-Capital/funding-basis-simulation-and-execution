@@ -117,17 +117,18 @@ export class BaseNativeCostSource {
     const blockAt = Number(block.timestamp * 1000n);
     check(time(blockAt) && blockAt <= started && started - blockAt < p.maxHeadAgeMs, "stale-head");
     const blockNumber = block.number!;
+    const pin = { blockHash: block.hash!, requireCanonical: true } as const;
     // getL1FeeUpperBound expects UNSIGNED size and adds 68 itself. Passing worst SIGNED size intentionally
     // over-reserves by that padding, including all RLP prefix growth. The oracle remains an estimate, not a theorem.
     const [balance, version, l1, operator, description, decimals, price, sequencer] = await Promise.all([
-      client.getBalance({ address: r.account, blockNumber }),
-      client.readContract({ address: BASE_GAS_ORACLE, abi: oracleAbi, functionName: "version", blockNumber }),
-      client.readContract({ address: BASE_GAS_ORACLE, abi: oracleAbi, functionName: "getL1FeeUpperBound", args: [BigInt(size(encoding.worstSigned))], blockNumber }),
-      client.readContract({ address: BASE_GAS_ORACLE, abi: oracleAbi, functionName: "getOperatorFee", args: [BigInt(r.gas)], blockNumber }),
-      client.readContract({ address: p.ethUsdFeed as Address, abi: feedAbi, functionName: "description", blockNumber }),
-      client.readContract({ address: p.ethUsdFeed as Address, abi: feedAbi, functionName: "decimals", blockNumber }),
-      client.readContract({ address: p.ethUsdFeed as Address, abi: feedAbi, functionName: "latestRoundData", blockNumber }),
-      client.readContract({ address: p.sequencerFeed as Address, abi: feedAbi, functionName: "latestRoundData", blockNumber }),
+      client.getBalance({ address: r.account, ...pin }),
+      client.readContract({ address: BASE_GAS_ORACLE, abi: oracleAbi, functionName: "version", ...pin }),
+      client.readContract({ address: BASE_GAS_ORACLE, abi: oracleAbi, functionName: "getL1FeeUpperBound", args: [BigInt(size(encoding.worstSigned))], ...pin }),
+      client.readContract({ address: BASE_GAS_ORACLE, abi: oracleAbi, functionName: "getOperatorFee", args: [BigInt(r.gas)], ...pin }),
+      client.readContract({ address: p.ethUsdFeed as Address, abi: feedAbi, functionName: "description", ...pin }),
+      client.readContract({ address: p.ethUsdFeed as Address, abi: feedAbi, functionName: "decimals", ...pin }),
+      client.readContract({ address: p.ethUsdFeed as Address, abi: feedAbi, functionName: "latestRoundData", ...pin }),
+      client.readContract({ address: p.sequencerFeed as Address, abi: feedAbi, functionName: "latestRoundData", ...pin }),
     ]); current();
     check(uint(balance) && uint(l1) && uint(operator) && version === p.oracleVersion, "unsupported-fees");
     check(description === "ETH / USD" && Number.isSafeInteger(decimals) && decimals >= 0 && decimals <= 18, "price-identity");
