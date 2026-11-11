@@ -7,6 +7,7 @@ import { assertFiniteSession, type FiniteStorageSession } from "./finite-storage
 import { byteHash, equal, readExactFile } from "./finite-storage-io.ts";
 import { LifecycleController, type SafetySample } from "./lifecycle.ts";
 import { parseUtc } from "./primitives.ts";
+import { verifyRepaymentIntent } from "./engine-evm-semantics.ts";
 import type { Anchor } from "./types.ts";
 
 const check = (ok: unknown): void => { if (!ok) throw new SubmissionDeniedError("verification-failed"); };
@@ -94,18 +95,19 @@ export function finiteEngineEvmAdmission(options: {
         const intents = [...episodes.values()].flatMap(entries => {
           const ep = fold(entries);
           return entries.flatMap(e => e.phase === "intent" && e.data.key.kind === "baseTx" && e.data.key.hash.toLowerCase() === hash.toLowerCase()
-            ? [{ e, key: e.data.key, open: ep.open.some(o => o.key.kind === "baseTx" && o.key.hash.toLowerCase() === hash.toLowerCase()) }] : []);
+            ? [{ e, entries, key: e.data.key, open: ep.open.some(o => o.key.kind === "baseTx" && o.key.hash.toLowerCase() === hash.toLowerCase()) }] : []);
         });
         check(intents.length === 1);
         const intent = intents[0]!;
         check(intent.open && intent.e.seq <= permit.journalIntentAnchor.seq && intent.key.raw === raw && intent.key.nonce === tx.nonce);
-        // Existing executor calls have a selector. A cancellation is explicitly keyed and clears only this account.
-        check(intent.key.cancelOf ? tx.to!.toLowerCase() === account && (!tx.data || tx.data === "0x") : !!tx.data && tx.data.length >= 10);
+        prefix(group!.stateAnchor);
+        const semantics = verifyRepaymentIntent({ raw, account, chainId: request.chainId, admissionAtMs: parseUtc(readClock().utc), entries: intent.entries, intentSeq: intent.e.seq,
+          group: group!, allocation: allocation!, manifest: stage!.origin.manifest });
         const maxAge = stage!.origin.manifest.maxAccountingAgeSeconds * 1000;
         const gasReserves = projection.projection.record!.snapshot.nativeReserves.filter(n => n.chainId === request.chainId &&
           n.network === projection.projection.record!.identity.network && n.asset === "ETH" && n.decimals === 18);
         check(gasReserves.length === 1 && gasReserves[0]!.balanceObservedAt && gasReserves[0]!.valuationExpiresAt && native![0]!.valuationExpiresAt);
-        const notAfter = new Date(Math.min(parseUtc(permit.notAfter), intent.key.deadline,
+        const notAfter = new Date(Math.min(parseUtc(permit.notAfter), intent.key.deadline, semantics.validUntilMs,
           ...(permit.purpose === "ordinary" ? [parseUtc(group!.stateAnchor.observedAt) + maxAge] : []),
           parseUtc(gasReserves[0]!.balanceObservedAt!) + maxAge, parseUtc(gasReserves[0]!.valuationExpiresAt!), parseUtc(native![0]!.valuationExpiresAt!))).toISOString();
         let window = lifecycle.assertDispatch(permit.purpose, observations, notAfter);
