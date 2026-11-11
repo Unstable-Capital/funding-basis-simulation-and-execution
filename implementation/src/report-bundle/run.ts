@@ -13,21 +13,24 @@ import { freezeInputs, type Checkpoint } from "./checkpoint.ts";
 export interface BundleOptions {
   journal: string; logs: string; output: string; account: string; evmAccount: string; network: Network; window: Window;
   collectorMs?: number; build?: string; supervisorMs?: number;
+  /** Aggregate logical file-byte ceiling, including failed temporary publications. */
+  maxBytes?: number;
 }
 export interface Sources { economics: EconomicSources; gaps: GapSources }
 type Status = { status: "complete" | "partial" | "failed" | "skipped"; reason?: string; elapsedMs: number; requests?: number; decodedResponseBytes?: number; files: SavedFile[] };
 /** No arbitrary strings enter public artifacts. All source errors are mapped at their phase boundary. */
 export async function generateBundle(o: BundleOptions, sources: Sources) {
   o = Object.freeze({ journal: o.journal, logs: o.logs, output: o.output, account: o.account, evmAccount: o.evmAccount, network: o.network,
-    window: Object.freeze({ since: o.window.since, until: o.window.until }), collectorMs: o.collectorMs, build: o.build, supervisorMs: o.supervisorMs });
+    window: Object.freeze({ since: o.window.since, until: o.window.until }), collectorMs: o.collectorMs, build: o.build, supervisorMs: o.supervisorMs, maxBytes: o.maxBytes });
   const now = Date.now(), totalMs = o.collectorMs ?? 120_000;
   if (![o.account, o.evmAccount].every(x => /^0x[a-f0-9]{40}$/i.test(x)) || !["mainnet", "testnet"].includes(o.network) ||
     !Number.isSafeInteger(o.window.since) || !Number.isSafeInteger(o.window.until) || o.window.since < 0 || o.window.until < o.window.since || o.window.until > now || o.window.until - o.window.since > ECON_LIMITS.windowMs ||
-    !Number.isSafeInteger(totalMs) || totalMs < 1 || totalMs > 120_000 || o.supervisorMs !== undefined && (!Number.isSafeInteger(o.supervisorMs) || o.supervisorMs < 1 || o.supervisorMs > 300_000) || o.build !== undefined && !/^(?:source|unknown|[a-f0-9]{7,40}(?:-dirty)?)$/.test(o.build)) throw new Error("invalid_bundle_options");
-  const output = new BundleDirectory(o.output), bundleId = randomUUID();
+    !Number.isSafeInteger(totalMs) || totalMs < 1 || totalMs > 120_000 || o.supervisorMs !== undefined && (!Number.isSafeInteger(o.supervisorMs) || o.supervisorMs < 1 || o.supervisorMs > 300_000) ||
+    o.maxBytes !== undefined && (!Number.isSafeInteger(o.maxBytes) || o.maxBytes < 16 << 20 || o.maxBytes > 1024 ** 3) || o.build !== undefined && !/^(?:source|unknown|[a-f0-9]{7,40}(?:-dirty)?)$/.test(o.build)) throw new Error("invalid_bundle_options");
+  const output = new BundleDirectory(o.output, o.maxBytes, o.maxBytes === undefined ? 0 : (8 << 20) + 4096), bundleId = randomUUID();
   const identity = { account: o.account.toLowerCase(), evmAccount: o.evmAccount.toLowerCase(), network: o.network };
   const request = { schema: "lfa-report-request.v1", bundleId, reason: "manual", requestedAt: new Date(now).toISOString(), window: o.window, ...identity,
-    tool: { version: "1", build: o.build ?? "source", node: process.version }, limits: { journalBytes: 64 << 20, collectorMs: totalMs, supervisorMs: o.supervisorMs ?? null, economicsRequests: ECON_LIMITS.requests, economicsResponseBytes: ECON_LIMITS.responseBudgetBytes, gapsRequests: GAP_LIMITS.requests, transactions: 500, orders: 500, gapActions: 500, logFiles: 40, logBytes: 512 << 20, logRows: 500_000 } };
+    tool: { version: "1", build: o.build ?? "source", node: process.version }, limits: { bundleBytes: o.maxBytes ?? null, journalBytes: 64 << 20, collectorMs: totalMs, supervisorMs: o.supervisorMs ?? null, economicsRequests: ECON_LIMITS.requests, economicsResponseBytes: ECON_LIMITS.responseBudgetBytes, gapsRequests: GAP_LIMITS.requests, transactions: 500, orders: 500, gapActions: 500, logFiles: 40, logBytes: 512 << 20, logRows: 500_000 } };
   let checkpoint: Checkpoint | undefined, economicReport: Awaited<ReturnType<typeof collectRunEvidence>> | undefined, gapReport: Awaited<ReturnType<typeof collectExecutionGaps>> | undefined;
   let economics: Status = { status: "skipped", reason: "checkpoint_unavailable", elapsedMs: 0, files: [] }, gaps: Status = { ...economics, files: [] }, health: Status = { ...economics, files: [] };
   const issues: string[] = [], files: SavedFile[] = [];

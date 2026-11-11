@@ -1,5 +1,6 @@
 /**
- * Linux serialization primitive for the future finite writer. INACTIVE: no CLI uses it yet.
+ * Linux serialization primitive used by keyless report-watch and the future finite trading writer.
+ * Its reporting use does not activate finite trading authorization.
  * A fence is not a submission permit, authenticated handoff, or exclusion of legacy journal writers.
  * The inode is permanent; only the kernel releases the lock when its last open description closes.
  */
@@ -164,6 +165,11 @@ export class KernelWriterFence {
       assertCurrentProcessIdentity(this.#owner);
     } catch (e) { this.#poisoned = true; throw normalized(e); }
   }
+  /**
+   * Explicit child inheritance only: pass this descriptor in spawn's stdio array without changing CLOEXEC here.
+   * The child's copy extends the kernel lock's lifetime until child exit; it does not make that child an owner.
+   */
+  descriptorForChild(): number { this.assertCurrent(); return this.#fd; }
   /** No pathname deletion, repair, metadata replacement or explicit unlock. Safe even after identity failure. */
   close(): void {
     if (this.#closed) return;

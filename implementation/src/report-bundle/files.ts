@@ -71,7 +71,9 @@ export interface SavedFile { name: string; bytes: number; sha256: string }
 /** All paths are fixed internal basenames. Publication is exclusive; completion is a separate last file. */
 export class BundleDirectory {
   readonly path: string; #fd: number; #parent: number; #closed = false;
-  constructor(path: string) {
+  #charged = 0;
+  constructor(path: string, private readonly maximumBytes = Number.MAX_SAFE_INTEGER, private readonly terminalReserveBytes = 0) {
+    check(Number.isSafeInteger(maximumBytes) && maximumBytes > 0 && Number.isSafeInteger(terminalReserveBytes) && terminalReserveBytes >= 0 && terminalReserveBytes < maximumBytes);
     check(isAbsolute(path) && resolve(path) === path);
     this.path = path; this.#parent = directory(dirname(path));
     let fd: number | undefined;
@@ -93,18 +95,23 @@ export class BundleDirectory {
   }
   write(name: string, bytes: Buffer, maxBytes = 64 << 20): SavedFile {
     this.assert(); check(/^[a-z0-9][a-z0-9.-]{0,99}$/.test(name) && bytes.length <= maxBytes);
+    const terminal = name === "manifest.json" || name === "complete.json";
+    // Exclusive publication briefly retains BOTH names; a crash can leave both logical file extents.
+    check(this.#charged + 2 * bytes.length <= this.maximumBytes - (terminal ? 0 : this.terminalReserveBytes));
+    // Charge before opening/writing: a failed write may retain a partial temporary file.
+    this.#charged += bytes.length;
     const path = `/proc/self/fd/${this.#fd}/${name}`, tmp = `${path}.pending`;
     const fd = openSync(tmp, C.O_RDWR | C.O_CREAT | C.O_EXCL | C.O_NOFOLLOW, 0o600);
     try {
       fchmodSync(fd, 0o600); writeFileSync(fd, bytes); fsyncSync(fd);
       const held = fstatSync(fd); this.assert();
       check(same(held, lstatSync(tmp)) && !lstatSync(tmp).isSymbolicLink());
-      linkSync(tmp, path);
+      this.#charged += bytes.length; linkSync(tmp, path);
       check(same(held, lstatSync(path)) && !lstatSync(path).isSymbolicLink());
       const observed = Buffer.alloc(bytes.length); let offset = 0;
       while (offset < observed.length) { const n = readSync(fd, observed, offset, observed.length - offset, offset); check(n > 0); offset += n; }
       check(fstatSync(fd).size === bytes.length && observed.equals(bytes));
-      check(same(held, lstatSync(tmp))); unlinkSync(tmp); fsyncSync(this.#fd);
+      check(same(held, lstatSync(tmp))); unlinkSync(tmp); this.#charged -= bytes.length; fsyncSync(this.#fd);
     } finally { closeSync(fd); }
     return { name, bytes: bytes.length, sha256: sha256(bytes) };
   }
