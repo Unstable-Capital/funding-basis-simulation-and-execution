@@ -15,6 +15,9 @@ import type { NonceAllocator } from "../chain/nonce.ts";
 import { startRehearsal } from "../chain/rehearsal.ts";
 import { archiveRpc, createPinnedReader, PinnedReader, readYourWrites, redactUrl, redactUrls, viemChain, type ReadFloor } from "../chain/rpc.ts";
 import { sendCalls, type TxFees } from "../chain/send.ts";
+import { admittedRawSender, type RawSender } from "../chain/admitted-send.ts";
+import { SubmissionDeniedError, type AdmissionClock, type SubmissionAdmission } from "../exec/admission.ts";
+import { AdmittedHyperliquidTransport, type AdmittedHyperliquidOptions } from "../perp/admitted-transport.ts";
 import { bindWallet } from "../config/data-dir.ts";
 import type { Config } from "../config/schema.ts";
 import { deployExecutor, prepareRouters, verifyExecutor } from "../executor/executor.ts";
@@ -86,6 +89,8 @@ export interface VenueChain {
    * sends nothing still runs, e.g. a close with nothing open).
    */
   wallet: LocalWallet;
+  /** Explicit per-dispatch admission, shared with the live bridge. Absent for legacy/rehearsal venues. */
+  sendRaw?: RawSender;
   /**
    * Pinned reads (chain/rpc.ts PinnedReader) over the chain's RPCs, each endpoint its own client: live every healthy
    * one in priority order, on a rehearsal the fork. waitMs is its default 10 s (P6b constraint): the engine and the
@@ -397,9 +402,42 @@ async function rehearseThenExecuteAs(
  * it after the rehearsal; the daemon (P7b) builds it directly, with the executor state records.
  */
 export function liveVenue(ctx: Context, signer: PrivateKeyAccount, o: { executor: Address; executorBlock?: bigint }): Venue {
+  return buildLiveVenue(ctx, signer, o);
+}
+
+/** One admission callback for every physical write in a live engine venue, including bridge continuation. */
+export interface LiveSubmissionOptions {
+  admit: SubmissionAdmission;
+  clock?: AdmissionClock;
+  evmTimeoutMs?: number;
+  hyperliquidTimeoutMs?: number;
+  /** Explicit dispatcher/URL substitution is for local qualification; the CLI does not expose these. */
+  dispatch?: typeof fetch;
+  hyperliquidApiUrl?: string;
+}
+interface LiveSubmissionBoundary { sendRaw: RawSender; hyperliquid: Omit<AdmittedHyperliquidOptions, "network"> }
+
+/**
+ * Mandatory guarded construction: an absent/invalid callback refuses rather than falling back to liveVenue.
+ * This connects transports, not budget/lifecycle semantics. The supplied callback must implement those gates.
+ */
+export function admittedLiveVenue(ctx: Context, signer: PrivateKeyAccount, o: { executor: Address; executorBlock?: bigint }, submission: LiveSubmissionOptions): Venue {
+  if (ctx.config.mode !== "live" || !submission || typeof submission.admit !== "function") throw new SubmissionDeniedError("invalid-request");
+  const admit = submission.admit;
+  const clock = submission.clock && { utc: submission.clock.utc.bind(submission.clock), monotonic: submission.clock.monotonic.bind(submission.clock) };
+  const hyperliquid = Object.freeze({ admit, ...(clock && { clock }), ...(submission.dispatch && { dispatch: submission.dispatch }),
+    ...(submission.hyperliquidTimeoutMs !== undefined && { timeoutMs: submission.hyperliquidTimeoutMs }), ...(submission.hyperliquidApiUrl !== undefined && { apiUrl: submission.hyperliquidApiUrl }) });
+  // Validate even the lazy trader/bridge's boundary before returning an apparently guarded venue.
+  new AdmittedHyperliquidTransport({ ...hyperliquid, network: "mainnet" });
+  const sendRaw = admittedRawSender({ chainId: ctx.chainCfg.chainId, endpoints: ctx.chain.healthy.map(e => e.url), admit,
+    ...(clock && { clock }), ...(submission.dispatch && { dispatch: submission.dispatch }), ...(submission.evmTimeoutMs !== undefined && { timeoutMs: submission.evmTimeoutMs }) });
+  return buildLiveVenue(ctx, signer, o, { sendRaw, hyperliquid });
+}
+
+function buildLiveVenue(ctx: Context, signer: PrivateKeyAccount, o: { executor: Address; executorBlock?: bigint }, submission?: LiveSubmissionBoundary): Venue {
   if (ctx.config.mode !== "live") throw new Error('the live venue needs mode "live"');
   const wallet = liveWallet(ctx, signer);
-  const trader = once(async (): Promise<KeyedHyperliquid> => liveTrader(ctx));
+  const trader = once(async (): Promise<KeyedHyperliquid> => makeLiveTrader(ctx, submission?.hyperliquid));
   return {
     live: true,
     client: ctx.chain.client,
@@ -408,12 +446,16 @@ export function liveVenue(ctx: Context, signer: PrivateKeyAccount, o: { executor
     executor: o.executor,
     ...(o.executorBlock !== undefined && { executorBlock: o.executorBlock }),
     swap: venueSwap(ctx.config),
-    send: (calls) =>
-      sendCalls(ctx.chain.client, wallet, calls, { gasMultiplier: ctx.config.execution.gasMultiplier, onSent: (c, r) => console.log(`  ✓ ${c.description} (gas ${r.gasUsed})`) }),
+    send: (calls) => {
+      // This convenience path has no durable engine intent. A guarded venue requires the engine's TxLane.
+      if (submission) return Promise.reject(new SubmissionDeniedError("verification-failed"));
+      return sendCalls(ctx.chain.client, wallet, calls, { gasMultiplier: ctx.config.execution.gasMultiplier, onSent: (c, r) => console.log(`  ✓ ${c.description} (gas ${r.gasUsed})`) });
+    },
     perp: trader,
-    bridge: async (journal, _fake, nonces) => liveBridge(ctx, journal, nonces),
+    bridge: async (journal, _fake, nonces) => makeLiveBridge(ctx, journal, nonces, submission),
     chain: {
       wallet,
+      ...(submission && { sendRaw: submission.sendRaw }),
       reader: createPinnedReader(
         ctx.chain.healthy.map((e) => e.url),
         ctx.chainCfg.chainId,
@@ -478,11 +520,14 @@ function bridgeChain(ctx: Context): EvmChain {
  * bridge refuses an API wallet); deposits to it need no Hyperliquid signature.
  */
 export function liveBridge(ctx: Context, journal: Journal, nonces?: NonceAllocator): HyperCoreBridge {
+  return makeLiveBridge(ctx, journal, nonces);
+}
+function makeLiveBridge(ctx: Context, journal: Journal, nonces?: NonceAllocator, submission?: LiveSubmissionBoundary): HyperCoreBridge {
   const wallet = loadStrategyWallet(ctx.env);
   const { HL_ACCOUNT_ADDRESS: account, HL_SIGNER_PRIVATE_KEY: key } = ctx.env;
   if (ctx.config.mode !== "live") throw new Error('the real bridge needs mode "live"');
   if (!wallet?.signer || !account || !key) throw new Error("the real bridge needs STRATEGY_PRIVATE_KEY, HL_ACCOUNT_ADDRESS and HL_SIGNER_PRIVATE_KEY");
-  const transport = new HttpTransport();
+  const transport = submission ? new AdmittedHyperliquidTransport({ ...submission.hyperliquid, network: "mainnet" }) : new HttpTransport();
   return new HyperCoreBridge({
     network: "mainnet",
     chain: bridgeChain(ctx),
@@ -493,6 +538,7 @@ export function liveBridge(ctx: Context, journal: Journal, nonces?: NonceAllocat
       account: wallet.address,
       wallet: liveWallet(ctx, wallet.signer),
       gasMultiplier: ctx.config.execution.gasMultiplier,
+      ...(submission && { sendRaw: submission.sendRaw }),
       // A transaction's nonce and receipt read on one endpoint, not through the fallback client; a receipt found there
       // pins the client's and the wallet's reads at its block (read-your-writes).
       reader: createPinnedReader(ctx.chain.healthy.map((e) => e.url), ctx.chainCfg.chainId, { waitMs: 0 }),
@@ -507,10 +553,13 @@ export function liveBridge(ctx: Context, journal: Journal, nonces?: NonceAllocat
 
 /** Hyperliquid mainnet, for live runs only (mode "live" and both Hyperliquid variables set). */
 export function liveTrader(ctx: Context): HyperliquidTrader {
+  return makeLiveTrader(ctx);
+}
+function makeLiveTrader(ctx: Context, admission?: Omit<AdmittedHyperliquidOptions, "network">): HyperliquidTrader {
   const { HL_ACCOUNT_ADDRESS: account, HL_SIGNER_PRIVATE_KEY: key } = ctx.env;
   if (ctx.config.mode !== "live") throw new Error('trading on Hyperliquid mainnet needs mode "live"');
   if (!account || !key) throw new Error("live trading needs HL_ACCOUNT_ADDRESS and HL_SIGNER_PRIVATE_KEY");
-  return HyperliquidTrader.fromKey("mainnet", account, key);
+  return HyperliquidTrader.fromKey("mainnet", account, key, admission ? { admission } : {});
 }
 
 /**

@@ -294,6 +294,7 @@ export async function engineVenue(ctx: Context, v: Venue, o: EngineVenueOptions)
     ...(v.chain.floor && { floor: v.chain.floor }),
     ...(v.chain.tip && { tip: v.chain.tip }),
     gasMultiplier: config.execution.gasMultiplier,
+    ...(v.chain.sendRaw && { sendRaw: v.chain.sendRaw }),
     now,
     sleep,
     log,
