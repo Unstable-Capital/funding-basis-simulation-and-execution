@@ -12,7 +12,7 @@ import { SubmissionDeniedError } from "../exec/admission.ts";
 import { leverageExecutorAbi } from "../executor/artifact.ts";
 import { morphoBlueAbi, oracleAbi } from "../markets/morpho/abi.ts";
 import { MORPHO_BLUE } from "../markets/morpho/adapter.ts";
-import { FinitePlanReservations } from "./finite-stage-groups.ts";
+import { FinitePlanReservations, assertFinitePlanReservations } from "./finite-stage-groups.ts";
 import { BaseNativeCostSource, preparedEvmEncoding, type BaseNativeQuote } from "./base-native-costs.ts";
 import { BaseFundingStateSource, type BaseFundingPolicy, type BaseFundingState } from "./base-funding-state.ts";
 import { BaseReceiptCostSource, type BaseReceiptCostObservation } from "./base-receipt-costs.ts";
@@ -65,13 +65,16 @@ export class FiniteEvmRegistrar {
   readonly #journal!: FiniteStorageSession["journal"];
   readonly #ledger!: FiniteStorageSession["ledger"];
   readonly #store!: FiniteStorageSession["store"];
-  readonly #admissions = new Map<string, GroupAdmissionRequest>();
   #busy = false;
-  constructor(input: Options) {
+  constructor(input: Options, reservations?: FinitePlanReservations) {
     try {
-    this.#o = Object.freeze({ ...input, rpc: Object.freeze({ ...input.rpc }), nativePolicy: freeze(structuredClone(input.nativePolicy)), sample: input.sample.bind(input) });
+    const rpc = input.rpc, captured = Object.freeze({ session: input.session, lifecycle: input.lifecycle,
+      evidenceDirectory: input.evidenceDirectory, sample: input.sample,
+      rpc: Object.freeze({ url: rpc.url, dispatch: rpc.dispatch ?? fetch }), nativePolicy: freeze(structuredClone(input.nativePolicy)) });
+    this.#groups = reservations ?? new FinitePlanReservations(input);
+    assertFinitePlanReservations(this.#groups, input, captured);
+    this.#o = Object.freeze({ ...captured, sample: captured.sample.bind(input) });
     this.#journal = this.#o.session.journal; this.#ledger = this.#o.session.ledger; this.#store = this.#o.session.store;
-    this.#groups = new FinitePlanReservations(this.#o);
     const ref = this.#groups.policy.preparedEvmPolicyArtifact; check(ref); this.#policyRef = freeze(structuredClone(ref!));
     const raw = readExactFile(ref!.path, 64 << 10); check(byteHash(raw) === ref!.sha256);
     const parsed = preparedBasePolicySchema.parse(JSON.parse(raw.toString("utf8")));
@@ -82,10 +85,7 @@ export class FiniteEvmRegistrar {
     check(sameAddress(this.#policy.funding.owner, stage.origin.manifest.identity.evmAccount) && sameAddress(this.#policy.funding.marketId, stage.origin.manifest.identity.marketId));
     this.#native = new BaseNativeCostSource(this.#o.rpc, this.#o.nativePolicy, () => this.#now());
     this.#receipts = new BaseReceiptCostSource(this.#o.rpc, this.#o.nativePolicy, () => this.#now());
-    this.groupAdmission = Object.freeze({ maxSnapshotAgeMs: this.#groups.groupAdmission.maxSnapshotAgeMs, admit: async (input: GroupAdmissionRequest) => {
-      try { const r = freeze(structuredClone(input)), receipt = await this.#groups.groupAdmission.admit(r);
-      receipt.assertCurrent(); this.#admissions.set(`${r.episode.id}/${r.next.index}/${r.next.attempt}`, r); return receipt; } catch { return fail(); }
-    } });
+    this.groupAdmission = this.#groups.groupAdmission;
     this.prepareEvm = async r => { if (this.#busy) fail(); this.#busy = true; try { return await this.#prepare(r); } catch { return fail(); } finally { this.#busy = false; } };
     branded.add(this); Object.freeze(this);
     } catch { return fail(); }
@@ -275,7 +275,7 @@ export class FiniteEvmRegistrar {
   async #prepare(input: PreparedEvmRequest): Promise<EvmPreparationReceipt> {
     const r = freeze(structuredClone(input)), prior = this.#indices().filter(i => i.value.request.requestSha256 === r.requestSha256);
     if (prior.length) { check(prior.length === 1); this.#seal(prior[0]!.value, prior[0]!.ref); return this.#receipt(prior[0]!.value, prior[0]!.ref); }
-    const a = this.#admissions.get(attempt(r)); check(a);
+    const a = this.#groups.admittedRequest(r.origin.episode, r.origin.step, r.origin.attempt);
     const held = this.#groups.resolve(r.origin.episode, r.origin.step), entries = this.#entries(r.origin.episode);
     checkBaseRequest(r, this.#policy); checkPreparedPlan(r, a!, entries); check(held.episode.open.length === 0);
     const initial = this.#journal.finiteSnapshot(this.#o.session), ledger = held.ledger.head;

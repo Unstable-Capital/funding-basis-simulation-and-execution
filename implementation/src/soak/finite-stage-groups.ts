@@ -31,6 +31,7 @@ export const finiteGroupPolicySchema = z.strictObject({
 });
 export type FiniteGroupPolicy = z.infer<typeof finiteGroupPolicySchema>;
 const fail = (): never => { throw new SubmissionDeniedError("verification-failed"); };
+const branded = new WeakSet<object>();
 const check = (ok: unknown): void => { if (!ok) fail(); };
 const evmKinds = new Set(["resizeLong", "borrow", "repay"]);
 const freeze = <T>(x: T): T => { if (x && typeof x === "object") { Object.values(x).forEach(freeze); Object.freeze(x); } return x; };
@@ -54,6 +55,12 @@ export interface FinitePlanReservationOptions {
   sample(): SafetySample;
 }
 
+/** Only a constructed issuer using the same captured dependencies can be shared by venue registrars. */
+export function assertFinitePlanReservations(value: FinitePlanReservations, input: FinitePlanReservationOptions, captured: FinitePlanReservationOptions = input): void {
+  check(branded.has(value) && Object.getPrototypeOf(value) === FinitePlanReservations.prototype);
+  value.assertBinding(captured.session, captured.lifecycle, captured.evidenceDirectory, input, captured);
+}
+
 export class FinitePlanReservations {
   readonly groupAdmission!: GroupAdmission;
   readonly policy!: Readonly<FiniteGroupPolicy>;
@@ -67,10 +74,14 @@ export class FinitePlanReservations {
   readonly #directoryIdentity!: { dev: string; ino: string };
   #busy = false;
   #revoked = false;
+  #latestAdmission?: GroupAdmissionRequest;
+  readonly #input!: FinitePlanReservationOptions;
+  readonly #sampleCallable!: FinitePlanReservationOptions["sample"];
   readonly #options!: Readonly<FinitePlanReservationOptions>;
   constructor(input: FinitePlanReservationOptions) {
     try {
-      this.#options = Object.freeze({ ...input, sample: input.sample.bind(input), rpc: Object.freeze({ ...input.rpc }), nativePolicy: freeze(structuredClone(input.nativePolicy)) });
+      this.#input = input; this.#sampleCallable = input.sample;
+      this.#options = Object.freeze({ ...input, sample: this.#sampleCallable.bind(input), rpc: Object.freeze({ url: input.rpc.url, dispatch: input.rpc.dispatch ?? fetch }), nativePolicy: freeze(structuredClone(input.nativePolicy)) });
       const options = this.#options;
       assertFiniteSession(options.session); check(options.lifecycle instanceof LifecycleController);
       this.#journal = options.session.journal; this.#ledger = options.session.ledger; this.#storeHandle = options.session.store;
@@ -103,14 +114,24 @@ export class FinitePlanReservations {
       this.#assertOwned();
       this.groupAdmission = Object.freeze({ maxSnapshotAgeMs: this.#manifest.maxAccountingAgeSeconds * 1000,
         admit: (request: GroupAdmissionRequest) => this.#admit(request) });
-      Object.freeze(this);
+      branded.add(this); Object.freeze(this);
     } catch { fail(); }
   }
 
   /** Refuse a resolver composed with another storage owner or lifecycle. No public values can substitute. */
-  assertBinding(session: FiniteStorageSession, lifecycle: LifecycleController, directory: string): void {
+  assertBinding(session: FiniteStorageSession, lifecycle: LifecycleController, directory: string, input?: FinitePlanReservationOptions, captured: FinitePlanReservationOptions | undefined = input): void {
     check(session === this.#options.session && lifecycle === this.#options.lifecycle && directory === this.#options.evidenceDirectory);
+    if (input) check(input === this.#input && captured?.sample === this.#sampleCallable &&
+      captured.rpc.url === this.#options.rpc.url && (captured.rpc.dispatch ?? fetch) === this.#options.rpc.dispatch &&
+      equal(captured.nativePolicy, this.#options.nativePolicy));
     this.#assertOwned(); check(!this.#revoked);
+  }
+  /** Latest successfully sealed request only. Metadata, not authority: resolve and validate the durable group separately. */
+  admittedRequest(episode: string, step: number, attempt: number): GroupAdmissionRequest {
+    this.#assertOwned(); check(!this.#revoked);
+    const r = this.#latestAdmission;
+    check(r && r.episode.id === episode && r.next.index === step && r.next.attempt === attempt);
+    return r!;
   }
   /** Immediate in-memory revocation. The owning runtime must also durably latch the ledger/lifecycle stop. */
   revoke(): void { this.#revoked = true; }
@@ -198,7 +219,7 @@ export class FinitePlanReservations {
       const { session, lifecycle } = this.#options, { id, fingerprint } = this.#identity(r);
       const before = this.#ledger.verifiedProjection(), existing = before.projection.events.find(e =>
         e.payload.type === "group-reserved" && e.payload.group.groupId === id);
-      if (existing?.payload.type === "group-reserved") { this.#verifyRetained(r, existing.payload.group); return this.#receipt(r, existing.payload.group); }
+      if (existing?.payload.type === "group-reserved") { this.#verifyRetained(r, existing.payload.group); return this.#remember(r, existing.payload.group); }
       check(r.episode.steps.filter(s => s.index >= r.episode.planBase).every(s => !s.done && s.intents.length === 0 && s.failed.length === 0));
       const stage = before.projection.stages.find(s => s.stageId === this.#manifest.stageId)!;
       check(!stage.stopped && !stage.closed);
@@ -241,9 +262,15 @@ export class FinitePlanReservations {
       this.#validate(r); lifecycle.assertDispatch("ordinary", this.#sample(), expiry);
       const head = this.#ledger.verifiedProjection().head;
       this.#ledger.append({ type: "group-reserved", group, priorLedgerDigest: head.eventSha256! }, at, anchor);
-      return this.#receipt(r, group);
+      return this.#remember(r, group);
     } catch { return fail(); }
     finally { this.#busy = false; }
+  }
+  #remember(request: GroupAdmissionRequest, group: GroupReservation): GroupAdmissionReceipt {
+    const receipt = this.#receipt(request, group);
+    receipt.assertCurrent();
+    this.#latestAdmission = request;
+    return receipt;
   }
   #verifyRetained(current: Pick<GroupAdmissionRequest, "episode">, group: GroupReservation, retainedEvents?: ReturnType<FiniteStorageSession["ledger"]["verifiedProjection"]>["projection"]["events"]): { saved: ReservedPlan; original: GroupAdmissionRequest; evidence: Artifact } {
     const events = retainedEvents ?? this.#ledger.verifiedProjection().projection.events;
