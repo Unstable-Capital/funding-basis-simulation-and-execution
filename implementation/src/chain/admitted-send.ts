@@ -17,18 +17,36 @@ export class RawSubmissionError extends Error {
 }
 
 /** A bounded JSON read; no remote text, credential URL or signed request is embedded in errors. */
-export async function boundedSubmissionReply(response: Response, limit = 1024 * 1024): Promise<unknown> {
-  if (!response.ok || !response.body) { await response.body?.cancel(); throw new RawSubmissionError(); }
+export async function boundedSubmissionReply(response: Response, limit = 1024 * 1024, signal?: AbortSignal): Promise<unknown> {
+  if (!response.ok || !response.body || signal?.aborted) {
+    const cancellation = response.body?.cancel().catch(() => {});
+    if (!signal) await cancellation;
+    throw new RawSubmissionError();
+  }
   const reader = response.body.getReader();
   const chunks: Uint8Array[] = []; let count = 0;
+  let rejectAbort: (() => void) | undefined;
+  const aborted = signal && new Promise<never>((_, reject) => { rejectAbort = () => reject(new RawSubmissionError()); });
+  if (aborted) void aborted.catch(() => {});
+  const abort = () => { void reader.cancel().catch(() => {}); rejectAbort?.(); };
+  signal?.addEventListener("abort", abort, { once: true });
   try {
+    if (signal?.aborted) abort();
     for (;;) {
-      const { done, value } = await reader.read(); if (done) break;
+      const pending = reader.read(), { done, value } = await (aborted ? Promise.race([pending, aborted]) : pending);
+      if (signal?.aborted) throw new RawSubmissionError();
+      if (done) break;
       count += value.byteLength; if (count > limit) throw new RawSubmissionError(); chunks.push(value);
     }
-    return JSON.parse(Buffer.concat(chunks, count).toString("utf8"));
+    const bytes = Buffer.concat(chunks, count);
+    return JSON.parse(signal ? new TextDecoder("utf-8", { fatal: true }).decode(bytes) : bytes.toString("utf8"));
   } catch { throw new RawSubmissionError(); }
-  finally { await reader.cancel().catch(() => {}); reader.releaseLock(); }
+  finally {
+    signal?.removeEventListener("abort", abort);
+    const cancellation = reader.cancel().catch(() => {});
+    if (!signal) await cancellation;
+    reader.releaseLock();
+  }
 }
 
 export function admittedRawSender(options: AdmittedSenderOptions): RawSender {
