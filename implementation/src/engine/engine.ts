@@ -127,6 +127,8 @@ import { hedgeSteps, nextRung, outOfRetries, overBudget, resolveCommands, restor
 import { belowEmergency, breaker, exposure, handoverOf, hedgeOffSince, imageDone, inWindow, isSafe, onLots, orderOpen, sameStreak, unhedged, venueOf, waitsForKeys } from "./safe.ts";
 import { startMarginPlan } from "./start-margin.ts";
 import { FAILURE_CONTROL_KIND, failureWait, recordRepayFailure, RepayWalletShortfall } from "./failures.ts";
+import { admitEngineGroup, groupAdmissionRequest } from "./group-admission.ts";
+import type { GroupAdmissionRequest } from "./group-admission.ts";
 import {
   ActionError,
   checkSettlementMode,
@@ -266,6 +268,7 @@ class EpisodeEngine implements Engine {
   private readonly observationScopeId = randomUUID();
   private readonly navCredits: NavCreditVisibility;
   private navReadWindow?: NavReadWindow;
+  private groupReadWindow: GroupAdmissionRequest["readWindow"] = null;
   private stale?: string;
   private level?: RecoveryLevel;
 
@@ -526,14 +529,17 @@ class EpisodeEngine implements Engine {
    */
   private async read(ep?: EpisodeState, navQuiescent = false): Promise<EngineSnapshot | string> {
     this.navReadWindow = undefined;
+    this.groupReadWindow = null;
     const hlExpect = this.hlExpect;
     this.hlExpect = undefined;
     this.unshown = undefined;
     try {
       const goal = ep?.goal ?? this.tickGoal;
       const options = { ...(this.minBlock !== undefined && { minBlock: this.minBlock }), ...(hlExpect && { hlExpect }), staged: ep?.staged ?? NO_STAGED, ...(goal && { goal }), ...(this.seed && { seed: this.seed }) };
+      const groupRead = this.d.groupAdmission ? { startedAtMs: this.d.now(), startedMonotonicMs: performance.now() } : undefined;
       const readStartedAtMs = diagnosticClock(() => this.d.now()), readStarted = telemetryClock();
       const fresh = await (this.profile ? this.profile("read", "snapshot", profileMode(ep), () => this.d.readFresh(options)) : this.d.readFresh(options));
+      if (groupRead) this.groupReadWindow = { ...groupRead, completedAtMs: this.d.now(), completedMonotonicMs: performance.now() };
       const readCompletedAtMs = diagnosticClock(() => this.d.now()), readElapsedMs = telemetryClock() - readStarted;
       this.navReadWindow = { readStartedAtMs, readCompletedAtMs, readElapsedMs, observedAtMs: readCompletedAtMs };
       telemetry(this.d.log, "snapshot", () => {
@@ -1104,6 +1110,17 @@ class EpisodeEngine implements Engine {
     // L2's time limit, from when the hedge broke (journaled: a restart keeps it).
     const deadline = ep.l2Since !== undefined ? ep.l2Since + this.d.engine.maxUnhedgedSeconds * 1000 : undefined;
     for (let retries = 0, remainders = 0; ; attempt++) {
+      // After plan fitness/bridge prequote, and again on every retry. A denial must escape the venue-error
+      // ladder: neither a new economic attempt nor automatic recovery may spend an unreserved remainder.
+      if (this.d.groupAdmission) {
+        ep = this.log.load(ep.id);
+        const sequence = () => this.d.journal.actions().reduce((n, a) => Math.max(n, a.steps.at(-1)?.seq ?? 0), 0);
+        const request = groupAdmissionRequest({ episode: ep, remaining: this.remaining(ep), next: { index, step, attempt },
+          snapshot: this.snap!, readWindow: this.groupReadWindow, observedAtMs: this.d.now(), journalSequence: sequence() });
+        await admitEngineGroup(this.d.groupAdmission, request, () => this.d.now(), () =>
+          sequence() === request.journalSequence && configHash(this.log.load(ep.id)) === configHash(request.episode) &&
+          configHash(this.snap) === configHash(request.snapshot) && configHash(this.d.config) === ep.configHash);
+      }
       const snap = this.snap!;
       const urgent = this.urgent(ep);
       const pre = preOf(snap);

@@ -19,6 +19,7 @@ import type { Direction, Transfer } from "../bridge/types.ts";
 import type { Config, MarketConfig } from "../config/schema.ts";
 import type { ClosePlan, OpenPlan } from "../executor/executor.ts";
 import { toJson, type Logger } from "../log/logger.ts";
+import type { GroupAdmission } from "./group-admission.ts";
 import type { PositionSnapshot } from "../markets/types.ts";
 import type { Alerter } from "../monitor/alerts.ts";
 import type { Plan, Policy, PolicyState, Step } from "../rebalance/policy.ts";
@@ -848,6 +849,8 @@ export interface EngineDeps {
   faults: Faults;
   now(): number;
   sleep(ms: number): Promise<void>;
+  /** Optional finite-run reservation gate, awaited before every new action attempt. Never bypasses transport admission. */
+  groupAdmission?: GroupAdmission;
 }
 
 export interface TickResult {
