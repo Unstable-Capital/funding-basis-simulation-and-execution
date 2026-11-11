@@ -1,6 +1,7 @@
 /** Private builder facts used for preparation/cost checks. These are not telemetry or independent authorization. */
 import { keccak256, type Address, type Hex } from "viem";
 import { z } from "zod";
+import { baseSizingSchema, validateBaseSizing, type BaseSizing } from "../exec/base-sizing.ts";
 import type { MarketConfig } from "../config/schema.ts";
 import type { MarketParams } from "./morpho/adapter.ts";
 import type { Call } from "./types.ts";
@@ -28,11 +29,14 @@ export interface BuilderExecutionTerms {
   to: Address;
   calldataHash: Hex;
   terms: ExecutionTerms;
+  /** Original resolved action sizing; optional for non-engine/legacy builders, required by finite registration. */
+  sizing?: BaseSizing;
 }
 const bindingSchema = z.strictObject({ schemaVersion: z.literal(1), kind: z.literal("builder-execution-terms.v1"),
-  to: address, calldataHash: z.string().regex(/^0x[0-9a-f]{64}$/), terms: executionTermsSchema });
+  to: address, calldataHash: z.string().regex(/^0x[0-9a-f]{64}$/), terms: executionTermsSchema, sizing: baseSizingSchema.optional() });
 export function validateExecutionTerms(value: BuilderExecutionTerms, final: Pick<Call, "to" | "data">): void {
   bindingSchema.parse(value);
+  if (value.sizing) validateBaseSizing(value.sizing);
   if (value.to.toLowerCase() !== final.to.toLowerCase() || value.calldataHash !== keccak256(final.data)) throw new Error("builder_execution_terms_mismatch");
 }
 const built = new WeakMap<Call, BuilderExecutionTerms>();
@@ -48,7 +52,8 @@ export function marketExecutionTerms(config: MarketConfig, params: MarketParams)
 export function setExecutionTerms(call: Call, to: Address, data: Hex, terms: ExecutionTerms): void {
   const detached = executionTermsSchema.parse(structuredClone(terms));
   if (Buffer.byteLength(JSON.stringify(detached)) > 16_384) throw new Error("builder_execution_terms_too_large");
-  built.set(call, freeze({ schemaVersion: 1, kind: "builder-execution-terms.v1", to: address.parse(to) as Address, calldataHash: keccak256(data), terms: detached }));
+  const sizing = built.get(call)?.sizing;
+  built.set(call, freeze({ ...(sizing && { sizing }), schemaVersion: 1, kind: "builder-execution-terms.v1", to: address.parse(to) as Address, calldataHash: keccak256(data), terms: detached }));
 }
 export function withExecutionTerms(call: Call, terms: ExecutionTerms): Call { setExecutionTerms(call, call.to, call.data, terms); return call; }
 /** Null explicitly means unsupported/missing. A mismatched existing descriptor is never silently ignored. */
@@ -57,4 +62,13 @@ export function executionTermsFor(call: Call, final: Pick<Call, "to" | "data">):
   if (!value) return null;
   validateExecutionTerms(value, final);
   return value;
+}
+
+/** Attach the same detached sizing to all real builder calls in an action; unsupported builders stay unsupported. */
+export function bindExecutionSizing(calls: readonly Call[], input: BaseSizing): void {
+  const sizing = freeze(baseSizingSchema.parse(structuredClone(input))); validateBaseSizing(sizing);
+  for (const call of calls) {
+    const previous = built.get(call);
+    if (previous) { validateExecutionTerms(previous, call); built.set(call, freeze({ ...previous, sizing })); }
+  }
 }

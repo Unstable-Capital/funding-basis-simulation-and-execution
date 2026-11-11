@@ -55,6 +55,8 @@ import type { Logger } from "../log/logger.ts";
 import { telemetry, withTelemetry } from "../log/telemetry.ts";
 import { RepayWalletShortfall } from "../engine/failures.ts";
 import { ORACLE_PRICE_SCALE } from "../markets/morpho/math.ts";
+import { bindExecutionSizing } from "../markets/execution-terms.ts";
+import { sizeLong, sizeDebt, type BaseSizing } from "./base-sizing.ts";
 import type { Call, LendingMarket } from "../markets/types.ts";
 import { HlTransportError, type HlReply, type KeyedHyperliquid, type SignedSend } from "../perp/keyed.ts";
 import { limitPriceFor, lotOf, MIN_ORDER_USD, removalFloor, TAKER_FEE, wholeLots } from "../perp/venue.ts";
@@ -268,12 +270,11 @@ class JournaledActions implements Actions {
       const stale = this.stale(ctx, baseLegs(r, this.d.market), { collateralUnit: 1 / 10 ** col.decimals });
       if (stale) return stale;
       const want = parseUnits(target.collateral.toFixed(col.decimals), col.decimals);
-      const delta = want - r.position.collateral;
-      // Collateral in the wallet, which the policy counts with the long, is supplied first and only the rest traded; a
-      // shrink sells the wallet's share off Morpho too, so the long counted with it lands on the target.
-      const supply = delta > 0n ? (r.walletCollateral < delta ? r.walletCollateral : delta) : 0n;
-      const sell = delta - supply - (delta > 0n ? 0n : r.walletCollateral);
-      const trade = sell < -r.position.collateral ? -r.position.collateral : sell;
+      const sizingInput = { targetCollateral: want, targetEquity: parseUnits(Math.max(0, target.equityUsd ?? 0).toFixed(loan.decimals), loan.decimals),
+        positionCollateral: r.position.collateral, walletCollateral: r.walletCollateral, oraclePrice: r.oraclePrice };
+      const sized = sizeLong(sizingInput), { supply, trade } = sized;
+      const sizing = { kind: "long-sizing.v1", sourceBlock: r.block,
+        ...Object.fromEntries(Object.entries({ ...sizingInput, ...sized }).map(([k, v]) => [k, String(v)])) } as BaseSizing;
       const usdOf = (x: bigint) => Math.abs(Number(formatUnits(x, col.decimals))) * r.oracle;
       const trades = trade !== 0n && usdOf(trade) >= MIN_LONG_TRADE_USD;
       if (!trades && usdOf(supply) < MIN_LONG_TRADE_USD) return this.baseDone(r);
@@ -282,10 +283,7 @@ class JournaledActions implements Actions {
         if (supply > 0n) calls = await b.lending.prepareSupplyCollateral(b.resize.user, supply);
         if (trades && trade > 0n) {
           // At the oracle (Morpho's price, which the quote is checked against): Δq × price, the equity taken first.
-          const value = (trade * r.oraclePrice) / ORACLE_PRICE_SCALE;
-          const asked = parseUnits(Math.max(0, target.equityUsd ?? 0).toFixed(loan.decimals), loan.decimals);
-          const equity = asked < value ? asked : value;
-          const debt = value - equity;
+          const { equity, debt } = sized;
           if (debt <= 0n) throw new ActionError("infeasible", `growing the long by ${formatUnits(trade, col.decimals)} ${col.symbol} needs a flash loan; ${formatUnits(equity, loan.decimals)} of equity covers it all`);
           const plan = await b.resizer.prepareGrow({ ...b.resize, debt, equity, check: buyOracleCheck(this.d.config, r.oraclePrice, debt + equity) });
           if (plan.issues.length) throw new ActionError("refused", `grow long refused: ${plan.issues.join("; ")}`);
@@ -303,6 +301,7 @@ class JournaledActions implements Actions {
         if (!trades) throw new DrillError("drill: minOutBump at after:resizeLong.quote, but this resize only supplies the wallet's collateral: no swap minimum");
         calls = [...calls.slice(0, -1), bumpMinOut(calls.at(-1)!)];
       }
+      bindExecutionSizing(calls, sizing);
       return await withTelemetry({ oracle: r.oracle }, () => this.sendCalls(K, calls, ctx));
     } catch (err) {
       throw this.failure(err);
@@ -328,7 +327,11 @@ class JournaledActions implements Actions {
       const delta = want - from;
       const K: BaseStepKind = delta < 0n ? "repay" : "borrow";
       if (Math.abs(Number(formatUnits(delta, loan.decimals))) < MIN_DEBT_MOVE_USD) return this.baseDone(r);
+      const sizingSource = { sourceBlock: r.block, targetDebt: String(want), sourceDebt: String(from),
+        sourceDebtFrom: ctx.pre.debt !== undefined ? "context" as const : "action" as const, observedDebt: String(r.position.debt), walletLoan: String(r.walletLoan), loanDecimals: loan.decimals };
       let calls: Call[];
+      let fullRepaymentRequired: bigint | null = null;
+      let selection = { assets: delta > 0n ? delta : 0n, repayAll: false };
       if (K === "borrow") calls = await b.lending.prepareBorrow(user, delta);
       else {
         // To zero by shares (no dust left): Morpho pulls what is owed when it mines, the debt now plus the interest
@@ -338,14 +341,16 @@ class JournaledActions implements Actions {
         // in a utilisation squeeze; infeasible there, the same at every re-plan, the run aborted or an emergency's cut
         // turned into L4 flat).
         const owedAll = r.position.debt + BigInt(Math.ceil((Number(r.position.debt) * r.borrowApr) / HOURS_PER_YEAR)) + 1n;
-        const all = want === 0n && r.walletLoan >= owedAll;
-        const amount = want === 0n && !all ? from - parseUnits("0.01", loan.decimals) : -delta;
-        if (amount <= 0n) return this.baseDone(r);
+        fullRepaymentRequired = owedAll;
+        selection = sizeDebt({ targetDebt: want, sourceDebt: from, walletLoan: r.walletLoan, loanDecimals: loan.decimals, fullRepaymentRequired });
+        const all = selection.repayAll, amount = selection.assets;
+        if (!all && amount <= 0n) return this.baseDone(r);
         const owed = all ? owedAll : amount;
         if (r.walletLoan < owed) throw new RepayWalletShortfall(`repaying ${formatUnits(owed, loan.decimals)} ${loan.symbol} needs it in the wallet, which holds ${formatUnits(r.walletLoan, loan.decimals)}`);
         calls = await b.lending.prepareRepay(user, all ? "all" : amount);
       }
       this.fire(ctx, `after:${K}.quote`);
+      bindExecutionSizing(calls, { kind: "debt-sizing.v1", ...sizingSource, fullRepaymentRequired: fullRepaymentRequired === null ? null : String(fullRepaymentRequired), assets: String(selection.assets), repayAll: selection.repayAll });
       return await this.sendCalls(K, calls, ctx);
     } catch (err) {
       throw this.failure(err);
