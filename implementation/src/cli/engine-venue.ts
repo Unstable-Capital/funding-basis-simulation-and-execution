@@ -71,6 +71,7 @@ import { TxLane } from "../chain/txlane.ts";
 import type { Config, MarketConfig } from "../config/schema.ts";
 import { createEngine } from "../engine/engine.ts";
 import type { GroupAdmission } from "../engine/group-admission.ts";
+import type { EvmPreparation } from "../exec/evm-preparation.ts";
 import { EpisodeLog, type EpisodeState } from "../engine/episode.ts";
 import { startRebalances } from "../engine/safe.ts";
 import {
@@ -127,6 +128,7 @@ export const driveDefaults = (live: boolean) => ({ pollMs: live ? 5_000 : 1_000,
 
 export interface EngineVenueOptions {
   groupAdmission?: GroupAdmission;
+  prepareEvm?: EvmPreparation;
   /**
    * The process's one writer, shared by the engine, the actions, TxLane's nonce allocator and the bridge. Live: the
    * data directory's journal (paths.journal), opened for writing (its lock: refused while another process, e.g. `lfa
@@ -299,6 +301,7 @@ export async function engineVenue(ctx: Context, v: Venue, o: EngineVenueOptions)
     ...(v.chain.tip && { tip: v.chain.tip }),
     gasMultiplier: config.execution.gasMultiplier,
     ...(v.chain.sendRaw && { sendRaw: v.chain.sendRaw }),
+    ...(o.prepareEvm && { prepare: o.prepareEvm }),
     now,
     sleep,
     log,

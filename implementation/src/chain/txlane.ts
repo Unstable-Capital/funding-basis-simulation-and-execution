@@ -22,12 +22,13 @@ import { sleep } from "../time.ts";
 import { emitQuotes, receiptTelemetry, submissionTelemetry } from "../log/telemetry.ts";
 import type { RawSender } from "./admitted-send.ts";
 import { submissionDenial } from "../exec/admission.ts";
+import { prepareEvm, type EvmPreparation, type EvmPreparationOrigin } from "../exec/evm-preparation.ts";
 
 /** A Base transaction's key (decision 5): its nonce, the signed bytes, their hash and the deadline. */
 export type BaseTxKey = Extract<ActionKey, { kind: "baseTx" }>;
 
 /** What TxLane needs of the step's context: journal a key before acting, journal its outcome, and the urgency. */
-export type KeyContext = Pick<ActionContext, "record" | "settled" | "urgent">;
+export type KeyContext = Pick<ActionContext, "record" | "settled" | "urgent"> & { preparationOrigin?: EvmPreparationOrigin };
 
 /**
  * Boundaries of one send, for drills (exec/actions maps its fault points onto them): around the intent's record,
@@ -40,6 +41,8 @@ export interface TxLaneDeps {
   client: PublicClient;
   /** Optional finite-run sender; owns and authorizes each physical attempt, including RPC fallback. */
   sendRaw?: RawSender;
+  /** Concrete finite registrar, before signing and after durable recording. Does not replace sendRaw admission. */
+  prepare?: EvmPreparation;
   /** Signs locally (a private-key account): a transaction is journaled before it is broadcast. */
   wallet: WalletClient<Transport, Chain, Account>;
   /** The account's one allocator, shared with the bridge (chain/nonce.ts). */
@@ -184,19 +187,23 @@ export class TxLane {
     } catch (err) {
       throw new TxRefusedError(`${call.description}: re-quote refused (${errorLine(err)}); nothing was sent`, { cause: err });
     }
+    const finalCall = Object.freeze({ to: call.to, data, description: call.description,
+      ...(call.gasHeadroom !== undefined && { gasHeadroom: call.gasHeadroom }) });
     let estimate: bigint;
     try {
-      estimate = await client.estimateGas({ account: wallet.account, to: call.to, data });
+      estimate = await client.estimateGas({ account: wallet.account, to: finalCall.to, data: finalCall.data });
     } catch (err) {
       throw new TxRefusedError(`${call.description}: refused by its simulation (${errorLine(err)}); nothing was sent`, { cause: err });
     }
-    const gas = gasForCall(estimate, gasMultiplier, call);
-    const fees = await this.affordable(call, gas, await baseFees(client, ctx.urgent, this.d.tip), ctx.urgent);
+    const gas = gasForCall(estimate, gasMultiplier, finalCall);
+    const fees = await this.affordable(finalCall, gas, await baseFees(client, ctx.urgent, this.d.tip), ctx.urgent);
     const key = await this.d.nonces.withNonce(async (nonce) => {
-      const raw = await this.sign({ to: call.to, data, gas, nonce, ...fees });
-      const k: BaseTxKey = { kind: "baseTx", nonce, raw, hash: keccak256(raw), deadline: this.now() + deadlineMs(ctx.urgent) };
+      const prepared = await this.prepareKey({ to: finalCall.to, data: finalCall.data, gas, nonce, ...fees }, ctx, ctx.urgent);
+      const k = prepared.key;
       await ctx.at?.("before:intent");
+      prepared.assertCurrent?.();
       await this.record(k, ctx);
+      await prepared.recorded?.(k);
       return k;
     });
     await ctx.at?.("after:intent");
@@ -420,11 +427,13 @@ export class TxLane {
   /** Sign a 0-value self-send at `nonce` cancelling `cancelOf`, record it, then broadcast it. */
   private async recordCancel(nonce: number, cancelOf: Hex, fees: TxFees, urgent: boolean, ctx: KeyContext): Promise<BaseTxKey> {
     // Deterministic bytes: a cancel made again after a crash before its record is the same transaction.
-    const raw = await this.sign({ to: this.account, data: "0x", gas: CANCEL_GAS, nonce, ...fees });
-    const cancel: BaseTxKey = { kind: "baseTx", nonce, raw, hash: keccak256(raw), deadline: this.now() + deadlineMs(urgent), cancelOf };
+    const prepared = await this.prepareKey({ to: this.account, data: "0x", gas: CANCEL_GAS, nonce, ...fees }, ctx, urgent, cancelOf);
+    const cancel = prepared.key;
+    prepared.assertCurrent?.();
     await this.record(cancel, ctx);
+    await prepared.recorded?.(cancel);
     this.d.log?.warn("txlane.cancel", { cancels: cancelOf, cancel: cancel.hash, nonce, maxFeePerGas: fees.maxFeePerGas });
-    await this.broadcast(raw);
+    await this.broadcast(cancel.raw);
     return cancel;
   }
 
@@ -441,7 +450,8 @@ export class TxLane {
   /** Journal the key through the step (fsynced), and refuse to go on unless the allocator now sees it. */
   private async record(key: BaseTxKey, ctx: KeyContext): Promise<void> {
     ctx.record(key);
-    if (!(await this.d.nonces.at(key.nonce)).some((t) => t.hash === key.hash)) {
+    if (!(await this.d.nonces.at(key.nonce)).some((t) => t.hash === key.hash && t.raw === key.raw && t.nonce === key.nonce &&
+      t.deadline === key.deadline && (t.cancelOf ?? null) === (key.cancelOf ?? null))) {
       throw new Error(`txlane: record() did not journal ${key.hash} in the allocator's journal; nothing was broadcast`);
     }
   }
@@ -453,6 +463,22 @@ export class TxLane {
   private async sign(tx: { to: Address; data: Hex; gas: bigint; nonce: number; maxFeePerGas: bigint; maxPriorityFeePerGas: bigint }): Promise<Hex> {
     const { wallet } = this.d;
     return wallet.account.signTransaction!({ ...tx, type: "eip1559", chainId: wallet.chain.id, value: 0n }, { serializer: wallet.chain.serializers?.transaction });
+  }
+
+  private async prepareKey(tx: Parameters<TxLane["sign"]>[0], ctx: KeyContext, urgent: boolean, cancelOf?: Hex) {
+    // Snapshot after refresh, estimate, gas/fee selection and nonce allocation. Never sign a mutable Call.
+    const held = Object.freeze({ ...tx }), deadline = this.now() + deadlineMs(urgent);
+    const prepared = this.d.prepare ? await prepareEvm(this.d.prepare, {
+      origin: ctx.preparationOrigin!, chainId: this.d.wallet.chain.id, account: this.account,
+      to: held.to, data: held.data, value: "0", nonce: held.nonce, gas: String(held.gas),
+      maxFeePerGas: String(held.maxFeePerGas), maxPriorityFeePerGas: String(held.maxPriorityFeePerGas), deadline, cancelOf: cancelOf ?? null,
+    }, () => this.now()) : undefined;
+    prepared?.assertCurrent();
+    const raw = await this.sign(held);
+    const key: BaseTxKey = { kind: "baseTx", nonce: held.nonce, raw, hash: keccak256(raw),
+      deadline: prepared ? deadline : this.now() + deadlineMs(urgent), ...(cancelOf && { cancelOf }) };
+    if (prepared) { await prepared.validateSigned(key); Object.freeze(key); }
+    return { key, recorded: prepared?.recorded, assertCurrent: prepared?.assertCurrent };
   }
 
   /** Broadcast signed bytes. A refusal (already known, nonce too low, underpriced) is not an outcome: the chain settles it. */

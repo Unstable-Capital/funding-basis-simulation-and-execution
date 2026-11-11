@@ -470,7 +470,8 @@ class JournaledActions implements Actions {
     switch (key.kind) {
       case "baseTx":
         // TxLane journals what it learns (and records a cancel past the deadline) itself; a receipt raises the floor.
-        return this.need(this.d.base, "Base").lane.settle(key, { ...ctx, settled: (k, x) => this.settledTx(ctx, k, x) }, mode);
+        return this.need(this.d.base, "Base").lane.settle(key, { ...ctx, settled: (k, x) => this.settledTx(ctx, k, x),
+          preparationOrigin: { episode: open.episode, step: open.step, attempt: open.attempt, operation: "settlement", ordinal: null, total: null } }, mode);
       case "hlOrder":
         s = await settleOrder(key, this.hlDeps(mode, open.since), mode);
         break;
@@ -529,10 +530,11 @@ class JournaledActions implements Actions {
     const b = this.need(this.d.base, "Base");
     let costWei = 0n;
     let block = 0;
-    for (const call of calls) {
+    for (const [ordinal, call] of calls.entries()) {
       let out;
       try {
-        out = await b.lane.send(call, { record: (k) => ctx.record(k), settled: (k, s) => this.settledTx(ctx, k, s), urgent: ctx.urgent, at: (p) => this.txPoint(ctx, K, p) });
+        out = await b.lane.send(call, { record: (k) => ctx.record(k), settled: (k, s) => this.settledTx(ctx, k, s), urgent: ctx.urgent,
+          preparationOrigin: { episode: ctx.episode, step: ctx.step, attempt: ctx.attempt, operation: K, ordinal, total: calls.length }, at: (p) => this.txPoint(ctx, K, p) });
       } catch (err) {
         if (err instanceof TxRefusedError) throw new ActionError("refused", err.message, { cause: err, costUsd: await this.gas(costWei) });
         if (err instanceof TxPendingError) throw new ActionError("unknown", err.message, { cause: err, costUsd: await this.gas(costWei) });

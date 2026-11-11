@@ -62,8 +62,9 @@ export async function admitEngineGroup(admit: GroupAdmission, request: GroupAdmi
     const started = performance.now();
     const receipt = await admit.admit(request);
     if (!receipt || receipt.requestSha256 !== request.requestSha256) throw new Error();
-    if (!safeTime(receipt.notAfterUtcMs)) throw new Error();
-    const deadline = Math.min(receipt.notAfterUtcMs, freshUntil), seal = receipt.assertCurrent.bind(receipt);
+    const receiptDeadline = receipt.notAfterUtcMs;
+    if (!safeTime(receiptDeadline)) throw new Error();
+    const deadline = Math.min(receiptDeadline, freshUntil), seal = receipt.assertCurrent.bind(receipt);
     if (!Number.isSafeInteger(deadline) || deadline <= request.observedAtMs) throw new Error();
     const current = () => {
       if (!unchanged()) throw new Error();
