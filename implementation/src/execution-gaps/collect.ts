@@ -1,13 +1,14 @@
 /** Public, bounded post-execution evidence. Nothing here submits a transaction or changes the journal. */
 import type { Candidate, JournalRange, Network, Snapshot } from "./model.ts";
 import { decimal, LIMITS, units } from "./model.ts";
+import { EVM_POSITION_ISSUES, evmInclusionPosition, type EvmInclusionPosition } from "../evidence/evm-position.ts";
 
 export interface ReadSources {
   evm(chainId: number, method: "eth_chainId" | "eth_getTransactionReceipt" | "eth_getBlockByHash", params: unknown[], signal: AbortSignal): Promise<unknown>;
   info(body: { type: "orderStatus" | "userFillsByTime"; [key: string]: unknown }, signal: AbortSignal): Promise<unknown>;
   explorer(body: { type: "txDetails" | "blockDetails"; [key: string]: unknown }, signal: AbortSignal): Promise<unknown>;
 }
-export interface Stamp { chain: "evm" | "hypercore"; chainId?: number; blockNumber: number; blockHash: string; timestampMs: number; resolutionMs: 1000 | 1; transactionHash: string }
+export interface Stamp { chain: "evm" | "hypercore"; chainId?: number; blockNumber: number; blockHash: string; timestampMs: number; resolutionMs: 1000 | 1; transactionHash: string; inclusionPosition?: EvmInclusionPosition }
 export interface FillEvidence { oid: number; tid: number; size: string; fillTimeMs: number; transactionHash: string; block?: Stamp; issue?: string }
 export interface ActionEvidence extends Candidate {
   status: "verified" | "incomplete" | "unverified" | "not-applied" | "unsettled";
@@ -41,6 +42,7 @@ const sameAddress = (a: unknown, b: string | undefined) => typeof a === "string"
 /** Errors are finite local codes only; remote messages can contain credentials or whole payloads. */
 const knownIssues = new Set(["request_failed", "request_timeout", "budget_exhausted", "invalid_response", "invalid_hash", "invalid_number", "invalid_hex_number", "invalid_fill_quantity", "wrong_chain", "receipt_mismatch", "receipt_not_success", "receipt_block_mismatch", "block_mismatch", "future_timestamp", "order_not_found", "order_mismatch", "order_quantity_mismatch", "fill_mismatch", "fill_quantity_mismatch", "duplicate_fill_conflict", "fill_window_incomplete", "explorer_transaction_mismatch", "explorer_block_mismatch", "explorer_membership_missing", "fill_block_time_mismatch"]);
 const code = (e: unknown) => e instanceof Error && knownIssues.has(e.message) ? e.message : "request_failed";
+for (const issue of EVM_POSITION_ISSUES) knownIssues.add(issue);
 
 export async function collectExecutionGaps(snapshot: Snapshot, selected: readonly Candidate[], sources: ReadSources, o: { account: string; evmAccount: string; network: Network; now?: number; totalMs?: number }): Promise<ExecutionGapReport> {
   if (selected.length > LIMITS.actions) throw new Error("execution gaps: too many selected actions");
@@ -93,7 +95,7 @@ export async function collectExecutionGaps(snapshot: Snapshot, selected: readonl
     const b = object(await read(`evmblock:${c.chainId}:${blockHash}`, s => sources.evm(c.chainId, "eth_getBlockByHash", [blockHash, false], s)));
     if (hash(b.hash) !== blockHash || hexNumber(b.number) !== height || !Array.isArray(b.transactions) || !b.transactions.some(x => typeof x === "string" && x.toLowerCase() === c.hash!.toLowerCase())) throw new Error("block_mismatch");
     const time = timestamp(hexNumber(b.timestamp) * 1000);
-    return { chain: "evm", chainId: c.chainId, blockNumber: height, blockHash, timestampMs: time, resolutionMs: 1000, transactionHash: c.hash! };
+    return { chain: "evm", chainId: c.chainId, blockNumber: height, blockHash, timestampMs: time, resolutionMs: 1000, transactionHash: c.hash!, inclusionPosition: evmInclusionPosition(c.hash!, r.transactionIndex, b.transactions) };
   };
   const hlBlock = async (f: FillEvidence): Promise<Stamp> => {
     const response = object(await read(`hltx:${f.transactionHash}`, s => sources.explorer({ type: "txDetails", hash: f.transactionHash }, s)));

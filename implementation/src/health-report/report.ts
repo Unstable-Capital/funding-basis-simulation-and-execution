@@ -4,6 +4,7 @@ import { createHash } from "node:crypto";
 import { auditEvidenceCoverage } from "./evidence-coverage.ts";
 import { navOf } from "./nav.ts";
 import { activityMarkdown } from "./activity.ts";
+import { inclusionOrder, inclusionMarkdown, hasSystemMembership } from "./inclusion-order.ts";
 
 const FIELDS = new Set(("schemaVersion observedAtMs eventSeq processRunId episode step attempt event status phase operation outcome durationMs requestedMs actualMs stage txHash submissionId oracle quotes aggregator via tokenIn tokenOut tokenInDecimals tokenOutDecimals amountIn amountOut minAmountOut slippageBps gasEstimate cloid side size limitPrice refMid refMark reduceOnly oid filledSize avgPrice feeBasis chainId blockNumber blockHash gasUsed effectiveGasPrice l1FeeWei nativeCostWei nativeSymbol source nativeWei usd ethUsd priceAtMs priceSource nativeCostIsComplete").split(" "));
 /** Retain structured execution diagnostics only, never arbitrary log messages or nested signed envelopes. */
@@ -44,6 +45,7 @@ function economicProjection(raw: unknown) {
     return {
       hash: label(t.hash), chainId: number(t.chainId), nativeAsset: label(t.nativeAsset) ?? label(gas.nativeAsset), receiptStatus: label(t.receiptStatus), coverage: label(t.coverage),
       receiptAvailability: label(t.receiptAvailability),
+      inclusionPosition: { transactionIndex: number(object(t.inclusionPosition).transactionIndex), source: label(object(t.inclusionPosition).source) },
       systemExecution: t.systemExecution === undefined ? undefined : {
         membership: label(system.membership), outcome: label(system.outcome), issue: label(system.issue), outcomeIssue: label(system.outcomeIssue),
         scan: { fromBlock: number(scan.fromBlock), maxBlocks: number(scan.maxBlocks), scanned: number(scan.scanned) },
@@ -71,11 +73,6 @@ function economicProjection(raw: unknown) {
     ordinaryReceiptCoverage: Object.fromEntries(["selected", "verified", "missing", "systemUnavailableByDesign"].map(k => [k, number(object(coverage.ordinaryReceipts)[k])])),
     systemCoverage: Object.fromEntries(["selected", "membershipVerified", "attested", "mintVerified", "gasUnknown"].map(k => [k, number(object(coverage.systemExecutions)[k])])),
     transactions, orders, funding: { coverage: label(funding.coverage), start: number(funding.startTime), end: number(funding.endTime), apiWindowComplete: funding.apiWindowComplete === true, historicalRetention: label(funding.historicalRetention), attribution: label(funding.attribution), issue: label(funding.issue), entries: fundingRows } };
-}
-
-function hasSystemMembership(t: ReturnType<typeof economicProjection>["transactions"][number]) {
-  const block = t.systemExecution?.block;
-  return t.receiptAvailability === "unsupported-system" && (t.chainId === 999 || t.chainId === 998) && t.systemExecution?.membership === "verified" && t.hash !== undefined && /^0x[0-9a-f]{64}$/i.test(t.hash) && t.systemExecution.canonicalSourceHash?.toLowerCase() === t.hash.toLowerCase() && Number.isSafeInteger(block?.number) && block!.number! >= 0 && /^0x[0-9a-f]{64}$/i.test(block?.hash ?? "") && Number.isSafeInteger(block?.timeMs) && block!.timeMs! >= 0;
 }
 
 function economicsSummary(e: ReturnType<typeof economicProjection>) {
@@ -162,6 +159,7 @@ export function buildHealthReport(input: ReportInputs) {
   economics.orders = economics.orders.map(o => ({ ...o, quantityComplete: o.quantityComplete && o.fills.every(f => f.time !== undefined && f.time >= window.since && f.time <= window.until && !f.issues.length), fills: o.fills.filter(f => f.time === undefined || (f.time >= window.since && f.time <= window.until)) }));
   economics.funding.entries = economics.funding.entries.filter(f => f.time !== undefined && f.time >= window.since && f.time <= window.until);
   const accounting = economicsSummary(economics);
+  const evmInclusionOrder = inclusionOrder(economics.transactions);
   const receiptCosts = economics.transactions.filter(tx => !hasSystemMembership(tx)).map(tx => {
     const receipt = events.find(e => e.event === "telemetry.evm_receipt" && e.txHash === tx.hash && e.chainId === tx.chainId);
     const valuations = receipt?.episode ? events.filter(e => e.event === "telemetry.gas_valuation" && e.status === "priced" && e.episode === receipt.episode && e.step === receipt.step && e.attempt === receipt.attempt && number(e.ethUsd) !== undefined && Number(e.ethUsd) > 0) : [];
@@ -227,6 +225,8 @@ export function buildHealthReport(input: ReportInputs) {
   if (exposure.overlappingSegments) attention("overlapping_observations", "Process observation intervals overlap; overlapping time was counted only once.");
   if (samples.some(s => s.readable && ((s.lendingDistance !== undefined && s.lendingEmergency !== undefined && s.lendingDistance < s.lendingEmergency) || (s.perpDistance !== undefined && s.perpEmergency !== undefined && s.perpDistance < s.perpEmergency)))) attention("emergency_risk_observed", "A sampled leg crossed its emergency distance. Inspect the emergency episode, minimum achieved distance, and remaining position.");
   if (episodes.some(e => e.unresolvedKeys > 0 || e.outcome === "halted")) attention("unresolved_actions", "An action outcome or halted episode remains unresolved. Reconcile the existing identities before further ordinary trading.");
+  if (evmInclusionOrder.unavailable) attention("evm_inclusion_position_missing", "Some ordinary EVM records lack usable within-block positions; legacy receipts/timestamps alone do not establish transaction order.");
+  if (evmInclusionOrder.ambiguous) attention("evm_inclusion_position_conflict", "Collected EVM positions conflict. Conflicting observations remain visible; no ordered view is emitted for an affected chain.");
   if (journalCutoff.clockRegressions || journalCutoff.ambiguousCutoff) attention("journal_clock_inversion", "Journal timestamps regress. Episode/action/bridge history uses a contiguous sequence prefix ending before the first timestamp beyond the cutoff; later earlier-dated records are censored. Local times do not establish unambiguous as-of execution order.");
   if (episodes.some(e => e.failureEvents > 0)) attention("execution_failures", "Failures/partial fills occurred; inspect attempt outcomes and scheduled versus observed retry delays.");
   if (bridges.some(b => b.status !== "arrived" && b.status !== "failed")) attention("pending_bridges", "At least one bridge had no final journal outcome at the report boundary; arrival is not established.");
@@ -251,7 +251,7 @@ export function buildHealthReport(input: ReportInputs) {
     summary: { verdict: findings.some(f => f.severity === "attention") ? "attention" : "observed; accounting remains qualified", episodes: episodes.length, completedEpisodes: episodes.filter(e => e.outcome === "completed").length,
       failureEvents: episodes.reduce((n, e) => n + e.failureEvents, 0), unresolvedKeys: episodes.reduce((n, e) => n + e.unresolvedKeys, 0), bridges: bridges.length, arrivedBridges: bridges.filter(b => b.status === "arrived").length,
       journalCostEstimateUsd: episodes.reduce((n, e) => n + e.journalCostEstimateUsd, 0) },
-    coverage, journalCutoff, findings, exposure, strategyNav, timings, requestTimings, waits, spans, accounting, receiptCosts, quotes, blockIntervals: intervals, episodes,
+    coverage, journalCutoff, findings, exposure, strategyNav, timings, requestTimings, waits, spans, accounting, receiptCosts, quotes, blockIntervals: intervals, episodes, evmInclusionOrder,
     bridges: bridges.map(b => ({ ...b, precedingSnapshot: samples.findLast(s => s.readable && s.atMs <= b.startMs && s.atMs >= b.startMs - 30_000) })),
     samples: samples.filter(s => s.atMs >= window.since), executionEvents: events, economics,
     qualifications: [
@@ -295,6 +295,7 @@ export function healthMarkdown(r: HealthReport): string {
   lines.push("", "## Rebalances and recovery", "", "Trigger values are the nearest preceding readable sample within 30 seconds, not reconstructed from plan prose. Startup, rebalance, arrival and cleanup episodes are separate; a completed episode is not proof of every risk target. Full history is in JSON.", "", "| Reference / episode | Plan / cause / outcome | Long room | Short room | Leverage gap | Allocation gap USD | Failures / replans |", "|---|---|---:|---:|---:|---:|---:|");
   for (const [index, e] of r.episodes.entries()) lines.push(`| E${index + 1} / ${cell(e.id)} | ${cell(e.planKind)} / ${cell(e.cause)} / ${cell(e.outcome)} | ${pct(e.triggerSnapshot?.lendingDistance)} | ${pct(e.triggerSnapshot?.perpDistance)} | ${pct(e.triggerSnapshot?.leverageGapRatio)} | ${fixed(e.triggerSnapshot?.allocationGapUsd)} | ${e.failureEvents} / ${e.replans} |`);
   lines.push("", ...activityMarkdown(r.episodes, r.bridges));
+  lines.push("", ...inclusionMarkdown(r.evmInclusionOrder));
   lines.push("", "## Bridges", "", "Durations below use local journal observations, including polling delay. A reported arrival and spendable destination balance are distinct observations.", "", "| Transfer | Direction | Amount USD | Outcome | Observed seconds |", "|---|---|---:|---|---:|");
   for (const b of r.bridges.slice(-50)) lines.push(`| ${cell(b.id)} | ${cell(b.direction)} | ${fixed(b.amountUsd)} | ${cell(b.status)} | ${fixed(b.observedDurationMs === undefined ? undefined : b.observedDurationMs / 1000)} |`);
   lines.push("", "| Transfer | Route fee allowance USD | Attested protocol fee USD |", "|---|---:|---:|");

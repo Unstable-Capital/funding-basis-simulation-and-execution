@@ -5,6 +5,7 @@ import { performance } from "node:perf_hooks";
 import { decimal, units, type Candidate } from "../execution-gaps/model.ts";
 import { collectSystemExecution, type SystemEvidence } from "./system.ts";
 import { LIMITS, type Network, type RunSnapshot, type Transaction } from "./model.ts";
+import { EVM_POSITION_ISSUES, evmInclusionPosition, type EvmInclusionPosition } from "../evidence/evm-position.ts";
 
 export interface ReadSources {
   evm(chainId: number, method: "eth_chainId" | "eth_getTransactionReceipt" | "eth_getBlockByHash" | "eth_blockNumber" | "eth_getBlockByNumber" | "eth_getSystemTxsByBlockHash", params: unknown[], signal: AbortSignal): Promise<unknown>;
@@ -25,6 +26,7 @@ export interface EvmEvidence extends Transaction {
   coverage: "verified" | "incomplete" | "unavailable"; issue?: string; receiptStatus?: "success" | "reverted";
   receiptAvailability?: "available" | "missing" | "unsupported-system"; systemExecution?: SystemEvidence;
   withinWindow?: boolean;
+  inclusionPosition?: EvmInclusionPosition;
   block?: { number: number; hash: string; timeMs: number; resolutionMs: 1000 }; gas?: GasEvidence; swapFlow: SwapFlow;
 }
 export interface Fill {
@@ -63,6 +65,7 @@ const qty = (v: unknown): string => { const n = signedUnits(v); if (n <= 0n) thr
 const signed = (v: unknown): string => dec(signedUnits(v));
 const issues = new Set(["invalid_response", "invalid_number", "invalid_hash", "invalid_address", "invalid_hex", "invalid_decimal", "invalid_quantity", "request_failed", "request_timeout", "budget_exhausted", "wrong_chain", "receipt_mismatch", "block_mismatch", "future_timestamp", "receipt_missing", "order_missing", "order_mismatch", "fill_mismatch", "fill_quantity_mismatch", "duplicate_conflict", "fill_window_incomplete", "funding_window_incomplete", "funding_mismatch", "missing_fee", "missing_price", "missing_closed_pnl", "unsupported_fee_token", "unsupported_coin", "ambiguous_token_flow"]);
 const code = (e: unknown): string => e instanceof Error && issues.has(e.message) ? e.message : "request_failed";
+for (const issue of EVM_POSITION_ISSUES) issues.add(issue);
 const nativeAsset = (chainId: number): "ETH" | "HYPE" => chainId === 998 || chainId === 999 ? "HYPE" : "ETH";
 const tokenQuantity = (n: bigint, decimals: number) => { const s = n.toString().padStart(decimals + 1, "0"); return decimals ? `${s.slice(0, -decimals)}.${s.slice(-decimals)}`.replace(/\.?0+$/, "") : s; };
 
@@ -163,6 +166,7 @@ export async function collectRunEvidence(snapshot: RunSnapshot, sources: ReadSou
       const b = object(await read(`block:${t.chainId}:${blockHash}`, signal => sources.evm(t.chainId, "eth_getBlockByHash", [blockHash, false], signal)));
       if (hash(b.hash) !== blockHash || numberHex(b.number) !== number || !Array.isArray(b.transactions) || !b.transactions.some(h => typeof h === "string" && h.toLowerCase() === t.hash)) throw new Error("block_mismatch");
       e.block = { number, hash: blockHash, timeMs: time(numberHex(b.timestamp) * 1000), resolutionMs: 1000 };
+      e.inclusionPosition = evmInclusionPosition(t.hash, r.transactionIndex, b.transactions);
       e.withinWindow = e.block.timeMs >= snapshot.window.startTime && e.block.timeMs <= snapshot.window.endTime;
       e.receiptStatus = r.status === "0x1" ? "success" : "reverted";
       const gas: GasEvidence = { nativeAsset: nativeAsset(t.chainId), payer: address(r.from) === evmAccount ? "evm-account" : "other", coverage: "incomplete", l1DataFee: { status: t.chainId === 8453 || t.chainId === 84532 ? "missing" : "not-applicable" } };
