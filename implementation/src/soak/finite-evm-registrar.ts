@@ -362,7 +362,7 @@ export class FiniteEvmRegistrar {
       signal = suppliedSignal; origin = freeze(structuredClone(origin)); signal?.addEventListener("abort", cancel, { once: true });
       if (signal?.aborted) cancel();
       const a = this.#groups.admittedRequest(origin.episode, origin.step, origin.attempt), held = this.#groups.resolve(origin.episode, origin.step);
-      check(a.next.step.kind === "resizeShort" && !held.episode.open.length && configHash(a.episode) === configHash(fold(this.#entries(origin.episode).filter(e => e.seq <= a.journalSequence))));
+      check(["resizeShort", "addMargin", "removeMargin"].includes(a.next.step.kind) && !held.episode.open.length && configHash(a.episode) === configHash(fold(this.#entries(origin.episode).filter(e => e.seq <= a.journalSequence))));
       const before = this.#journal.finiteSnapshot(this.#o.session), control = this.#o.lifecycle.snapshot(), ledger = held.ledger.head;
       const boot = this.#o.lifecycle.dispatchClock(), start = parseUtc(boot.utc), mono = performance.now();
       let until = Math.min(parseUtc(held.group.expiresAt), freshness(a, this.#groups.groupAdmission.maxSnapshotAgeMs), start + this.#policy.funding.maxAcquisitionMs);

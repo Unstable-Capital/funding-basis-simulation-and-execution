@@ -27,6 +27,7 @@ export const finiteGroupPolicySchema = z.strictObject({
   operations: z.strictObject({ resizeLong: slot, borrow: slot, repay: slot, resizeShort: slot, addMargin: slot, removeMargin: slot }),
   cleanup: z.strictObject({ maximumEvmRequests: z.number().int().min(1).max(128), economicCeilingUsd: amount }),
   preparedEvmPolicyArtifact: z.strictObject({ path: z.string().min(1), sha256: z.string().regex(/^[a-f0-9]{64}$/), kind: z.literal("finite-base-preparation-policy.v1") }).optional(),
+  preparedHlPolicyArtifact: z.strictObject({ path: z.string().min(1), sha256: z.string().regex(/^[a-f0-9]{64}$/), kind: z.literal("finite-hl-owner-policy.v1") }).optional(),
   minimumNativeBalanceWei: z.string().regex(/^(0|[1-9][0-9]{0,77})$/),
 });
 export type FiniteGroupPolicy = z.infer<typeof finiteGroupPolicySchema>;
