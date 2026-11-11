@@ -270,7 +270,7 @@ export class FileLifecycleStore implements LifecycleStore {
     }
   }
   private enter() { check(!this.closed && !this.poisoned && !this.busy, "closed-poisoned-or-reentrant"); this.busy = true; }
-  async load(): Promise<LifecycleSnapshot | null> {
+  private verifiedRead(): LifecycleSnapshot | null {
     this.enter();
     try {
       const result = this.replay(false); this.assertStable();
@@ -278,6 +278,20 @@ export class FileLifecycleStore implements LifecycleStore {
       return result.current ? copy({ receipt: result.current.record.receipt, state: result.current.record.control }) : null;
     } catch (error) { this.poisoned = true; this.finite?.poison(); throw safeError(error); }
     finally { this.busy = false; }
+  }
+  async load(): Promise<LifecycleSnapshot | null> { return this.verifiedRead(); }
+  /** Exact synchronous replay for finite dispatch. No relaxed/cached load path. */
+  verifiedCurrent(owner: FiniteStorageSession): LifecycleSnapshot | null {
+    check(owner === this.finite, "finite-owner-mismatch"); owner.assertResource("lifecycle", this, false);
+    return this.verifiedRead();
+  }
+  /** Callback-free seal AFTER all evidence adapters have returned. Compare full control and its full-state receipt. */
+  assertCurrent(owner: FiniteStorageSession, expected: LifecycleSnapshot): void {
+    check(owner === this.finite, "finite-owner-mismatch"); owner.assertResource("lifecycle", this, false); this.enter();
+    try {
+      this.assertStable();
+      check(this.current && same(expected, { receipt: this.current.record.receipt, state: this.current.record.control }), "dispatch-state-changed");
+    } finally { this.busy = false; }
   }
   async append(expected: StateReceipt | null, event: LifecycleEvent, next: LifecycleState): Promise<StateReceipt> {
     this.finite?.assertResource("lifecycle", this, true);

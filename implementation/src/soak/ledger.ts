@@ -852,6 +852,13 @@ export class BudgetLedger {
     const receipt = assertSubmissionPermit(this.projection.events, permitId, at, journalAnchor, this.o);
     this.assertStable(head); return receipt;
   }
+  /** Callback-free current-head seal for a finite dispatch, after all replay/admission callbacks. */
+  assertCurrentHead(owner: FiniteStorageSession, expected: LedgerHead): void {
+    check(owner === this.finite, "finite owner mismatch"); owner.assertResource("ledger", this, false);
+    this.assertStable(this.raw);
+    const head = { eventSeq: this.projection.events.length, eventSha256: this.projection.events.at(-1)?.eventSha256 ?? null };
+    check(same(head, expected), "dispatch ledger head changed"); this.readVerifiedHead(head);
+  }
   append(payload: LedgerPayload, at: string, journalAnchor: Anchor): BudgetLedgerEvent {
     this.finite?.assertResource("ledger", this, true);
     check(!this.closed && !this.poisoned, "ledger handle closed or poisoned by an uncertain write"); this.assertWriter();

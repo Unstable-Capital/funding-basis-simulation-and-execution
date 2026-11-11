@@ -7,7 +7,7 @@
 import { canonicalJson, digest, parseUtc } from "./primitives.ts";
 import { boundedCanonicalJson } from "./contracts.ts";
 import { boundStartupWindow, type BoundStartup } from "./bound-startup.ts";
-import type { Anchor, ClockOrigin, Lease, ProcessIdentity, Proof, RunManifest, WriterState } from "./types.ts";
+import type { Anchor, ClockOrigin, GroupReservation, Lease, ProcessIdentity, Proof, RunManifest, WriterState } from "./types.ts";
 
 export type LifecyclePhase = WriterState["phase"];
 export type LifecycleState = Pick<WriterState, "campaignId" | "stageId" | "manifestSha256" | "phase" | "stopReasons" | "window" | "lastAttemptAt" | "lastSuccessfulTickAt" | "lastFreshTwoVenueReadAt" | "readFailureCount" | "writer" | "supervisorLease" | "updatedAt">;
@@ -148,6 +148,64 @@ export class LifecycleController {
 
   /** A copy: callers cannot mutate an admitted deadline/lease/state behind the store's back. */
   snapshot(): LifecycleSnapshot { if (!this.current) throw new Error("lifecycle not initialized"); return copy(this.current); }
+
+  /** Bind dispatch checks to the actual store/writer and the ledger's authenticated original manifest policy. */
+  assertDispatchBinding(store: LifecycleStore, writer: ProcessIdentity, manifest: RunManifest, manifestSha256: string, manifestIntentSha256: string): void {
+    const fields = ["campaignId", "stageId", "plannedStartAt", "normalDurationSeconds", "startupDeadlineSeconds", "cleanupDeadlineSeconds",
+      "maxSuccessfulHeartbeatAgeSeconds", "maxAccountingAgeSeconds", "maxClockRegressionSeconds", "preflightAnchor", "watchdogPolicy"] as const;
+    if (this.d.store !== store || !same(this.d.writer, writer) || this.d.policy.manifestSha256 !== manifestSha256 ||
+        this.d.policy.manifestIntentSha256 !== manifestIntentSha256 || fields.some(k => !same(this.d.policy[k], manifest[k])) ||
+        this.d.policy.proofMaxAgeSeconds > manifest.maxAccountingAgeSeconds) throw new Error("dispatch controller binding mismatch");
+  }
+
+  /** Shared boot-wide clock for the finite transport adapter; never substitute performance.now(). */
+  dispatchClock(): ClockOrigin {
+    if (this.poisoned || this.active) throw new Error("lifecycle dispatch unavailable");
+    const state = this.state(), c = this.now();
+    if (this.clockReasons(state, c).length) throw new Error("lifecycle dispatch clock invalid");
+    return c;
+  }
+
+  /**
+   * Read-only final gate. Purpose MUST come from a matched durable ledger permit. This grants neither ownership
+   * nor budget authority and performs no commit/await. Expiry requires the runner to persist a stop before cleanup;
+   * the transport cannot invent a new cleanup window. All returned monotonic values use the boot-wide clock.
+   */
+  assertDispatch(purpose: GroupReservation["purpose"], sample: SafetySample, notAfter: string): { effectiveAt: string; notAfterUtcMs: number; notAfterMonotonicMs: number } {
+    if (this.poisoned || this.active) throw new Error("lifecycle dispatch unavailable");
+    if (!["ordinary", "hedge-completion", "emergency", "cleanup"].includes(purpose)) throw new Error("invalid dispatch purpose");
+    const state = this.state(), c = this.dispatchClock(), input = copy(sample);
+    let deadline: string | null;
+    if (ORDINARY.has(state.phase)) {
+      if (purpose === "cleanup" || this.ordinaryReasons(state, c, input).length) throw new Error("ordinary lifecycle dispatch denied");
+      deadline = state.phase === "preflight" ? state.window.startupDeadlineAt : state.window.normalDeadlineAt;
+    } else {
+      if (purpose === "ordinary" || TERMINAL.has(state.phase)) throw new Error("terminal or stopped lifecycle dispatch denied");
+      deadline = state.window.cleanupDeadlineAt;
+      const now = this.effectiveUtc(c, state);
+      if (!state.window.normalEndAnchor || !state.window.cleanupStartedAt || !after(input.anchor, state.window.normalEndAnchor) ||
+          !fresh(input.accountingObservedAt, now, this.d.policy.maxAccountingAgeSeconds) ||
+          !fresh(input.freshTwoVenueReadAt, now, this.d.policy.proofMaxAgeSeconds) || input.blockingReasons.length) throw new Error("cleanup dispatch evidence unavailable");
+    }
+    if (!deadline) throw new Error("dispatch window missing");
+    const expires = (at: string | null, seconds: number) => at === null ? 0 : parseUtc(at) + seconds * 1000;
+    const bounds = [parseUtc(deadline), parseUtc(notAfter), expires(input.accountingObservedAt, this.d.policy.maxAccountingAgeSeconds),
+      expires(input.freshTwoVenueReadAt ?? (ORDINARY.has(state.phase) ? state.lastFreshTwoVenueReadAt : null), this.d.policy.proofMaxAgeSeconds)];
+    if (ORDINARY.has(state.phase)) {
+      bounds.push(expires(input.supervisorHeartbeatAt, this.d.policy.watchdogPolicy.silenceAlarmSeconds), parseUtc(state.supervisorLease!.expiresAt));
+      if (state.phase === "observe") bounds.push(expires(state.lastSuccessfulTickAt ?? state.window.readyAt, this.d.policy.maxSuccessfulHeartbeatAgeSeconds));
+    }
+    const end = Math.min(...bounds);
+    const effectiveAt = this.effectiveUtc(c, state);
+    if (parseUtc(effectiveAt) >= end) throw new Error("dispatch window expired");
+    const origins = [state.window.startupClockOrigin, state.window.normalClockOrigin].filter((o): o is ClockOrigin => o !== null && o.bootId === c.bootId);
+    if (!origins.length) throw new Error("dispatch clock origin missing");
+    // Round toward an earlier millisecond. A reboot or a regression never rebases the original window.
+    const mono = origins.map(o => BigInt(o.monotonicNs) / NS_PER_MS + BigInt(end - parseUtc(o.utc))).reduce((a, b) => a < b ? a : b);
+    const notAfterMonotonicMs = Number(mono);
+    if (!Number.isSafeInteger(notAfterMonotonicMs) || notAfterMonotonicMs <= 0) throw new Error("dispatch monotonic deadline invalid");
+    return { effectiveAt, notAfterUtcMs: end, notAfterMonotonicMs };
+  }
 
   /** Persist the fixed startup window before Daemon.onStart or any startup economic action. */
   initialize(lease: Lease, sample: SafetySample): Promise<LifecycleDecision> {
