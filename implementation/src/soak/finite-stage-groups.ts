@@ -1,21 +1,22 @@
 /** Concrete reservation issuer for the first prefunded, no-bridge stage. No signing or physical submission authority. */
 import { encodeExecutionJson, decodeExecutionJson } from "./finite-execution-json.ts";
 import { join } from "node:path";
-import { existsSync, lstatSync } from "node:fs";
+import { existsSync, lstatSync, opendirSync } from "node:fs";
 import { z } from "zod";
+import { formatUnits } from "viem";
 import { parseConfig } from "../config/load.ts";
 import { configHash, EPISODE_KIND, episodeEntrySchema } from "../engine/types.ts";
 import { fold, type EpisodeState } from "../engine/episode.ts";
 import type { GroupAdmission, GroupAdmissionRequest, GroupAdmissionReceipt } from "../engine/group-admission.ts";
 import type { PreparedEvmRequest } from "../exec/evm-preparation.ts";
 import { SubmissionDeniedError } from "../exec/admission.ts";
-import { BaseNativeCostSource, type BaseNativeCostPolicy, type BaseNativeQuote } from "./base-native-costs.ts";
+import { BaseNativeCostSource, preparedEvmEncoding, type BaseNativeCostPolicy, type BaseNativeQuote } from "./base-native-costs.ts";
 import type { NativeCostRpc } from "./native-cost-rpc.ts";
 import { assertFiniteSession, type FiniteStorageSession } from "./finite-storage.ts";
 import { LifecycleController, type SafetySample } from "./lifecycle.ts";
 import { byteHash, canonicalDirectory, equal, physical, publishJson, jsonLine, readExactFile } from "./finite-storage-io.ts";
 import { parseUtc, usd, usdString } from "./primitives.ts";
-import type { Anchor, Artifact, ChildAllocation, GroupReservation, RunManifest } from "./types.ts";
+import type { Anchor, Artifact, BudgetLedgerEvent, ChildAllocation, GroupReservation, RunManifest } from "./types.ts";
 
 const amount = z.string().regex(/^(0|[1-9][0-9]*)(\.[0-9]{1,18})?$/);
 const slot = z.strictObject({ maximumRequests: z.number().int().min(1).max(64), economicCeilingUsd: amount });
@@ -26,7 +27,8 @@ export const finiteGroupPolicySchema = z.strictObject({
   evm: z.strictObject({ gas: z.string().regex(/^[1-9][0-9]{0,7}$/), maxFeePerGas: z.string().regex(/^[1-9][0-9]{0,12}$/),
     maxPriorityFeePerGas: z.string().regex(/^(0|[1-9][0-9]{0,12})$/), calldataBytes: z.number().int().min(0).max(65536) }),
   operations: z.strictObject({ resizeLong: slot, borrow: slot, repay: slot, resizeShort: slot, addMargin: slot, removeMargin: slot }),
-  cleanup: z.strictObject({ maximumEvmRequests: z.number().int().min(1).max(128), economicCeilingUsd: amount }),
+  cleanup: z.strictObject({ maximumEvmRequests: z.number().int().min(1).max(128), economicCeilingUsd: amount,
+    program: z.strictObject({ base: slot, hl: slot }).optional() }),
   preparedEvmPolicyArtifact: z.strictObject({ path: z.string().min(1), sha256: z.string().regex(/^[a-f0-9]{64}$/), kind: z.literal("finite-base-preparation-policy.v1") }).optional(),
   preparedHlPolicyArtifact: z.strictObject({ path: z.string().min(1), sha256: z.string().regex(/^[a-f0-9]{64}$/), kind: z.literal("finite-hl-owner-policy.v1") }).optional(),
   minimumNativeBalanceWei: z.string().regex(/^(0|[1-9][0-9]{0,77})$/),
@@ -46,6 +48,19 @@ export interface ReservedPlan {
   engineRequestJson: string; policySha256: string; nativeEnvelope: BaseNativeQuote;
   syntheticPricing: { gas: string; maxFeePerGas: string; maxPriorityFeePerGas: string; calldataBytes: number; nonce: number };
 }
+
+export interface FiniteCleanupProgram {
+  schemaVersion: 1; kind: "finite-cleanup-program.v1"; groupId: string; policySha256: string; manifestSha256: string;
+  stop: { eventSeq: number; eventSha256: string }; stopAnchor: Anchor; cleanupStartedAt: string; cleanupDeadlineAt: string;
+  originalReserve: Extract<import("./types.ts").BudgetLedgerEvent["payload"], { type: "exit-reserve-updated" }>;
+  pricingRequest: PreparedEvmRequest;
+  nativeEnvelope: BaseNativeQuote;
+}
+export interface FiniteCleanupAdmission {
+  schemaVersion: 1; kind: "finite-cleanup-admission.v1"; programEvidence: Artifact; allocationId: "base-flat" | "hl-flat";
+  engineRequestJson: string;
+}
+type CleanupOrigin = { episode: string; step: number; attempt: number };
 
 /**
  * Owns the actual group-admission callback and actual ledger append. Operation envelopes are reviewed ceilings,
@@ -80,6 +95,7 @@ export class FinitePlanReservations {
   #stopping = false;
   #revoked = false;
   #latestAdmission?: GroupAdmissionRequest;
+  #latestCleanup?: { request: GroupAdmissionRequest; admissionEvidence: Artifact };
   readonly #input!: FinitePlanReservationOptions;
   readonly #sampleCallable!: FinitePlanReservationOptions["sample"];
   readonly #options!: Readonly<FinitePlanReservationOptions>;
@@ -109,6 +125,9 @@ export class FinitePlanReservations {
       check(usd(this.policy.maxNotionalUsd) > 0n && usd(this.policy.maxNotionalUsd) <= usd("1000000") &&
         BigInt(this.policy.evm.maxPriorityFeePerGas) <= BigInt(this.policy.evm.maxFeePerGas));
       for (const x of [...Object.values(this.policy.operations), this.policy.cleanup]) check(usd(x.economicCeilingUsd) <= usd("15"));
+      const program = this.policy.cleanup.program;
+      if (program) check(program.base.maximumRequests <= this.policy.cleanup.maximumEvmRequests &&
+        usd(program.base.economicCeilingUsd) + usd(program.hl.economicCeilingUsd) <= usd(this.policy.cleanup.economicCeilingUsd));
       this.#source = new BaseNativeCostSource(options.rpc, options.nativePolicy, () => this.#now());
       check(this.policy.nativePolicySha256 === configHash(this.#source.policy));
       this.#nativePolicyArtifact = this.#manifest.budget.nativeReservePolicyArtifact;
@@ -128,11 +147,15 @@ export class FinitePlanReservations {
 
   /** Refuse a resolver composed with another storage owner or lifecycle. No public values can substitute. */
   assertBinding(session: FiniteStorageSession, lifecycle: LifecycleController, directory: string, input?: FinitePlanReservationOptions, captured: FinitePlanReservationOptions | undefined = input): void {
+    this.assertOwnershipBinding(session, lifecycle, directory, input, captured); this.#assertOrdinary();
+  }
+  /** Identity only. This does not restore ordinary authority or grant cleanup execution permission. */
+  assertOwnershipBinding(session: FiniteStorageSession, lifecycle: LifecycleController, directory: string, input?: FinitePlanReservationOptions, captured: FinitePlanReservationOptions | undefined = input): void {
     check(session === this.#options.session && lifecycle === this.#options.lifecycle && directory === this.#options.evidenceDirectory);
     if (input) check(input === this.#input && captured?.sample === this.#sampleCallable &&
       captured.rpc.url === this.#options.rpc.url && (captured.rpc.dispatch ?? fetch) === this.#options.rpc.dispatch &&
       equal(captured.nativePolicy, this.#options.nativePolicy));
-    this.#assertOwned(); this.#assertOrdinary();
+    this.#assertOwned();
   }
   /** Latest successfully sealed request only. Metadata, not authority: resolve and validate the durable group separately. */
   admittedRequest(episode: string, step: number, attempt: number): GroupAdmissionRequest {
@@ -227,13 +250,14 @@ export class FinitePlanReservations {
       goal: e.goal, planGoal: e.planGoal, configSha256: e.configHash });
     return { id: `group-${fingerprint}`, fingerprint };
   }
-  #validate(r: GroupAdmissionRequest): void {
-    this.#assertOwned(); this.#assertOrdinary();
+  #validate(r: GroupAdmissionRequest, cleanup = false, historical = false): void {
+    this.#assertOwned(); if (!cleanup) this.#assertOrdinary();
     const { requestSha256, ...body } = r;
     check(r.schemaVersion === 1 && r.kind === "engine-group-admission.v1" && configHash(body) === requestSha256);
     const anchor = this.#anchor(), entries = this.#journal.action(r.episode.id)?.steps;
-    check(anchor.seq === r.journalSequence && entries && entries.every(e => e.kind === EPISODE_KIND));
-    const actual = fold(entries!.map(e => episodeEntrySchema.parse(e)));
+    check(Number.isSafeInteger(r.journalSequence) && r.journalSequence >= 0 &&
+      (historical ? anchor.seq >= r.journalSequence : anchor.seq === r.journalSequence) && entries && entries.every(e => e.kind === EPISODE_KIND));
+    const actual = fold(entries!.filter(e => !historical || e.seq <= r.journalSequence).map(e => episodeEntrySchema.parse(e)));
     check(configHash(actual) === configHash(r.episode) && actual.configHash === this.#manifest.build.configSha256 &&
       actual.configHash === configHash(actual.config) && !actual.end && !actual.halted && !actual.unplanned && actual.open.length === 0);
     const rawConfig = structuredClone(actual.config) as Record<string, any>;
@@ -247,14 +271,35 @@ export class FinitePlanReservations {
     // This profile rejects the COMPLETE plan before staging. Filtering out just the bridge step is unsafe.
     check(actual.plan.steps.length > 0 && actual.plan.steps.length <= 16 && actual.plan.steps.every(s => s.kind !== "bridge" &&
       (s.kind !== "resizeLong" || !s.keep)) && actual.staged.chainUsd === 0 && actual.staged.hlUsd === 0);
-    check(["start", "run"].includes(actual.goal.kind) && ["start", "recentre", "hedge", "none"].includes(actual.plan.kind));
+    if (cleanup) {
+      check(this.policy.cleanup.program && actual.goal.kind === "flat" && actual.plan.kind === "flat" &&
+        actual.goal.consolidate !== true && actual.planGoal.kind === "flat" && actual.planGoal.consolidate !== true &&
+        actual.plan.steps.length <= 2 && actual.plan.steps.every(s => s.kind === "resizeLong" ? s.collateral === 0 && s.keep === undefined : s.kind === "resizeShort" && s.size === 0) &&
+        new Set(actual.plan.steps.map(s => s.kind)).size === actual.plan.steps.length);
+      const pos = r.snapshot.balances.lendingPosition, p = r.snapshot.policy;
+      check(pos && [pos.collateral, pos.debt, pos.borrowShares].every(n => typeof n === "bigint" && n >= 0n) && p.walletCollateral === 0 &&
+        Number(formatUnits(pos.collateral, market.collateral.decimals)) === p.collateral && Number(formatUnits(pos.debt, market.loan.decimals)) === p.debt);
+      check((pos.collateral === 0n && pos.debt === 0n && pos.borrowShares === 0n) || (pos.collateral > 0n && pos.debt > 0n && pos.borrowShares > 0n));
+      if (r.next.step.kind === "resizeShort") check(pos.collateral === 0n && pos.debt === 0n && pos.borrowShares === 0n);
+      // All engine episodes must have settled their keys. Venue orders/receipts remain the concrete owners' responsibility.
+      if (!historical) for (const action of this.#journal.actions(EPISODE_KIND)) check(fold(action.steps.map(e => episodeEntrySchema.parse(e))).open.length === 0);
+      const prior = actual.steps.find(s => s.index === r.next.index);
+      check(r.next.attempt === Math.max(-1, ...prior?.intents.map(i => i.attempt) ?? [], ...prior?.failed.map(f => f.attempt) ?? [],
+        ...prior?.faults.map(f => f.attempt) ?? []) + 1);
+    } else check(["start", "run"].includes(actual.goal.kind) && ["start", "recentre", "hedge", "none"].includes(actual.plan.kind));
     check(!r.snapshot.down.base && !r.snapshot.down.hl && !r.snapshot.policy.cross && r.snapshot.inFlight.length === 0 &&
       !r.snapshot.policy.inFlight && r.snapshot.staged.chainUsd === 0 && r.snapshot.staged.hlUsd === 0);
     const read = r.readWindow, at = this.#now(), times = [read?.startedAtMs, read?.completedAtMs, r.snapshot.prices.ts, r.snapshot.hlAt, r.observedAtMs];
     check(read && times.every(t => Number.isSafeInteger(t) && t! <= at && at - t! < this.groupAdmission.maxSnapshotAgeMs) &&
       read!.startedAtMs <= read!.completedAtMs && read!.completedAtMs <= r.observedAtMs);
-    check(Number.isFinite(read!.startedMonotonicMs) && performance.now() - read!.startedMonotonicMs >= 0 &&
-      performance.now() - read!.startedMonotonicMs < this.groupAdmission.maxSnapshotAgeMs);
+    if (cleanup) check(times.every(t => t! >= 0) && read!.startedMonotonicMs >= 0 &&
+      Number.isFinite(read!.completedMonotonicMs) && read!.completedMonotonicMs >= read!.startedMonotonicMs &&
+      r.snapshot.prices.ts <= read!.completedAtMs && r.snapshot.hlAt! <= read!.completedAtMs &&
+      (historical || performance.now() >= read!.completedMonotonicMs));
+    // Persisted process-relative performance.now() values are not compared across process restart. Cleanup resolution
+    // retains the original UTC source cutoff and also seals the original program deadline against the lifecycle's boot clock.
+    check(Number.isFinite(read!.startedMonotonicMs) && (historical || (performance.now() - read!.startedMonotonicMs >= 0 &&
+      performance.now() - read!.startedMonotonicMs < this.groupAdmission.maxSnapshotAgeMs)));
     const p = r.snapshot.policy;
     check([p.collateral, p.short, p.debt, p.wallet, p.freeMargin, p.oracle, p.mark, p.ratio].every(n => Number.isFinite(n) && n >= 0) &&
       p.oracle > 0 && p.mark > 0 && p.ratio > 0);
@@ -272,7 +317,9 @@ export class FinitePlanReservations {
   async #admit(input: GroupAdmissionRequest): Promise<GroupAdmissionReceipt> {
     if (this.#busy) fail(); this.#busy = true;
     try {
-      const r = freeze(structuredClone(input)); this.#validate(r);
+      const r = freeze(structuredClone(input));
+      if (r.episode.goal.kind === "flat") return await this.#admitCleanup(r);
+      this.#validate(r);
       const { session, lifecycle } = this.#options, { id, fingerprint } = this.#identity(r);
       const before = this.#ledger.verifiedProjection(), existing = before.projection.events.find(e =>
         e.payload.type === "group-reserved" && e.payload.group.groupId === id);
@@ -328,6 +375,209 @@ export class FinitePlanReservations {
     receipt.assertCurrent();
     this.#latestAdmission = request;
     return receipt;
+  }
+
+  #cleanupIdentity(): string {
+    return `cleanup-${configHash({ campaign: this.#manifest.campaignId, stage: this.#manifest.stageId,
+      manifest: this.#options.session.binding().manifestSha256, policy: this.#policyArtifact.sha256 })}`;
+  }
+  #cleanupView() {
+    check(this.policy.cleanup.program);
+    const view = this.#stopView(), { projection: p } = view.ledger, window = view.control.state.window;
+    check(view.stage.stopped && view.control.state.phase === "close-recover" && window.normalEndAnchor && window.cleanupStartedAt && window.cleanupDeadlineAt);
+    const stop = p.events.find(e => e.payload.type === "stop-latched" && e.payload.stageId === this.#manifest.stageId);
+    check(stop?.payload.type === "stop-latched" && stop.payload.anchor.seq === window.normalEndAnchor!.seq &&
+      stop.payload.anchor.prefixSha256 === window.normalEndAnchor!.prefixSha256 && parseUtc(stop.at) >= parseUtc(window.cleanupStartedAt!));
+    const reserve = p.events.slice(0, stop!.eventSeq - 1).reverse().find(e => e.payload.type === "exit-reserve-updated");
+    check(reserve?.payload.type === "exit-reserve-updated");
+    if (reserve?.payload.type !== "exit-reserve-updated") return fail();
+    const original = reserve.payload, current = p.record!.snapshot;
+    check(equal(original.policy, this.#policyArtifact) && original.allocatedExitReservationUsd === "0" && original.nativeReserves.length === 1 &&
+      original.nativeReserves[0]!.allocatedExitUnits === "0" && original.nativeReserves[0]!.chainId === 8453 &&
+      original.nativeReserves[0]!.asset === "ETH" && original.nativeReserves[0]!.network === this.#manifest.identity.network);
+    check(current.requiredExitReserveUsd === original.requiredExitReserveUsd && current.nativeReserves.length === 1 &&
+      current.nativeReserves[0]!.requiredExitUnits === original.nativeReserves[0]!.requiredExitUnits &&
+      current.nativeReserves[0]!.minimumBalanceUnits === original.nativeReserves[0]!.minimumBalanceUnits);
+    const conversions = p.events.filter(e => e.payload.type === "cleanup-reserve-converted" && e.payload.group.stageId === this.#manifest.stageId);
+    check(conversions.length <= 1 && conversions.every(e => e.payload.type === "cleanup-reserve-converted" && e.payload.group.groupId === this.#cleanupIdentity()));
+    check(!p.events.some(e => e.payload.type === "group-closed" && e.payload.groupId === this.#cleanupIdentity()));
+    return { ...view, stop: stop!, original, conversion: conversions[0] };
+  }
+  #cleanupAllocations(program: FiniteCleanupProgram, ref: Artifact, expiry: string): ChildAllocation[] {
+    const policy = this.policy.cleanup.program!, q = program.nativeEnvelope;
+    return (["base", "hl"] as const).map((role): ChildAllocation => {
+      const cap = policy[role], evm = role === "base";
+      return { allocationId: evm ? "base-flat" : "hl-flat", role: evm ? "long-resize" : "short-resize", maximumAttempts: cap.maximumRequests,
+        dependsOnAllocationIds: evm ? [] : ["base-flat"],
+        ceilingUsd: usdString(usd(cap.economicCeilingUsd) + (evm ? usd(q.allowance.totalUsd) * BigInt(cap.maximumRequests) : 0n)),
+        nativeLiabilities: evm ? [{ chainId: 8453, network: this.#manifest.identity.network, asset: "ETH", decimals: 18,
+          ceilingUnits: String(BigInt(q.allowance.totalWei) * BigInt(cap.maximumRequests)), recognizedUnits: "0", fxCeilingUsdPerToken: q.allowance.fxCeilingUsdPerEth,
+          valuationObservedAt: new Date(q.startedAtUtcMs).toISOString(), valuationExpiresAt: expiry, valuationEvidence: ref, status: "bounded" }] : [],
+        boundEvidence: [ref, this.#policyArtifact] };
+    });
+  }
+  #retainedCleanup(view: { ledger: ReturnType<FiniteStorageSession["ledger"]["verifiedProjection"]>;
+    control: ReturnType<LifecycleController["snapshot"]>; stop: BudgetLedgerEvent; original: FiniteCleanupProgram["originalReserve"]; conversion?: BudgetLedgerEvent }) {
+    // The complete history, not compact group inventory, determines whether this stage has already converted its reserve.
+    const e = view.conversion; check(e?.payload.type === "cleanup-reserve-converted");
+    if (e?.payload.type !== "cleanup-reserve-converted") return fail();
+    const group = e.payload.group, ref = group.allocations[0]?.boundEvidence[0];
+    check(ref?.kind === "finite-cleanup-program.v1" && ref.path === join(this.#options.evidenceDirectory, `${this.#cleanupIdentity()}.json`));
+    const bytes = readExactFile(ref!.path, 1 << 20); check(byteHash(bytes) === ref!.sha256);
+    const program = JSON.parse(bytes.toString("utf8")) as FiniteCleanupProgram, q = program.nativeEnvelope, { sha256, ...body } = q;
+    const pricing = program.pricingRequest, { requestSha256, ...pricingBody } = pricing, shape = this.policy.evm;
+    check(requestSha256 === configHash(pricingBody) && requestSha256 === q.requestSha256 && pricing.schemaVersion === 1 && pricing.kind === "prepared-evm-request.v1" &&
+      pricing.chainId === 8453 && pricing.account.toLowerCase() === this.#manifest.identity.evmAccount.toLowerCase() && pricing.to === pricing.account &&
+      pricing.data === `0x${"ff".repeat(shape.calldataBytes)}` && pricing.value === "0" && pricing.nonce === Number.MAX_SAFE_INTEGER &&
+      pricing.gas === shape.gas && pricing.maxFeePerGas === shape.maxFeePerGas && pricing.maxPriorityFeePerGas === shape.maxPriorityFeePerGas &&
+      pricing.builder === null && pricing.cancelOf === null && pricing.origin.operation === "settlement" && q.notAfterUtcMs <= pricing.deadline);
+    const encoding = preparedEvmEncoding(pricing);
+    check(equal(q.transaction, { unsignedBytes: (encoding.unsigned.length - 2) / 2, worstSignedBytes: (encoding.worstSigned.length - 2) / 2,
+      gas: shape.gas, maxFeePerGas: shape.maxFeePerGas }));
+    const w = view.control.state.window;
+    check(program.schemaVersion === 1 && program.kind === ref!.kind && program.groupId === this.#cleanupIdentity() &&
+      program.manifestSha256 === this.#options.session.binding().manifestSha256 && program.policySha256 === this.#policyArtifact.sha256 &&
+      equal(program.stop, { eventSeq: view.stop.eventSeq, eventSha256: view.stop.eventSha256 }) && equal(program.stopAnchor, w.normalEndAnchor) &&
+      program.cleanupStartedAt === w.cleanupStartedAt && program.cleanupDeadlineAt === w.cleanupDeadlineAt && equal(program.originalReserve, view.original));
+    check(e.eventSeq > view.stop.eventSeq && parseUtc(group.reservedAt) >= parseUtc(program.cleanupStartedAt) &&
+      group.stateAnchor.seq >= program.stopAnchor.seq && sha256 === configHash(body) && q.policySha256 === this.policy.nativePolicySha256 && q.chainId === 8453 &&
+      q.account.toLowerCase() === this.#manifest.identity.evmAccount.toLowerCase() && q.completedAtUtcMs <= parseUtc(group.reservedAt) &&
+      parseUtc(group.expiresAt) <= q.notAfterUtcMs && parseUtc(group.expiresAt) <= parseUtc(program.cleanupDeadlineAt) &&
+      BigInt(q.allowance.totalWei) === BigInt(q.allowance.executionWei) + BigInt(q.allowance.l1DataWei) + BigInt(q.allowance.operatorWei));
+    const allocations = this.#cleanupAllocations(program, ref!, group.expiresAt);
+    check(group.purpose === "cleanup" && group.campaignId === this.#manifest.campaignId && group.stageId === this.#manifest.stageId &&
+      group.planFingerprint === group.groupId.slice(8) && group.configSha256 === this.#manifest.build.configSha256 &&
+      group.requiredExitReserveUsd === view.original.requiredExitReserveUsd && equal(group.allocations, allocations) &&
+      group.ceilingUsd === usdString(allocations.reduce((n, a) => n + usd(a.ceilingUsd!), 0n)) &&
+      usd(group.ceilingUsd!) <= usd(view.original.requiredExitReserveUsd) &&
+      BigInt(allocations[0]!.nativeLiabilities[0]!.ceilingUnits) <= BigInt(view.original.nativeReserves[0]!.requiredExitUnits));
+    check(view.ledger.projection.record!.groups.some(g => equal(g, group)) && this.#now() < parseUtc(group.expiresAt));
+    const native = view.ledger.projection.record!.snapshot.nativeReserves[0]!;
+    check(native.fxCeilingUsdPerToken === q.allowance.fxCeilingUsdPerEth && native.valuationObservedAt === new Date(q.startedAtUtcMs).toISOString() &&
+      native.valuationExpiresAt === group.expiresAt && equal(native.valuationEvidence, ref));
+    return { group, program, programEvidence: ref! };
+  }
+  async #admitCleanup(r: GroupAdmissionRequest): Promise<GroupAdmissionReceipt> {
+    this.#validate(r, true);
+    let view = this.#cleanupView();
+    if (!view.conversion) {
+      const id = this.#cleanupIdentity(), name = `${id}.json`, path = join(this.#options.evidenceDirectory, name);
+      // An interrupted uncommitted quote is retained for inspection; it cannot silently create a new valuation epoch.
+      check(!existsSync(path));
+      const until = Math.min(parseUtc(view.control.state.window.cleanupDeadlineAt!), this.#now() + this.groupAdmission.maxSnapshotAgeMs);
+      this.#options.lifecycle.assertDispatch("cleanup", this.#sample(), new Date(until).toISOString());
+      const shape = this.policy.evm;
+      const request: Omit<PreparedEvmRequest, "requestSha256"> = { schemaVersion: 1, kind: "prepared-evm-request.v1", chainId: 8453,
+        account: this.#manifest.identity.evmAccount as `0x${string}`, to: this.#manifest.identity.evmAccount as `0x${string}`, data: `0x${"ff".repeat(shape.calldataBytes)}`,
+        value: "0", nonce: Number.MAX_SAFE_INTEGER, gas: shape.gas, maxFeePerGas: shape.maxFeePerGas, maxPriorityFeePerGas: shape.maxPriorityFeePerGas,
+        deadline: until, cancelOf: null, builder: null, origin: { episode: r.episode.id, step: r.next.index, attempt: r.next.attempt, operation: "settlement", ordinal: null, total: null } };
+      check(Number.isSafeInteger(r.snapshot.prices.block) && r.snapshot.prices.block! >= 0);
+      const pricingRequest = { ...request, requestSha256: configHash(request) };
+      const quote = await this.#source.quote(pricingRequest, { minimumBlock: BigInt(r.snapshot.prices.block!), notAfterUtcMs: until });
+      this.#validate(r, true); this.#ledger.assertCurrentHead(this.#options.session, view.ledger.head);
+      const next = this.#cleanupView(); check(equal(next.control, view.control)); view = next;
+      const expiry = new Date(Math.min(until, quote.notAfterUtcMs)).toISOString(), at = new Date(this.#now()).toISOString(), anchor = this.#anchor();
+      const program: FiniteCleanupProgram = { schemaVersion: 1, kind: "finite-cleanup-program.v1", groupId: id,
+        policySha256: this.#policyArtifact.sha256, manifestSha256: this.#options.session.binding().manifestSha256,
+        stop: { eventSeq: view.stop.eventSeq, eventSha256: view.stop.eventSha256 }, stopAnchor: view.control.state.window.normalEndAnchor!,
+        cleanupStartedAt: view.control.state.window.cleanupStartedAt!, cleanupDeadlineAt: view.control.state.window.cleanupDeadlineAt!,
+        originalReserve: view.original, pricingRequest, nativeEnvelope: quote as BaseNativeQuote };
+      const ref: Artifact = { path, sha256: byteHash(jsonLine(program)), kind: program.kind }, allocations = this.#cleanupAllocations(program, ref, expiry);
+      const ceiling = usdString(allocations.reduce((n, a) => n + usd(a.ceilingUsd!), 0n));
+      check(usd(ceiling) <= usd(view.original.requiredExitReserveUsd) && BigInt(allocations[0]!.nativeLiabilities[0]!.ceilingUnits) <= BigInt(view.original.nativeReserves[0]!.requiredExitUnits));
+      const group: GroupReservation = { groupId: id, campaignId: this.#manifest.campaignId, stageId: this.#manifest.stageId, purpose: "cleanup", planFingerprint: id.slice(8),
+        configSha256: this.#manifest.build.configSha256, stateAnchor: anchor, reservedAt: at, expiresAt: expiry, ceilingUsd: ceiling, allocations,
+        requiredExitReserveUsd: view.original.requiredExitReserveUsd, leaseGeneration: view.stage.lease.generation };
+      this.#options.lifecycle.assertDispatch("cleanup", this.#sample(), expiry); this.#validate(r, true);
+      publishJson(this.#options.evidenceDirectory, name, program, true, () => this.#assertOwned());
+      this.#ledger.assertCurrentHead(this.#options.session, view.ledger.head);
+      const originalNative = view.original.nativeReserves[0]!;
+      this.#ledger.append({ type: "exit-reserve-updated", requiredExitReserveUsd: view.original.requiredExitReserveUsd,
+        allocatedExitReservationUsd: view.ledger.projection.record!.snapshot.allocatedExitReservationUsd, stateAnchor: anchor, policy: this.#policyArtifact,
+        nativeReserves: [{ ...originalNative, balanceUnits: quote.balanceWei, balanceObservedAt: new Date(quote.startedAtUtcMs).toISOString(), balanceEvidence: ref,
+          fxCeilingUsdPerToken: quote.allowance.fxCeilingUsdPerEth, valuationObservedAt: new Date(quote.startedAtUtcMs).toISOString(), valuationExpiresAt: expiry, valuationEvidence: ref }] }, at, anchor);
+      const before = this.#cleanupView(); check(equal(before.control, view.control) && !before.conversion);
+      this.#options.lifecycle.assertDispatch("cleanup", this.#sample(), expiry); this.#validate(r, true);
+      this.#ledger.assertCurrentHead(this.#options.session, before.ledger.head);
+      const exit = before.ledger.projection.record!.snapshot.dynamicExitReserveUsd;
+      this.#ledger.append({ type: "cleanup-reserve-converted", group, priorLedgerDigest: before.ledger.head.eventSha256!,
+        convertedUsd: ceiling, exitReserveBeforeUsd: exit, unallocatedExitReserveAfterUsd: usdString(usd(exit) - usd(ceiling)), stateAnchor: anchor }, at, anchor);
+      view = this.#cleanupView();
+    }
+    const held = this.#retainedCleanup(view), allocationId = r.next.step.kind === "resizeLong" ? "base-flat" : "hl-flat";
+    const value: FiniteCleanupAdmission = { schemaVersion: 1, kind: "finite-cleanup-admission.v1", programEvidence: held.programEvidence,
+      allocationId, engineRequestJson: encodeExecutionJson(r) };
+    const origin = { episode: r.episode.id, step: r.next.index, attempt: r.next.attempt }, path = this.#cleanupAdmissionPath(origin);
+    if (!existsSync(path)) {
+      this.#cleanupAdmissionCapacity(value);
+      publishJson(this.#options.evidenceDirectory, path.slice(this.#options.evidenceDirectory.length + 1), value, true, () => this.#assertOwned());
+    }
+    const bytes = readExactFile(path, 3 << 20); check(bytes.equals(jsonLine(value)));
+    const ref: Artifact = { path, sha256: byteHash(bytes), kind: value.kind };
+    const seal = () => { this.#validate(r, true); this.resolveCleanup(origin, ref); };
+    seal(); this.#latestCleanup = freeze({ request: r, admissionEvidence: ref });
+    return { requestSha256: r.requestSha256, notAfterUtcMs: this.#cleanupDeadline(r, held.group), assertCurrent: () => { try { seal(); } catch { fail(); } } };
+  }
+  #cleanupDeadline(request: GroupAdmissionRequest, group: GroupReservation): number {
+    return Math.min(parseUtc(group.expiresAt), Math.min(request.readWindow!.startedAtMs, request.snapshot.prices.ts, request.snapshot.hlAt!) + this.groupAdmission.maxSnapshotAgeMs);
+  }
+  #cleanupAdmissionPath(origin: CleanupOrigin): string {
+    check(typeof origin.episode === "string" && Number.isSafeInteger(origin.step) && origin.step >= 0 && Number.isSafeInteger(origin.attempt) && origin.attempt >= 0);
+    return join(this.#options.evidenceDirectory, `cleanup-admission-${configHash({ groupId: this.#cleanupIdentity(), ...origin })}.json`);
+  }
+  #cleanupAdmissionCapacity(value: FiniteCleanupAdmission): void {
+    const directory = opendirSync(this.#options.evidenceDirectory); let files = 0, used = 0;
+    try {
+      for (let entry; (entry = directory.readSync()) !== null;) {
+        check(++files <= 4096);
+        if (!entry.name.startsWith("cleanup-admission-")) continue;
+        check(/^cleanup-admission-[a-f0-9]{64}\.json$/.test(entry.name));
+        const path = join(this.#options.evidenceDirectory, entry.name), bytes = readExactFile(path, 3 << 20);
+        const prior = JSON.parse(bytes.toString("utf8")) as FiniteCleanupAdmission;
+        check(prior.kind === value.kind && prior.schemaVersion === 1 && equal(prior.programEvidence, value.programEvidence));
+        const r = decodeExecutionJson<GroupAdmissionRequest>(prior.engineRequestJson);
+        check(path === this.#cleanupAdmissionPath({ episode: r.episode.id, step: r.next.index, attempt: r.next.attempt }) &&
+          ["base-flat", "hl-flat"].includes(prior.allocationId));
+        if (prior.allocationId === value.allocationId) used++;
+      }
+    } finally { directory.closeSync(); }
+    check(used < this.policy.cleanup.program![value.allocationId === "base-flat" ? "base" : "hl"].maximumRequests);
+  }
+  /** Exact successfully sealed tuple metadata only. Ordinary registrars intentionally cannot use this method implicitly. */
+  admittedCleanupRequest(origin: CleanupOrigin) {
+    this.#assertOwned(); const latest = this.#latestCleanup;
+    check(latest && latest.request.episode.id === origin.episode && latest.request.next.index === origin.step && latest.request.next.attempt === origin.attempt);
+    this.resolveCleanup(origin, latest!.admissionEvidence); return latest!;
+  }
+  /** Explicit stopped-program resolution; supplies no prepared request, signed key, permit or release proof. */
+  resolveCleanup(origin: CleanupOrigin, admissionEvidence: Artifact) {
+    try {
+      origin = structuredClone(origin); admissionEvidence = structuredClone(admissionEvidence);
+      this.#assertOwned(); const sample = this.#sample(), view = this.#cleanupView(), held = this.#retainedCleanup(view);
+      check(admissionEvidence.kind === "finite-cleanup-admission.v1" && admissionEvidence.path === this.#cleanupAdmissionPath(origin));
+      const bytes = readExactFile(admissionEvidence.path, 3 << 20); check(byteHash(bytes) === admissionEvidence.sha256);
+      const admission = JSON.parse(bytes.toString("utf8")) as FiniteCleanupAdmission;
+      check(admission.schemaVersion === 1 && admission.kind === admissionEvidence.kind && equal(admission.programEvidence, held.programEvidence));
+      const request = decodeExecutionJson<GroupAdmissionRequest>(admission.engineRequestJson), { requestSha256, ...body } = request;
+      this.#validate(request, true, true);
+      check(requestSha256 === configHash(body) && request.episode.id === origin.episode && request.next.index === origin.step && request.next.attempt === origin.attempt &&
+        request.episode.goal.kind === "flat" && request.episode.plan.kind === "flat" &&
+        admission.allocationId === (request.next.step.kind === "resizeLong" ? "base-flat" : "hl-flat"));
+      const rows = this.#journal.action(origin.episode)!.steps.map(e => episodeEntrySchema.parse(e));
+      const episode = fold(rows), original = fold(rows.filter(e => e.seq <= request.journalSequence));
+      check(configHash(original) === configHash(request.episode) && this.#identity({ episode }).id === this.#identity(request).id &&
+        !episode.end && !episode.halted && !episode.unplanned && !episode.steps.find(s => s.index === origin.step)?.done &&
+        episode.staged.chainUsd === 0 && episode.staged.hlUsd === 0);
+      const allocation = held.group.allocations.find(a => a.allocationId === admission.allocationId)!;
+      const notAfterUtcMs = this.#cleanupDeadline(request, held.group);
+      this.#options.lifecycle.assertDispatch("cleanup", sample, new Date(notAfterUtcMs).toISOString());
+      this.#options.lifecycle.assertDispatchBinding(this.#storeHandle, this.#options.session.writer(), this.#manifest,
+        this.#options.session.binding().manifestSha256, view.stage.origin.manifestIntentSha256);
+      check(equal(view.control, this.#options.lifecycle.snapshot()));
+      this.#storeHandle.assertCurrent(this.#options.session, view.control); this.#ledger.assertCurrentHead(this.#options.session, view.ledger.head);
+      check(equal(view.journal, this.#journal.finiteSnapshot(this.#options.session))); this.#assertOwned();
+      return freeze(structuredClone({ purpose: "cleanup" as const, ledger: view.ledger, ...held, allocation, episode, admission: request, admissionEvidence, notAfterUtcMs }));
+    } catch { return fail(); }
   }
   #verifyRetained(current: Pick<GroupAdmissionRequest, "episode">, group: GroupReservation, retainedEvents?: ReturnType<FiniteStorageSession["ledger"]["verifiedProjection"]>["projection"]["events"]): { saved: ReservedPlan; original: GroupAdmissionRequest; evidence: Artifact } {
     const events = retainedEvents ?? this.#ledger.verifiedProjection().projection.events;
