@@ -12,6 +12,7 @@ import { hlNonceManager } from "./nonce.ts";
 import type { Fill, HyperliquidAccount, PerpMarket, PerpOrder, PerpTrader, PerpVenue } from "./venue.ts";
 import { AdmittedHyperliquidTransport, type AdmittedHyperliquidOptions } from "./admitted-transport.ts";
 import { submissionDenial, SubmissionDeniedError } from "../exec/admission.ts";
+import type { HlActionSizing } from "../exec/hl-sizing.ts";
 
 export type HyperliquidNetwork = "mainnet" | "testnet";
 
@@ -318,7 +319,8 @@ export class HyperliquidTrader extends HyperliquidVenue implements PerpTrader, K
     const params = { orders: [{ a: o.asset, b: o.side === "buy", p: o.limitPrice, s: o.size, r: o.reduceOnly, t: { limit: { tif: "Ioc" as const } }, c: o.cloid }], grouping: "na" as const };
     const expiresAfter = o.expiresAfter;
     const origin = o.preparationOrigin && structuredClone(o.preparationOrigin);
-    const send = () => this.prepared({ type: "order", ...params }, origin, expiresAfter, () => this.exchange.order(params, { expiresAfter }));
+    const sizing = o.preparationSizing && structuredClone(o.preparationSizing);
+    const send = () => this.prepared({ type: "order", ...params }, origin, expiresAfter, () => this.exchange.order(params, { expiresAfter }), sizing);
     // The signed payload goes to `keep` (the caller journals it, for a re-send byte for byte) before it can reach the
     // venue. Without a keeping transport there is nothing to hand over: an order whose payload must be kept is refused.
     if (o.keep && !this.keeper) throw new Error(`order ${o.cloid}: its signed payload must be kept, and this trader has no keeping transport (build it with HyperliquidTrader.fromKey); nothing was sent`);
@@ -377,8 +379,8 @@ export class HyperliquidTrader extends HyperliquidVenue implements PerpTrader, K
     }
   }
 
-  private prepared<T>(action: SignedHlAction["action"], origin: HlPreparationOrigin | undefined, expiresAfter: number, call: () => Promise<T>): Promise<T> {
-    return this.preparation ? this.preparation.run(action, origin, expiresAfter, call) : call();
+  private prepared<T>(action: SignedHlAction["action"], origin: HlPreparationOrigin | undefined, expiresAfter: number, call: () => Promise<T>, sizing?: HlActionSizing): Promise<T> {
+    return this.preparation ? this.preparation.run(action, origin, expiresAfter, call, sizing) : call();
   }
 
   private keeping(): KeepingTransport {
@@ -390,6 +392,7 @@ export class HyperliquidTrader extends HyperliquidVenue implements PerpTrader, K
   private async keyed(o: SignedSend, action: SignedHlAction["action"], call: (opts: { expiresAfter: number }) => Promise<unknown>): Promise<HlReply> {
     if (this.preparation && typeof o.beforeSend !== "function") throw new SubmissionDeniedError("verification-failed");
     const beforeSend = o.beforeSend.bind(o), expiresAfter = o.expiresAfter, origin = o.preparationOrigin && structuredClone(o.preparationOrigin);
+    const sizing = o.preparationSizing && structuredClone(o.preparationSizing);
     let sent = false;
     try {
       await this.keeping().keeping(
@@ -397,7 +400,7 @@ export class HyperliquidTrader extends HyperliquidVenue implements PerpTrader, K
           await beforeSend(toSigned(payload));
           sent = true;
         },
-        () => this.prepared(action, origin, expiresAfter, () => call({ expiresAfter })),
+        () => this.prepared(action, origin, expiresAfter, () => call({ expiresAfter }), sizing),
       );
       return { status: "ok" };
     } catch (err) {

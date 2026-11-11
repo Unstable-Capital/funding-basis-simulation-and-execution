@@ -18,6 +18,7 @@
  * hour boundary is allowed one funding payment per boundary (fundingSlack).
  */
 import { erc20Abi, formatUnits, isAddressEqual, parseUnits, type Address, type Hex } from "viem";
+import { randomUUID } from "node:crypto";
 import { errorLine, type PinnedReader } from "../chain/rpc.ts";
 import type { Bridge } from "../bridge/types.ts";
 import type { Config, MarketConfig } from "../config/schema.ts";
@@ -113,13 +114,18 @@ export interface HlReading {
   state: HlState;
   market: PerpMarket;
   at: number;
+  /** Local acquisition bounds, not a venue timestamp or atomic block snapshot. Absent on seeds/legacy values. */
+  acquisition?: { clockId: string; startedAtUtcMs: number; completedAtUtcMs: number;
+    startedAtMonotonicNs: string; completedAtMonotonicNs: string };
 }
 
+const hlReadClockId = randomUUID();
 /** The account, the coin's position and setting, and its market, in one reading. */
 export async function readHl(hl: KeyedHyperliquid, coin: string, now: () => number): Promise<HlReading> {
-  const at = now();
+  const at = now(), startedAtMonotonicNs = String(process.hrtime.bigint());
   const [state, market] = await Promise.all([hl.readState(coin), hl.readMarket(coin)]);
-  return { state, market, at };
+  return { state, market, at, acquisition: { clockId: hlReadClockId, startedAtUtcMs: at, completedAtUtcMs: now(),
+    startedAtMonotonicNs, completedAtMonotonicNs: String(process.hrtime.bigint()) } };
 }
 
 /** The wallet's stablecoins (the deposit asset and another loan token), taken as USD. */

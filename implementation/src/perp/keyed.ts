@@ -15,6 +15,7 @@
  * Hyperliquid implements it (perp/hyperliquid.ts HyperliquidTrader) and so does the paper venue (perp/paper.ts).
  */
 import type { HlPreparationOrigin } from "./preparation.ts";
+import type { HlActionSizing } from "../exec/hl-sizing.ts";
 import type { Address, Hex } from "viem";
 import type { SignedHlAction } from "../engine/types.ts";
 import type { HyperliquidAccount, PerpTrader } from "./venue.ts";
@@ -77,6 +78,7 @@ export type HlReply =
 
 export interface KeyedOrder {
   preparationOrigin?: HlPreparationOrigin;
+  preparationSizing?: HlActionSizing;
   asset: number;
   side: "buy" | "sell";
   /** Coins, formatted to the lot (formatSize). */
@@ -106,6 +108,7 @@ export type BeforeSend = (signed: SignedHlAction) => void | Promise<void>;
 
 export interface SignedSend {
   preparationOrigin?: HlPreparationOrigin;
+  preparationSizing?: HlActionSizing;
   expiresAfter: number;
   beforeSend: BeforeSend;
 }

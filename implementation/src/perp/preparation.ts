@@ -7,6 +7,7 @@ import { hashTypedData, parseSignature, recoverTypedDataAddress, type Address, t
 import { configHash, signedHlActionSchema, type SignedHlAction } from "../engine/types.ts";
 import { SubmissionDeniedError } from "../exec/admission.ts";
 import { hlNonceManager } from "./nonce.ts";
+import { checkHlSizingAction, type HlActionSizing } from "../exec/hl-sizing.ts";
 
 export interface HlPreparationOrigin { episode: string; step: number; attempt: number; operation: "resizeShort" | "addMargin" | "removeMargin" }
 export interface PreparedHlRequest {
@@ -21,6 +22,8 @@ export interface PreparedHlRequest {
   expiresAfter: number;
   actionHash: Hex;
   typedDataHash: Hex;
+  /** Original calculation witness; a concrete registrar must separately authenticate its inputs and plan. */
+  sizing?: HlActionSizing;
   requestSha256: string;
 }
 export interface HlPreparationReceipt {
@@ -54,6 +57,7 @@ const agentData = (network: PreparedHlRequest["network"], connectionId: Hex) => 
 interface Context {
   origin: HlPreparationOrigin;
   action: SignedHlAction["action"];
+  sizing?: HlActionSizing;
   expiresAfter: number;
   nonce?: number;
   signed?: SignedHlAction;
@@ -80,7 +84,8 @@ export class PreparedHlSigner {
         const typedDataHash = hashTypedData(agentData(network, actionHash));
         if (hashTypedData(fixed) !== typedDataHash) deny();
         const body = { schemaVersion: 1 as const, kind: "prepared-hl-request.v1" as const, origin: c.origin,
-          network, account, signer: wallet.address, action: c.action, nonce, expiresAfter: c.expiresAfter, actionHash, typedDataHash };
+          network, account, signer: wallet.address, action: c.action, nonce, expiresAfter: c.expiresAfter, actionHash, typedDataHash,
+          ...(c.sizing && { sizing: c.sizing }) };
         const request = freeze({ ...body, requestSha256: configHash(body) });
         const startUtc = now(), startMono = performance.now();
         if (!uint(startUtc) || startUtc >= c.expiresAfter) deny();
@@ -119,13 +124,15 @@ export class PreparedHlSigner {
     return nonce;
   };
 
-  async run<T>(action: SignedHlAction["action"], origin: HlPreparationOrigin | undefined, expiresAfter: number, call: () => Promise<T>): Promise<T> {
+  async run<T>(action: SignedHlAction["action"], origin: HlPreparationOrigin | undefined, expiresAfter: number, call: () => Promise<T>, sizing?: HlActionSizing): Promise<T> {
     let c: Context;
     try {
       const o = structuredClone(origin);
       if (!o || !/^episode-[A-Za-z0-9-]+$/.test(o.episode) || !uint(o.step) || !uint(o.attempt) ||
         !["resizeShort", "addMargin", "removeMargin"].includes(o.operation) || !uint(expiresAfter) || expiresAfter <= this.now()) deny();
-      c = { origin: freeze(o!), action: freeze(canonical(structuredClone(action))), expiresAfter, recording: false, recorded: false, closed: false };
+      const fixed = freeze(canonical(structuredClone(action)));
+      const witness = sizing === undefined ? undefined : checkHlSizingAction(structuredClone(sizing), fixed, o!);
+      c = { origin: freeze(o!), action: fixed, ...(witness && { sizing: witness }), expiresAfter, recording: false, recorded: false, closed: false };
     } catch { return deny(); }
     return this.contexts.run(c, async () => { try { return await call(); } finally { c.closed = true; } });
   }

@@ -57,6 +57,7 @@ import { RepayWalletShortfall } from "../engine/failures.ts";
 import { ORACLE_PRICE_SCALE } from "../markets/morpho/math.ts";
 import { bindExecutionSizing } from "../markets/execution-terms.ts";
 import { sizeLong, sizeDebt, type BaseSizing } from "./base-sizing.ts";
+import { HlSizingTrace, type HlActionSizing } from "./hl-sizing.ts";
 import type { Call, LendingMarket } from "../markets/types.ts";
 import { HlTransportError, type HlReply, type KeyedHyperliquid, type SignedSend } from "../perp/keyed.ts";
 import { limitPriceFor, lotOf, MIN_ORDER_USD, removalFloor, TAKER_FEE, wholeLots } from "../perp/venue.ts";
@@ -368,6 +369,7 @@ class JournaledActions implements Actions {
       this.checkShortable(r);
       const stale = this.stale(ctx, hlLegs(r), { lot, rawSlack: this.fundingRoom(ctx, r) });
       if (stale) return stale;
+      const sizing = new HlSizingTrace({ kind: "short", size: target.size }, r, ctx, this.targets(r), this.d.config.execution.slippageBps, this.fundingRoom(ctx, r));
       this.fire(ctx, `after:${K}.quote`);
       const held = hlLegs(r).short!;
       // Whole lots, truncated; nothing to do under one.
@@ -380,7 +382,7 @@ class JournaledActions implements Actions {
         // In decimals: lots × 10^−szDecimals is not exact in binary (1000 × 10 ** −5 formats as 0.00999).
         const size = closing ? held : lots / 10 ** r.market.szDecimals;
         if (!closing) this.checkMinimum(size, r, `reducing the short by ${size} ${this.coin}`, "; only the whole remaining size is exempt");
-        return await this.order(K, { side: "buy", size, reduceOnly: true }, r, ctx);
+        return await this.order(K, { side: "buy", size, reduceOnly: true }, r, ctx, sizing);
       }
       const size = lots / 10 ** r.market.szDecimals;
       this.checkMinimum(size, r, `growing the short by ${size} ${this.coin}`);
@@ -389,7 +391,7 @@ class JournaledActions implements Actions {
       // default for a coin is cross 20x, so an equal value is not enough: the type is set too.
       if (!r.state.position) {
         const lev = ctx.pre.perpLeverage ?? t.perpLeverage;
-        if (r.state.leverage.type !== "isolated" || r.state.leverage.value !== lev) r = await this.setLeverage(K, lev, r, ctx);
+        if (r.state.leverage.type !== "isolated" || r.state.leverage.value !== lev) r = await this.setLeverage(K, lev, r, ctx, sizing, "initial-isolation");
       }
       // Free USDC for the growth as the policy sizes it (isolated().unit): the notional at the mark ADVERSE_MOVE higher,
       // over the setting, and the fill's distance under the mark, which Hyperliquid also takes (HL-RULES test 6): the
@@ -401,7 +403,7 @@ class JournaledActions implements Actions {
       if (lacks(r.state.leverage.value) && r.state.position) {
         // Surplus margin first, down to the removal floor with headroom.
         const move = microUp(Math.min(this.removable(r), need(r.state.leverage.value) - free()));
-        if (move >= MARGIN_EPSILON_USD) r = await this.moveMarginWithin(K, -move, r, ctx);
+        if (move >= MARGIN_EPSILON_USD) r = await this.moveMarginWithin(K, -move, r, ctx, sizing);
       }
       if (lacks(r.state.leverage.value)) {
         // Then the setting (raising keeps the margin), only as far as the grown short stays at or above the perp
@@ -414,12 +416,12 @@ class JournaledActions implements Actions {
         };
         for (let lev = r.state.leverage.value + 1; lev <= r.market.maxLeverage && keeps(lev); lev++) {
           if (!lacks(lev)) {
-            r = await this.setLeverage(K, lev, r, ctx);
+            r = await this.setLeverage(K, lev, r, ctx, sizing, "growth-leverage");
             break;
           }
         }
       }
-      return await this.order(K, { side: "sell", size, reduceOnly: false }, r, ctx);
+      return await this.order(K, { side: "sell", size, reduceOnly: false }, r, ctx, sizing);
     } catch (err) {
       throw this.failure(err);
     }
@@ -433,6 +435,7 @@ class JournaledActions implements Actions {
       this.checkShortable(r);
       const stale = this.stale(ctx, hlLegs(r), { lot: lotOf(r.market.szDecimals), rawSlack: this.fundingRoom(ctx, r) });
       if (stale) return stale;
+      const sizing = new HlSizingTrace({ kind: "margin", rawMargin: target.rawMargin }, r, ctx, this.targets(r), this.d.config.execution.slippageBps, this.fundingRoom(ctx, r));
       const p = r.state.position;
       if (!p) throw new ActionError("infeasible", `no ${this.coin} position to move margin on`);
       // The step's amount, fixed from the reading it was sized on (ctx.pre, which the compare-and-set just matched), as
@@ -454,7 +457,7 @@ class JournaledActions implements Actions {
         usd = -microDown(Math.min(-delta, this.removable(r)));
         if (-usd < MARGIN_EPSILON_USD) throw new ActionError("infeasible", `the margin is at the removal floor (max(notional / leverage, 10%) with ${ADVERSE_MOVE * 100}% headroom)`);
       }
-      const after = await this.moveMargin(K, usd, r, ctx);
+      const after = await this.moveMargin(K, usd, r, ctx, sizing, "target-margin");
       const kind = Math.abs(usd) < Math.abs(delta) - MARGIN_EPSILON_USD ? "partial" : "done";
       return { kind, observed: after.shown ? hlLegs(after.reading) : {}, prices: { mark: (after.reading ?? r).market.mark, ts: this.now() }, costUsd: 0 };
     } catch (err) {
@@ -711,7 +714,8 @@ class JournaledActions implements Actions {
    * placeOrder hands it over, before it is sent: a lost reply re-sends those bytes; a restarted process fences its nonce
    * (settle). Without an answer it is followed by its cloid to its settle horizon.
    */
-  private async order(K: HlStepKind, o: { side: "buy" | "sell"; size: number; reduceOnly: boolean }, r: HlReading, ctx: ActionContext): Promise<ActionResult> {
+  private async order(K: HlStepKind, o: { side: "buy" | "sell"; size: number; reduceOnly: boolean }, r: HlReading, ctx: ActionContext, sizing: HlSizingTrace): Promise<ActionResult> {
+    const preparationSizing = sizing.next(r, { kind: "order", ...o });
     const hl = this.need(this.d.hl, "Hyperliquid");
     const identity = await hl.journalIdentity?.();
     if (identity) await ensureHlIdentity(this.d.journal, identity);
@@ -734,6 +738,7 @@ class JournaledActions implements Actions {
     try {
       reply = await hl.placeOrder({
         preparationOrigin: { episode: ctx.episode, step: ctx.step, attempt: ctx.attempt, operation: K },
+        preparationSizing,
         asset: r.market.asset,
         side: o.side,
         size,
@@ -821,9 +826,10 @@ class JournaledActions implements Actions {
   }
 
   /** Set the coin's isolated leverage (the payload carries isCross: false); a step's later key acts only once Hyperliquid shows it. */
-  private async setLeverage(K: HlStepKind, leverage: number, r: HlReading, ctx: ActionContext): Promise<HlReading> {
+  private async setLeverage(K: HlStepKind, leverage: number, r: HlReading, ctx: ActionContext, sizing: HlSizingTrace, purpose: "initial-isolation" | "growth-leverage"): Promise<HlReading> {
     const hl = this.need(this.d.hl, "Hyperliquid");
-    await this.signed(K, { kind: "hlLeverage", leverage, pre: { leverage: r.state.leverage.value } }, (s) => hl.sendLeverage({ asset: r.market.asset, leverage }, s), ctx);
+    const witness = sizing.next(r, { kind: "leverage", purpose, leverage });
+    await this.signed(K, { kind: "hlLeverage", leverage, pre: { leverage: r.state.leverage.value } }, (s) => hl.sendLeverage({ asset: r.market.asset, leverage }, s), ctx, witness);
     this.fire(ctx, `before:${K}.confirmed`);
     const after = await this.readBack(K, (x) => (x.state.leverage.type === "isolated" && x.state.leverage.value === leverage ? [] : [`leverage ${x.state.leverage.type} ${x.state.leverage.value}x (expected isolated ${leverage}x)`]));
     this.fire(ctx, `after:${K}.confirmed`);
@@ -831,8 +837,8 @@ class JournaledActions implements Actions {
   }
 
   /** moveMargin inside a step that acts again after it: Hyperliquid must show it first. */
-  private async moveMarginWithin(K: HlStepKind, usd: number, r: HlReading, ctx: ActionContext): Promise<HlReading> {
-    return this.shownBeforeNext(await this.moveMargin(K, usd, r, ctx), `the margin move of ${usd}`);
+  private async moveMarginWithin(K: HlStepKind, usd: number, r: HlReading, ctx: ActionContext, sizing: HlSizingTrace): Promise<HlReading> {
+    return this.shownBeforeNext(await this.moveMargin(K, usd, r, ctx, sizing, "growth-release"), `the margin move of ${usd}`);
   }
 
   /** A settled action Hyperliquid does not show in time, with more of the step to come: diverged (nothing open), re-plan. */
@@ -845,10 +851,11 @@ class JournaledActions implements Actions {
    * Move `usd` of isolated margin (< 0 removes), exact to the micro-USDC, and read it back: rawMargin = before + usd,
    * net of the funding settled since the reading `r` (hourly, into rawUsd).
    */
-  private async moveMargin(K: HlStepKind, usd: number, r: HlReading, ctx: ActionContext) {
+  private async moveMargin(K: HlStepKind, usd: number, r: HlReading, ctx: ActionContext, sizing: HlSizingTrace, purpose: "growth-release" | "target-margin") {
     const hl = this.need(this.d.hl, "Hyperliquid");
     const p = r.state.position!;
-    await this.signed(K, { kind: "hlMargin", usd, pre: { rawMargin: p.rawMargin } }, (s) => hl.sendMargin({ asset: r.market.asset, isBuy: p.size > 0, usd }, s), ctx);
+    const witness = sizing.next(r, { kind: "margin", purpose, usd });
+    await this.signed(K, { kind: "hlMargin", usd, pre: { rawMargin: p.rawMargin } }, (s) => hl.sendMargin({ asset: r.market.asset, isBuy: p.size > 0, usd }, s), ctx, witness);
     this.fire(ctx, `before:${K}.confirmed`);
     const after = await this.readBack(K, async (x) => {
       const funding = await hl.fundingSince(this.coin, r.at);
@@ -867,6 +874,7 @@ class JournaledActions implements Actions {
     base: { kind: "hlMargin"; usd: number; pre: { rawMargin: number } } | { kind: "hlLeverage"; leverage: number; pre: { leverage: number } },
     send: (s: SignedSend) => Promise<HlReply>,
     ctx: ActionContext,
+    preparationSizing: HlActionSizing,
   ): Promise<KnownSettlement> {
     const identity = await this.d.hl?.journalIdentity?.();
     if (identity) await ensureHlIdentity(this.d.journal, identity);
@@ -877,6 +885,7 @@ class JournaledActions implements Actions {
     try {
       reply = await send({
         preparationOrigin: { episode: ctx.episode, step: ctx.step, attempt: ctx.attempt, operation: K },
+        preparationSizing,
         expiresAfter: this.now() + EXECUTION.hlExpiresAfterMs,
         beforeSend: (signed) => {
           key = { ...base, signed } as HlSignedKey;
