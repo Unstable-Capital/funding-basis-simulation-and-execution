@@ -12,7 +12,7 @@ import type { Journal } from "../state/journal.ts";
 import { boundedCanonicalJson as canonicalJson, CONTRACT_LIMITS, parseContract, parseContractBytes } from "./contracts.ts";
 import { parseUtc, signedUsd, usd, usdString } from "./primitives.ts";
 import type { ActionKey, Anchor, Artifact, BudgetLedgerEvent, BudgetLedgerRecord, CostIdentity, GroupReservation, ImportedSpend, Ledger, NativeLiability, NativeReserve, ProcessIdentity, Reservation, RunManifest } from "./types.ts";
-import type { GroupProof, LedgerHead, LedgerPayload, LedgerProjection, LedgerReplayOptions, LedgerReplayCursor, LedgerStage, ReservationProof, VerifiedCost, VerifiedLedgerProjection } from "./ledger-types.ts";
+import type { CostVerificationContext, GroupProof, LedgerHead, LedgerPayload, LedgerProjection, LedgerReplayOptions, LedgerReplayCursor, LedgerStage, ReservationProof, VerifiedCost, VerifiedLedgerProjection } from "./ledger-types.ts";
 export type { LedgerPayload, LedgerProjection, LedgerReplayOptions, ReservationProof, GroupProof, VerifiedCost } from "./ledger-types.ts";
 import { assertFiniteSession, type FiniteStorageSession } from "./finite-storage.ts";
 import { fileFloor, publishJson, type FileFloor } from "./finite-storage-io.ts";
@@ -409,7 +409,12 @@ function apply(s: State, e: BudgetLedgerEvent, o: LedgerReplayOptions): void {
       check(!r.released && r.binding && c.reservationId === p.reservationId && c.groupId === r.reservation.groupId && c.allocationId === r.reservation.allocationId && same(c.signedKey, r.reservation.signedKey), "cost identity mismatch");
       if (!r.permit) s.violations.add("cost-without-submission-permit");
       check(o.verifyCost, "cost recognition needs a stable external cost verifier");
-      const verified = JSON.parse(canonicalJson(o.verifyCost(clone(c), c.evidence.map((a) => bytesOf(a, o))))) as VerifiedCost;
+      const bindingEvent = s.requests.get(`binding:${r.reservation.reservationId}`), permitEvent = r.permit ? s.requests.get(`permit:${r.permit.permitId}`) : null;
+      check(bindingEvent?.payload.type === "allocation-bound" && bindingEvent.eventSeq === r.reservation.bindingEventSeq && bindingEvent.eventSeq < e.eventSeq,
+        "missing historical cost binding");
+      check(!r.permit || permitEvent?.payload.type === "submission-permitted" && permitEvent.eventSeq < e.eventSeq, "missing historical cost permit");
+      const context = clone({ event: e, reservation: r.reservation, bindingEvent, permitEvent }) as CostVerificationContext;
+      const verified = JSON.parse(canonicalJson(o.verifyCost(clone(c), c.evidence.map((a) => bytesOf(a, o)), context))) as VerifiedCost;
       check(typeof verified.externalCostId === "string" && verified.externalCostId.length > 0 && verified.externalCostId.length <= 512, "missing stable external cost identity");
       const expected: Omit<VerifiedCost, "externalCostId"> = { signedKey: c.signedKey, component: c.component, nativeAsset: c.nativeAsset, chainId: c.chainId, decimals: c.decimals, amountUnits: c.amountUnits, chargedUsd: c.chargedUsd, pricingStatus: c.pricingStatus };
       const { externalCostId, ...observed } = verified;
@@ -777,7 +782,7 @@ export class BudgetLedger {
         eventBytes.set(id, bytes); return bytes;
       },
       ...(original.verifyProof ? { verifyProof: (request, bytes) => checked(() => original.verifyProof!(request, bytes)) } : {}),
-      ...(original.verifyCost ? { verifyCost: (cost, bytes) => checked(() => original.verifyCost!(cost, bytes)) } : {}),
+      ...(original.verifyCost ? { verifyCost: (cost, bytes, context) => checked(() => original.verifyCost!(cost, bytes, context)) } : {}),
       ...(original.verifyJournalAnchor ? { verifyJournalAnchor: a => checked(() => original.verifyJournalAnchor!(a)) } : {}),
       ...(original.verifyJournalIntent ? { verifyJournalIntent: (a, key, seq) => checked(() => original.verifyJournalIntent!(a, key, seq)) } : {}),
     };

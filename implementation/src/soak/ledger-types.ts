@@ -24,12 +24,20 @@ export type ProofRequest =
   | { kind: "group-close"; event: BudgetLedgerEvent; group: GroupReservation };
 /** External receipt/fill identity is independent of the local cost ID and evidence-file encoding. */
 export type VerifiedCost = Pick<CostIdentity, "signedKey" | "component" | "nativeAsset" | "chainId" | "decimals" | "amountUnits" | "chargedUsd" | "pricingStatus"> & { externalCostId: string };
+/** Detached historical context from the validated prefix; no current admission or freshness authority. */
+export interface CostVerificationContext {
+  event: BudgetLedgerEvent;
+  reservation: Reservation;
+  bindingEvent: BudgetLedgerEvent & { payload: Extract<LedgerPayload, { type: "allocation-bound" }> };
+  /** An observed cost without a permit is still a cost, and also latches a ledger violation. */
+  permitEvent: (BudgetLedgerEvent & { payload: Extract<LedgerPayload, { type: "submission-permitted" }> }) | null;
+}
 export interface LedgerReplayOptions {
   /** Exact bytes; SHA-256 is independently checked. Default: read the referenced local file. */
   readArtifact?: (artifact: Artifact) => Uint8Array;
   /** Required when an event claims settlement, reflection or unused liability. No permissive default. */
   verifyProof?: (request: ProofRequest, bytes: Uint8Array) => ReservationProof | GroupProof;
-  verifyCost?: (cost: CostIdentity, evidence: readonly Uint8Array[]) => VerifiedCost;
+  verifyCost?: (cost: CostIdentity, evidence: readonly Uint8Array[], context: CostVerificationContext) => VerifiedCost;
   /** Synchronous verifiers only: unresolved asynchronous verification never grants ledger authority. */
   verifyJournalAnchor?: (anchor: BudgetLedgerEvent["journalAnchor"]) => void;
   verifyJournalIntent?: (anchor: BudgetLedgerEvent["journalAnchor"], key: ActionKey, bindingEventSeq: number) => void;
