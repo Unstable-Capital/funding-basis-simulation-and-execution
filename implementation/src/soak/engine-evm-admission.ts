@@ -8,6 +8,7 @@ import { byteHash, equal, readExactFile } from "./finite-storage-io.ts";
 import { LifecycleController, type SafetySample } from "./lifecycle.ts";
 import { parseUtc } from "./primitives.ts";
 import { verifyRepaymentIntent } from "./engine-evm-semantics.ts";
+import { assertFiniteEvmRegistrar, type FiniteEvmRegistrar } from "./finite-evm-registrar.ts";
 import type { Anchor } from "./types.ts";
 
 const check = (ok: unknown): void => { if (!ok) throw new SubmissionDeniedError("verification-failed"); };
@@ -19,9 +20,13 @@ export function finiteEngineEvmAdmission(options: {
   lifecycle: LifecycleController;
   /** Fresh, independently verified observations; no network calls, writes or promises inside this callback. */
   sample(): SafetySample;
+  registrar?: FiniteEvmRegistrar;
 }): { admit: SubmissionAdmission; clock: AdmissionClock } {
   const { session, lifecycle } = options, sample = options.sample.bind(options);
   assertFiniteSession(session); check(lifecycle instanceof LifecycleController);
+  const registrar = options.registrar;
+  if (registrar) assertFiniteEvmRegistrar(registrar, session, lifecycle);
+  const verifyPrepared = registrar?.verifyPhysical.bind(registrar);
   const journal = session.journal, ledger = session.ledger, store = session.store, binding = session.binding();
   const readClock = () => { try { return lifecycle.dispatchClock(); } catch { throw new SubmissionDeniedError("verification-failed"); } };
   const clock: AdmissionClock = Object.freeze({
@@ -70,7 +75,7 @@ export function finiteEngineEvmAdmission(options: {
         const allocation = group!.allocations.find(a => a.allocationId === reservation?.allocationId);
         // The ledger validates DAG structure, not whether an economic prerequisite has completed. Until a
         // concrete prerequisite-proof adapter exists, even a superficially settled dependency is unsupported.
-        check(allocation && allocation.dependsOnAllocationIds.length === 0);
+        check(allocation && (verifyPrepared || allocation.dependsOnAllocationIds.length === 0));
         const gasPrice = tx.type === "eip1559" ? tx.maxFeePerGas : tx.gasPrice;
         const native = reservation?.nativeLiabilities.filter(n => n.chainId === request.chainId &&
           n.network === projection.projection.record!.identity.network && n.asset === "ETH" && n.decimals === 18);
@@ -101,7 +106,7 @@ export function finiteEngineEvmAdmission(options: {
         const intent = intents[0]!;
         check(intent.open && intent.e.seq <= permit.journalIntentAnchor.seq && intent.key.raw === raw && intent.key.nonce === tx.nonce);
         prefix(group!.stateAnchor);
-        const semantics = verifyRepaymentIntent({ raw, account, chainId: request.chainId, admissionAtMs: parseUtc(readClock().utc), entries: intent.entries, intentSeq: intent.e.seq,
+        const semantics = verifyPrepared ? verifyPrepared(raw, group!, allocation!) : verifyRepaymentIntent({ raw, account, chainId: request.chainId, admissionAtMs: parseUtc(readClock().utc), entries: intent.entries, intentSeq: intent.e.seq,
           group: group!, allocation: allocation!, manifest: stage!.origin.manifest });
         const maxAge = stage!.origin.manifest.maxAccountingAgeSeconds * 1000;
         const gasReserves = projection.projection.record!.snapshot.nativeReserves.filter(n => n.chainId === request.chainId &&
@@ -122,7 +127,9 @@ export function finiteEngineEvmAdmission(options: {
         ledger.assertCurrentHead(session, projection.head);
         check(equal(before, journal.finiteSnapshot(session)));
         session.assertOwnership();
-        return window;
+        const sourceMono = "validUntilMonotonicMs" in semantics ? semantics.validUntilMonotonicMs : window.notAfterMonotonicMs;
+        check(typeof sourceMono === "number" && Number.isSafeInteger(sourceMono));
+        return { ...window, notAfterMonotonicMs: Math.min(window.notAfterMonotonicMs, sourceMono as number) };
       };
       const window = current();
       return { payloadSha256: request.payloadSha256, notAfterUtcMs: window.notAfterUtcMs, notAfterMonotonicMs: window.notAfterMonotonicMs,

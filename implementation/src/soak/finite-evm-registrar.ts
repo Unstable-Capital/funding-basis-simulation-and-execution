@@ -1,0 +1,365 @@
+/** Owned finite Base preparation -> durable engine intent -> allocation binding -> physical permit. */
+import type { Config } from "../config/schema.ts";
+import { existsSync } from "node:fs";
+import { join } from "node:path";
+import { keccak256, parseTransaction, recoverTransactionAddress, serializeTransaction, parseUnits, erc20Abi, type Hex, type TransactionSerialized } from "viem";
+import { fold } from "../engine/episode.ts";
+import { configHash, episodeEntrySchema, type EpisodeEntry } from "../engine/types.ts";
+import type { GroupAdmission, GroupAdmissionRequest } from "../engine/group-admission.ts";
+import type { BaseTxKey } from "../chain/txlane.ts";
+import type { EvmPreparation, EvmPreparationReceipt, PreparedEvmRequest } from "../exec/evm-preparation.ts";
+import { SubmissionDeniedError } from "../exec/admission.ts";
+import { leverageExecutorAbi } from "../executor/artifact.ts";
+import { morphoBlueAbi, oracleAbi } from "../markets/morpho/abi.ts";
+import { MORPHO_BLUE } from "../markets/morpho/adapter.ts";
+import { FinitePlanReservations } from "./finite-stage-groups.ts";
+import { BaseNativeCostSource, preparedEvmEncoding, type BaseNativeQuote } from "./base-native-costs.ts";
+import { BaseFundingStateSource, type BaseFundingPolicy, type BaseFundingState } from "./base-funding-state.ts";
+import { BaseReceiptCostSource, type BaseReceiptCostObservation } from "./base-receipt-costs.ts";
+import { nativeCostClient } from "./native-cost-rpc.ts";
+import { byteHash, equal, jsonLine, publishJson, readExactFile } from "./finite-storage-io.ts";
+import { checkBaseFunding, checkBaseRequest, preparedBasePolicySchema, type PreparedBasePolicy } from "./prepared-base-checks.ts";
+import { checkPreparedPlan } from "./prepared-plan-checks.ts";
+import { parseUtc, usd, usdString } from "./primitives.ts";
+import type { Anchor, Artifact, ChildAllocation, GroupReservation, NativeLiability } from "./types.ts";
+import type { FiniteStorageSession } from "./finite-storage.ts";
+import type { LifecycleController } from "./lifecycle.ts";
+
+type Options = ConstructorParameters<typeof FinitePlanReservations>[0];
+interface Preparation {
+  schemaVersion: 1; kind: "finite-prepared-base.v1"; groupId: string; allocationId: string;
+  request: PreparedEvmRequest; admissionJson: string; planEvidence: Artifact; policy: Artifact;
+  native: BaseNativeQuote; funding: BaseFundingState;
+  originalSizing: null | { block: { number: string; hash: Hex; timestampSeconds: string }; positionCollateral: string; walletCollateral: string; oraclePrice: string };
+  executor: { blockHash: Hex; codeHash: Hex; owner: string; morpho: string; routers: string[] };
+  predecessors: { prepared: Artifact; key: BaseTxKey; receipt: BaseReceiptCostObservation }[];
+  notAfterUtcMs: number; freshnessBootId: string; freshnessUntilMonotonicNs: string; economicUsd: string; ceilingUsd: string; nativeLiabilities: NativeLiability[];
+}
+type Indexed = { ref: Artifact; value: Preparation; seq: number };
+const KIND = "finite-prepared-base", branded = new WeakSet<object>();
+const fail = (): never => { throw new SubmissionDeniedError("verification-failed"); };
+const check = (x: unknown): void => { if (!x) fail(); };
+const freeze = <T>(x: T): T => { if (x && typeof x === "object") { Object.values(x).forEach(freeze); Object.freeze(x); } return x; };
+const sameAddress = (a: string, b: string) => a.toLowerCase() === b.toLowerCase();
+const freshness = (a: GroupAdmissionRequest, maxAge: number) => {
+  check(a.readWindow && a.snapshot.hlAt !== undefined);
+  return Math.min(a.readWindow!.startedAtMs, a.snapshot.prices.ts, a.snapshot.hlAt!) + maxAge;
+};
+const attempt = (r: PreparedEvmRequest) => `${r.origin.episode}/${r.origin.step}/${r.origin.attempt}`;
+const signedKey = (r: PreparedEvmRequest, k: BaseTxKey) => ({ kind: "evm" as const, chainId: r.chainId, account: r.account, nonce: String(k.nonce), transactionHash: k.hash });
+
+/** Gate integration accepts only a constructed, same-owner registrar; callers cannot supply a verification flag. */
+export function assertFiniteEvmRegistrar(value: FiniteEvmRegistrar, session: FiniteStorageSession, lifecycle: LifecycleController): void {
+  check(branded.has(value) && Object.getPrototypeOf(value) === FiniteEvmRegistrar.prototype); value.assertBinding(session, lifecycle);
+}
+export class FiniteEvmRegistrar {
+  readonly groupAdmission!: GroupAdmission;
+  readonly prepareEvm!: EvmPreparation;
+  readonly #groups!: FinitePlanReservations;
+  readonly #native!: BaseNativeCostSource;
+  readonly #funding!: BaseFundingStateSource;
+  readonly #receipts!: BaseReceiptCostSource;
+  readonly #policy!: PreparedBasePolicy;
+  readonly #policyRef!: Artifact;
+  readonly #o!: Options;
+  readonly #journal!: FiniteStorageSession["journal"];
+  readonly #ledger!: FiniteStorageSession["ledger"];
+  readonly #store!: FiniteStorageSession["store"];
+  readonly #admissions = new Map<string, GroupAdmissionRequest>();
+  #busy = false;
+  constructor(input: Options) {
+    try {
+    this.#o = Object.freeze({ ...input, rpc: Object.freeze({ ...input.rpc }), nativePolicy: freeze(structuredClone(input.nativePolicy)), sample: input.sample.bind(input) });
+    this.#journal = this.#o.session.journal; this.#ledger = this.#o.session.ledger; this.#store = this.#o.session.store;
+    this.#groups = new FinitePlanReservations(this.#o);
+    const ref = this.#groups.policy.preparedEvmPolicyArtifact; check(ref); this.#policyRef = freeze(structuredClone(ref!));
+    const raw = readExactFile(ref!.path, 64 << 10); check(byteHash(raw) === ref!.sha256);
+    const parsed = preparedBasePolicySchema.parse(JSON.parse(raw.toString("utf8")));
+    this.#funding = new BaseFundingStateSource(this.#o.rpc, parsed.funding as BaseFundingPolicy, () => this.#now());
+    this.#policy = freeze({ ...parsed, funding: this.#funding.policy });
+    check(equal(parsed.funding, this.#funding.policy) && this.#funding.policy.nativePolicySha256 === this.#groups.policy.nativePolicySha256);
+    const stage = this.#ledger.verifiedProjection().projection.stages.find(s => s.stageId === this.#o.session.binding().stageId)!;
+    check(sameAddress(this.#policy.funding.owner, stage.origin.manifest.identity.evmAccount) && sameAddress(this.#policy.funding.marketId, stage.origin.manifest.identity.marketId));
+    this.#native = new BaseNativeCostSource(this.#o.rpc, this.#o.nativePolicy, () => this.#now());
+    this.#receipts = new BaseReceiptCostSource(this.#o.rpc, this.#o.nativePolicy, () => this.#now());
+    this.groupAdmission = Object.freeze({ maxSnapshotAgeMs: this.#groups.groupAdmission.maxSnapshotAgeMs, admit: async (input: GroupAdmissionRequest) => {
+      try { const r = freeze(structuredClone(input)), receipt = await this.#groups.groupAdmission.admit(r);
+      receipt.assertCurrent(); this.#admissions.set(`${r.episode.id}/${r.next.index}/${r.next.attempt}`, r); return receipt; } catch { return fail(); }
+    } });
+    this.prepareEvm = async r => { if (this.#busy) fail(); this.#busy = true; try { return await this.#prepare(r); } catch { return fail(); } finally { this.#busy = false; } };
+    branded.add(this); Object.freeze(this);
+    } catch { return fail(); }
+  }
+  assertBinding(session: FiniteStorageSession, lifecycle: LifecycleController): void {
+    try { check(session === this.#o.session && lifecycle === this.#o.lifecycle); this.#groups.assertBinding(session, lifecycle, this.#o.evidenceDirectory);
+    check(byteHash(readExactFile(this.#policyRef.path, 64 << 10)) === this.#policyRef.sha256); } catch { fail(); }
+  }
+  revoke(): void { this.#groups.revoke(); }
+  #now(): number { return parseUtc(this.#o.lifecycle.dispatchClock().utc); }
+  #anchor(): Anchor { const s = this.#journal.finiteSnapshot(this.#o.session); return { seq: s.seq, prefixSha256: s.floor.sha256, observedAt: new Date(this.#now()).toISOString() }; }
+  #entries(id: string): EpisodeEntry[] { return this.#journal.action(id)!.steps.map(e => episodeEntrySchema.parse(e)); }
+  #indices(): { ref: Artifact; value: Preparation; seq: number }[] {
+    return this.#journal.actions(KIND).map(a => {
+      check(a.steps.length === 1 && a.step === "prepared"); const e = a.steps[0]!, ref = e.data.artifact as Artifact;
+      check(ref && Object.keys(ref).sort().join(",") === "kind,path,sha256" && typeof ref.path === "string" && /^[a-f0-9]{64}$/.test(ref.sha256) && ref.kind === "finite-prepared-base.v1" && a.id === `prepared-${ref.sha256}` && ref.path === join(this.#o.evidenceDirectory, `${a.id}.json`));
+      const bytes = readExactFile(ref.path, 2 << 20); check(byteHash(bytes) === ref.sha256);
+      const value = JSON.parse(bytes.toString("utf8")) as Preparation;
+      check(value.schemaVersion === 1 && value.kind === ref.kind && equal(value.policy, this.#policyRef));
+      return { ref, value: freeze(value), seq: e.seq };
+    });
+  }
+  #publish(value: Preparation): Artifact {
+    const bytes = jsonLine(value), sha256 = byteHash(bytes), name = `prepared-${sha256}.json`, path = join(this.#o.evidenceDirectory, name);
+    if (!existsSync(path)) publishJson(this.#o.evidenceDirectory, name, value, true, () => this.assertBinding(this.#o.session, this.#o.lifecycle));
+    check(readExactFile(path, 2 << 20).equals(bytes)); return { path, sha256, kind: value.kind };
+  }
+  /** All indexed preparations consume slots and economic/native envelopes, even if signing never happened. */
+  #capacity(group: GroupReservation, allocation: ChildAllocation, values: readonly Preparation[], events: ReturnType<FiniteStorageSession["ledger"]["verifiedProjection"]>["projection"]["events"]): void {
+    check(values.length <= allocation.maximumAttempts);
+    check(values.reduce((n, v) => n + usd(v.ceilingUsd), 0n) <= usd(allocation.ceilingUsd!));
+    const op = values[0]?.request.origin.operation; check(op && op !== "settlement"); if (!op || op === "settlement") throw new Error();
+    check(values.reduce((n, v) => n + usd(v.economicUsd), 0n) <= usd(this.#groups.policy.operations[op].economicCeilingUsd));
+    check(values.reduce((n, v) => n + BigInt(v.nativeLiabilities[0]!.ceilingUnits), 0n) <= BigInt(allocation.nativeLiabilities[0]!.ceilingUnits));
+    const indexed = new Set(values.map(v => v.request.requestSha256));
+    const bound = events.filter(e => e.payload.type === "allocation-bound" && e.payload.groupId === group.groupId && e.payload.allocationId === allocation.allocationId);
+    check(bound.every(e => e.payload.type === "allocation-bound" && e.payload.attemptId.startsWith("prepared-") && indexed.has(e.payload.attemptId.slice(9))));
+  }
+  #seal(value: Preparation, ref?: Artifact): ReturnType<FinitePlanReservations["resolve"]> {
+    this.assertBinding(this.#o.session, this.#o.lifecycle);
+    const { session, lifecycle } = this.#o, before = this.#journal.finiteSnapshot(session), control = lifecycle.snapshot();
+    const supplied = this.#o.sample(); if (supplied instanceof Promise) { void supplied.catch(() => {}); return fail(); }
+    const sample = structuredClone(supplied);
+    const held = this.#groups.resolve(value.request.origin.episode, value.request.origin.step), p = held.ledger;
+    check(value.groupId === held.group.groupId && value.allocationId === held.allocation.allocationId && equal(value.planEvidence, held.evidence));
+    const clock = lifecycle.dispatchClock();
+    check(clock.bootId === value.freshnessBootId && BigInt(clock.monotonicNs) < BigInt(value.freshnessUntilMonotonicNs));
+    check(value.notAfterUtcMs <= parseUtc(held.group.expiresAt) && this.#now() < value.notAfterUtcMs);
+    const indices = this.#indices(), own = indices.filter(i => i.value.request.requestSha256 === value.request.requestSha256);
+    if (ref) check(own.length === 1 && equal(own[0]!.ref, ref) && equal(own[0]!.value, value)); else check(own.length === 0);
+    const values = indices.filter(i => i.value.groupId === value.groupId && i.value.allocationId === value.allocationId).map(i => i.value);
+    this.#capacity(held.group, held.allocation, ref ? values : [...values, value], p.projection.events);
+    const identity = p.projection.record!.identity;
+    const matching = (n: { chainId: number; network: string; asset: string; decimals: number }) => n.chainId === 8453 && n.network === identity.network && n.asset === "ETH" && n.decimals === 18;
+    const reserves = p.projection.record!.snapshot.nativeReserves.filter(matching); check(reserves.length === 1); const nativeReserve = reserves[0]!;
+    const heldWei = p.projection.record!.reservations.filter(r => r.releaseProof === null).reduce((n, r) => n + r.nativeLiabilities.filter(matching).reduce((a, x) => a + BigInt(x.ceilingUnits), 0n), 0n);
+    const exitDifference = BigInt(nativeReserve.requiredExitUnits) - BigInt(nativeReserve.allocatedExitUnits);
+    check(BigInt(value.native.balanceWei) >= heldWei + (exitDifference > 0n ? exitDifference : 0n) + BigInt(nativeReserve.minimumBalanceUnits));
+    this.#validate(value, held, indices);
+    // resolve just verified the durable lifecycle. No callback ran during the pure semantic checks above.
+    check(equal(control, lifecycle.snapshot()));
+    lifecycle.assertDispatch("ordinary", structuredClone(sample), new Date(value.notAfterUtcMs).toISOString());
+    const stage = p.projection.stages.find(s => s.stageId === session.binding().stageId)!;
+    lifecycle.assertDispatchBinding(this.#store, session.writer(), stage.origin.manifest, stage.manifest.sha256, stage.origin.manifestIntentSha256);
+    check(equal(lifecycle.snapshot(), control)); this.#store.assertCurrent(session, control); this.#ledger.assertCurrentHead(session, p.head);
+    check(equal(before, this.#journal.finiteSnapshot(session))); this.assertBinding(session, lifecycle);
+    const endClock = lifecycle.dispatchClock();
+    check(this.#now() < value.notAfterUtcMs && endClock.bootId === value.freshnessBootId && BigInt(endClock.monotonicNs) < BigInt(value.freshnessUntilMonotonicNs));
+    return held;
+  }
+  #validate(v: Preparation, held: ReturnType<FinitePlanReservations["resolve"]>, indices: Indexed[]): void {
+    const { group, allocation, episode } = held;
+    const r = v.request, a = JSON.parse(v.admissionJson) as GroupAdmissionRequest, entries = this.#entries(r.origin.episode);
+    const cfg = a.episode.config as Config, market = cfg.markets[cfg.strategy.market]!, policy = this.#policy.funding;
+    check(sameAddress(market.loan.address, policy.loan.address) && market.loan.decimals === policy.loan.decimals &&
+      sameAddress(market.collateral.address, policy.collateral.address) && market.collateral.decimals === policy.collateral.decimals &&
+      policy.lltvWad === String(parseUnits(String(market.lltv), 18)) && BigInt(this.#policy.maxLtvWad) <= parseUnits((market.lltv * (1 - market.rebalance.lending.emergency)).toFixed(18), 18));
+    preparedEvmEncoding(r); checkBaseRequest(r, this.#policy); checkPreparedPlan(r, a, entries);
+    const { sha256: qh, ...qb } = v.native, { sha256: fh, ...fb } = v.funding;
+    check(configHash(qb) === qh && configHash(fb) === fh && v.native.requestSha256 === r.requestSha256 && v.native.policySha256 === this.#groups.policy.nativePolicySha256 &&
+      v.funding.requestSha256 === r.requestSha256 && v.funding.nativeQuoteSha256 === qh && v.funding.policySha256 === configHash(this.#funding.policy) && equal(v.native.block, v.funding.block));
+    check(v.notAfterUtcMs <= Math.min(r.deadline, v.native.notAfterUtcMs, v.funding.notAfterUtcMs, parseUtc(group.expiresAt), freshness(a, this.#groups.groupAdmission.maxSnapshotAgeMs)));
+    const calculated = checkBaseFunding(r, v.funding, this.#policy, this.#groups.policy);
+    check(calculated.economicUsd === v.economicUsd && v.nativeLiabilities.length === 1);
+    const n = v.nativeLiabilities[0]!, parent = allocation.nativeLiabilities[0]!;
+    check(equal({ ...n, ceilingUnits: parent.ceilingUnits }, parent) && n.ceilingUnits === v.native.allowance.totalWei &&
+      usd(v.native.allowance.fxCeilingUsdPerEth) <= usd(parent.fxCeilingUsdPerToken!) &&
+      usd(v.ceilingUsd) === usd(v.economicUsd) + (BigInt(n.ceilingUnits) * usd(parent.fxCeilingUsdPerToken!) + 10n ** 18n - 1n) / 10n ** 18n);
+    const cap = this.#groups.policy.evm;
+    check(BigInt(r.gas) <= BigInt(cap.gas) && BigInt(r.maxFeePerGas) <= BigInt(cap.maxFeePerGas) && BigInt(r.maxPriorityFeePerGas) <= BigInt(cap.maxPriorityFeePerGas) && (r.data.length - 2) / 2 <= cap.calldataBytes);
+    check(v.executor.blockHash === v.funding.block.hash && v.executor.codeHash === this.#policy.executorCodeHash && sameAddress(v.executor.owner, this.#policy.funding.owner) &&
+      sameAddress(v.executor.morpho, MORPHO_BLUE) && equal(v.executor.routers, this.#policy.routers));
+    const prior = entries.filter(e => e.phase === "intent" && e.seq > group.stateAnchor.seq && (e.data.key.kind !== "baseTx" || e.data.key.hash !== this.#keyFor(v)?.hash));
+    check(prior.length === v.predecessors.length);
+    for (let i = 0; i < prior.length; i++) {
+      const e = prior[i]!, proof = v.predecessors[i]!, receipt = proof.receipt, { sha256, ...body } = receipt;
+      check(e.phase === "intent" && e.data.key.kind === "baseTx" && equal(e.data.key, proof.key) && receipt.transactionHash === proof.key.hash &&
+        configHash(body) === sha256 && ["verified", "incomplete"].includes(receipt.status) && receipt.block && receipt.block.confirmations >= 1 && receipt.receipt &&
+        BigInt(v.funding.block.number) >= BigInt(receipt.block!.number) && (v.funding.block.number !== receipt.block!.number || v.funding.block.hash === receipt.block!.hash));
+      if (e.phase !== "intent") throw new Error();
+      const step = episode.steps.find(s => s.index === e.index)!;
+      const ordinal = step.intents.findIndex(x => x.key.kind === "baseTx" && x.key.hash === proof.key.hash), settled = step.settled.find(x => x.intent === ordinal);
+      check(settled && (settled.status === "applied" ? receipt.receipt!.outcome === "success" : receipt.receipt!.outcome === "reverted"));
+      const indexed = indices.find(x => equal(x.ref, proof.prepared)); check(indexed && indexed.value.request.requestSha256 === receipt.requestSha256);
+      checkPreparedPlan(indexed!.value.request, JSON.parse(indexed!.value.admissionJson), entries, proof.key);
+    }
+    const sizing = r.builder!.sizing!;
+    if (sizing.kind === "long-sizing.v1") {
+      const original = v.originalSizing;
+      check(original && original.block.number === String(sizing.sourceBlock) && BigInt(original.block.number) <= BigInt(v.funding.block.number) &&
+        (original.block.number !== v.funding.block.number || original.block.hash === v.funding.block.hash) && original.positionCollateral === sizing.positionCollateral && original.walletCollateral === sizing.walletCollateral && original.oraclePrice === sizing.oraclePrice);
+      const supplied = v.predecessors.reduce((n, proof) => {
+        const source = indices.find(i => equal(i.ref, proof.prepared))!.value.request;
+        const t = source.builder!.terms;
+        return n + (attempt(source) === attempt(r) && proof.receipt.receipt?.outcome === "success" && t.kind === "morpho" && t.method === "supplyCollateral" ? BigInt(t.assets) : 0n);
+      }, 0n);
+      check(BigInt(sizing.positionCollateral) + supplied === BigInt(v.funding.position.suppliedCollateralUnits) &&
+        BigInt(sizing.walletCollateral) - supplied === BigInt(v.funding.tokens.collateral.walletUnits));
+      check(BigInt(sizing.targetCollateral) * BigInt(v.funding.oraclePrice) / 10n ** 36n <= usd(this.#groups.policy.maxNotionalUsd) / 10n ** 12n);
+    }
+    if (sizing.kind !== "long-sizing.v1") check(v.originalSizing === null);
+    const sameAttempt = v.predecessors.map(p => indices.find(i => equal(i.ref, p.prepared))!).filter(i => attempt(i.value.request) === attempt(r));
+    check(sameAttempt.length === r.origin.ordinal && sameAttempt.every((x, i) => x.value.request.origin.ordinal === i && x.value.request.origin.total === r.origin.total &&
+      equal(x.value.request.builder?.sizing, r.builder?.sizing) && (v.originalSizing === null || BigInt(v.originalSizing.block.number) < BigInt(v.predecessors.find(p => equal(p.prepared, x.ref))!.receipt.block!.number)) && x.value.admissionJson === v.admissionJson && v.predecessors.find(p => equal(p.prepared, x.ref))!.receipt.receipt?.outcome === "success"));
+    for (const id of allocation.dependsOnAllocationIds) {
+      const index = Number(id.slice(5)), record = episode.steps.find(s => s.index === index);
+      check(id === `step-${index}` && record?.done && record.intents.length > 0 && record.intents.every(i => { const k = i.key; return k.kind === "baseTx" && v.predecessors.some(p => p.key.hash === k.hash && p.receipt.receipt !== null); }));
+    }
+  }
+  #keyFor(v: Preparation): BaseTxKey | undefined {
+    const r = v.request, unsignedExpected = preparedEvmEncoding(r).unsigned;
+    const matches = this.#entries(r.origin.episode).flatMap(e => {
+      if (e.phase !== "intent" || e.index !== r.origin.step || e.data.attempt !== r.origin.attempt || e.data.key.kind !== "baseTx") return [];
+      const k = e.data.key, tx = parseTransaction(k.raw), { r: _r, s: _s, v: _v, yParity: _p, ...unsigned } = tx;
+      return k.deadline === r.deadline && (k.cancelOf ?? null) === r.cancelOf && serializeTransaction(unsigned) === unsignedExpected ? [k] : [];
+    });
+    check(matches.length <= 1); return matches[0];
+  }
+  async #executorAt(f: BaseFundingState, until: number, parent: AbortSignal): Promise<Preparation["executor"]> {
+    const controller = new AbortController(), started = this.#now(), mono = performance.now(), end = Math.min(until, started + this.#policy.funding.maxAcquisitionMs);
+    const cancel = () => controller.abort(); parent.addEventListener("abort", cancel, { once: true }); if (parent.aborted) cancel();
+    const current = () => check(!controller.signal.aborted && this.#now() >= started && this.#now() < end && performance.now() - mono < end - started);
+    const timer = setTimeout(() => controller.abort(), Math.max(1, end - started)), client = nativeCostClient(this.#o.rpc, controller.signal), address = this.#policy.funding.executor as Hex;
+    try {
+      current();
+      const abort = new Promise<never>((_, reject) => controller.signal.addEventListener("abort", () => reject(Error("finite-base:identity-timeout")), { once: true }));
+      return await Promise.race([(async () => {
+        const pin = { blockHash: f.block.hash, requireCanonical: true } as const;
+        const [code, owner, morpho, allowed] = await Promise.all([
+          client.request({ method: "eth_getCode", params: [address, pin] } as never) as Promise<Hex>,
+          client.readContract({ address, abi: leverageExecutorAbi, functionName: "owner", ...pin }),
+          client.readContract({ address, abi: leverageExecutorAbi, functionName: "morpho", ...pin }),
+          Promise.all(this.#policy.routers.map(router => client.readContract({ address, abi: leverageExecutorAbi, functionName: "allowedRouter", args: [router as Hex], ...pin }))),
+        ]); current();
+        const block = await client.getBlock({ blockNumber: BigInt(f.block.number) }); current();
+        check(await client.getChainId() === 8453); current();
+        check(block.hash === f.block.hash && code !== "0x" && keccak256(code) === this.#policy.executorCodeHash && sameAddress(owner, this.#policy.funding.owner) && sameAddress(morpho, MORPHO_BLUE) && allowed.every(Boolean));
+        return { blockHash: f.block.hash, codeHash: keccak256(code), owner, morpho, routers: [...this.#policy.routers] };
+      })(), abort]);
+    } finally { parent.removeEventListener("abort", cancel); clearTimeout(timer); controller.abort(); }
+  }
+  async #sizingAt(r: PreparedEvmRequest, funding: BaseFundingState, until: number, parent: AbortSignal): Promise<Preparation["originalSizing"]> {
+    const sizing = r.builder!.sizing!; if (sizing.kind !== "long-sizing.v1") return null;
+    const controller = new AbortController(), started = this.#now(), mono = performance.now(), end = Math.min(until, started + this.#policy.funding.maxAcquisitionMs);
+    const cancel = () => controller.abort(); parent.addEventListener("abort", cancel, { once: true }); if (parent.aborted) cancel();
+    const current = () => check(!controller.signal.aborted && this.#now() >= started && this.#now() < end && performance.now() - mono < end - started);
+    const timer = setTimeout(cancel, Math.max(1, end - started)), client = nativeCostClient(this.#o.rpc, controller.signal), p = this.#policy.funding;
+    try {
+      current(); const abort = new Promise<never>((_, reject) => controller.signal.addEventListener("abort", () => reject(Error("finite-base:sizing-timeout")), { once: true }));
+      return await Promise.race([(async () => {
+        const block = await client.getBlock({ blockNumber: BigInt(sizing.sourceBlock) }); current();
+        check(block.number === BigInt(sizing.sourceBlock) && block.number <= BigInt(funding.block.number) && block.hash && block.timestamp > 0n &&
+          Number(block.timestamp * 1000n) <= this.#now() && this.#now() - Number(block.timestamp * 1000n) < this.#policy.funding.maxBlockAgeMs);
+        const pin = { blockHash: block.hash!, requireCanonical: true } as const;
+        const [position, wallet, price] = await Promise.all([
+          client.readContract({ address: MORPHO_BLUE, abi: morphoBlueAbi, functionName: "position", args: [p.marketId as Hex, p.owner as Hex], ...pin }),
+          client.readContract({ address: p.collateral.address as Hex, abi: erc20Abi, functionName: "balanceOf", args: [p.owner as Hex], ...pin }),
+          client.readContract({ address: funding.params.oracle as Hex, abi: oracleAbi, functionName: "price", ...pin }),
+        ]); current();
+        const [named, chain] = await Promise.all([client.getBlock({ blockNumber: block.number! }), client.getChainId()]); current();
+        check(chain === 8453 && named.hash === block.hash && named.number === block.number && named.timestamp === block.timestamp &&
+          String(position[2]) === sizing.positionCollateral && String(wallet) === sizing.walletCollateral && String(price) === sizing.oraclePrice);
+        return { block: { number: String(block.number), hash: block.hash!, timestampSeconds: String(block.timestamp) }, positionCollateral: String(position[2]), walletCollateral: String(wallet), oraclePrice: String(price) };
+      })(), abort]);
+    } finally { parent.removeEventListener("abort", cancel); clearTimeout(timer); controller.abort(); }
+  }
+  async #prepare(input: PreparedEvmRequest): Promise<EvmPreparationReceipt> {
+    const r = freeze(structuredClone(input)), prior = this.#indices().filter(i => i.value.request.requestSha256 === r.requestSha256);
+    if (prior.length) { check(prior.length === 1); this.#seal(prior[0]!.value, prior[0]!.ref); return this.#receipt(prior[0]!.value, prior[0]!.ref); }
+    const a = this.#admissions.get(attempt(r)); check(a);
+    const held = this.#groups.resolve(r.origin.episode, r.origin.step), entries = this.#entries(r.origin.episode);
+    checkBaseRequest(r, this.#policy); checkPreparedPlan(r, a!, entries); check(held.episode.open.length === 0);
+    const initial = this.#journal.finiteSnapshot(this.#o.session), ledger = held.ledger.head;
+    const until = Math.min(r.deadline, parseUtc(held.group.expiresAt), freshness(a!, this.#groups.groupAdmission.maxSnapshotAgeMs));
+    const boot = this.#o.lifecycle.dispatchClock(), sourceUntil = freshness(a!, this.#groups.groupAdmission.maxSnapshotAgeMs);
+    const sourceMonoUntil = a!.readWindow!.startedMonotonicMs + sourceUntil - a!.readWindow!.startedAtMs;
+    const freshnessUntilMonotonicNs = String(BigInt(boot.monotonicNs) + BigInt(Math.floor(Math.min(until - this.#now(), sourceMonoUntil - performance.now()) * 1e6)));
+    const started = this.#now(), mono = performance.now(), controller = new AbortController();
+    const current = () => { check(!controller.signal.aborted && this.#now() >= started && this.#now() < until && performance.now() < sourceMonoUntil && performance.now() - mono < until - started); this.assertBinding(this.#o.session, this.#o.lifecycle); };
+    current(); const timer = setTimeout(() => controller.abort(), Math.max(1, Math.min(until - started, sourceMonoUntil - performance.now())));
+    try {
+    const predecessors: Preparation["predecessors"] = [];
+    let floor = BigInt(Math.max(r.builder!.sizing!.sourceBlock, a!.snapshot.prices.block!));
+    for (const e of entries.filter(e => e.phase === "intent" && e.seq > held.group.stateAnchor.seq)) {
+      if (e.phase !== "intent" || e.data.key.kind !== "baseTx") throw new Error(); const key = e.data.key;
+      const indexed = this.#indices().filter(i => this.#keyFor(i.value)?.hash === key.hash); check(indexed.length === 1);
+      const item = indexed[0]!, receipt = await this.#receipts.observe(item.value.request, key, { minimumConfirmations: 1, signal: controller.signal }); current();
+      check(receipt.block && receipt.receipt && ["verified", "incomplete"].includes(receipt.status));
+      floor = floor > BigInt(receipt.block!.number) ? floor : BigInt(receipt.block!.number);
+      predecessors.push({ prepared: item.ref, key, receipt });
+    }
+    current(); const native = await this.#native.quote(r, { minimumBlock: floor, notAfterUtcMs: until, signal: controller.signal }); current();
+    const funding = await this.#funding.observe(r, { nativeQuote: native, notAfterUtcMs: until, signal: controller.signal }); current();
+    const [executor, originalSizing] = await Promise.all([this.#executorAt(funding, until, controller.signal), this.#sizingAt(r, funding, until, controller.signal)]); current();
+    const economic = checkBaseFunding(r, funding, this.#policy, this.#groups.policy);
+    check(BigInt(native.allowance.totalWei) <= BigInt(held.saved.nativeEnvelope.allowance.totalWei));
+    const nativeLiabilities = [{ ...held.allocation.nativeLiabilities[0]!, ceilingUnits: native.allowance.totalWei }];
+    const nativeUsd = (BigInt(native.allowance.totalWei) * usd(nativeLiabilities[0]!.fxCeilingUsdPerToken!) + 10n ** 18n - 1n) / 10n ** 18n;
+    const notAfterUtcMs = Math.min(until, native.notAfterUtcMs, funding.notAfterUtcMs);
+    const tightenedMono = BigInt(boot.monotonicNs) + BigInt(notAfterUtcMs - parseUtc(boot.utc)) * 1_000_000n;
+    const finalMono = tightenedMono < BigInt(freshnessUntilMonotonicNs) ? tightenedMono : BigInt(freshnessUntilMonotonicNs);
+    const value: Preparation = freeze({ schemaVersion: 1, kind: "finite-prepared-base.v1", groupId: held.group.groupId, allocationId: held.allocation.allocationId,
+      request: r, admissionJson: JSON.stringify(a), planEvidence: held.evidence, policy: this.#policyRef, native, funding, originalSizing, executor, predecessors,
+      notAfterUtcMs, freshnessBootId: boot.bootId, freshnessUntilMonotonicNs: String(finalMono), economicUsd: economic.economicUsd, ceilingUsd: usdString(nativeUsd + usd(economic.economicUsd)), nativeLiabilities });
+    check(equal(initial, this.#journal.finiteSnapshot(this.#o.session))); this.#ledger.assertCurrentHead(this.#o.session, ledger);
+    this.#seal(value); const ref = this.#publish(value); this.#seal(value);
+    this.#journal.append(`prepared-${ref.sha256}`, KIND, "prepared", { artifact: ref });
+    this.#seal(value, ref); return this.#receipt(value, ref);
+    } finally { clearTimeout(timer); controller.abort(); }
+  }
+  #receipt(v: Preparation, ref: Artifact): EvmPreparationReceipt {
+    return { requestSha256: v.request.requestSha256, notAfterUtcMs: v.notAfterUtcMs, assertCurrent: () => { this.#seal(v, ref); }, recorded: async key => { await this.#bind(v, ref, freeze(structuredClone(key))); } };
+  }
+  async #bind(v: Preparation, ref: Artifact, key: BaseTxKey): Promise<void> {
+    const r = v.request, tx = parseTransaction(key.raw), encoding = preparedEvmEncoding(r), { r: _r, s: _s, v: _v, yParity: _p, ...unsigned } = tx;
+    check(key.kind === "baseTx" && key.hash === keccak256(key.raw) && key.nonce === r.nonce && key.deadline === r.deadline && !key.cancelOf &&
+      serializeTransaction(unsigned) === encoding.unsigned && sameAddress(await recoverTransactionAddress({ serializedTransaction: key.raw as TransactionSerialized }), r.account));
+    const held = this.#seal(v, ref); check(this.#keyFor(v) && equal(this.#keyFor(v), key));
+    checkPreparedPlan(r, JSON.parse(v.admissionJson), this.#entries(r.origin.episode), key);
+    const index = this.#indices().find(i => equal(i.ref, ref))!;
+    const intent = this.#entries(r.origin.episode).find(e => e.phase === "intent" && e.data.key.kind === "baseTx" && e.data.key.hash === key.hash)!;
+    check(index.seq < intent.seq && held.episode.open.some(o => o.key.kind === "baseTx" && o.key.hash === key.hash));
+    const reservationId = `prepared-${r.requestSha256}`, permitId = `permit-${r.requestSha256}`, k = signedKey(r, key);
+    const bound = { type: "allocation-bound" as const, reservationId, groupId: v.groupId, allocationId: v.allocationId,
+      attemptId: reservationId, economicCostIdentity: `evm-${key.hash}`, signedKey: k, ceilingUsd: v.ceilingUsd, nativeLiabilities: v.nativeLiabilities };
+    const events = held.ledger.projection.events, existing = events.filter(e => e.payload.type === "allocation-bound" && e.payload.reservationId === reservationId);
+    check(existing.length <= 1); if (existing.length) check(equal(existing[0]!.payload, bound));
+    const b = existing[0] ?? this.#ledger.append(bound, new Date(this.#now()).toISOString(), this.#anchor());
+    const afterBinding = this.#seal(v, ref), group = afterBinding.group;
+    const permits = afterBinding.ledger.projection.events.filter(e => e.payload.type === "submission-permitted" && e.payload.permitId === permitId);
+    check(permits.length <= 1);
+    if (permits.length) { const p = permits[0]!.payload; check(p.type === "submission-permitted" && p.reservationId === reservationId && p.bindingEventSeq === b.eventSeq && equal(p.signedKey, k) && p.notAfter === new Date(v.notAfterUtcMs).toISOString()); }
+    else { this.#ledger.append({ type: "submission-permitted", permitId, reservationId, bindingEventSeq: b.eventSeq,
+      journalIntentAnchor: this.#anchor(), signedKey: k, purpose: "ordinary", leaseGeneration: group.leaseGeneration, notAfter: new Date(v.notAfterUtcMs).toISOString() }, new Date(this.#now()).toISOString(), this.#anchor()); }
+    this.#seal(v, ref);
+  }
+  /** Crash after key fsync: reuse only the indexed preparation and original signed key/deadline. Never sign here. */
+  async recoverBindings(): Promise<void> {
+    if (this.#busy) fail(); this.#busy = true;
+    try { for (const i of this.#indices()) { const key = this.#keyFor(i.value); if (key && fold(this.#entries(i.value.request.origin.episode)).open.some(o => o.key.kind === "baseTx" && o.key.hash === key.hash)) await this.#bind(i.value, i.ref, key); } }
+    catch { fail(); } finally { this.#busy = false; }
+  }
+  /** Called by the existing physical gate after it verifies actual permit, signed bytes and durable intent. */
+  verifyPhysical(raw: Hex, group: GroupReservation, allocation: ChildAllocation): { validUntilMs: number; validUntilMonotonicMs: number } {
+    try {
+      const items = this.#indices().filter(i => this.#keyFor(i.value)?.raw === raw); check(items.length === 1); const i = items[0]!, v = i.value;
+      check(v.groupId === group.groupId && v.allocationId === allocation.allocationId); const held = this.#seal(v, i.ref);
+      const key = this.#keyFor(v)!; checkPreparedPlan(v.request, JSON.parse(v.admissionJson), this.#entries(v.request.origin.episode), key);
+      const event = held.ledger.projection.events.find(e => e.payload.type === "allocation-bound" && e.payload.reservationId === `prepared-${v.request.requestSha256}`);
+      check(event?.payload.type === "allocation-bound"); if (event?.payload.type !== "allocation-bound") throw new Error();
+      check(equal(event.payload.signedKey, signedKey(v.request, key)) && event.payload.ceilingUsd === v.ceilingUsd && equal(event.payload.nativeLiabilities, v.nativeLiabilities));
+      return { validUntilMs: v.notAfterUtcMs, validUntilMonotonicMs: Number(BigInt(v.freshnessUntilMonotonicNs) / 1_000_000n) };
+    } catch { return fail(); }
+  }
+}
+
+Object.freeze(FiniteEvmRegistrar.prototype);

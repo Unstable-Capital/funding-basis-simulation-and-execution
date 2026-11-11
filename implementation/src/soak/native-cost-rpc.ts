@@ -8,7 +8,7 @@ export function nativeCostClient(rpc: NativeCostRpc, signal: AbortSignal): Publi
   if (!["http:", "https:"].includes(url.protocol) || url.hash) throw new Error("native-cost:rpc-configuration");
   let requests = 0, bytes = 0;
   const transport = custom({ request: async ({ method, params }) => {
-    if (signal.aborted || !["eth_chainId", "eth_getBlockByNumber", "eth_getBlockByHash", "eth_getTransactionReceipt", "eth_getBalance", "eth_call"].includes(method) || ++requests > 16) throw new Error("native-cost:rpc-limit");
+    if (signal.aborted || !["eth_chainId", "eth_getBlockByNumber", "eth_getBlockByHash", "eth_getTransactionReceipt", "eth_getBalance", "eth_getCode", "eth_call"].includes(method) || ++requests > 16) throw new Error("native-cost:rpc-limit");
     const id = requests;
     let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
     const abort = () => { if (reader) void reader.cancel().catch(() => {}); };

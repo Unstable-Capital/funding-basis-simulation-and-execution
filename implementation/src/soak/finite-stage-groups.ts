@@ -4,7 +4,7 @@ import { existsSync, lstatSync } from "node:fs";
 import { z } from "zod";
 import { parseConfig } from "../config/load.ts";
 import { configHash, EPISODE_KIND, episodeEntrySchema } from "../engine/types.ts";
-import { fold } from "../engine/episode.ts";
+import { fold, type EpisodeState } from "../engine/episode.ts";
 import type { GroupAdmission, GroupAdmissionRequest, GroupAdmissionReceipt } from "../engine/group-admission.ts";
 import type { PreparedEvmRequest } from "../exec/evm-preparation.ts";
 import { SubmissionDeniedError } from "../exec/admission.ts";
@@ -26,6 +26,7 @@ export const finiteGroupPolicySchema = z.strictObject({
     maxPriorityFeePerGas: z.string().regex(/^(0|[1-9][0-9]{0,12})$/), calldataBytes: z.number().int().min(0).max(65536) }),
   operations: z.strictObject({ resizeLong: slot, borrow: slot, repay: slot, resizeShort: slot, addMargin: slot, removeMargin: slot }),
   cleanup: z.strictObject({ maximumEvmRequests: z.number().int().min(1).max(128), economicCeilingUsd: amount }),
+  preparedEvmPolicyArtifact: z.strictObject({ path: z.string().min(1), sha256: z.string().regex(/^[a-f0-9]{64}$/), kind: z.literal("finite-base-preparation-policy.v1") }).optional(),
   minimumNativeBalanceWei: z.string().regex(/^(0|[1-9][0-9]{0,77})$/),
 });
 export type FiniteGroupPolicy = z.infer<typeof finiteGroupPolicySchema>;
@@ -46,104 +47,116 @@ export interface ReservedPlan {
  * not promises that later calls will fit. A downstream preparer MUST verify actual request economics and native
  * quotes against these allocations. This issuer never binds a signed key, grants a permit or releases liability.
  */
+export interface FinitePlanReservationOptions {
+  session: FiniteStorageSession; lifecycle: LifecycleController; evidenceDirectory: string;
+  rpc: NativeCostRpc; nativePolicy: BaseNativeCostPolicy;
+  /** Independently observed supervisor/freshness state; same source must serve the physical admission boundary. */
+  sample(): SafetySample;
+}
+
 export class FinitePlanReservations {
   readonly groupAdmission!: GroupAdmission;
   readonly policy!: Readonly<FiniteGroupPolicy>;
-  private readonly source!: BaseNativeCostSource;
-  private readonly manifest!: RunManifest;
-  private readonly policyArtifact!: Artifact;
-  private readonly nativePolicyArtifact!: Artifact;
-  private readonly directoryIdentity!: { dev: string; ino: string };
-  private busy = false;
-  private revoked = false;
-  private readonly options!: Readonly<{
-    session: FiniteStorageSession; lifecycle: LifecycleController; evidenceDirectory: string;
-    rpc: NativeCostRpc; nativePolicy: BaseNativeCostPolicy;
-    /** Independently observed supervisor/freshness state; same source must serve the physical admission boundary. */
-    sample(): SafetySample;
-  }>;
-  constructor(input: FinitePlanReservations["options"]) {
+  readonly #journal!: FiniteStorageSession["journal"];
+  readonly #ledger!: FiniteStorageSession["ledger"];
+  readonly #storeHandle!: FiniteStorageSession["store"];
+  readonly #source!: BaseNativeCostSource;
+  readonly #manifest!: RunManifest;
+  readonly #policyArtifact!: Artifact;
+  readonly #nativePolicyArtifact!: Artifact;
+  readonly #directoryIdentity!: { dev: string; ino: string };
+  #busy = false;
+  #revoked = false;
+  readonly #options!: Readonly<FinitePlanReservationOptions>;
+  constructor(input: FinitePlanReservationOptions) {
     try {
-      this.options = Object.freeze({ ...input, sample: input.sample.bind(input), rpc: Object.freeze({ ...input.rpc }), nativePolicy: freeze(structuredClone(input.nativePolicy)) });
-      const options = this.options;
+      this.#options = Object.freeze({ ...input, sample: input.sample.bind(input), rpc: Object.freeze({ ...input.rpc }), nativePolicy: freeze(structuredClone(input.nativePolicy)) });
+      const options = this.#options;
       assertFiniteSession(options.session); check(options.lifecycle instanceof LifecycleController);
+      this.#journal = options.session.journal; this.#ledger = options.session.ledger; this.#storeHandle = options.session.store;
       const binding = options.session.binding();
-      const stage = options.session.ledger.verifiedProjection().projection.stages.find(s => s.stageId === binding.stageId);
+      const stage = this.#ledger.verifiedProjection().projection.stages.find(s => s.stageId === binding.stageId);
       check(stage && !stage.closed && !stage.stopped && stage.manifest.sha256 === binding.manifestSha256);
-      this.manifest = freeze(structuredClone(stage!.origin.manifest));
-      check(this.manifest.normalDurationSeconds === 600 && this.manifest.identity.chainId === 8453 && ["mainnet", "fork"].includes(this.manifest.identity.network));
-      check(this.manifest.identity.hlAccount.toLowerCase() === this.manifest.identity.hlSigner.toLowerCase() &&
-        this.manifest.entryPolicy === "start-from-flat" && this.manifest.exitPolicy === "flatten-no-consolidation");
-      options.lifecycle.assertDispatchBinding(options.session.store, options.session.writer(), this.manifest,
+      this.#manifest = freeze(structuredClone(stage!.origin.manifest));
+      check(this.#manifest.normalDurationSeconds === 600 && this.#manifest.identity.chainId === 8453 && ["mainnet", "fork"].includes(this.#manifest.identity.network));
+      check(this.#manifest.identity.hlAccount.toLowerCase() === this.#manifest.identity.hlSigner.toLowerCase() &&
+        this.#manifest.entryPolicy === "start-from-flat" && this.#manifest.exitPolicy === "flatten-no-consolidation");
+      options.lifecycle.assertDispatchBinding(this.#storeHandle, options.session.writer(), this.#manifest,
         binding.manifestSha256, stage!.origin.manifestIntentSha256);
-      this.policyArtifact = this.manifest.budget.ordinaryAdmissionPolicyArtifact;
-      const raw = readExactFile(this.policyArtifact.path, 64 << 10);
-      check(byteHash(raw) === this.policyArtifact.sha256);
+      this.#policyArtifact = this.#manifest.budget.ordinaryAdmissionPolicyArtifact;
+      const raw = readExactFile(this.#policyArtifact.path, 64 << 10);
+      check(byteHash(raw) === this.#policyArtifact.sha256);
       this.policy = freeze(finiteGroupPolicySchema.parse(JSON.parse(raw.toString("utf8"))));
       check(usd(this.policy.maxNotionalUsd) > 0n && usd(this.policy.maxNotionalUsd) <= usd("1000000") &&
         BigInt(this.policy.evm.maxPriorityFeePerGas) <= BigInt(this.policy.evm.maxFeePerGas));
       for (const x of [...Object.values(this.policy.operations), this.policy.cleanup]) check(usd(x.economicCeilingUsd) <= usd("15"));
-      this.source = new BaseNativeCostSource(options.rpc, options.nativePolicy, () => this.now());
-      check(this.policy.nativePolicySha256 === configHash(this.source.policy));
-      this.nativePolicyArtifact = this.manifest.budget.nativeReservePolicyArtifact;
-      const nativeBytes = readExactFile(this.nativePolicyArtifact.path, 64 << 10);
-      check(byteHash(nativeBytes) === this.nativePolicyArtifact.sha256 && configHash(JSON.parse(nativeBytes.toString("utf8"))) === this.policy.nativePolicySha256);
-      check(byteHash(options.evidenceDirectory) === this.manifest.evidenceDirectory.canonicalPathSha256);
+      this.#source = new BaseNativeCostSource(options.rpc, options.nativePolicy, () => this.#now());
+      check(this.policy.nativePolicySha256 === configHash(this.#source.policy));
+      this.#nativePolicyArtifact = this.#manifest.budget.nativeReservePolicyArtifact;
+      const nativeBytes = readExactFile(this.#nativePolicyArtifact.path, 64 << 10);
+      check(byteHash(nativeBytes) === this.#nativePolicyArtifact.sha256 && configHash(JSON.parse(nativeBytes.toString("utf8"))) === this.policy.nativePolicySha256);
+      check(byteHash(options.evidenceDirectory) === this.#manifest.evidenceDirectory.canonicalPathSha256);
       canonicalDirectory(options.evidenceDirectory);
       const stat = lstatSync(options.evidenceDirectory, { bigint: true });
       check(stat.uid === BigInt(process.getuid!()) && (stat.mode & 0o7777n) === 0o700n);
-      this.directoryIdentity = physical(stat);
-      this.assertOwned();
-      this.groupAdmission = Object.freeze({ maxSnapshotAgeMs: this.manifest.maxAccountingAgeSeconds * 1000,
-        admit: (request: GroupAdmissionRequest) => this.admit(request) });
+      this.#directoryIdentity = physical(stat);
+      this.#assertOwned();
+      this.groupAdmission = Object.freeze({ maxSnapshotAgeMs: this.#manifest.maxAccountingAgeSeconds * 1000,
+        admit: (request: GroupAdmissionRequest) => this.#admit(request) });
+      Object.freeze(this);
     } catch { fail(); }
   }
 
+  /** Refuse a resolver composed with another storage owner or lifecycle. No public values can substitute. */
+  assertBinding(session: FiniteStorageSession, lifecycle: LifecycleController, directory: string): void {
+    check(session === this.#options.session && lifecycle === this.#options.lifecycle && directory === this.#options.evidenceDirectory);
+    this.#assertOwned(); check(!this.#revoked);
+  }
   /** Immediate in-memory revocation. The owning runtime must also durably latch the ledger/lifecycle stop. */
-  revoke(): void { this.revoked = true; }
-  private sample(): SafetySample {
+  revoke(): void { this.#revoked = true; }
+  #sample(): SafetySample {
     try {
-      const value = this.options.sample();
+      const value = this.#options.sample();
       if (value instanceof Promise) { void value.catch(() => {}); return fail(); }
       return structuredClone(value);
     } catch { return fail(); }
   }
-  private now(): number { return parseUtc(this.options.lifecycle.dispatchClock().utc); }
-  private assertOwned(): void {
-    this.options.session.assertOwnership();
-    canonicalDirectory(this.options.evidenceDirectory);
-    const st = lstatSync(this.options.evidenceDirectory, { bigint: true });
-    check(equal(physical(st), this.directoryIdentity) && (st.mode & 0o7777n) === 0o700n && st.uid === BigInt(process.getuid!()));
-    check(byteHash(readExactFile(this.policyArtifact.path, 64 << 10)) === this.policyArtifact.sha256);
-    check(byteHash(readExactFile(this.nativePolicyArtifact.path, 64 << 10)) === this.nativePolicyArtifact.sha256);
+  #now(): number { return parseUtc(this.#options.lifecycle.dispatchClock().utc); }
+  #assertOwned(): void {
+    this.#options.session.assertOwnership();
+    canonicalDirectory(this.#options.evidenceDirectory);
+    const st = lstatSync(this.#options.evidenceDirectory, { bigint: true });
+    check(equal(physical(st), this.#directoryIdentity) && (st.mode & 0o7777n) === 0o700n && st.uid === BigInt(process.getuid!()));
+    check(byteHash(readExactFile(this.#policyArtifact.path, 64 << 10)) === this.#policyArtifact.sha256);
+    check(byteHash(readExactFile(this.#nativePolicyArtifact.path, 64 << 10)) === this.#nativePolicyArtifact.sha256);
   }
-  private anchor(): Anchor {
-    const snap = this.options.session.journal.finiteSnapshot(this.options.session);
-    return { seq: snap.seq, prefixSha256: snap.floor.sha256, observedAt: new Date(this.now()).toISOString() };
+  #anchor(): Anchor {
+    const snap = this.#journal.finiteSnapshot(this.#options.session);
+    return { seq: snap.seq, prefixSha256: snap.floor.sha256, observedAt: new Date(this.#now()).toISOString() };
   }
-  private store(value: ReservedPlan): Artifact {
-    const expected = jsonLine(value), name = `plan-${value.groupId}-${byteHash(expected)}.json`, path = join(this.options.evidenceDirectory, name);
-    if (!existsSync(path)) publishJson(this.options.evidenceDirectory, name, value, true, () => this.assertOwned());
-    const raw = readExactFile(path, 1 << 20); check(raw.equals(expected)); this.assertOwned();
+  #store(value: ReservedPlan): Artifact {
+    const expected = jsonLine(value), name = `plan-${value.groupId}-${byteHash(expected)}.json`, path = join(this.#options.evidenceDirectory, name);
+    if (!existsSync(path)) publishJson(this.#options.evidenceDirectory, name, value, true, () => this.#assertOwned());
+    const raw = readExactFile(path, 1 << 20); check(raw.equals(expected)); this.#assertOwned();
     check(equal(JSON.parse(raw.toString("utf8")), value));
     return { path, sha256: byteHash(raw), kind: value.kind };
   }
-  private identity(r: GroupAdmissionRequest): { id: string; fingerprint: string } {
+  #identity(r: Pick<GroupAdmissionRequest, "episode">): { id: string; fingerprint: string } {
     // Excludes changing observations/attempts/step progress, while retaining the actual plan revision and all exact sizes.
     const e = r.episode;
-    const fingerprint = configHash({ kind: "finite-engine-plan.v1", identity: this.manifest.identity, stage: this.manifest.stageId,
-      campaign: this.manifest.campaignId, episode: e.id, plan: e.plan, planBase: e.planBase, planned: e.planned, replans: e.replans,
+    const fingerprint = configHash({ kind: "finite-engine-plan.v1", identity: this.#manifest.identity, stage: this.#manifest.stageId,
+      campaign: this.#manifest.campaignId, episode: e.id, plan: e.plan, planBase: e.planBase, planned: e.planned, replans: e.replans,
       goal: e.goal, planGoal: e.planGoal, configSha256: e.configHash });
     return { id: `group-${fingerprint}`, fingerprint };
   }
-  private validate(r: GroupAdmissionRequest): void {
-    this.assertOwned(); check(!this.revoked);
+  #validate(r: GroupAdmissionRequest): void {
+    this.#assertOwned(); check(!this.#revoked);
     const { requestSha256, ...body } = r;
     check(r.schemaVersion === 1 && r.kind === "engine-group-admission.v1" && configHash(body) === requestSha256);
-    const anchor = this.anchor(), entries = this.options.session.journal.action(r.episode.id)?.steps;
+    const anchor = this.#anchor(), entries = this.#journal.action(r.episode.id)?.steps;
     check(anchor.seq === r.journalSequence && entries && entries.every(e => e.kind === EPISODE_KIND));
     const actual = fold(entries!.map(e => episodeEntrySchema.parse(e)));
-    check(configHash(actual) === configHash(r.episode) && actual.configHash === this.manifest.build.configSha256 &&
+    check(configHash(actual) === configHash(r.episode) && actual.configHash === this.#manifest.build.configSha256 &&
       actual.configHash === configHash(actual.config) && !actual.end && !actual.halted && !actual.unplanned && actual.open.length === 0);
     const rawConfig = structuredClone(actual.config) as Record<string, any>;
     delete rawConfig.rebalance;
@@ -151,15 +164,15 @@ export class FinitePlanReservations {
     const cfg = parseConfig(rawConfig), market = cfg.markets[cfg.strategy.market]!;
     check(configHash(cfg) === actual.configHash);
     check(market && market.chain === "base" && market.protocol === "morpho-blue" && cfg.chains[market.chain]!.chainId === 8453 &&
-      (cfg.mode === "live" ? "mainnet" : cfg.mode) === this.manifest.identity.network &&
-      market.marketId?.toLowerCase() === this.manifest.identity.marketId.toLowerCase() && market.hedge.coin === this.manifest.identity.hedgeCoin);
+      (cfg.mode === "live" ? "mainnet" : cfg.mode) === this.#manifest.identity.network &&
+      market.marketId?.toLowerCase() === this.#manifest.identity.marketId.toLowerCase() && market.hedge.coin === this.#manifest.identity.hedgeCoin);
     // This profile rejects the COMPLETE plan before staging. Filtering out just the bridge step is unsafe.
     check(actual.plan.steps.length > 0 && actual.plan.steps.length <= 16 && actual.plan.steps.every(s => s.kind !== "bridge" &&
       (s.kind !== "resizeLong" || !s.keep)) && actual.staged.chainUsd === 0 && actual.staged.hlUsd === 0);
     check(["start", "run"].includes(actual.goal.kind) && ["start", "recentre", "hedge", "none"].includes(actual.plan.kind));
     check(!r.snapshot.down.base && !r.snapshot.down.hl && !r.snapshot.policy.cross && r.snapshot.inFlight.length === 0 &&
       !r.snapshot.policy.inFlight && r.snapshot.staged.chainUsd === 0 && r.snapshot.staged.hlUsd === 0);
-    const read = r.readWindow, at = this.now(), times = [read?.startedAtMs, read?.completedAtMs, r.snapshot.prices.ts, r.snapshot.hlAt, r.observedAtMs];
+    const read = r.readWindow, at = this.#now(), times = [read?.startedAtMs, read?.completedAtMs, r.snapshot.prices.ts, r.snapshot.hlAt, r.observedAtMs];
     check(read && times.every(t => Number.isSafeInteger(t) && t! <= at && at - t! < this.groupAdmission.maxSnapshotAgeMs) &&
       read!.startedAtMs <= read!.completedAtMs && read!.completedAtMs <= r.observedAtMs);
     check(Number.isFinite(read!.startedMonotonicMs) && performance.now() - read!.startedMonotonicMs >= 0 &&
@@ -178,88 +191,118 @@ export class FinitePlanReservations {
       r.remaining[0]!.index === r.next.index && configHash(r.remaining[0]!.step) === configHash(r.next.step));
   }
 
-  private async admit(input: GroupAdmissionRequest): Promise<GroupAdmissionReceipt> {
-    if (this.busy) fail(); this.busy = true;
+  async #admit(input: GroupAdmissionRequest): Promise<GroupAdmissionReceipt> {
+    if (this.#busy) fail(); this.#busy = true;
     try {
-      const r = freeze(structuredClone(input)); this.validate(r);
-      const { session, lifecycle } = this.options, { id, fingerprint } = this.identity(r);
-      const before = session.ledger.verifiedProjection(), existing = before.projection.events.find(e =>
+      const r = freeze(structuredClone(input)); this.#validate(r);
+      const { session, lifecycle } = this.#options, { id, fingerprint } = this.#identity(r);
+      const before = this.#ledger.verifiedProjection(), existing = before.projection.events.find(e =>
         e.payload.type === "group-reserved" && e.payload.group.groupId === id);
-      if (existing?.payload.type === "group-reserved") { this.verifyRetained(r, existing.payload.group); return this.receipt(r, existing.payload.group); }
+      if (existing?.payload.type === "group-reserved") { this.#verifyRetained(r, existing.payload.group); return this.#receipt(r, existing.payload.group); }
       check(r.episode.steps.filter(s => s.index >= r.episode.planBase).every(s => !s.done && s.intents.length === 0 && s.failed.length === 0));
-      const stage = before.projection.stages.find(s => s.stageId === this.manifest.stageId)!;
+      const stage = before.projection.stages.find(s => s.stageId === this.#manifest.stageId)!;
       check(!stage.stopped && !stage.closed);
-      const start = this.now(), requestedUntil = Math.min(parseUtc(stage.lease.expiresAt), start + this.groupAdmission.maxSnapshotAgeMs);
-      lifecycle.assertDispatch("ordinary", this.sample(), new Date(requestedUntil).toISOString());
+      const start = this.#now(), requestedUntil = Math.min(parseUtc(stage.lease.expiresAt), start + this.groupAdmission.maxSnapshotAgeMs);
+      lifecycle.assertDispatch("ordinary", this.#sample(), new Date(requestedUntil).toISOString());
       const shape = { ...this.policy.evm, nonce: Number.MAX_SAFE_INTEGER };
       const pricing: Omit<PreparedEvmRequest, "requestSha256"> = { schemaVersion: 1, kind: "prepared-evm-request.v1", chainId: 8453,
-        account: this.manifest.identity.evmAccount as `0x${string}`, to: this.manifest.identity.evmAccount as `0x${string}`,
+        account: this.#manifest.identity.evmAccount as `0x${string}`, to: this.#manifest.identity.evmAccount as `0x${string}`,
         data: `0x${"ff".repeat(shape.calldataBytes)}`, value: "0", nonce: shape.nonce, gas: shape.gas, maxFeePerGas: shape.maxFeePerGas,
         maxPriorityFeePerGas: shape.maxPriorityFeePerGas, deadline: requestedUntil, cancelOf: null, builder: null,
         origin: { episode: r.episode.id, step: r.next.index, attempt: r.next.attempt, operation: "settlement", ordinal: null, total: null } };
       check(Number.isSafeInteger(r.snapshot.prices.block) && r.snapshot.prices.block! >= 0);
-      const quote = await this.source.quote({ ...pricing, requestSha256: configHash(pricing) },
+      const quote = await this.#source.quote({ ...pricing, requestSha256: configHash(pricing) },
         { minimumBlock: BigInt(r.snapshot.prices.block!), notAfterUtcMs: requestedUntil });
-      this.validate(r); session.ledger.assertCurrentHead(session, before.head);
-      const at = new Date(this.now()).toISOString(), anchor = this.anchor();
+      this.#validate(r); this.#ledger.assertCurrentHead(session, before.head);
+      const at = new Date(this.#now()).toISOString(), anchor = this.#anchor();
       const expiry = new Date(Math.min(quote.notAfterUtcMs, requestedUntil)).toISOString();
-      lifecycle.assertDispatch("ordinary", this.sample(), expiry);
-      const evidence = this.store({ schemaVersion: 1, kind: "finite-reserved-plan.v1", groupId: id, planFingerprint: fingerprint,
-        engineRequestJson: JSON.stringify(r), policySha256: this.policyArtifact.sha256, nativeEnvelope: quote as BaseNativeQuote, syntheticPricing: shape });
+      lifecycle.assertDispatch("ordinary", this.#sample(), expiry);
+      const evidence = this.#store({ schemaVersion: 1, kind: "finite-reserved-plan.v1", groupId: id, planFingerprint: fingerprint,
+        engineRequestJson: JSON.stringify(r), policySha256: this.#policyArtifact.sha256, nativeEnvelope: quote as BaseNativeQuote, syntheticPricing: shape });
       const nativeUsd = (count: number) => usd(quote.allowance.totalUsd) * BigInt(count);
       const cleanup = this.policy.cleanup;
       const requiredExit = usd(cleanup.economicCeilingUsd) + nativeUsd(cleanup.maximumEvmRequests);
-      check(requiredExit >= usd(this.manifest.budget.minimumExitReserveUsd));
-      const record = session.ledger.view().record!;
+      check(requiredExit >= usd(this.#manifest.budget.minimumExitReserveUsd));
+      const record = this.#ledger.view().record!;
       // Existing cleanup allocations cannot be erased or reclassified by a fresh observation.
       const allocated = record.snapshot.nativeReserves.find(n => n.chainId === 8453 && n.asset === "ETH")?.allocatedExitUnits ?? "0";
-      session.ledger.append({ type: "exit-reserve-updated", requiredExitReserveUsd: usdString(requiredExit),
-        allocatedExitReservationUsd: record.snapshot.allocatedExitReservationUsd, stateAnchor: anchor, policy: this.policyArtifact,
-        nativeReserves: [{ chainId: 8453, network: this.manifest.identity.network, asset: "ETH", decimals: 18,
+      this.#ledger.append({ type: "exit-reserve-updated", requiredExitReserveUsd: usdString(requiredExit),
+        allocatedExitReservationUsd: record.snapshot.allocatedExitReservationUsd, stateAnchor: anchor, policy: this.#policyArtifact,
+        nativeReserves: [{ chainId: 8453, network: this.#manifest.identity.network, asset: "ETH", decimals: 18,
           balanceUnits: quote.balanceWei, balanceObservedAt: new Date(quote.startedAtUtcMs).toISOString(), balanceEvidence: evidence,
           requiredExitUnits: String(BigInt(quote.allowance.totalWei) * BigInt(cleanup.maximumEvmRequests)), allocatedExitUnits: allocated,
           minimumBalanceUnits: this.policy.minimumNativeBalanceWei, fxCeilingUsdPerToken: quote.allowance.fxCeilingUsdPerEth,
           valuationObservedAt: new Date(quote.startedAtUtcMs).toISOString(), valuationExpiresAt: expiry, valuationEvidence: evidence }] }, at, anchor);
-      const allocations = this.allocations(r, evidence, quote as BaseNativeQuote, expiry);
-      const group: GroupReservation = { groupId: id, campaignId: this.manifest.campaignId, stageId: this.manifest.stageId, purpose: "ordinary",
-        planFingerprint: fingerprint, configSha256: this.manifest.build.configSha256, stateAnchor: anchor, reservedAt: at, expiresAt: expiry,
+      const allocations = this.#allocations(r, evidence, quote as BaseNativeQuote, expiry);
+      const group: GroupReservation = { groupId: id, campaignId: this.#manifest.campaignId, stageId: this.#manifest.stageId, purpose: "ordinary",
+        planFingerprint: fingerprint, configSha256: this.#manifest.build.configSha256, stateAnchor: anchor, reservedAt: at, expiresAt: expiry,
         ceilingUsd: usdString(allocations.reduce((n, a) => n + usd(a.ceilingUsd!), 0n)), allocations,
         requiredExitReserveUsd: usdString(requiredExit), leaseGeneration: stage.lease.generation };
-      this.validate(r); lifecycle.assertDispatch("ordinary", this.sample(), expiry);
-      const head = session.ledger.verifiedProjection().head;
-      session.ledger.append({ type: "group-reserved", group, priorLedgerDigest: head.eventSha256! }, at, anchor);
-      return this.receipt(r, group);
+      this.#validate(r); lifecycle.assertDispatch("ordinary", this.#sample(), expiry);
+      const head = this.#ledger.verifiedProjection().head;
+      this.#ledger.append({ type: "group-reserved", group, priorLedgerDigest: head.eventSha256! }, at, anchor);
+      return this.#receipt(r, group);
     } catch { return fail(); }
-    finally { this.busy = false; }
+    finally { this.#busy = false; }
   }
-  private verifyRetained(current: GroupAdmissionRequest, group: GroupReservation): void {
-    const events = this.options.session.ledger.verifiedProjection().projection.events;
+  #verifyRetained(current: Pick<GroupAdmissionRequest, "episode">, group: GroupReservation, retainedEvents?: ReturnType<FiniteStorageSession["ledger"]["verifiedProjection"]>["projection"]["events"]): { saved: ReservedPlan; original: GroupAdmissionRequest; evidence: Artifact } {
+    const events = retainedEvents ?? this.#ledger.verifiedProjection().projection.events;
     check(!events.some(e => e.payload.type === "group-closed" && e.payload.groupId === group.groupId));
     const refs = group.allocations.flatMap(a => a.boundEvidence).filter(a => a.kind === "finite-reserved-plan.v1");
     check(refs.length === group.allocations.length && refs.length > 0 && refs.every(r => equal(r, refs[0])));
-    const ref = refs[0]!; check(ref.path === join(this.options.evidenceDirectory, `plan-${group.groupId}-${ref.sha256}.json`));
+    const ref = refs[0]!; check(ref.path === join(this.#options.evidenceDirectory, `plan-${group.groupId}-${ref.sha256}.json`));
     const bytes = readExactFile(ref.path, 1 << 20); check(byteHash(bytes) === ref.sha256);
     const saved = JSON.parse(bytes.toString("utf8")) as ReservedPlan;
     check(saved.schemaVersion === 1 && saved.kind === "finite-reserved-plan.v1" && saved.groupId === group.groupId &&
-      saved.policySha256 === this.policyArtifact.sha256 && saved.planFingerprint === group.planFingerprint);
+      saved.policySha256 === this.#policyArtifact.sha256 && saved.planFingerprint === group.planFingerprint);
     const original = JSON.parse(saved.engineRequestJson) as GroupAdmissionRequest;
     const { requestSha256, ...body } = original; check(requestSha256 === configHash(body));
-    check(this.identity(original).id === group.groupId && this.identity(current).id === group.groupId &&
-      this.identity(original).fingerprint === group.planFingerprint && original.journalSequence === group.stateAnchor.seq);
+    check(this.#identity(original).id === group.groupId && this.#identity(current).id === group.groupId &&
+      this.#identity(original).fingerprint === group.planFingerprint && original.journalSequence === group.stateAnchor.seq);
     const { sha256, ...quoteBody } = saved.nativeEnvelope;
     check(sha256 === configHash(quoteBody) && saved.nativeEnvelope.policySha256 === this.policy.nativePolicySha256 &&
       equal(saved.syntheticPricing, { ...this.policy.evm, nonce: Number.MAX_SAFE_INTEGER }));
-    const entries = this.options.session.journal.action(original.episode.id)!.steps.filter(e => e.seq <= original.journalSequence).map(e => episodeEntrySchema.parse(e));
+    const entries = this.#journal.action(original.episode.id)!.steps.filter(e => e.seq <= original.journalSequence).map(e => episodeEntrySchema.parse(e));
     check(configHash(fold(entries)) === configHash(original.episode));
     const q = saved.nativeEnvelope, expiry = group.expiresAt;
-    check(q.chainId === 8453 && q.account.toLowerCase() === this.manifest.identity.evmAccount.toLowerCase() &&
+    check(q.chainId === 8453 && q.account.toLowerCase() === this.#manifest.identity.evmAccount.toLowerCase() &&
       parseUtc(expiry) <= q.notAfterUtcMs && parseUtc(group.reservedAt) >= q.completedAtUtcMs &&
       BigInt(q.allowance.totalWei) === BigInt(q.allowance.executionWei) + BigInt(q.allowance.l1DataWei) + BigInt(q.allowance.operatorWei));
-    const expected = this.allocations(original, ref, q, expiry);
+    const expected = this.#allocations(original, ref, q, expiry);
     check(equal(group.allocations, expected) && group.ceilingUsd === usdString(expected.reduce((n, a) => n + usd(a.ceilingUsd!), 0n)) &&
       group.requiredExitReserveUsd === usdString(usd(this.policy.cleanup.economicCeilingUsd) + usd(q.allowance.totalUsd) * BigInt(this.policy.cleanup.maximumEvmRequests)));
+    return { saved, original, evidence: ref };
   }
-  private allocations(r: GroupAdmissionRequest, evidence: Artifact, quote: BaseNativeQuote, expiry: string): ChildAllocation[] {
+  /** Resolve the same original plan after journal progress. This supplies no signing or send authority. */
+  resolve(episode: string, step: number): { ledger: ReturnType<FiniteStorageSession["ledger"]["verifiedProjection"]>; group: GroupReservation; allocation: ChildAllocation; episode: EpisodeState; saved: ReservedPlan; original: GroupAdmissionRequest; evidence: Artifact } {
+    try {
+      this.#assertOwned(); check(!this.#revoked);
+      const { session, lifecycle } = this.#options;
+      const journal = this.#journal.finiteSnapshot(session), control = lifecycle.snapshot();
+      const verified = this.#ledger.verifiedProjection(), p = verified.projection;
+      const stage = p.stages.find(s => s.stageId === this.#manifest.stageId);
+      check(stage && !stage.stopped && !stage.closed && p.violations.length === 0);
+      const rows = this.#journal.action(episode)?.steps;
+      check(rows && rows.every(e => e.kind === EPISODE_KIND));
+      const ep = fold(rows!.map(e => episodeEntrySchema.parse(e))), identity = this.#identity({ episode: ep });
+      const groups = p.record!.groups.filter(g => g.groupId === identity.id);
+      check(groups.length === 1); const group = groups[0]!;
+      check(group.purpose === "ordinary" && group.stageId === this.#manifest.stageId && group.campaignId === this.#manifest.campaignId &&
+        group.configSha256 === this.#manifest.build.configSha256 && this.#now() < parseUtc(group.expiresAt));
+      check(!ep.end && !ep.halted && !ep.unplanned && ep.staged.chainUsd === 0 && ep.staged.hlUsd === 0);
+      const held = this.#verifyRetained({ episode: ep }, group, p.events), allocation = group.allocations.find(a => a.allocationId === `step-${step}`);
+      check(allocation && held.original.remaining.some(s => s.index === step) && !ep.steps.find(s => s.index === step)?.done);
+      check(equal(control, this.#storeHandle.verifiedCurrent(session)));
+      lifecycle.assertDispatchBinding(this.#storeHandle, session.writer(), this.#manifest, session.binding().manifestSha256, stage!.origin.manifestIntentSha256);
+      check(equal(control, lifecycle.snapshot()));
+      this.#storeHandle.assertCurrent(session, control); this.#ledger.assertCurrentHead(session, verified.head);
+      check(equal(journal, this.#journal.finiteSnapshot(session)));
+      this.#assertOwned();
+      return freeze(structuredClone({ ledger: verified, group, allocation: allocation!, episode: ep, ...held }));
+    } catch { return fail(); }
+  }
+
+  #allocations(r: GroupAdmissionRequest, evidence: Artifact, quote: BaseNativeQuote, expiry: string): ChildAllocation[] {
     const roles = { resizeLong: "long-resize", borrow: "borrow", repay: "repay", resizeShort: "short-resize", addMargin: "margin", removeMargin: "margin" } as const;
     return r.remaining.map(({ index, step }, n) => {
       if (step.kind === "bridge") return fail();
@@ -267,34 +310,36 @@ export class FinitePlanReservations {
       return { allocationId: `step-${index}`, role: roles[step.kind], maximumAttempts: cap.maximumRequests,
         dependsOnAllocationIds: n === 0 ? [] : [`step-${r.remaining[n - 1]!.index}`],
         ceilingUsd: usdString(usd(cap.economicCeilingUsd) + (evm ? usd(quote.allowance.totalUsd) * BigInt(cap.maximumRequests) : 0n)),
-        nativeLiabilities: evm ? [{ chainId: 8453, network: this.manifest.identity.network, asset: "ETH", decimals: 18,
+        nativeLiabilities: evm ? [{ chainId: 8453, network: this.#manifest.identity.network, asset: "ETH", decimals: 18,
           ceilingUnits: String(BigInt(quote.allowance.totalWei) * BigInt(cap.maximumRequests)), recognizedUnits: "0", fxCeilingUsdPerToken: quote.allowance.fxCeilingUsdPerEth,
           valuationObservedAt: new Date(quote.startedAtUtcMs).toISOString(), valuationExpiresAt: expiry, valuationEvidence: evidence, status: "bounded" }] : [],
-        boundEvidence: [evidence, this.policyArtifact] };
+        boundEvidence: [evidence, this.#policyArtifact] };
     });
   }
-  private receipt(request: GroupAdmissionRequest, group: GroupReservation): GroupAdmissionReceipt {
+  #receipt(request: GroupAdmissionRequest, group: GroupReservation): GroupAdmissionReceipt {
     const seal = () => {
-      this.validate(request);
-      const { session, lifecycle } = this.options;
-      const supplied = this.sample();
-      this.validate(request);
-      const sample = structuredClone(supplied), journal = session.journal.finiteSnapshot(session), control = lifecycle.snapshot();
-      const p = session.ledger.verifiedProjection(), durable = session.store.verifiedCurrent(session);
+      this.#validate(request);
+      const { session, lifecycle } = this.#options;
+      const supplied = this.#sample();
+      this.#validate(request);
+      const sample = structuredClone(supplied), journal = this.#journal.finiteSnapshot(session), control = lifecycle.snapshot();
+      const p = this.#ledger.verifiedProjection(), durable = this.#storeHandle.verifiedCurrent(session);
       check(durable && equal(durable, control));
-      const stage = p.projection.stages.find(s => s.stageId === this.manifest.stageId);
+      const stage = p.projection.stages.find(s => s.stageId === this.#manifest.stageId);
       const held = p.projection.record?.groups.find(g => g.groupId === group.groupId);
       check(!p.projection.events.some(e => e.payload.type === "group-closed" && e.payload.groupId === group.groupId));
       check(stage && !stage.stopped && !stage.closed && p.projection.violations.length === 0 && held && equal(held, group));
       check(usd(p.projection.record!.snapshot.availableForOrdinaryUsd) >= 0n);
       lifecycle.assertDispatch("ordinary", sample, group.expiresAt);
-      lifecycle.assertDispatchBinding(session.store, session.writer(), this.manifest, session.binding().manifestSha256, stage!.origin.manifestIntentSha256);
+      lifecycle.assertDispatchBinding(this.#storeHandle, session.writer(), this.#manifest, session.binding().manifestSha256, stage!.origin.manifestIntentSha256);
       check(equal(lifecycle.snapshot(), control));
-      session.store.assertCurrent(session, control); session.ledger.assertCurrentHead(session, p.head);
-      check(equal(session.journal.finiteSnapshot(session), journal));
-      this.assertOwned();
+      this.#storeHandle.assertCurrent(session, control); this.#ledger.assertCurrentHead(session, p.head);
+      check(equal(this.#journal.finiteSnapshot(session), journal));
+      this.#assertOwned();
     };
     seal();
     return { requestSha256: request.requestSha256, notAfterUtcMs: parseUtc(group.expiresAt), assertCurrent: () => { try { seal(); } catch { fail(); } } };
   }
 }
+
+Object.freeze(FinitePlanReservations.prototype);
