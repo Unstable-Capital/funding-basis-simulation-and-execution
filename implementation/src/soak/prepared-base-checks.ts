@@ -29,6 +29,8 @@ function decoded(abi: Abi, data: Hex): { functionName: string; args: readonly an
 export function checkBaseRequest(r: PreparedEvmRequest, p: PreparedBasePolicy): void {
   check(r.builder && r.builder.sizing && r.cancelOf === null && same(r.account, p.funding.owner)); validateExecutionTerms(r.builder!, r);
   const t = r.builder!.terms, s = r.builder!.sizing!, f = p.funding;
+  // Protected cleanup is a separate admission path; new builder facts never expand ordinary authority.
+  if (s.kind === "base-flat-sizing.v1" || t.kind === "executor-swap") throw Error("finite-base:cleanup-not-ordinary");
   const long = s.kind === "long-sizing.v1", operation = r.origin.operation;
   check(long ? operation === "resizeLong" : ["borrow", "repay"].includes(operation) && !s.repayAll);
   if (t.kind === "erc20-approval") {

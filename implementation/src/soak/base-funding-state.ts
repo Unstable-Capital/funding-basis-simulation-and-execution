@@ -66,6 +66,7 @@ export class BaseFundingStateSource {
     check(r.builder && sameAddress(r.account, p.owner) && r.cancelOf === null);
     validateExecutionTerms(r.builder!, r);
     const terms = r.builder!.terms;
+    if (terms.kind === "executor-swap" || r.builder!.sizing?.kind === "base-flat-sizing.v1") throw Error("base-funding:cleanup-not-supported");
     let allowance: { token: Address; spender: Address } | null = null;
     const tokens = [p.loan.address, p.collateral.address];
     if (terms.kind === "erc20-approval") {

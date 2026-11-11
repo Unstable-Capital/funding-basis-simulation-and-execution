@@ -781,6 +781,7 @@ class EpisodeEngine implements Engine {
     } catch (err) {
       return this.haltWithout(`cannot plan ${active.kind}: ${errorLine(err)}`);
     }
+    if (active.kind === "flat" && plan.steps.length === 0 && this.baseFlatState(snap) !== "flat") return this.finish("waiting", undefined, "flat requires a fresh raw-zero Base reading");
     if (plan.steps.length === 0 && !handover) return this.finish(snap.inFlight.length > 0 ? "waiting" : "idle", undefined, plan.reason);
     if (plan.steps.length > 0) {
       const br = this.breaker(active);
@@ -869,6 +870,19 @@ class EpisodeEngine implements Engine {
         continue;
       }
       const next = runnable[0];
+      if ((ep.plan.kind === "flat" || ep.goal.kind === "flat" && ep.plan.kind === "none") && next?.step.kind !== "resizeLong") {
+        // A legacy done row (or a mined close) does not prove the wallet and all shares are empty.
+        if (order.some(x => x.step.kind === "resizeLong") || ep.open.some(x => x.key.kind === "baseTx"))
+          return this.finish("waiting", ep.id, "Base cleanup must settle before flat can continue");
+        const base = this.baseFlatState(snap);
+        if (base === "unproved") return this.finish("waiting", ep.id, "flat requires a fresh raw-zero Base reading before short close or completion");
+        if (base === "residue") {
+          const r = climb(ep, next?.index, { level: "L1", reason: "flat Base boundary still has raw collateral or debt; replan cleanup" });
+          if (r) return r;
+          expect = undefined;
+          continue;
+        }
+      }
       if (!next) {
         if (ready.length > 0) return this.finish("ran", ep.id, `the emergency ran what it could; the rest waits for ${this.blockedBy(snap, true)}`);
         // A halted episode ends aborted (next tick, once its keys are settled), never completed.
@@ -1326,6 +1340,7 @@ class EpisodeEngine implements Engine {
     const done = stepProgress(ep.steps.find((x) => x.index === index));
     switch (step.kind) {
       case "resizeLong": {
+        if (ep.plan.kind === "flat" && step.collateral === 0) return ctx => a.ensureLong({ collateral: 0, fullClose: true }, ctx);
         // Its swap landed: the long is resized (a re-run would trade the swap's slippage again), and what it kept staged.
         if (done.swapped) return undefined;
         // Goal start opens the long from the wallet's unstaged USDC as equity, at the target LTV on the oracle; every
@@ -1593,6 +1608,13 @@ class EpisodeEngine implements Engine {
    * reached; not an L1's hedge first, after which the goal was re-planned: episode.ts `rewind`): then `aborted`
    * (`aborted:drill` when a drill caused it), so a goal that keeps failing trips the breaker.
    */
+  private baseFlatState(snap: EngineSnapshot): "flat" | "residue" | "unproved" {
+    const p = snap.balances?.lendingPosition, wallet = snap.policy.walletCollateral;
+    if (!p || this.stale !== undefined || snap.down.base !== undefined || typeof wallet !== "number" || !Number.isFinite(wallet) || wallet < 0 ||
+      ![p.collateral, p.debt, p.borrowShares].every(x => typeof x === "bigint" && x >= 0n)) return "unproved";
+    return p.collateral === 0n && p.debt === 0n && p.borrowShares === 0n && wallet === 0 ? "flat" : "residue";
+  }
+
   private complete(ep: EpisodeState): TickResult {
     // An end is valid only with no key open (an older step's key still settling, e.g. under an emergency's re-plan).
     if (ep.open.length > 0) return this.finish("waiting", ep.id, `the plan is done; ${ep.open.length} key(s) still settling before the episode ends`);

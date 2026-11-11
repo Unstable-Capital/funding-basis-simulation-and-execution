@@ -20,7 +20,7 @@ import type { Config, MarketConfig } from "../config/schema.ts";
 import type { ClosePlan, OpenPlan } from "../executor/executor.ts";
 import { toJson, type Logger } from "../log/logger.ts";
 import type { GroupAdmission } from "./group-admission.ts";
-import type { PositionSnapshot } from "../markets/types.ts";
+import type { Call, PositionSnapshot } from "../markets/types.ts";
 import type { Alerter } from "../monitor/alerts.ts";
 import type { Plan, Policy, PolicyState, Step } from "../rebalance/policy.ts";
 import type { StartBalances } from "../startup/plan.ts";
@@ -523,11 +523,14 @@ export interface LongResizer {
    * Sell `collateral` base units. While the quote's minOut is below the debt, flash = repayAssets = minOut, so all the
    * guaranteed proceeds repay (prepareClose's fraction returns about 25% to the wallet); from the debt up, all of it is
    * repaid by shares (flash = debt + 0.1%), only `collateral` is withdrawn and the rest reaches the wallet. A long with
-   * no debt cannot be shrunk this way. A full close stays prepareClose(fraction 1). With `keep` (a rise's re-centre:
+   * no debt cannot be shrunk this way. `fullRepayment` requires all supplied collateral and delegates to
+   * prepareClose(fraction 1), preserving the buffered flash floor initially and on refresh. With `keep` (a rise's re-centre:
    * the shrink and its borrow in one transaction), flash = repayAssets = minOut − kept, so at least `kept` reaches the
    * wallet beside the swap's surplus (executor.ts keepTerms; ClosePlan.kept).
    */
-  prepareShrink(p: LongResizeContext & { position: Pick<PositionSnapshot, "collateral" | "debt">; collateral: bigint; check: (q: SwapQuote) => string[]; keep?: ShrinkKeep }): Promise<ClosePlan>;
+  /** Exact wallet-collateral sale for flat cleanup; uses the same oracle and slippage limits. */
+  prepareWalletSale?(p: LongResizeContext & { amountIn: bigint; fairOut: bigint; maxDeviationBps: number }): Promise<{ calls: Call[] }>;
+  prepareShrink(p: LongResizeContext & { position: Pick<PositionSnapshot, "collateral" | "debt">; collateral: bigint; check: (q: SwapQuote) => string[]; keep?: ShrinkKeep; fullRepayment?: true }): Promise<ClosePlan>;
 }
 /**
  * What a shrink keeps of its proceeds (LongResizer.prepareShrink, executor.ts keepTerms): `amount` loan base units left
@@ -643,8 +646,9 @@ export interface Actions {
    * proceeds in the wallet (staged for its bridge), at most what keeps the debt after it at `keep.maxLtv` of the
    * collateral left at the oracle (as a borrow after it is capped; absent: no cap), and never so much that it repays
    * under policy.ts MIN_KEEP_REPAY_USD (executor.ts keepTerms): what its signed close keeps is what is staged.
+   * Explicit `fullClose` target zero removes supplied/wallet collateral and all debt, and requires raw-zero readback.
    */
-  ensureLong(target: { collateral: number; equityUsd?: number; keep?: { usd: number; maxLtv?: number } }, ctx: ActionContext): Promise<ActionResult>;
+  ensureLong(target: { collateral: number; equityUsd?: number; keep?: { usd: number; maxLtv?: number }; fullClose?: true }, ctx: ActionContext): Promise<ActionResult>;
   /**
    * borrow / repay: the debt to `debt` loan tokens as ctx.pre read it, i.e. `debt` − ctx.pre.debt moved (the step's
    * amount; without ctx.pre.debt, from the debt read now): Morpho's interest since that reading, which the

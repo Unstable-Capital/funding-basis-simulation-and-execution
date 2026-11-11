@@ -14,6 +14,7 @@
  * 4. reads the venue back after the action (Base pinned at the receipt's block, Hyperliquid polled until it shows it).
  *    Once every key is settled the outcome is known: a read-back that fails or does not show the action in time gives
  *    `observed: {}` (the engine's next readFresh reads the venue), or `diverged` before a later key of the step.
+ *    Explicit full Base cleanup instead requires a fresh raw-zero read; failed readback is unknown completion.
  *
  * Base steps go through TxLane (chain/txlane.ts) and the LongResizer (executor/executor.ts); Hyperliquid steps through
  * the keyed API (perp/keyed.ts) with the measured rules of test/testnet/HL-RULES.md; bridge steps through the Bridge,
@@ -75,7 +76,7 @@ import { sleep } from "../time.ts";
 /** The lending leg: TxLane for every transaction, the resize API for the long, borrow and repay calls, pinned reads. */
 export interface BaseSide {
   lane: TxLane;
-  lending: Pick<LendingMarket, "prepareBorrow" | "prepareRepay" | "prepareSupplyCollateral">;
+  lending: Pick<LendingMarket, "prepareBorrow" | "prepareRepay" | "prepareSupplyCollateral"> & Partial<Pick<LendingMarket, "prepareWithdrawCollateral">>;
   resizer: LongResizer;
   /** What prepareGrow / prepareShrink need: client, market, executor, user (the strategy wallet), swap settings. */
   resize: LongResizeContext;
@@ -261,7 +262,11 @@ class JournaledActions implements Actions {
 
   // ── Base ───────────────────────────────────────────────────────────────────────────────────────────────────────
 
-  async ensureLong(target: { collateral: number; equityUsd?: number; keep?: { usd: number; maxLtv?: number } }, ctx: ActionContext): Promise<ActionResult> {
+  async ensureLong(target: { collateral: number; equityUsd?: number; keep?: { usd: number; maxLtv?: number }; fullClose?: true }, ctx: ActionContext): Promise<ActionResult> {
+    if (target.fullClose) {
+      if (target.collateral !== 0 || target.keep || target.equityUsd) throw new ActionError("refused", "full Base close requires target zero without keep or equity");
+      return this.ensureBaseFlat(ctx);
+    }
     const b = this.need(this.d.base, "Base");
     const K = "resizeLong";
     const { collateral: col, loan } = this.d.market;
@@ -307,6 +312,58 @@ class JournaledActions implements Actions {
     } catch (err) {
       throw this.failure(err);
     }
+  }
+
+  /** Full cleanup is explicit: no ordinary trade/dust shortcut and no inferred completion. */
+  private async ensureBaseFlat(ctx: ActionContext): Promise<ActionResult> {
+    const b = this.need(this.d.base, "Base"), K = "resizeLong";
+    try {
+      this.fire(ctx, `before:${K}.quote`);
+      const r = await this.readBase(), stale = this.stale(ctx, baseLegs(r, this.d.market), { collateralUnit: 1 / 10 ** this.d.market.collateral.decimals });
+      if (stale) return stale;
+      const { collateral, debt, borrowShares } = r.position;
+      if ((debt === 0n) !== (borrowShares === 0n)) throw new ActionError("refused", "full Base close: inconsistent debt/share reading");
+      if (this.baseFlat(r)) return this.baseDone(r);
+      let calls: Call[] = [], sale = r.walletCollateral, required: bigint | null = null;
+      try {
+        if (collateral > 0n && debt > 0n) {
+          const plan = await b.resizer.prepareShrink({ ...b.resize, position: { collateral, debt }, collateral,
+            check: sellOracleCheck(this.d.config, r.oraclePrice), fullRepayment: true });
+          calls.push(...plan.calls);
+        } else if (collateral > 0n) {
+          if (!b.lending.prepareWithdrawCollateral) throw new Error("collateral withdrawal builder unavailable");
+          calls.push(...await b.lending.prepareWithdrawCollateral(b.resize.user, collateral, b.resize.user));
+          sale += collateral;
+        } else if (debt > 0n) {
+          if (!Number.isFinite(r.borrowApr) || r.borrowApr < 0) throw new Error("invalid borrow APR");
+          required = debt + BigInt(Math.ceil(Number(debt) * r.borrowApr / HOURS_PER_YEAR)) + 1n;
+          if (r.walletLoan < required) throw new Error("wallet cannot cover full share repayment plus interest bound");
+          calls.push(...await b.lending.prepareRepay(b.resize.user, "all"));
+        }
+        if (sale > 0n) {
+          if (!b.resizer.prepareWalletSale) throw new Error("wallet collateral sale builder unavailable");
+          const fairOut = sale * r.oraclePrice / ORACLE_PRICE_SCALE;
+          if (fairOut <= 0n) throw new Error("wallet collateral residue has no positive oracle output");
+          calls.push(...(await b.resizer.prepareWalletSale({ ...b.resize, amountIn: sale, fairOut,
+            maxDeviationBps: this.d.config.execution.maxOracleDeviationBps })).calls);
+        }
+      } catch (err) {
+        if (err instanceof ActionError || isKill(err)) throw err;
+        throw new ActionError("refused", `full Base close not quoted: ${errorLine(err)}`, { cause: err });
+      }
+      if (this.fire(ctx, `after:${K}.quote`) === "minOutBump") {
+        if (!(sale > 0n || collateral > 0n && debt > 0n)) throw new DrillError("full Base close has no swap minimum");
+        calls = [...calls.slice(0, -1), bumpMinOut(calls.at(-1)!)];
+      }
+      bindExecutionSizing(calls, { kind: "base-flat-sizing.v1", sourceBlock: r.block, positionCollateral: String(collateral),
+        walletCollateral: String(r.walletCollateral), debt: String(debt), borrowShares: String(borrowShares), walletLoan: String(r.walletLoan),
+        oraclePrice: String(r.oraclePrice), walletSale: String(sale), fullRepaymentRequired: required === null ? null : String(required) });
+      return await withTelemetry({ oracle: r.oracle }, () => this.sendCalls(K, calls, ctx, true));
+    } catch (err) { throw this.failure(err); }
+  }
+
+  private baseFlat(r: BaseReading): boolean {
+    return r.position.collateral === 0n && r.position.debt === 0n && r.position.borrowShares === 0n && r.walletCollateral === 0n;
   }
 
   async ensureDebt(target: { debt: number }, ctx: ActionContext): Promise<ActionResult> {
@@ -534,7 +591,7 @@ class JournaledActions implements Actions {
   }
 
   /** Send the calls in order through TxLane, one key each, each settled before the next; then read back at the last receipt's block. */
-  private async sendCalls(K: BaseStepKind, calls: Call[], ctx: ActionContext): Promise<ActionResult> {
+  private async sendCalls(K: BaseStepKind, calls: Call[], ctx: ActionContext, requireFlat = false): Promise<ActionResult> {
     const b = this.need(this.d.base, "Base");
     let costWei = 0n;
     let block = 0;
@@ -562,6 +619,8 @@ class JournaledActions implements Actions {
       this.d.log?.warn("actions.readback", { step: K, block, error: errorLine(err) });
     }
     const costUsd = await this.gas(costWei);
+    if (requireFlat && !r) throw new ActionError("unknown", "Base close receipts are known but raw flat readback is unavailable", { costUsd });
+    if (requireFlat && r && !this.baseFlat(r)) throw new ActionError("diverged", "Base close left raw collateral or debt; fresh cleanup required", { observed: baseLegs(r, this.d.market), costUsd });
     if (!r) return { kind: "done", observed: {}, prices: { block, ts: this.now() }, costUsd };
     return { kind: "done", observed: baseLegs(r, this.d.market), prices: { oracle: r.oracle, block: r.block, ts: this.now() }, costUsd };
   }

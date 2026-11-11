@@ -122,7 +122,7 @@ export function planStart(c: GoalContext, rebalance: boolean): EpisodePlan {
 export function planFlat(c: GoalContext, consolidate = false): EpisodePlan {
   const s = c.snap.policy;
   const steps: Step[] = [];
-  if (s.collateral > 0) steps.push({ kind: "resizeLong", collateral: 0 });
+  if (s.collateral > 0 || (s.walletCollateral ?? 0) > 0 || s.debt > 0 || c.snap.balances?.lendingPosition?.borrowShares > 0n || c.snap.balances?.lendingPosition?.collateral > 0n || c.snap.balances?.lendingPosition?.debt > 0n) steps.push({ kind: "resizeLong", collateral: 0 });
   if (s.short > 0) steps.push({ kind: "resizeShort", size: 0 });
   if (consolidate) {
     const usd = maxWithdrawalUsd(c.snap.balances.hyperliquid.withdrawable + (s.short > 0 ? s.margin : 0));

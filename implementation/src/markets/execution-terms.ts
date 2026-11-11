@@ -13,6 +13,8 @@ const market = z.strictObject({ marketId: z.string().regex(/^0x[0-9a-fA-F]{64}$/
   params: z.strictObject({ loanToken: address, collateralToken: address, oracle: address, irm: address, lltv: units }) });
 const swap = z.strictObject({ router: address, spender: address, tokenIn: token, tokenOut: token, amountIn: units, quotedAmountOut: units, minAmountOut: units });
 export const executionTermsSchema = z.discriminatedUnion("kind", [
+  z.strictObject({ kind: z.literal("executor-swap"), owner: address, tokenOut: token, minAmountOut: units, fairOut: units,
+    maxDeviationBps: z.number().int().min(0).max(9999), swaps: z.array(swap).length(1) }),
   z.strictObject({ kind: z.literal("erc20-approval"), token: address, owner: address.nullable(), spender: address, amount: units }),
   z.strictObject({ kind: z.literal("morpho-authorization"), owner: address, executor: address, authorized: z.literal(true) }),
   z.strictObject({ kind: z.literal("morpho"), method: z.enum(["supplyCollateral", "withdrawCollateral", "borrow", "repay"]), market, owner: address,

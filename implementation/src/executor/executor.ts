@@ -326,6 +326,10 @@ export async function prepareShrink(p: Parameters<LongResizer["prepareShrink"]>[
   const [, borrowShares] = await p.client.readContract({ address: MORPHO_BLUE, abi: morphoBlueAbi, functionName: "position", args: [market.marketId as Hex, p.user] });
   // The close always repays, and Morpho refuses a repay of nothing.
   if (borrowShares === 0n) throw new Error("shrink long: the long has no debt to repay; the executor's close cannot sell collateral alone");
+  if (p.fullRepayment) {
+    if (collateral !== position.collateral || p.keep) throw new Error("full close requires all supplied collateral and no kept proceeds");
+    return prepareClose({ ...p, position: { ...position, borrowShares }, fraction: 1 });
+  }
   if (p.keep && (p.keep.amount < 0n || p.keep.minRepay <= 0n)) throw new Error(`shrink long: keep ${p.keep.amount} with a least repay of ${p.keep.minRepay}: the kept amount must not be negative, the repay positive`);
   return prepareCloseCall({
     ...p,
@@ -382,7 +386,13 @@ export function shrinkTerms(minOut: bigint, debt: bigint, borrowShares: bigint):
 }
 
 /** The resize API the engine's ensureLong uses (engine/types.ts LongResizer). */
-export const longResizer: LongResizer = { prepareGrow, prepareShrink };
+export const longResizer: LongResizer = { prepareGrow, prepareShrink,
+  prepareWalletSale: async p => {
+    // The oracle belongs to this Morpho market; reject mismatched configured tokens before approval.
+    marketExecutionTerms(p.market, await readMarketParams(p.client, p.market.marketId as Hex));
+    return prepareSwap({ ...p, tokenIn: p.market.collateral, tokenOut: p.market.loan });
+  },
+};
 
 /** Updated by the re-quote right before the swap is sent (see requotedCall): once sent, `quote` is the signed one. */
 export interface SwapPlan {
@@ -408,17 +418,21 @@ export async function prepareSwap(p: {
   maxDeviationBps: number;
   fairOut?: bigint;
 }): Promise<SwapPlan> {
+  p = { ...p, tokenIn: { ...p.tokenIn }, tokenOut: { ...p.tokenOut }, swap: { ...p.swap } };
+  if (p.amountIn <= 0n || !Number.isInteger(p.maxDeviationBps) || p.maxDeviationBps < 0 || p.maxDeviationBps >= 10000) throw new Error("swap: invalid amount or deviation");
   const chainId = await p.client.getChainId();
   const fairOut = p.fairOut ?? (p.amountIn * 10n ** BigInt(p.tokenOut.decimals)) / 10n ** BigInt(p.tokenIn.decimals);
   const floor = (fairOut * BigInt(10_000 - p.maxDeviationBps)) / 10_000n;
   const quoteThis = async () => {
     const quote = await quoteSwap(p.swap, { chainId, tokenIn: p.tokenIn, tokenOut: p.tokenOut, amountIn: p.amountIn, executor: p.executor });
     const issues =
-      quote.minAmountOut < floor
+      quote.minAmountOut <= 0n || quote.minAmountOut < floor
         ? [`swapping ${p.amountIn} ${p.tokenIn.symbol} may return ${quote.minAmountOut} ${p.tokenOut.symbol}, below ${floor} (${p.maxDeviationBps} bps under its fair value ${fairOut})`]
         : [];
     const data = encodeFunctionData({ abi: leverageExecutorAbi, functionName: "swap", args: [[toSwap(quote)], p.tokenOut.address, quote.minAmountOut] });
-    return { quote, issues, data };
+    const builder: ExecutionTerms = { kind: "executor-swap", owner: p.user, tokenOut: { address: p.tokenOut.address, decimals: p.tokenOut.decimals },
+      minAmountOut: String(quote.minAmountOut), fairOut: String(fairOut), maxDeviationBps: p.maxDeviationBps, swaps: [swapExecutionTerms(quote, p.tokenIn.decimals, p.tokenOut.decimals)] };
+    return { quote, issues, data, builder };
   };
   const first = await quoteThis();
   if (first.issues.length) throw new Error(`${first.issues.join("; ")}; nothing sent`);
@@ -426,7 +440,8 @@ export async function prepareSwap(p: {
   plan.calls = [
     ...(await prepareApproval(p.client, p.tokenIn.address, p.user, p.executor, p.amountIn, p.tokenIn.symbol)),
     requotedCall(p.executor, `swap ${p.amountIn} ${p.tokenIn.symbol} base units → ${p.tokenOut.symbol}`, first.data, quoteThis, (q) => (plan.quote = q.quote), false,
-      () => [quoteEvidence(plan.quote, p.tokenIn.decimals, p.tokenOut.decimals, p.swap.slippageBps)]),
+      () => [quoteEvidence(plan.quote, p.tokenIn.decimals, p.tokenOut.decimals, p.swap.slippageBps)],
+      { initial: first.builder, refreshed: q => q.builder }),
   ];
   return plan;
 }
