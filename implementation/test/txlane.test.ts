@@ -96,6 +96,41 @@ function world(o: FakeChainOptions = {}) {
 }
 type World = ReturnType<typeof world>;
 
+for (const point of ["after:intent", "after:send"] as const) test(`observe-only ${point}: expiry neither broadcasts nor cancels; later receipt settles the same key`, async t => {
+  const w = world({ automine: false }); t.after(() => w.journal.close()); const rec = keyRecorder(w.journal);
+  await assert.rejects(w.lane.send(call(), { ...rec, at: p => { if (p === point) throw new Crash(); } }), Crash);
+  const key = rec.open()[0]!; w.restart(); const resumed = keyRecorder(w.journal, { episode: rec.episode });
+  const sent = w.chain.broadcasts.length, keys = resumed.keys().length;
+  for (const at of [key.deadline - 1, key.deadline + 1, key.deadline + 1_000_000]) {
+    w.clock.t = at; assert.equal((await w.lane.settle(key, resumed, "observe")).status, "pending");
+    assert.equal(w.chain.broadcasts.length, sent); assert.equal(resumed.keys().length, keys); assert.equal(resumed.open().length, 1);
+  }
+  if (point === "after:send") {
+    w.chain.mine(); assert.equal((await w.lane.settle(key, resumed, "observe")).status, "applied");
+    assert.deepEqual(resumed.open(), []); assert.equal(w.chain.broadcasts.length, sent);
+  }
+});
+
+test("observe-only original/cancel race records the winner without replaying either request", async t => {
+  const w = world({ automine: false }); t.after(() => w.journal.close()); const rec = keyRecorder(w.journal);
+  await assert.rejects(w.lane.send(call(), { ...rec, at: p => { if (p === "after:send") throw new Crash(); } }), Crash);
+  const key = rec.open()[0]!; w.clock.t = key.deadline + 1; await w.lane.settle(key, rec);
+  const cancel = rec.keys().at(-1)!; assert.equal(cancel.cancelOf, key.hash); const sent = w.chain.broadcasts.length;
+  w.clock.t = cancel.deadline + 1_000_000;
+  assert.equal((await w.lane.settle(key, rec, "observe")).status, "pending"); assert.equal(w.chain.broadcasts.length, sent);
+  w.chain.mine();
+  assert.equal((await w.lane.settleWithReceipt(key, rec, "observe")).receipt, undefined);
+  assert.equal((await w.lane.settle(cancel, rec, "observe")).status, "applied"); assert.deepEqual(rec.open(), []); assert.equal(w.chain.broadcasts.length, sent);
+});
+
+test("observe-only reverted receipt is none with its actual receipt, not a zero-fee proof", async t => {
+  const w = world({ automine: false, reverts: () => true }); t.after(() => w.journal.close()); const rec = keyRecorder(w.journal);
+  await assert.rejects(w.lane.send(call(), { ...rec, at: p => { if (p === "after:send") throw new Crash(); } }), Crash);
+  const key = rec.open()[0]!; w.chain.mine(); const sent = w.chain.broadcasts.length;
+  const result = await w.lane.settleWithReceipt(key, rec, "observe"); assert.equal(result.settlement.status, "none"); assert.equal(result.receipt!.status, "reverted");
+  assert.ok(result.receipt!.gasUsed > 0n); assert.equal(w.chain.broadcasts.length, sent);
+});
+
 /** Crash the send at `point`. */
 const crashAt = (point: TxPoint) => (p: TxPoint) => {
   if (p === point) throw new Crash(p);

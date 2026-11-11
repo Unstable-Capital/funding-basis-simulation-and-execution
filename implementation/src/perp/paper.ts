@@ -271,7 +271,7 @@ export class PaperHyperliquid implements PerpTrader, KeyedHyperliquid {
     const now = this.hlNow();
     const o = this.orders.findLast((x) => x.cloid?.toLowerCase() === cloid.toLowerCase() && x.visibleAt <= now);
     if (!o) return { status: "unknownOid" };
-    return { status: "order", oid: o.oid, cloid: o.cloid, side: o.side, origSize: o.origSize, filled: o.filled, venueStatus: o.status, timestamp: o.timestamp };
+    return { status: "order", oid: o.oid, cloid: o.cloid, side: o.side, origSize: o.origSize, filled: o.filled, venueStatus: o.status, timestamp: o.timestamp, orderTimestamp: o.timestamp };
   }
 
   async checkSigner(): Promise<{ apiWallet: boolean }> {

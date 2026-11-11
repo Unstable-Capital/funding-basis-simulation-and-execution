@@ -188,8 +188,9 @@ export class FakeBridge implements Bridge {
     return transferFromJournal(j.action(id)!);
   }
 
-  status(id: string): Promise<Transfer> {
-    return this.transfers.status(id, (a) => this.deliver(a.id));
+  status(id: string, mode: import("../engine/types.ts").SettlementMode = "active"): Promise<Transfer> {
+    // Delivery models an autonomous destination credit, not a new sender authorization.
+    return this.transfers.status(id, (a) => this.deliver(a.id), mode);
   }
 
   private async deliver(id: string): Promise<Transfer> {

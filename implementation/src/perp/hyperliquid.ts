@@ -299,6 +299,7 @@ export class HyperliquidTrader extends HyperliquidVenue implements PerpTrader, K
       filled: Math.max(0, Number((origSize - Number(o.sz)).toFixed(8))),
       venueStatus: status,
       timestamp: statusTimestamp,
+      orderTimestamp: o.timestamp,
     };
   }
 

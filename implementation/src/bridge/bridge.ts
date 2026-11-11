@@ -22,7 +22,7 @@ import {
 import { NonceAllocator } from "../chain/nonce.ts";
 import { PinnedReader, type ReadFloor } from "../chain/rpc.ts";
 import { baseFees, lookupNonce, TxLane, type BaseTxKey, type KeyContext } from "../chain/txlane.ts";
-import { EXECUTION } from "../engine/types.ts";
+import { EXECUTION, checkSettlementMode, type SettlementMode } from "../engine/types.ts";
 import type { Logger } from "../log/logger.ts";
 import { receiptTelemetry, submissionTelemetry } from "../log/telemetry.ts";
 import { prepareApproval } from "../markets/approval.ts";
@@ -409,23 +409,24 @@ export class HyperCoreBridge implements Bridge {
     return resumeAll(this);
   }
 
-  status(id: string): Promise<Transfer> {
-    return this.transfers.status(id, (a) => this.reconcile(a.id));
+  status(id: string, mode: SettlementMode = "active"): Promise<Transfer> {
+    checkSettlementMode(mode);
+    return this.transfers.status(id, (a) => this.reconcile(a.id, mode), mode);
   }
 
-  private async reconcile(id: string): Promise<Transfer> {
+  private async reconcile(id: string, mode: SettlementMode): Promise<Transfer> {
     await this.checkEvmChain();
     // Each pass moves at most one step; stop when the step stays the same (a new note is not progress).
     for (let i = 0; i < 6; i++) {
       const before = this.d.journal.action(id)!;
-      await this.advance(before.step, transferFromJournal(before), before.data);
+      await this.advance(before.step, transferFromJournal(before), before.data, mode);
       const after = this.d.journal.action(id)!;
       if (after.done || after.step === before.step) break;
     }
     return this.transfer(id);
   }
 
-  private async advance(step: string, t: Transfer, d: Record<string, unknown>): Promise<void> {
+  private async advance(step: string, t: Transfer, d: Record<string, unknown>, mode: SettlementMode): Promise<void> {
     const a = this.addresses;
     const toHyperCore = t.direction === "toHyperCore";
     switch (step) {
@@ -437,12 +438,12 @@ export class HyperCoreBridge implements Bridge {
         // resurrect an Across deposit or burn from a quote that may have expired while this process was down.
         const approval = d.approvalTx as SignedTx;
         if (!approval) throw new Error(`bridge ${t.id}: approving without a journaled approval transaction`);
-        const outcome = await this.settleTx(t.id, approval, "approving");
+        const outcome = await this.settleTx(t.id, approval, "approving", mode);
         if (outcome === "pending") return this.waiting(t.id, "the approval transaction is still pending", ALERT_AFTER_MS.tx);
         return this.fail(t.id, "approval settled with no source transaction recorded; nothing was bridged; request a fresh quote");
       }
       case "sending":
-        return toHyperCore ? this.reconcileEvmSend(t, d) : this.reconcileWithdrawalSend(t, d);
+        return toHyperCore ? this.reconcileEvmSend(t, d, mode) : this.reconcileWithdrawalSend(t, d, mode);
       case "sent":
         if (!toHyperCore) {
           if (!(await this.findBurn(t, d))) this.note(t.id, "waiting for the burn on HyperEVM");
@@ -454,16 +455,16 @@ export class HyperCoreBridge implements Bridge {
         return this.checkAttestation(t, a.hyperEvm.domain);
       case "attested":
       case "minting":
-        return this.checkArrival(t, d);
+        return this.checkArrival(t, d, mode);
       case "minted":
         return this.checkForwardTx(t);
     }
   }
 
   /** The burn or deposit was signed and journaled, its receipt was not: look it up by hash. */
-  private async reconcileEvmSend(t: Transfer, d: Record<string, unknown>): Promise<void> {
+  private async reconcileEvmSend(t: Transfer, d: Record<string, unknown>, mode: SettlementMode): Promise<void> {
     const tx = d.tx as SignedTx;
-    const state = await this.settleTx(t.id, tx, "sending");
+    const state = await this.settleTx(t.id, tx, "sending", mode);
     if (state === "pending") return this.waiting(t.id, "the transaction is still pending", ALERT_AFTER_MS.tx);
     if (state === "replaced") return this.fail(t.id, `nonce ${tx.nonce} went to another transaction, so this one can never land; nothing was bridged`);
     this.settleSource(t, state);
@@ -473,7 +474,7 @@ export class HyperCoreBridge implements Bridge {
    * TxLane owns the nonce decision: same bytes before the deadline, journaled cancellation after it. A receipt
    * returned here is always the original operation's; a cancel means replaced, never a burn or mint receipt.
    */
-  private async settleTx(id: string, tx: SignedTx, step: "approving" | "sending" | "minting"): Promise<TransactionReceipt | "pending" | "replaced"> {
+  private async settleTx(id: string, tx: SignedTx, step: "approving" | "sending" | "minting", mode: SettlementMode): Promise<TransactionReceipt | "pending" | "replaced"> {
     const action = this.d.journal.action(id)!;
     const written = action.steps.find((e) => ["approvalTx", "tx", "mintTx"].some((field) => (e.data[field] as SignedTx | undefined)?.hash === tx.hash));
     const deadline = tx.deadline === undefined ? Date.parse(written?.at ?? action.startedAt) + EXECUTION.baseDeadlineMs.normal : tx.deadline;
@@ -483,7 +484,7 @@ export class HyperCoreBridge implements Bridge {
       deadline,
     };
     if (this.evmLane) {
-      const { settlement, receipt } = await this.evmLane.settleWithReceipt(key, this.txContext(id, step));
+      const { settlement, receipt } = await this.evmLane.settleWithReceipt(key, this.txContext(id, step), mode);
       if (receipt) return receipt;
       return settlement.status === "none" ? "replaced" : "pending";
     }
@@ -514,10 +515,11 @@ export class HyperCoreBridge implements Bridge {
   }
 
   /** A withdrawal's nonce was recorded but not Hyperliquid's answer: look for it in the ledger and on HyperEVM. */
-  private async reconcileWithdrawalSend(t: Transfer, d: Record<string, unknown>): Promise<void> {
+  private async reconcileWithdrawalSend(t: Transfer, d: Record<string, unknown>, mode: SettlementMode): Promise<void> {
     const nonce = Number(d.hlNonce);
     if (await withdrawalInLedger(this.d.hyperliquid.info, this.d.hyperliquid.account, nonce)) return this.step(t.id, "sent", {});
     if (await this.findBurn(t, d)) return;
+    if (mode === "observe") return this.note(t.id, "withdrawal has no expiry and remains unresolved; observation does not fence its nonce");
     if (Date.now() - nonce > WITHDRAWAL_GIVE_UP_MS) return this.giveUpWithdrawal(t, nonce);
     return this.note(t.id, "waiting for the withdrawal to show in the ledger");
   }
@@ -580,13 +582,13 @@ export class HyperCoreBridge implements Bridge {
     this.step(t.id, "attested", { messageNonce: message.nonce, feeExecuted: message.body.feeExecuted, ...forMint });
   }
 
-  private async checkArrival(t: Transfer, d: Record<string, unknown>): Promise<void> {
+  private async checkArrival(t: Transfer, d: Record<string, unknown>, mode: SettlementMode): Promise<void> {
     const a = this.addresses;
     const toHyperCore = t.direction === "toHyperCore";
     const [client, transmitter] = toHyperCore ? [this.hyperEvm, a.hyperEvm.messageTransmitter] : [this.d.evm.client, a.evm.messageTransmitter];
     if (toHyperCore) await this.checkHyperEvmChain();
     // Our own mint, if one was sent, is settled before the nonce is read: a mint landing in between is not sent again.
-    const mint = d.mintTx ? await this.settleTx(t.id, d.mintTx as SignedTx, "minting") : undefined;
+    const mint = d.mintTx ? await this.settleTx(t.id, d.mintTx as SignedTx, "minting", mode) : undefined;
     if (typeof mint === "object" && mint.status === "success") return this.end(t.id, "arrived", { destinationTx: mint.transactionHash });
     const used = await client.readContract({ address: transmitter, abi: messageTransmitterV2Abi, functionName: "usedNonces", args: [t.messageNonce!] });
     // The mint mode the withdrawal was sent with (its hook), not today's config.
@@ -599,6 +601,7 @@ export class HyperCoreBridge implements Bridge {
     }
     if (mint === "pending") return this.waiting(t.id, "the mint transaction is pending", ALERT_AFTER_MS.tx);
     if (forwarded) return this.waiting(t.id, "waiting for Circle's forwarded mint", ALERT_AFTER_MS.mint);
+    if (mode === "observe") return this.note(t.id, "attested; observation does not sign or send a self-mint");
     // Self-mint, again if an earlier one reverted or was replaced: signed and journaled before it is broadcast.
     const { wallet } = this.d.evm;
     if (!wallet) return this.note(t.id, "attested; minting needs STRATEGY_PRIVATE_KEY");

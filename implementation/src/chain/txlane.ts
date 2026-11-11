@@ -12,7 +12,7 @@ import {
   type Transport,
   type WalletClient,
 } from "viem";
-import { EXECUTION, type ActionContext, type ActionKey, type KnownSettlement, type Settlement } from "../engine/types.ts";
+import { EXECUTION, checkSettlementMode, type ActionContext, type ActionKey, type KnownSettlement, type Settlement, type SettlementMode } from "../engine/types.ts";
 import type { Logger } from "../log/logger.ts";
 import type { Call } from "../markets/types.ts";
 import type { JournaledTx, NonceAllocator } from "./nonce.ts";
@@ -241,12 +241,13 @@ export class TxLane {
    * further one at a lower nonce blocking it. A key with a cancel at its nonce (a cancel's own key included) has the
    * latest cancel broadcast again until that one's deadline, then a further cancel (unblock). Pending until one mines.
    */
-  async settle(key: BaseTxKey, ctx: KeyContext): Promise<Settlement> {
-    return (await this.settleWithReceipt(key, ctx)).settlement;
+  async settle(key: BaseTxKey, ctx: KeyContext, mode: SettlementMode = "active"): Promise<Settlement> {
+    return (await this.settleWithReceipt(key, ctx, mode)).settlement;
   }
 
   /** The same settlement, with the original transaction's receipt for bridge event decoding (never a cancel's). */
-  async settleWithReceipt(key: BaseTxKey, ctx: KeyContext): Promise<{ settlement: Settlement; receipt?: TransactionReceipt }> {
+  async settleWithReceipt(key: BaseTxKey, ctx: KeyContext, mode: SettlementMode = "active"): Promise<{ settlement: Settlement; receipt?: TransactionReceipt }> {
+    checkSettlementMode(mode);
     await this.checkChain();
     const seen = await this.lookAll(key);
     if (seen) {
@@ -255,6 +256,7 @@ export class TxLane {
       if (seen.mined?.tx.hash === key.hash) receiptTelemetry(this.d.log, seen.mined.receipt, this.d.wallet.chain.id);
       return { settlement: s, ...(seen.mined?.tx.hash === key.hash && { receipt: seen.mined.receipt }) };
     }
+    if (mode === "observe") return { settlement: { status: "pending", note: "no definitive nonce/receipt outcome; observation does not retransmit or cancel" } };
     return { settlement: await this.settlePending(key, ctx) };
   }
 

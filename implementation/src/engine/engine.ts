@@ -129,6 +129,7 @@ import { startMarginPlan } from "./start-margin.ts";
 import { FAILURE_CONTROL_KIND, failureWait, recordRepayFailure, RepayWalletShortfall } from "./failures.ts";
 import {
   ActionError,
+  checkSettlementMode,
   appliedPost,
   configHash,
   EPISODE_DATA,
@@ -154,6 +155,8 @@ import {
   type RecoveryLevel,
   type SafeVerdict,
   type Settlement,
+  type SettlementMode,
+  type ReconciliationResult,
   type Staged,
   type StepIntent,
   type StepFailed,
@@ -230,6 +233,7 @@ const sameStaged = (a: Staged, b: Staged) => a.chainUsd === b.chainUsd && a.hlUs
 const profileMode = (ep?: EpisodeState, retrying = false): EngineProfileMode => retrying || (ep && (ep.recoveries.length > 0 || urgentPlan(ep.plan.kind))) ? "recovery" : "execution";
 
 class EpisodeEngine implements Engine {
+  private operating = false;
   private readonly profile?: ReturnType<typeof engineProfiler>;
   private readonly log: EpisodeLog;
   private readonly market: MarketConfig;
@@ -278,11 +282,32 @@ class EpisodeEngine implements Engine {
     if (profilingEnabled(profile)) this.profile = engineProfiler(profile);
   }
 
-  tick(input: Goal): Promise<TickResult> {
-    return withTelemetry({ log: this.d.log }, () => this.profile ? this.profile("tick", "tick", "execution", () => this.tickOnce(input)) : this.tickOnce(input));
+  private async exclusive<T>(operation: () => Promise<T>): Promise<T> {
+    if (this.operating) throw new Error("engine_operation_in_progress");
+    this.operating = true;
+    try { return await operation(); } finally { this.operating = false; }
   }
 
-  private async tickOnce(input: Goal): Promise<TickResult> {
+  tick(input: Goal, settlementMode: SettlementMode = "active"): Promise<TickResult> {
+    checkSettlementMode(settlementMode);
+    return this.exclusive(() => withTelemetry({ log: this.d.log }, () => this.profile ? this.profile("tick", "tick", "execution", () => this.tickOnce(input, settlementMode)) : this.tickOnce(input, settlementMode)));
+  }
+
+  reconcile(): Promise<ReconciliationResult> {
+    return this.exclusive(() => withTelemetry({ log: this.d.log }, async () => {
+      const keys: ReconciliationResult["keys"] = [];
+      for (const id of this.log.openIds()) {
+        const ep = this.log.load(id);
+        for (const open of ep.open) keys.push({ episode: id, step: open.step, intent: open.intent, settlement: await this.settleKey(ep, open, "observe") });
+      }
+      await this.pollTransfers("observe");
+      return { keys, unresolvedKeys: this.log.openIds().flatMap(id => this.log.load(id).open),
+        unresolvedTransfers: this.d.journal.actions().filter(a => a.kind === BRIDGE_KIND).map(transferFromJournal)
+          .filter(t => !["arrived", "failed"].includes(t.status) || t.status === "failed" && !!(t.sourceTx || t.sourceMoved)) };
+    }));
+  }
+
+  private async tickOnce(input: Goal, settlementMode: SettlementMode): Promise<TickResult> {
     const goal = goalSchema.parse(input);
     this.tickGoal = goal;
     this.snap = undefined;
@@ -293,7 +318,7 @@ class EpisodeEngine implements Engine {
     // 1. resume
     let resumed: { ep?: EpisodeState; unknown?: Unknown };
     try {
-      resumed = await this.resume();
+      resumed = await this.resume(settlementMode);
     } catch (err) {
       rethrowSubmissionDenial(err);
       if (isKill(err)) throw err;
@@ -314,7 +339,7 @@ class EpisodeEngine implements Engine {
       this.abort(ep, `halted: ${ep.halted.reason}`);
       ep = undefined;
     }
-    await this.pollTransfers();
+    await this.pollTransfers(settlementMode);
     const haltTick = (why: string) => (ep ? this.halt(ep.id, why) : this.haltWithout(why, settling));
 
     // 2. a fresh reading; one that cannot read a venue (and shows no emergency) is taken again first: a slow read is
@@ -399,14 +424,14 @@ class EpisodeEngine implements Engine {
   // ── 1. resume ───────────────────────────────────────────────────────────────────────────────────────────────────
 
   /** Settle every open key of every open episode; the latest open episode is the one that continues (with its key whose outcome is unknown, if any). */
-  private async resume(): Promise<{ ep?: EpisodeState; unknown?: Unknown }> {
+  private async resume(mode: SettlementMode): Promise<{ ep?: EpisodeState; unknown?: Unknown }> {
     let current: EpisodeState | undefined;
     let unknown: Unknown | undefined;
     for (const id of this.log.openIds()) {
       const before = this.log.load(id);
       unknown = undefined;
       for (const o of before.open) {
-        const s = await this.settleKey(before, o);
+        const s = await this.settleKey(before, o, mode);
         if (s.status === "unknown") unknown ??= { open: o, note: s.note };
       }
       const ep = this.log.load(id);
@@ -429,11 +454,12 @@ class EpisodeEngine implements Engine {
    * again next tick, until what its venue may still do with it is over (settleHorizon); only past that is its outcome
    * unknown (L5).
    */
-  private async settleKey(ep: EpisodeState, o: OpenAction): Promise<Settlement> {
+  private async settleKey(ep: EpisodeState, o: OpenAction, mode: SettlementMode): Promise<Settlement> {
     const intent = ep.steps.find((s) => s.index === o.step)!.intents[o.intent]!;
     try {
       const ctx = this.ctx(ep, o.step, intent.target, o.attempt, intent.pre);
-      return await (this.profile ? this.profile("settlement", "settle-key", "recovery", () => this.d.actions.settle(o, ctx)) : this.d.actions.settle(o, ctx));
+      const context = mode === "observe" ? { ...ctx, record: () => { throw new Error("observation_cannot_record_new_action"); } } : ctx;
+      return await (this.profile ? this.profile("settlement", "settle-key", "recovery", () => this.d.actions.settle(o, context, mode)) : this.d.actions.settle(o, context, mode));
     } catch (err) {
       rethrowSubmissionDenial(err);
       if (isKill(err)) throw err;
@@ -444,7 +470,7 @@ class EpisodeEngine implements Engine {
   }
 
   /** Advance our transfers in flight (the bridge's status() moves them on: arrival, CHECK MANUALLY). */
-  private async pollTransfers(): Promise<void> {
+  private async pollTransfers(mode: SettlementMode): Promise<void> {
     const inventory = this.d.journal.actions();
     this.navCredits.prepare(inventory);
     const open = inventory.filter(a => a.kind === BRIDGE_KIND && !a.done);
@@ -454,7 +480,7 @@ class EpisodeEngine implements Engine {
       const o = intents.get(a.id);
       if (!o) continue;
       try {
-        await (this.profile ? this.profile("settlement", "poll-transfer", "execution", () => this.d.actions.settle(o, POLL)) : this.d.actions.settle(o, POLL));
+        await (this.profile ? this.profile("settlement", "poll-transfer", "execution", () => this.d.actions.settle(o, POLL, mode)) : this.d.actions.settle(o, POLL, mode));
       } catch (err) {
         rethrowSubmissionDenial(err);
         if (isKill(err)) throw err;

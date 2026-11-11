@@ -214,6 +214,11 @@ export type KnownSettlement = z.infer<typeof knownSettlementSchema>;
  * unreachable, an ambiguous margin): emergency-only, then L5.
  */
 export type Settlement = KnownSettlement | { status: "pending"; note: string } | { status: "unknown"; note: string };
+/** Observation records proven outcomes without signing, retransmitting, canceling or minting. */
+export type SettlementMode = "active" | "observe";
+export function checkSettlementMode(mode: SettlementMode): void {
+  if (mode !== "active" && mode !== "observe") throw new Error("invalid_settlement_mode");
+}
 
 // ── Failures and the recovery ladder ─────────────────────────────────────────────────────────────────────────────
 
@@ -665,7 +670,7 @@ export interface Actions {
    * direction and amount); an HL order whose signed payload is journaled has its nonce fenced by a noop; HL keys
    * otherwise follow hlSettleAt.
    */
-  settle(open: OpenAction, ctx: Pick<ActionContext, "record" | "settled" | "fault" | "urgent">): Promise<Settlement>;
+  settle(open: OpenAction, ctx: Pick<ActionContext, "record" | "settled" | "fault" | "urgent">, mode?: SettlementMode): Promise<Settlement>;
 }
 
 /** One fresh reading (P5b, exec/snapshot.ts). */
@@ -875,7 +880,15 @@ export interface Engine {
    * as the identical signed payload (same nonce) until answered or expired; only past its settle horizon, its order
    * not found, does a new attempt sign anew (a restarted process fences the journaled nonce instead).
    */
-  tick(goal: Goal): Promise<TickResult>;
+  tick(goal: Goal, settlementMode?: SettlementMode): Promise<TickResult>;
+  /** Only reconcile existing requests/transfers. Never plans, retires an episode or starts a new action. */
+  reconcile(): Promise<ReconciliationResult>;
+}
+export interface ReconciliationResult {
+  keys: { episode: string; step: number; intent: number; settlement: Settlement }[];
+  unresolvedKeys: OpenAction[];
+  /** Source-action settlement does not imply destination arrival. These liabilities remain separate. */
+  unresolvedTransfers: Transfer[];
 }
 export type CreateEngine = (deps: EngineDeps) => Engine;
 

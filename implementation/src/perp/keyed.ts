@@ -58,7 +58,10 @@ export type HlOrderStatus =
        * mean all of origSize: an IOC cut short by free USDC reads "filled" (measured).
        */
       venueStatus: string;
+      /** Terminal/status update time in venue milliseconds. */
       timestamp: number;
+      /** Creation time, distinct from later status updates. Older adapters may omit it. */
+      orderTimestamp?: number;
     };
 
 /** The venue's answer to a signed action. */

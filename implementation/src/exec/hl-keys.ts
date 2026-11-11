@@ -18,7 +18,7 @@
  * The settle horizon is hlSettleAt(expiresAfter), which allows Hyperliquid's clock to run up to hlClockSkewMs behind
  * ours; a measured skew beyond that (`skewMs`) extends it.
  */
-import { EXECUTION, hlSettleAt, type ActionKey, type Settlement } from "../engine/types.ts";
+import { EXECUTION, hlSettleAt, checkSettlementMode, type ActionKey, type Settlement, type SettlementMode } from "../engine/types.ts";
 import { HlTransportError, type HlReply, type KeyedHyperliquid } from "../perp/keyed.ts";
 import { errorLine } from "../chain/rpc.ts";
 import { fundingSlack, hlLegs, readHl, type PollDeps } from "./snapshot.ts";
@@ -32,11 +32,21 @@ export interface HlKeyDeps extends PollDeps {
   coin: string;
   /** How far our clock runs ahead of Hyperliquid's (KeyedHyperliquid.clockSkew), asked only when a horizon decides. */
   skewMs?: () => Promise<number>;
+  /** Journal intent time supplies a lower request bound for legacy unsigned order keys. */
+  intentSinceMs?: number;
 }
 
 /** When a key's absence becomes final: hlSettleAt, extended by a measured clock skew beyond the one it allows. */
-async function horizon(expiresAfter: number, d: HlKeyDeps): Promise<number> {
-  const skew = d.skewMs ? await d.skewMs() : 0;
+async function observationSkew(d: HlKeyDeps): Promise<number> {
+  if (!d.skewMs) throw new Error("fresh venue clock required");
+  const skew = await d.skewMs();
+  // Larger offsets or malformed values are not usable evidence of a request's execution window.
+  if (!Number.isFinite(skew) || Math.abs(skew) > 86_400_000) throw new Error("invalid venue clock offset");
+  return skew;
+}
+
+async function horizon(expiresAfter: number, d: HlKeyDeps, mode: SettlementMode = "active"): Promise<number> {
+  const skew = mode === "observe" ? await observationSkew(d) : d.skewMs ? await d.skewMs() : 0;
   return hlSettleAt(expiresAfter) + Math.max(0, skew - EXECUTION.hlClockSkewMs);
 }
 
@@ -47,6 +57,16 @@ export interface OrderLook {
   found?: boolean;
 }
 
+/** Exact bounded decimal comparison; do not round a journaled quantity through Number. */
+function quantity(value: string): bigint | undefined {
+  if (value.length > 80) return;
+  const m = /^(0|[1-9][0-9]*)(?:\.([0-9]+))?(?:e([+-]?[0-9]{1,2}))?$/.exec(value);
+  if (!m || m[0] !== value) return;
+  const scale = (m[2]?.length ?? 0) - Number(m[3] ?? 0);
+  if (scale < -30 || scale > 30) return;
+  return BigInt(m[1]! + (m[2] ?? "")) * 10n ** BigInt(30 - scale);
+}
+
 /**
  * When following an HL key whose venue cannot be read gives up (its outcome unknown): its settle horizon, and a read
  * after it. Until then a look that fails in transport is pending (asked again), never unknown.
@@ -54,7 +74,14 @@ export interface OrderLook {
 export const hlGiveUpAt = (expiresAfter: number) => hlSettleAt(expiresAfter) + EXECUTION.hlReadAfterWriteMs;
 
 /** One look at an order key. Hyperliquid unreachable: pending until its give-up horizon (hlGiveUpAt), then unknown. */
-export async function lookHlOrder(key: HlOrderKey, d: HlKeyDeps): Promise<OrderLook> {
+export async function lookHlOrder(key: HlOrderKey, d: HlKeyDeps, mode: SettlementMode = "active"): Promise<OrderLook> {
+  checkSettlementMode(mode);
+  const requestSince = key.signed?.nonce ?? d.intentSinceMs;
+  if (mode === "observe" && (!Number.isSafeInteger(requestSince) || requestSince! <= 0 || requestSince! > key.expiresAfter ||
+      !Number.isSafeInteger(key.expiresAfter) || !Number.isSafeInteger(d.now()) || d.now() <= 0 ||
+      (key.signed && key.signed.expiresAfter !== key.expiresAfter))) {
+    return { settlement: { status: "pending", note: "invalid or unbound request window; observation retains its key" } };
+  }
   let st;
   try {
     st = await d.hl.orderStatus(key.cloid);
@@ -63,13 +90,32 @@ export async function lookHlOrder(key: HlOrderKey, d: HlKeyDeps): Promise<OrderL
     if (d.now() < hlGiveUpAt(key.expiresAfter)) return { settlement: { status: "pending", note: `${note}; asked again until ${new Date(hlGiveUpAt(key.expiresAfter)).toISOString()}` } };
     return { settlement: { status: "unknown", note } };
   }
+  if (mode === "observe" && (!st || !["order", "unknownOid"].includes(st.status))) {
+    return { settlement: { status: "pending", note: "unrecognized order lookup is not absence evidence" } };
+  }
   if (st.status === "order") {
+    if (mode === "observe" && (!TERMINAL_ORDER_STATUSES.has(st.venueStatus) || !Number.isFinite(st.filled) || !Number.isFinite(st.origSize) || st.origSize <= 0 || st.filled < 0 || st.filled > st.origSize ||
+        st.cloid?.toLowerCase() !== key.cloid.toLowerCase() || st.side !== key.side || quantity(key.size) === undefined || quantity(key.size) !== quantity(String(st.origSize)) ||
+        !Number.isSafeInteger(st.oid) || st.oid < 0 || !Number.isSafeInteger(st.timestamp) || st.timestamp < 0)) {
+      return { settlement: { status: "pending", note: "order identity, quantity or terminal outcome is not established; observation retains its key" }, found: true };
+    }
+    if (mode === "observe") {
+      let skew: number;
+      try { skew = await observationSkew(d); }
+      catch { return { settlement: { status: "unknown", note: "order request window cannot be established without a fresh venue clock" }, found: true }; }
+      const since = requestSince;
+      const created = st.orderTimestamp, now = d.now() - skew, tolerance = EXECUTION.hlClockSkewMs;
+      if (!Number.isSafeInteger(created) || created! < since! - skew - tolerance || created! > Math.min(key.expiresAfter, now + tolerance) ||
+          st.timestamp < created! || st.timestamp > now + tolerance) {
+        return { settlement: { status: "pending", note: "order creation/status time is outside the verified request window; observation retains its key" }, found: true };
+      }
+    }
     if (st.filled > 0) return { settlement: { status: "applied", note: `order ${st.oid} (${key.cloid}) filled ${st.filled} of ${st.origSize} (${st.venueStatus})`, filled: st.filled }, filled: st.filled, found: true };
     return { settlement: { status: "none", note: `order ${st.oid} (${key.cloid}) filled nothing (${st.venueStatus})` }, filled: 0, found: true };
   }
   let until: number;
   try {
-    until = await horizon(key.expiresAfter, d);
+    until = await horizon(key.expiresAfter, d, mode);
   } catch (err) {
     return { settlement: { status: "unknown", note: `order ${key.cloid} not found, and Hyperliquid's clock cannot be checked: ${errorLine(err)}` } };
   }
@@ -82,7 +128,9 @@ export async function lookHlOrder(key: HlOrderKey, d: HlKeyDeps): Promise<OrderL
  * nonce is fenced by a noop: accepted or too low → none at once; duplicate (processed), or a fence that cannot be
  * sent or answered, or no payload journaled → orderStatus(cloid) and the settle horizon (lookHlOrder).
  */
-export async function settleOrder(key: HlOrderKey, d: HlKeyDeps): Promise<Settlement> {
+export async function settleOrder(key: HlOrderKey, d: HlKeyDeps, mode: SettlementMode = "active"): Promise<Settlement> {
+  checkSettlementMode(mode);
+  if (mode === "observe") return (await lookHlOrder(key, d, mode)).settlement;
   if (key.signed) {
     let fence: "accepted" | "duplicate" | "tooLow" | undefined;
     try {
@@ -159,8 +207,16 @@ async function confirm(key: HlSignedKey, d: HlKeyDeps, why: string): Promise<Set
 const describe = (key: HlSignedKey) => (key.kind === "hlMargin" ? `margin move ${key.usd} (nonce ${key.signed.nonce})` : `leverage ${key.leverage}x (nonce ${key.signed.nonce})`);
 
 /** Settle a signed margin or leverage move (see the header). Never re-signs: only the journaled payload or a fence goes out. */
-export async function settleSigned(key: HlSignedKey, d: HlKeyDeps): Promise<Settlement> {
+export async function settleSigned(key: HlSignedKey, d: HlKeyDeps, mode: SettlementMode = "active"): Promise<Settlement> {
+  checkSettlementMode(mode);
   const what = describe(key);
+  if (mode === "observe") {
+    let until: number;
+    try { until = await horizon(key.signed.expiresAfter, d, mode); }
+    catch { return { status: "unknown", note: `${what}: cannot establish the venue-clock expiry horizon; observation retains the key` }; }
+    if (d.now() < until) return { status: "pending", note: `${what}: may still execute before its settle horizon; observation neither resubmits nor fences` };
+    return confirm(key, d, `${what}: observation past its verified settle horizon`);
+  }
   if (d.now() < key.signed.expiresAfter) {
     let r: HlReply | undefined;
     try {
@@ -194,3 +250,12 @@ export async function settleSigned(key: HlSignedKey, d: HlKeyDeps): Promise<Sett
   if (fence === "tooLow") return { status: "none", note: `${what}: its nonce was never seen and is now below the signer's window; it can never land` };
   return confirm(key, d, `${what}: its nonce was consumed (the fence is a duplicate)`);
 }
+
+// Closed statuses in the pinned Hyperliquid SDK 0.33.3. Unknown future statuses stay pending in observe mode.
+const TERMINAL_ORDER_STATUSES = new Set([
+  "filled", "canceled", "rejected", "marginCanceled", "vaultWithdrawalCanceled", "openInterestCapCanceled", "selfTradeCanceled",
+  "reduceOnlyCanceled", "siblingFilledCanceled", "delistedCanceled", "liquidatedCanceled", "outcomeSettledCanceled", "scheduledCancel", "internalCancel",
+  "tickRejected", "minTradeNtlRejected", "perpMarginRejected", "reduceOnlyRejected", "badAloPxRejected", "iocCancelRejected", "badTriggerPxRejected",
+  "marketOrderNoLiquidityRejected", "positionIncreaseAtOpenInterestCapRejected", "positionFlipAtOpenInterestCapRejected", "tooAggressiveAtOpenInterestCapRejected",
+  "openInterestIncreaseRejected", "insufficientSpotBalanceRejected", "oracleRejected", "perpMaxPositionRejected", "tooManyOpenOrdersRejected",
+]);

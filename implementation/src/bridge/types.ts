@@ -4,6 +4,7 @@ import type { Journal, JournalAction } from "../state/journal.ts";
 import type { AcrossDeposit } from "./across.ts";
 import type { BridgeNetwork, EvmChain } from "./addresses.ts";
 import { rethrowSubmissionDenial } from "../exec/admission.ts";
+import { checkSettlementMode, type SettlementMode } from "../engine/types.ts";
 
 /**
  * toHyperCore: from the EVM chain's wallet to HyperCore perps (every route credits the perps balance directly, so no
@@ -104,7 +105,7 @@ export interface Bridge {
    */
   send(quote: BridgeQuote): Promise<Transfer>;
   /** Re-check one transfer against chain/API state and advance its journal as far as it has got. */
-  status(id: string): Promise<Transfer>;
+  status(id: string, mode?: SettlementMode): Promise<Transfer>;
   /** Re-check every transfer of this bridge the journal has not closed (run at start-up). */
   resume(): Promise<Transfer[]>;
   /** This bridge's transfers still in flight, from the journal (a transfer in flight blocks the next re-centre). */
@@ -220,14 +221,19 @@ export function journaledTransfers(journal: Journal, owns: (a: JournalAction) =>
   const active = new Set<string>();
   /** status() checks running now, shared by concurrent callers so that each step is taken once. */
   const running = new Map<string, Promise<Transfer>>();
+  const modes = new Map<string, SettlementMode>();
   return {
     inFlight: (): Transfer[] => journal.open(BRIDGE_KIND).filter(owns).map(transferFromJournal),
-    async status(id: string, advance: (a: JournalAction) => Promise<Transfer>): Promise<Transfer> {
+    async status(id: string, advance: (a: JournalAction) => Promise<Transfer>, mode: SettlementMode = "active"): Promise<Transfer> {
+      checkSettlementMode(mode);
       const a = journal.action(id);
       if (!a || a.kind !== BRIDGE_KIND) throw new Error(`no bridge transfer ${id} in the journal`);
       if (!owns(a)) throw new Error(`transfer ${id} belongs to another bridge (${[a.data.route, a.data.network, a.data.chain].filter(Boolean).join(" ")})`);
+      if (active.has(id) && mode === "observe" || running.has(id) && modes.get(id) !== mode) throw new Error("bridge_settlement_mode_collision");
       if (a.done || active.has(id)) return transferFromJournal(a);
-      return once(running, id, () => advance(a));
+      if (!running.has(id)) modes.set(id, mode);
+      // Install running+mode before invoking any caller callback; synchronous reentry must see the reservation.
+      return once(running, id, () => Promise.resolve().then(() => advance(a)).finally(() => modes.delete(id)));
     },
     async track<T>(id: string, send: () => Promise<T>): Promise<T> {
       active.add(id);

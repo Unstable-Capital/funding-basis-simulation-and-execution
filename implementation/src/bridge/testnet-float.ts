@@ -215,7 +215,9 @@ export class TestnetFloatBridge implements Bridge {
     this.step(id, "sent", { dueAt: this.now() + this.delayMs, sourceMoved: true, ...(found && { sourceTx: found.hash }) });
   }
 
-  status(id: string): Promise<Transfer> {
+  status(id: string, mode: import("../engine/types.ts").SettlementMode = "active"): Promise<Transfer> {
+    // This stand-in performs signed class transfers while polling; finite observe mode is not implemented here.
+    if (mode !== "active") return Promise.reject(new Error("testnet_float_observation_unsupported"));
     return this.transfers.status(id, (a) => this.advance(a));
   }
 

@@ -30,6 +30,7 @@ import { TxPendingError, TxRefusedError, type TxLane, type TxPoint } from "../ch
 import type { Config, MarketConfig } from "../config/schema.ts";
 import {
   ActionError,
+  checkSettlementMode,
   cloidFor,
   EPISODE_KIND,
   episodeStep,
@@ -46,6 +47,7 @@ import {
   type LongResizer,
   type OpenAction,
   type Settlement,
+  type SettlementMode,
   type ShrinkKeep,
   type SignedHlAction,
 } from "../engine/types.ts";
@@ -457,7 +459,8 @@ class JournaledActions implements Actions {
 
   // ── Resume ─────────────────────────────────────────────────────────────────────────────────────────────────────
 
-  async settle(open: OpenAction, ctx: Pick<ActionContext, "record" | "settled" | "fault" | "urgent">): Promise<Settlement> {
+  async settle(open: OpenAction, ctx: Pick<ActionContext, "record" | "settled" | "fault" | "urgent">, mode: SettlementMode = "active"): Promise<Settlement> {
+    checkSettlementMode(mode);
     const key = open.key;
     if (isHlJournalKey(key)) {
       const identity = await this.d.hl?.journalIdentity?.();
@@ -467,13 +470,13 @@ class JournaledActions implements Actions {
     switch (key.kind) {
       case "baseTx":
         // TxLane journals what it learns (and records a cancel past the deadline) itself; a receipt raises the floor.
-        return this.need(this.d.base, "Base").lane.settle(key, { ...ctx, settled: (k, x) => this.settledTx(ctx, k, x) });
+        return this.need(this.d.base, "Base").lane.settle(key, { ...ctx, settled: (k, x) => this.settledTx(ctx, k, x) }, mode);
       case "hlOrder":
-        s = await settleOrder(key, this.hlDeps());
+        s = await settleOrder(key, this.hlDeps(mode, open.since), mode);
         break;
       case "hlMargin":
       case "hlLeverage":
-        s = await settleSigned(key, this.hlDeps());
+        s = await settleSigned(key, this.hlDeps(mode, open.since), mode);
         break;
       case "bridge": {
         const br = this.need(this.d.bridge, "the bridge");
@@ -483,7 +486,7 @@ class JournaledActions implements Actions {
         if (!t) s = { status: "none", note: `no ${key.direction} transfer of ${key.usd} USDC was journaled after the intent (${open.since})` };
         else {
           try {
-            s = transferSettlement(await br.bridge.status(t.id));
+            s = transferSettlement(await br.bridge.status(t.id, mode));
           } catch (err) {
             rethrowSubmissionDenial(err);
             s = { status: "pending", note: `transfer ${t.id}: status unreadable (${errorLine(err)})` };
@@ -603,8 +606,11 @@ class JournaledActions implements Actions {
     return { now: this.now, sleep: this.sleep, pollMs: this.d.pollMs };
   }
 
-  private hlDeps(): HlKeyDeps {
-    return { hl: this.need(this.d.hl, "Hyperliquid"), coin: this.coin, ...this.poll, skewMs: () => this.skewMs() };
+  private hlDeps(mode: SettlementMode = "active", since?: string): HlKeyDeps {
+    const hl = this.need(this.d.hl, "Hyperliquid");
+    // Observation never inherits the active path's stale-cache/zero fallback. A failed fresh read retains the key.
+    return { hl, coin: this.coin, ...this.poll, intentSinceMs: since === undefined ? undefined : Date.parse(since),
+      skewMs: mode === "observe" ? () => hl.clockSkew() : () => this.skewMs() };
   }
 
   /**
