@@ -63,6 +63,6 @@ export interface LendingMarket {
   prepareSupplyCollateral(user: Address, amount: bigint): Promise<Call[]>;
   prepareWithdrawCollateral(user: Address, amount: bigint, receiver?: Address): Promise<Call[]>;
   prepareBorrow(user: Address, amount: bigint, receiver?: Address): Promise<Call[]>;
-  /** Repay `amount` of debt (reverts if more than owed), or all of it (by shares, so no dust remains). */
-  prepareRepay(user: Address, amount: bigint | "all"): Promise<Call[]>;
+  /** Repay assets or all exact shares. An optional all-share cap must be enforced by the actual token allowance. */
+  prepareRepay(user: Address, amount: bigint | "all", options?: { maximumAssets: bigint }): Promise<Call[]>;
 }

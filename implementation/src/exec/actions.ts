@@ -347,7 +347,7 @@ class JournaledActions implements Actions {
           if (!Number.isFinite(r.borrowApr) || r.borrowApr < 0) throw new Error("invalid borrow APR");
           required = debt + BigInt(Math.ceil(Number(debt) * r.borrowApr / HOURS_PER_YEAR)) + 1n;
           if (r.walletLoan < required) throw new Error("wallet cannot cover full share repayment plus interest bound");
-          calls.push(...await b.lending.prepareRepay(b.resize.user, "all"));
+          calls.push(...await b.lending.prepareRepay(b.resize.user, "all", { maximumAssets: required }));
         }
         if (sale > 0n) {
           if (!b.resizer.prepareWalletSale) throw new Error("wallet collateral sale builder unavailable");
