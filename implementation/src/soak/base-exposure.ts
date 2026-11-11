@@ -17,6 +17,8 @@ export interface BaseExposureObservation {
   chainId: 8453; account: string; marketId: string;
   block: { number: string; hash: Hex; timestampSeconds: string };
   positionCollateralUnits: string; walletCollateralUnits: string; collateralDecimals: number;
+  /** Raw Morpho borrow shares at the same canonical block. Zero hedge exposure alone does not prove zero debt. */
+  borrowSharesUnits: string;
   /** Exact Number-to-string representations of the existing engine formula, not additional decimal arithmetic. */
   ratio: string; hedgeExposure: string;
   predecessors: { prepared: Artifact; key: BaseTxKey; receipt: BaseReceiptCostObservation; bindingEventSeq: number; permitId: string }[];
@@ -75,6 +77,7 @@ export async function readPinnedBaseExposure(input: { rpc: NativeCostRpc; policy
   check(now() >= blockAt && now() - blockAt < p.maxBlockAgeMs);
   const ratio = m.hedge.ratio.value, hedgeExposure = exposure({ collateral, walletCollateral, ratio }); check(Number.isFinite(hedgeExposure));
   return { block: { number: String(number), hash: block.hash!, timestampSeconds: String(block.timestamp) },
-    positionCollateralUnits: String(position[2]), walletCollateralUnits: String(wallet), collateralDecimals: decimals, ratio: String(ratio), hedgeExposure: String(hedgeExposure),
+    positionCollateralUnits: String(position[2]), walletCollateralUnits: String(wallet), borrowSharesUnits: String(position[1]),
+    collateralDecimals: decimals, ratio: String(ratio), hedgeExposure: String(hedgeExposure),
     notAfterUtcMs: blockAt + p.maxBlockAgeMs };
 }

@@ -5,7 +5,7 @@ import { fold, openIntents } from "../engine/episode.ts";
 import { expectedPost, stagedAfter, stepProgress } from "../engine/expect.ts";
 import type { GroupAdmissionRequest } from "../engine/group-admission.ts";
 import { exposure, onLots, unhedged } from "../engine/safe.ts";
-import { configHash, type ActionKey, type EpisodeEntry } from "../engine/types.ts";
+import { configHash, EXECUTION, type ActionKey, type EpisodeEntry } from "../engine/types.ts";
 import { checkHlSizingAction, type HlActionSizing } from "../exec/hl-sizing.ts";
 import { casMismatches, fundingPayment, hlLegs, hoursCrossed, preOf } from "../exec/snapshot.ts";
 import type { PreparedHlRequest } from "../perp/preparation.ts";
@@ -32,13 +32,30 @@ const same = (a: unknown, b: unknown) => configHash(a) === configHash(b);
 const uint = (x: number) => Number.isSafeInteger(x) && x >= 0;
 
 export function checkPreparedHlPlan(r: PreparedHlRequest, a: GroupAdmissionRequest, entries: readonly EpisodeEntry[], c: PreparedHlPlanContext): void {
+  checkPlan(r, a, entries, c, false);
+}
+
+/** Flat-only consistency; the registrar must separately authenticate stopped-program authority and every source. */
+export function checkPreparedHlCleanup(r: PreparedHlRequest, a: GroupAdmissionRequest, entries: readonly EpisodeEntry[], c: PreparedHlPlanContext): void {
+  checkPlan(r, a, entries, c, true);
+}
+
+function checkPlan(r: PreparedHlRequest, a: GroupAdmissionRequest, entries: readonly EpisodeEntry[], c: PreparedHlPlanContext, cleanup: boolean): void {
   const { requestSha256: rh, ...rb } = r, { requestSha256: ah, ...ab } = a;
   check(rh === configHash(rb) && ah === configHash(ab) && r.schemaVersion === 1 && r.kind === "prepared-hl-request.v1" &&
     a.schemaVersion === 1 && a.kind === "engine-group-admission.v1");
   const ep = a.episode, o = r.origin, step = a.next.step, snap = a.snapshot, s = snap.policy;
   check(uint(a.journalSequence) && entries.every((e, i) => e.id === ep.id && (i === 0 || e.seq > entries[i - 1]!.seq)));
   check(same(ep, fold(entries.filter(e => e.seq <= a.journalSequence))) && ep.configHash === configHash(ep.config));
-  check(!ep.end && !ep.halted && !ep.unplanned && ["start", "recentre", "hedge"].includes(ep.plan.kind) && ["start", "run"].includes(ep.goal.kind));
+  check(!ep.end && !ep.halted && !ep.unplanned);
+  if (cleanup) {
+    check(ep.plan.kind === "flat" && ep.goal.kind === "flat" && (ep.goal.consolidate === undefined || ep.goal.consolidate === false) &&
+      ep.plan.steps.every(x => x.kind === "resizeLong" ? x.collateral === 0 && !x.keep : x.kind === "resizeShort" && x.size === 0));
+    const position = snap.balances.lendingPosition;
+    check(position && position.collateral === 0n && position.debt === 0n && position.borrowShares === 0n &&
+      s.collateral === 0 && s.debt === 0 && s.walletCollateral === 0 && !s.cross &&
+      step.kind === "resizeShort" && step.size === 0 && r.action.type === "order");
+  } else check(["start", "recentre", "hedge"].includes(ep.plan.kind) && ["start", "run"].includes(ep.goal.kind));
   check(ep.plan.steps.every(x => x.kind !== "bridge") && ep.staged.chainUsd === 0 && ep.staged.hlUsd === 0 &&
     snap.staged.chainUsd === 0 && snap.staged.hlUsd === 0 && !s.inFlight && snap.inFlight.length === 0 && !snap.down.base && !snap.down.hl);
   check(o.episode === ep.id && o.step === a.next.index && o.attempt === a.next.attempt && o.operation === step.kind &&
@@ -57,13 +74,22 @@ export function checkPreparedHlPlan(r: PreparedHlRequest, a: GroupAdmissionReque
   const t = deriveTargets(m.rebalance, m.lltv, initial.market.maxLeverage);
   check(same(v.targets, { openingLeverage: t.perpLeverage, maintenanceMargin: t.maintenanceMargin, perpTrigger: t.perp.trigger }) &&
     same(v.context.pre, pre) && uint(snap.hlAt!) && v.context.hlAt === snap.hlAt && initial.at >= snap.hlAt! &&
-    v.context.slippageFrom === "config" && v.context.slippageBps === cfg.execution.slippageBps &&
+    (cleanup ? v.context.slippageFrom === "context" && EXECUTION.buyBackSlippageBps.some(bps => bps === v.context.slippageBps)
+      : v.context.slippageFrom === "config" && v.context.slippageBps === cfg.execution.slippageBps) &&
     v.context.credit.wallet === 0 && v.context.credit.freeMargin === 0 &&
     v.context.rawFundingSlack === fundingPayment(initial) * hoursCrossed(snap.hlAt!, initial.at) && snap.lot === lotOf(initial.market.szDecimals));
   check(casMismatches(pre, hlLegs(initial), { lot: snap.lot, rawSlack: v.context.rawFundingSlack }).length === 0);
+  if (cleanup) {
+    const decision = v.decisions[0]!.decision, positions = initial.state.account.positions;
+    check(same(v.target, { kind: "short", size: 0 }) && initial.state.position && initial.state.position.size < 0 &&
+      initial.state.leverage.type === "isolated" && v.decisions.length === 1 && decision.kind === "order" &&
+      decision.side === "buy" && decision.reduceOnly && positions.length === 1 && positions[0]!.coin === m.hedge.coin &&
+      positions[0]!.size === initial.state.position!.size && positions[0]!.leverage.type === "isolated");
+  }
   const done = stepProgress(prior);
   if (step.kind === "resizeShort") {
     const b = c.baseExposure; check(b); if (!b) throw Error("finite-hl:plan-mismatch");
+    if (cleanup) check(b.positionCollateralUnits === "0" && b.walletCollateralUnits === "0" && b.borrowSharesUnits === "0");
     const { sha256, ...body } = b;
     check(b.schemaVersion === 1 && b.kind === "finite-base-exposure.v1" && sha256 === configHash(body) &&
       b.groupId === c.groupId && b.allocationId === c.allocationId && b.admissionRequestSha256 === a.requestSha256 &&
