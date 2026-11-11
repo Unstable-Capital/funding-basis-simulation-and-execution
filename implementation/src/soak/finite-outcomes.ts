@@ -1,0 +1,391 @@
+/** Stage-wide, read-only execution collection and conservative cost booking. No send or release authority. */
+import { lstatSync, readdirSync } from "node:fs";
+import { join } from "node:path";
+import { keccak256, parseTransaction, recoverTransactionAddress, serializeTransaction, type TransactionSerialized } from "viem";
+import { configHash, episodeEntrySchema, type ActionKey as EngineKey } from "../engine/types.ts";
+import type { PreparedEvmRequest } from "../exec/evm-preparation.ts";
+import type { PreparedHlRequest } from "../perp/preparation.ts";
+import { ownerSigned } from "../state/hl-identity.ts";
+import type { JournalEntry } from "../state/journal.ts";
+import { BaseReceiptCostSource, type BaseReceiptCostObservation } from "./base-receipt-costs.ts";
+import { preparedEvmEncoding, type BaseNativeCostPolicy } from "./base-native-costs.ts";
+import { HlOrderSource, type HlOrderObservation, type HlOrderPolicy } from "./hl-order-source.ts";
+import { exact } from "./hl-account-decode.ts";
+import { baseReceiptCosts, hlOrderCosts, type ExecutionCostCalculation } from "./execution-costs.ts";
+import { parseContractBytes } from "./contracts.ts";
+import { finiteGroupPolicySchema, FinitePlanReservations } from "./finite-stage-groups.ts";
+import { LifecycleController } from "./lifecycle.ts";
+import { checkPreparedHlRequest, preparedHlPolicySchema } from "./prepared-hl-checks.ts";
+import { assertFiniteSession, type FiniteStorageSession } from "./finite-storage.ts";
+import { byteHash, canonicalDirectory, equal, fileFloor, jsonLine, physical, publishJson, readExactFile, type FileFloor } from "./finite-storage-io.ts";
+import type { NativeCostRpc } from "./native-cost-rpc.ts";
+import type { CostVerificationContext, LedgerReplayOptions, VerifiedCost } from "./ledger-types.ts";
+import type { ActionKey, Anchor, Artifact, BudgetLedgerEvent, CostIdentity, RunManifest } from "./types.ts";
+import { digest, parseUtc, usd, usdString } from "./primitives.ts";
+
+const KIND = "finite-execution-outcome.v1", PREFIX = "finite-outcome-", MAX_HISTORY = 64 << 20, MAX_ARTIFACT = 1 << 20;
+const collectors = new WeakSet<FiniteStorageSession>();
+const check = (ok: unknown): void => { if (!ok) throw Error("finite-outcomes:verification-failed"); };
+const fail = (): never => { throw Error("finite-outcomes:verification-failed"); };
+const same = (a: unknown, b: unknown) => configHash(a) === configHash(b);
+const frozen = <T>(v: T): T => { if (v && typeof v === "object") { Object.values(v).forEach(frozen); Object.freeze(v); } return v; };
+type Binding = BudgetLedgerEvent & { payload: Extract<BudgetLedgerEvent["payload"], { type: "allocation-bound" }> };
+interface Prepared {
+  ref: Artifact; seq: number; request: PreparedEvmRequest | PreparedHlRequest; key: EngineKey; intentSeq: number;
+  groupId: string; allocationId: string; referencePrice: string | null;
+}
+interface Outcome {
+  stageId: string; manifestSha256: string; prepared: Artifact; keyJson: string; bindingEventSeq: number; permitEventSeq: number | null;
+  journalBefore: { seq: number; floor: FileFloor };
+  observation: BaseReceiptCostObservation | HlOrderObservation;
+}
+interface Captured { ref: Artifact; seq: number; value: Outcome; prepared: Prepared; calculation: ExecutionCostCalculation }
+export interface FiniteOutcomeOptions {
+  journalPath: string; evidenceDirectory: string; manifest: Artifact;
+  rpc: NativeCostRpc; nativePolicy: BaseNativeCostPolicy; dispatch?: typeof fetch; now?: () => number;
+}
+export interface FiniteOutcomeReport {
+  schemaVersion: 1; kind: "finite-outcome-report.v1"; stageId: string; throughLedgerSeq: number;
+  entries: { reservationId: string; keyKind: ActionKey["kind"]; observation: Artifact | null; newCostIds: string[]; gaps: string[] }[];
+  /** Native/fill coverage only. Setup effects, swap economics, liability release and flatness remain separate. */
+  coverage: "partial" | "complete";
+}
+
+/**
+ * load() runs before storage replay and checks signatures while asynchronous verification is possible.
+ * Install verifyCost in FiniteStorageOptions.adapters, then bind the genuine session once. Preloaded bytes alone
+ * grant no authority: the ledger verifies original histories; this adapter ties each cost to that exact prefix.
+ */
+export class FiniteOutcomeCollector {
+  readonly verifyCost: NonNullable<LedgerReplayOptions["verifyCost"]>;
+  readonly #o: FiniteOutcomeOptions; readonly #manifest: RunManifest; readonly #directory: { dev: string; ino: string };
+  readonly #groupPolicy: ReturnType<typeof finiteGroupPolicySchema.parse>; readonly #hlPolicy?: ReturnType<typeof preparedHlPolicySchema.parse>;
+  readonly #receipts: BaseReceiptCostSource; readonly #orders?: HlOrderSource; readonly #now: () => number;
+  #rows: JournalEntry[] = []; #raw: Buffer = Buffer.alloc(0); #floor!: FileFloor; #session?: FiniteStorageSession; #busy = false;
+  #controls?: { lifecycle: LifecycleController; groups: FinitePlanReservations };
+  #work?: () => void;
+  readonly #pins = new Map<string, Artifact>(); readonly #preparedCache = new Map<string, Prepared>();
+  readonly #pinSizes = new Map<string, number>(); #pinnedBytes = 0;
+  readonly #captured = new Map<string, Captured>();
+  private constructor(input: FiniteOutcomeOptions) {
+    const { journalPath, evidenceDirectory, manifest, nativePolicy, rpc, dispatch, now } = input;
+    this.#o = Object.freeze({ journalPath, evidenceDirectory, manifest: frozen(structuredClone(manifest)), nativePolicy: frozen(structuredClone(nativePolicy)),
+      rpc: Object.freeze({ url: rpc.url, dispatch: rpc.dispatch ?? fetch }), dispatch, now });
+    this.#now = now?.bind(input) ?? Date.now;
+    this.#manifest = frozen(parseContractBytes("manifest", this.#artifact(this.#o.manifest)));
+    const m = this.#manifest;
+    check(m.normalDurationSeconds === 600 && m.identity.chainId === 8453 && byteHash(evidenceDirectory) === m.evidenceDirectory.canonicalPathSha256);
+    canonicalDirectory(evidenceDirectory); this.#directory = physical(lstatSync(evidenceDirectory, { bigint: true }));
+    this.#groupPolicy = frozen(finiteGroupPolicySchema.parse(JSON.parse(this.#artifact(m.budget.ordinaryAdmissionPolicyArtifact).toString("utf8"))));
+    check(configHash(JSON.parse(this.#artifact(m.budget.nativeReservePolicyArtifact).toString("utf8"))) === this.#groupPolicy.nativePolicySha256 &&
+      configHash(this.#o.nativePolicy) === this.#groupPolicy.nativePolicySha256);
+    if (this.#groupPolicy.preparedEvmPolicyArtifact) this.#artifact(this.#groupPolicy.preparedEvmPolicyArtifact);
+    this.#receipts = new BaseReceiptCostSource(this.#o.rpc, this.#o.nativePolicy, this.#now);
+    const ref = this.#groupPolicy.preparedHlPolicyArtifact;
+    if (ref) {
+      const p = JSON.parse(this.#artifact(ref).toString("utf8")); this.#hlPolicy = frozen(preparedHlPolicySchema.parse(p.preparation));
+      this.#orders = new HlOrderSource(p.order as HlOrderPolicy, { dispatch, now: this.#now });
+      check(p.kind === "finite-hl-owner-policy.v1" && configHash(this.#orders.policy) === this.#hlPolicy.orderPolicySha256 &&
+        this.#hlPolicy.network === m.identity.network && this.#hlPolicy.account.toLowerCase() === m.identity.hlAccount.toLowerCase() &&
+        m.identity.hlSigner.toLowerCase() === m.identity.hlAccount.toLowerCase() && this.#hlPolicy.coin === m.identity.hedgeCoin &&
+        this.#orders.policy.network === this.#hlPolicy.network && this.#orders.policy.account.toLowerCase() === this.#hlPolicy.account.toLowerCase() &&
+        this.#orders.policy.coin === this.#hlPolicy.coin && this.#orders.policy.asset === this.#hlPolicy.asset);
+    }
+    this.verifyCost = (cost, bytes, context) => { try { return this.#verify(cost, bytes, context); } catch { return fail(); } };
+    Object.freeze(this);
+  }
+  static async load(options: FiniteOutcomeOptions): Promise<FiniteOutcomeCollector> {
+    try { const until = process.hrtime.bigint() + 30000000000n, v = new FiniteOutcomeCollector(options);
+      v.#work = () => check(process.hrtime.bigint() < until); v.#readJournal(); await v.#loadIndices(); v.#stable(); v.#work(); v.#work = undefined; return v; } catch { return fail(); }
+  }
+  bind(session: FiniteStorageSession, controls?: { lifecycle: LifecycleController; groups: FinitePlanReservations }): void {
+    let claimed = false;
+    try {
+      check(!this.#session); assertFiniteSession(session); check(!collectors.has(session)); collectors.add(session); claimed = true;
+      session.assertOwnership(); this.#stable();
+      check(session.journal.path === this.#o.journalPath && session.binding().manifestSha256 === this.#o.manifest.sha256 &&
+        session.binding().stageId === this.#manifest.stageId);
+      const stages = session.ledger.verifiedProjection().projection.stages; check(stages.length === 1);
+      const stage = stages.find(s => s.stageId === this.#manifest.stageId);
+      check(stage && same(stage.origin.manifest, this.#manifest));
+      check(stage!.stopped || controls);
+      if (controls) {
+        const groups = controls.groups, lifecycle = controls.lifecycle;
+        check(Object.getPrototypeOf(groups) === FinitePlanReservations.prototype && Object.getPrototypeOf(lifecycle) === LifecycleController.prototype);
+        groups.assertBinding(session, lifecycle, this.#o.evidenceDirectory);
+        lifecycle.assertDispatchBinding(session.store, session.writer(), this.#manifest, this.#o.manifest.sha256, stage!.origin.manifestIntentSha256);
+        this.#controls = Object.freeze({ groups, lifecycle });
+      }
+      const current = session.journal.finiteSnapshot(session); check(current.seq >= this.#rows.length);
+      this.#session = session;
+    } catch { if (claimed) collectors.delete(session); return fail(); }
+  }
+  #artifact(ref: Artifact): Buffer {
+    this.#work?.(); const b = readExactFile(ref.path, MAX_ARTIFACT); check(byteHash(b) === ref.sha256);
+    const old = this.#pins.get(ref.path); check(!old || equal(old, ref)); check(this.#pins.size < 4096 || old);
+    const previousSize = this.#pinSizes.get(ref.path) ?? 0;
+    check(this.#pinnedBytes - previousSize + b.length <= 32 << 20);
+    this.#pinnedBytes += b.length - previousSize; this.#pinSizes.set(ref.path, b.length);
+    this.#pins.set(ref.path, frozen(structuredClone(ref))); return b;
+  }
+  #stable(checkWork = true) {
+    canonicalDirectory(this.#o.evidenceDirectory); const st = lstatSync(this.#o.evidenceDirectory, { bigint: true });
+    check(equal(physical(st), this.#directory) && st.uid === BigInt(process.getuid!()) && (st.mode & 0o7777n) === 0o700n);
+    let bytes = 0; for (const ref of this.#pins.values()) { if (checkWork) this.#work?.(); const b = readExactFile(ref.path, MAX_ARTIFACT); check(byteHash(b) === ref.sha256); bytes += b.length; check(bytes <= 32 << 20); }
+    if (this.#floor) fileFloor(this.#o.journalPath, MAX_HISTORY, this.#floor);
+  }
+  #owned() { check(this.#session); this.#session!.assertOwnership(); this.#stable(); }
+  #readJournal() {
+    this.#stable(); const raw = readExactFile(this.#o.journalPath, MAX_HISTORY); check(raw.length === 0 || raw.at(-1) === 10);
+    const lines = new TextDecoder("utf-8", { fatal: true }).decode(raw).split("\n").slice(0, -1); check(lines.length < 500000);
+    const rows = lines.map((line, i) => { check(Buffer.byteLength(line) <= MAX_ARTIFACT); const r = JSON.parse(line) as JournalEntry;
+      check(r.seq === i + 1 && typeof r.id === "string" && typeof r.kind === "string" && typeof r.step === "string" && r.data && Number.isFinite(Date.parse(r.at))); return r; });
+    this.#floor = fileFloor(this.#o.journalPath, MAX_HISTORY); check(this.#floor.bytes === raw.length && this.#floor.sha256 === byteHash(raw));
+    this.#rows = rows; this.#raw = raw;
+  }
+  #prefix(anchor: Pick<Anchor, "seq" | "prefixSha256">) {
+    check(Number.isSafeInteger(anchor.seq) && anchor.seq >= 0 && anchor.seq <= this.#rows.length);
+    let end = 0; for (let n = 0; n < anchor.seq; n++) end = this.#raw.indexOf(10, end) + 1;
+    check(byteHash(this.#raw.subarray(0, end)) === anchor.prefixSha256);
+  }
+  async #prepared(ref: Artifact): Promise<Prepared> {
+    this.#work?.(); const cached = this.#preparedCache.get(ref.sha256); if (cached) { check(equal(cached.ref, ref)); return cached; }
+    check(this.#preparedCache.size < 256);
+    const base = ref.kind === "finite-prepared-base.v1", hl = ref.kind === "finite-hl-prepared.v1"; check(base || hl);
+    const id = base ? `prepared-${ref.sha256}` : `finite-hl-${ref.sha256}`;
+    const rows = this.#rows.filter(e => e.id === id); check(rows.length === 1);
+    const row = rows[0]!; check(row.kind === (base ? "finite-prepared-base" : ref.kind) && row.step === (base ? "prepared" : "indexed") &&
+      equal(row.data.artifact, ref) && ref.path === join(this.#o.evidenceDirectory, id + ".json"));
+    let v = JSON.parse(this.#artifact(ref).toString("utf8"));
+    if (hl) { check(v.schemaVersion === 1 && v.kind === ref.kind && equal(v.policy, this.#groupPolicy.preparedHlPolicyArtifact) && typeof v.valueJson === "string"); v = JSON.parse(v.valueJson); }
+    check(equal(v.policy, base ? this.#groupPolicy.preparedEvmPolicyArtifact : this.#groupPolicy.preparedHlPolicyArtifact));
+    const r = v.request as PreparedEvmRequest | PreparedHlRequest, { requestSha256, ...body } = r; check(configHash(body) === requestSha256);
+    const intents = this.#rows.filter(e => e.id === r.origin.episode).map(e => episodeEntrySchema.parse(e)).filter(e =>
+      e.phase === "intent" && e.index === r.origin.step && e.data.attempt === r.origin.attempt &&
+      (base ? e.data.key.kind === "baseTx" && e.data.key.nonce === r.nonce : "signed" in e.data.key && e.data.key.signed?.nonce === r.nonce));
+    check(intents.length === 1); const intent = intents[0]!; if (intent.phase !== "intent") return fail(); const key = intent.data.key;
+    check(row.seq < intent.seq);
+    if (r.kind === "prepared-evm-request.v1") {
+      check(base && key.kind === "baseTx" && r.chainId === 8453 && r.account.toLowerCase() === this.#manifest.identity.evmAccount.toLowerCase());
+      if (key.kind !== "baseTx") return fail(); const tx = parseTransaction(key.raw as TransactionSerialized), { r: _r, s: _s, v: _v, yParity: _y, ...unsigned } = tx;
+      check(keccak256(key.raw) === key.hash && key.nonce === r.nonce && key.deadline === r.deadline && (key.cancelOf ?? null) === r.cancelOf &&
+        serializeTransaction(unsigned) === preparedEvmEncoding(r).unsigned && (await recoverTransactionAddress({ serializedTransaction: key.raw as TransactionSerialized })).toLowerCase() === r.account.toLowerCase());
+    } else {
+      check(hl && this.#hlPolicy && key.kind === "hlOrder" && key.signed); if (key.kind !== "hlOrder" || !key.signed || !this.#hlPolicy) return fail();
+      checkPreparedHlRequest(r, this.#hlPolicy); check(JSON.stringify(r.action) === JSON.stringify(key.signed.action) && r.nonce === key.signed.nonce && r.expiresAfter === key.expiresAfter &&
+        await ownerSigned(key, { network: r.network, account: r.account.toLowerCase() as `0x${string}`, signer: r.account.toLowerCase() as `0x${string}` }));
+    }
+    this.#work?.(); const result = frozen({ ref: structuredClone(ref), seq: row.seq, request: r, key, intentSeq: intent.seq, groupId: v.groupId, allocationId: v.allocationId, referencePrice: base ? null : v.cost.referencePrice });
+    this.#preparedCache.set(ref.sha256, result); return result;
+  }
+  #budgetKey(p: Prepared): ActionKey {
+    const r = p.request, k = p.key;
+    if (r.kind === "prepared-evm-request.v1" && k.kind === "baseTx") return { kind: "evm", chainId: 8453, account: r.account, nonce: String(k.nonce), transactionHash: k.hash };
+    if (r.kind === "prepared-hl-request.v1" && k.kind === "hlOrder") return { kind: "hl-order", network: r.network, account: r.account, nonce: String(r.nonce), cloid: k.cloid, expiresAt: new Date(k.expiresAfter).toISOString() };
+    return fail();
+  }
+  #calculate(p: Prepared, observation: Outcome["observation"]) {
+    const k = this.#budgetKey(p);
+    if (observation.kind === "base-receipt-cost.v1") { check(p.request.kind === "prepared-evm-request.v1" && observation.requestSha256 === p.request.requestSha256 && observation.policySha256 === this.#groupPolicy.nativePolicySha256); return baseReceiptCosts(k, observation, 1); }
+    check(p.request.kind === "prepared-hl-request.v1" && this.#hlPolicy && observation.policySha256 === this.#hlPolicy!.orderPolicySha256 && same(observation.key, p.key) && p.referencePrice);
+    return hlOrderCosts(k, observation, p.referencePrice!);
+  }
+  async #loadIndices() {
+    const indices = this.#rows.filter(e => e.kind === KIND); check(indices.length <= 1024); let total = 0;
+    for (const row of indices) {
+      this.#work?.();
+      check(row.step === "indexed" && this.#rows.filter(e => e.id === row.id).length === 1);
+      const ref = row.data.artifact as Artifact; check(ref && ref.kind === KIND && row.id === PREFIX + ref.sha256 && ref.path === join(this.#o.evidenceDirectory, row.id + ".json"));
+      const bytes = this.#artifact(ref); total += bytes.length; check(total <= 16 << 20);
+      const prior = this.#captured.get(ref.sha256); if (prior) { check(equal(prior.ref, ref) && prior.seq === row.seq); continue; }
+      const outer = JSON.parse(bytes.toString("utf8")); check(outer.schemaVersion === 1 && outer.kind === KIND && typeof outer.valueJson === "string");
+      const value = JSON.parse(outer.valueJson) as Outcome; check(value.stageId === this.#manifest.stageId && value.manifestSha256 === this.#o.manifest.sha256);
+      const prepared = await this.#prepared(value.prepared); check(JSON.stringify(prepared.key) === value.keyJson && value.journalBefore.seq < row.seq && prepared.intentSeq <= value.journalBefore.seq);
+      fileFloor(this.#o.journalPath, MAX_HISTORY, value.journalBefore.floor); this.#prefix({ seq: value.journalBefore.seq, prefixSha256: value.journalBefore.floor.sha256 });
+      const captured = frozen({ ref, seq: row.seq, value, prepared, calculation: this.#calculate(prepared, value.observation) });
+      const old = this.#captured.get(ref.sha256); if (old) check(same(old, captured)); else this.#captured.set(ref.sha256, captured);
+    }
+  }
+  #verify(cost: CostIdentity, bytes: readonly Uint8Array[], context: CostVerificationContext): VerifiedCost {
+    // Immutable historical truth must not poison storage because a separate collection was cancelled.
+    this.#stable(false); check(bytes.length === 1 && cost.evidence.length === 1);
+    const c = this.#captured.get(cost.evidence[0]!.sha256); check(c && equal(c.ref, cost.evidence[0]) && byteHash(Buffer.from(bytes[0]!)) === c!.ref.sha256);
+    const { event, reservation, bindingEvent, permitEvent } = context, b = bindingEvent.payload;
+    check(c!.value.stageId === reservation.stageId && cost.reservationId === b.reservationId && reservation.reservationId === b.reservationId &&
+      cost.groupId === b.groupId && cost.allocationId === b.allocationId && same(cost.signedKey, b.signedKey));
+    this.#links(c!, bindingEvent, permitEvent, event);
+    const matches = c!.calculation.components.filter(v => this.#costId(v) === cost.costId); check(matches.length === 1); return structuredClone(matches[0]!);
+  }
+  #links(c: Captured, bindingEvent: Binding, permitEvent: CostVerificationContext["permitEvent"], boundary: Pick<BudgetLedgerEvent, "eventSeq" | "journalAnchor">) {
+    const b = bindingEvent.payload;
+    check(c.value.stageId === this.#manifest.stageId && c.value.bindingEventSeq === bindingEvent.eventSeq && c.value.permitEventSeq === (permitEvent?.eventSeq ?? null) &&
+      b.reservationId === `prepared-${c.prepared.request.requestSha256}` && b.groupId === c.prepared.groupId && b.allocationId === c.prepared.allocationId &&
+      same(b.signedKey, this.#budgetKey(c.prepared)) && bindingEvent.eventSeq < boundary.eventSeq && bindingEvent.journalAnchor.seq >= c.prepared.intentSeq &&
+      bindingEvent.journalAnchor.seq <= c.value.journalBefore.seq && c.seq <= boundary.journalAnchor.seq && c.value.observation.startedAtUtcMs >= parseUtc(bindingEvent.at));
+    this.#prefix(bindingEvent.journalAnchor); this.#prefix(boundary.journalAnchor);
+    if (permitEvent) {
+      check(permitEvent.payload.bindingEventSeq === bindingEvent.eventSeq && permitEvent.payload.reservationId === b.reservationId && same(permitEvent.payload.signedKey, b.signedKey) &&
+        permitEvent.eventSeq < boundary.eventSeq && permitEvent.journalAnchor.seq <= c.value.journalBefore.seq && c.value.observation.startedAtUtcMs >= parseUtc(permitEvent.at) &&
+        c.prepared.intentSeq <= permitEvent.payload.journalIntentAnchor.seq && permitEvent.payload.journalIntentAnchor.seq <= c.value.journalBefore.seq);
+      this.#prefix(permitEvent.journalAnchor); this.#prefix(permitEvent.payload.journalIntentAnchor);
+    }
+  }
+  #costId(c: VerifiedCost) { return `execution-cost-${digest([c.signedKey, c.component, c.externalCostId])}`; }
+  #anchor(): Anchor { this.#owned(); const s = this.#session!.journal.finiteSnapshot(this.#session!); return { seq: s.seq, prefixSha256: s.floor.sha256, observedAt: new Date(this.#now()).toISOString() }; }
+  #room(bytes = MAX_ARTIFACT) {
+    this.#owned(); const names = readdirSync(this.#o.evidenceDirectory).filter(n => n.startsWith(PREFIX));
+    check(names.length < 4096 && names.reduce((n, name) => n + Number(lstatSync(join(this.#o.evidenceDirectory, name)).size), 0) + MAX_ARTIFACT <= MAX_HISTORY);
+    // Never append an index that the cold loader cannot reopen. Orphan disk quota is a separate bound.
+    const indexedBytes = [...this.#captured.values()].reduce((n, c) => n + (this.#pinSizes.get(c.ref.path) ?? MAX_ARTIFACT), 0);
+    check(this.#captured.size < 1024 && indexedBytes + bytes <= 16 << 20 && this.#pinnedBytes + bytes <= 32 << 20 && this.#pins.size < 4096);
+    const journal = this.#session!.journal.finiteSnapshot(this.#session!); check(journal.seq < 499999 && journal.floor.bytes + 8192 <= MAX_HISTORY);
+  }
+  async #capture(value: Outcome): Promise<Captured> {
+    const outer = { schemaVersion: 1, kind: KIND, valueJson: JSON.stringify(value) }, bytes = jsonLine(outer); this.#room(bytes.length);
+    check(bytes.length <= MAX_ARTIFACT); const sha256 = byteHash(bytes), name = PREFIX + sha256 + ".json", ref = { path: join(this.#o.evidenceDirectory, name), sha256, kind: KIND };
+    const old = this.#captured.get(sha256); if (old) { check(same(old.value, value)); return old; }
+    // A file without its owned journal index remains an orphan; never adopt it after a crash.
+    publishJson(this.#o.evidenceDirectory, name, outer, true, () => this.#owned()); check(this.#artifact(ref).equals(bytes));
+    this.#session!.journal.append(PREFIX + sha256, KIND, "indexed", { artifact: ref });
+    this.#readJournal(); await this.#loadIndices(); this.#owned(); const captured = this.#captured.get(sha256); check(captured); return captured!;
+  }
+  async #stop(reason: string) {
+    this.#controls?.groups.revoke();
+    // A failed evidence write or expired read window must not suppress either stop attempt.
+    const work = this.#work; this.#work = undefined;
+    try {
+      let error: unknown;
+      try { if (this.#controls) await this.#controls.lifecycle.stop(reason, this.#anchor()); } catch (e) { error = e; }
+      try { this.#owned(); const p = this.#session!.ledger.verifiedProjection().projection, stage = p.stages.find(s => s.stageId === this.#manifest.stageId);
+        if (!stage?.stopped) this.#session!.ledger.append({ type: "stop-latched", campaignId: this.#manifest.campaignId, stageId: this.#manifest.stageId,
+          phase: "stop-normal", reasonCodes: [reason], anchor: this.#anchor() }, new Date(this.#now()).toISOString(), this.#anchor());
+      } catch (e) { error = e; }
+      if (error) return fail();
+    } finally { this.#work = work; }
+  }
+  async #book(captured: Captured, binding: Binding): Promise<string[]> {
+    const ids: string[] = [], session = this.#session!;
+    const prefix = session.ledger.verifiedProjection();
+    const permit = prefix.projection.events.find(e => e.payload.type === "submission-permitted" && e.payload.reservationId === binding.payload.reservationId);
+    check(!permit || permit.payload.type === "submission-permitted");
+    this.#links(captured, binding, (permit ?? null) as CostVerificationContext["permitEvent"], { eventSeq: prefix.head.eventSeq + 1, journalAnchor: this.#anchor() });
+    const risk = this.#risk(binding, captured.calculation, captured.value.observation);
+    if (risk) { await this.#stop(risk); if (risk === "execution-cost-conflict") return fail(); }
+    const history = session.ledger.verifiedProjection().projection.events;
+    if (captured.calculation.coverage === "complete") {
+      const calculatedIds = new Set(captured.calculation.components.map(c => this.#costId(c)));
+      if (history.some(e => e.payload.type === "cost-recognized" && e.payload.reservationId === binding.payload.reservationId && !calculatedIds.has(e.payload.cost.costId))) {
+        await this.#stop("execution-cost-conflict"); return fail();
+      }
+    }
+    for (const component of captured.calculation.components) {
+      this.#work?.();
+      this.#owned(); const p = session.ledger.verifiedProjection().projection, id = this.#costId(component), b = binding.payload;
+      const prior = p.events.filter(e => e.payload.type === "cost-recognized" && e.payload.cost.costId === id);
+      if (prior.length) {
+        const c = (prior[0]!.payload as Extract<BudgetLedgerEvent["payload"], { type: "cost-recognized" }>).cost;
+        const { externalCostId: _external, ...facts } = component;
+        if (!same({ signedKey: c.signedKey, component: c.component, nativeAsset: c.nativeAsset, chainId: c.chainId, decimals: c.decimals,
+          amountUnits: c.amountUnits, chargedUsd: c.chargedUsd, pricingStatus: c.pricingStatus }, facts) || c.reservationId !== b.reservationId) { await this.#stop("execution-cost-conflict"); return fail(); }
+        continue;
+      }
+      const reservation = p.record!.reservations.find(r => r.reservationId === b.reservationId); check(reservation && !reservation.releaseProof);
+      const { externalCostId: _external, ...facts } = component;
+      const cost: CostIdentity = { costId: id, reservationId: b.reservationId, groupId: b.groupId, allocationId: b.allocationId, ...facts, evidence: [captured.ref] };
+      session.ledger.append({ type: "cost-recognized", cost, reservationId: b.reservationId, priorRecognizedUsd: reservation!.recognizedCostUsd,
+        recognizedUsd: usdString(usd(reservation!.recognizedCostUsd) + usd(cost.chargedUsd)), remainingCeilingUsd: reservation!.outstandingUsd, recognizedReflectionProof: null },
+      new Date(this.#now()).toISOString(), this.#anchor()); ids.push(id);
+      const after = session.ledger.verifiedProjection().projection; if (after.violations.length) await this.#stop("execution-cost-budget-violation");
+    }
+    return ids;
+  }
+  /** Union stable components across partial observations BEFORE a write can fail; unknown coverage never erases facts. */
+  #risk(binding: Binding, calculation: ExecutionCostCalculation, observation: Outcome["observation"]): string | undefined {
+    type Facts = Omit<VerifiedCost, "externalCostId">;
+    const costs = new Map<string, Facts>(); let conflict = false;
+    const add = (id: string, facts: Facts) => { const old = costs.get(id); if (old && !same(old, facts)) conflict = true; else costs.set(id, facts); };
+    const addDerived = (c: VerifiedCost) => { const { externalCostId: _id, ...facts } = c; add(this.#costId(c), facts); };
+    for (const e of this.#session!.ledger.verifiedProjection().projection.events) if (e.payload.type === "cost-recognized" && e.payload.reservationId === binding.payload.reservationId) {
+      const c = e.payload.cost; add(c.costId, { signedKey: c.signedKey, component: c.component, nativeAsset: c.nativeAsset, chainId: c.chainId,
+        decimals: c.decimals, amountUnits: c.amountUnits, chargedUsd: c.chargedUsd, pricingStatus: c.pricingStatus });
+    }
+    for (const old of this.#captured.values()) if (old.value.bindingEventSeq === binding.eventSeq) {
+      old.calculation.components.forEach(addDerived); const a = old.value.observation, b = observation;
+      if (a.kind === "hl-order-observation.v1" && b.kind === a.kind) {
+        for (const f of a.fills) { const next = b.fills.find(x => x.oid === f.oid && x.tid === f.tid); if (!next) continue;
+          if (exact(f.sz) !== exact(next.sz) || exact(f.px) !== exact(next.px) || f.hash !== next.hash || f.time !== next.time || f.side !== next.side ||
+            f.fee !== undefined && next.fee !== undefined && (exact(f.fee) !== exact(next.fee) || f.feeToken !== next.feeToken)) conflict = true;
+        }
+      } else if (a.kind === "base-receipt-cost.v1" && b.kind === a.kind && a.receipt && b.receipt) {
+        if (!same(a.block && { number: a.block.number, hash: a.block.hash, index: a.block.transactionIndex }, b.block && { number: b.block.number, hash: b.block.hash, index: b.block.transactionIndex }) || a.receipt.outcome !== b.receipt.outcome) conflict = true;
+        for (const field of ["executionWei", "l1DataWei", "operatorWei", "totalWei"] as const) if (a.receipt[field] !== null && b.receipt[field] !== null && a.receipt[field] !== b.receipt[field]) conflict = true;
+      }
+    }
+    calculation.components.forEach(addDerived);
+    if (calculation.coverage === "complete") { const ids = new Set(calculation.components.map(c => this.#costId(c))); if ([...costs.keys()].some(id => !ids.has(id))) conflict = true; }
+    if (conflict) return "execution-cost-conflict";
+    if (binding.payload.ceilingUsd !== null && [...costs.values()].reduce((n, c) => n + usd(c.chargedUsd), 0n) > usd(binding.payload.ceilingUsd)) return "execution-cost-overrun";
+    return undefined;
+  }
+  /** Run between Engine ticks, after stop, and before any recovery send on restart. Never extends an action's permit. */
+  async reconcileStage(input: { notAfterUtcMs: number; signal?: AbortSignal }): Promise<FiniteOutcomeReport> {
+    if (this.#busy) return fail(); this.#busy = true;
+    const controller = new AbortController(), cancel = () => controller.abort(); let timer: ReturnType<typeof setTimeout> | undefined;
+    let signal: AbortSignal | undefined;
+    try {
+      const requested = input.notAfterUtcMs; signal = input.signal;
+      const mono = process.hrtime.bigint(), start = this.#now(), until = Math.min(requested, start + 120000);
+      check(Number.isSafeInteger(start) && Number.isSafeInteger(until) && until > start && (!signal || signal instanceof AbortSignal) && !signal?.aborted);
+      timer = setTimeout(cancel, until - start); signal?.addEventListener("abort", cancel, { once: true });
+      const active = () => !controller.signal.aborted && this.#now() >= start && this.#now() < until && process.hrtime.bigint() - mono < BigInt(until - start) * 1000000n;
+      this.#work = () => check(active());
+      this.#owned();
+      this.#readJournal(); await this.#loadIndices(); const original = this.#session!.ledger.verifiedProjection();
+      const groups = new Set(original.projection.events.flatMap(e => (e.payload.type === "group-reserved" || e.payload.type === "cleanup-reserve-converted") && e.payload.group.stageId === this.#manifest.stageId ? [e.payload.group.groupId] : []));
+      const seen = new Set<string>(), bindings = original.projection.events.filter((e): e is Binding => {
+        if (e.payload.type !== "allocation-bound" || !groups.has(e.payload.groupId) || seen.has(e.payload.reservationId)) return false;
+        seen.add(e.payload.reservationId); return true;
+      }); check(bindings.length <= 256);
+      const report: FiniteOutcomeReport = { schemaVersion: 1, kind: "finite-outcome-report.v1", stageId: this.#manifest.stageId,
+        throughLedgerSeq: original.head.eventSeq, entries: [], coverage: "complete" };
+      for (const binding of bindings) {
+        this.#owned(); const b = binding.payload, entry: FiniteOutcomeReport["entries"][number] = { reservationId: b.reservationId, keyKind: b.signedKey.kind, observation: null, newCostIds: [], gaps: [] };
+        report.entries.push(entry);
+        if (!active()) { entry.gaps.push("collection-deadline-or-abort"); continue; }
+        if (b.signedKey.kind !== "evm" && b.signedKey.kind !== "hl-order") { entry.gaps.push("setup-or-key-outcome-unsupported"); continue; }
+        const permit = original.projection.events.find(e => e.payload.type === "submission-permitted" && e.payload.reservationId === b.reservationId);
+        if (!permit) { entry.gaps.push("submission-permit-missing"); continue; }
+        // A crash between index and cost append must recover known costs even while both venues are offline.
+        const retained = [...this.#captured.values()].filter(c => c.value.bindingEventSeq === binding.eventSeq).sort((a, z) => a.seq - z.seq);
+        for (const c of retained) { entry.newCostIds.push(...await this.#book(c, binding)); entry.observation = c.ref; }
+        const ref = this.#rows.flatMap(e => (e.kind === "finite-prepared-base" || e.kind === "finite-hl-prepared.v1") ? [e.data.artifact as Artifact] : [])
+          .find(r => { let v = JSON.parse(this.#artifact(r).toString("utf8")); if (typeof v.valueJson === "string") v = JSON.parse(v.valueJson); return `prepared-${v.request?.requestSha256}` === b.reservationId; });
+        check(ref); const prepared = await this.#prepared(ref!); check(same(this.#budgetKey(prepared), b.signedKey) && prepared.groupId === b.groupId && prepared.allocationId === b.allocationId);
+        this.#owned(); const before = this.#session!.journal.finiteSnapshot(this.#session!), ledgerBefore = this.#session!.ledger.verifiedProjection().head;
+        let observation: Outcome["observation"];
+        try {
+          this.#room();
+          if (prepared.request.kind === "prepared-evm-request.v1" && prepared.key.kind === "baseTx") observation = await this.#receipts.observe(prepared.request, prepared.key, { minimumConfirmations: 1, signal: controller.signal });
+          else { check(this.#orders && prepared.key.kind === "hlOrder"); if (prepared.key.kind !== "hlOrder" || !this.#orders) return fail();
+            observation = await this.#orders.observe(prepared.key, { notAfterUtcMs: until, signal: controller.signal }); this.#orders.resolve(observation); }
+        } catch { entry.gaps.push("source-observation-unavailable"); continue; }
+        this.#owned(); check(equal(before, this.#session!.journal.finiteSnapshot(this.#session!)) && equal(ledgerBefore, this.#session!.ledger.verifiedProjection().head));
+        if (!active()) { entry.gaps.push("collection-deadline-or-abort"); continue; }
+        const risk = this.#risk(binding, this.#calculate(prepared, observation), observation);
+        if (risk) this.#controls?.groups.revoke();
+        let captured: Captured;
+        try { captured = await this.#capture({ stageId: this.#manifest.stageId, manifestSha256: this.#o.manifest.sha256, prepared: ref!, keyJson: JSON.stringify(prepared.key),
+          bindingEventSeq: binding.eventSeq, permitEventSeq: permit.eventSeq, journalBefore: { seq: before.seq, floor: before.floor }, observation }); }
+        finally { if (risk) await this.#stop(risk); }
+        if (risk === "execution-cost-conflict") return fail();
+        entry.observation = captured.ref; entry.gaps.push(...captured.calculation.gaps); entry.newCostIds.push(...await this.#book(captured, binding));
+        if (prepared.request.kind === "prepared-evm-request.v1" && ["executor-open", "executor-close"].includes(prepared.request.builder?.terms.kind ?? "")) entry.gaps.push("base-swap-economics-unreconciled");
+      }
+      report.coverage = report.entries.some(e => e.gaps.length) ? "partial" : "complete";
+      if (!active()) { report.coverage = "partial"; for (const e of report.entries) e.gaps.push("collection-deadline-or-abort"); }
+      return frozen(report);
+    } catch { return fail(); }
+    finally { this.#work = undefined; this.#busy = false; cancel(); signal?.removeEventListener("abort", cancel); if (timer) clearTimeout(timer); }
+  }
+}
+Object.freeze(FiniteOutcomeCollector.prototype);
