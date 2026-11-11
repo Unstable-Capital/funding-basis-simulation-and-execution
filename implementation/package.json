@@ -34,7 +34,7 @@
     "test:matrix": "node --import tsx --import '#test-tmp' --test 'test/matrix/*.test.ts'",
     "test:fork": "node --import tsx --import '#test-tmp' --test --test-concurrency=6 'test/fork/*.test.ts'",
     "test:fork:engine": "node --import tsx --import '#test-tmp' --test --test-concurrency=6 'test/fork/engine.*.fork.test.ts'",
-    "test:fork:commands": "node --import tsx --import '#test-tmp' --test --test-concurrency=6 'test/fork/{bridge-command,close,daemon,deploy,open,rehearsal-nonce,rehearse,report-watch,start-rewind,startup}.fork.test.ts'",
+    "test:fork:commands": "node --import tsx --import '#test-tmp' --test --test-concurrency=6 'test/fork/{bridge-command,close,daemon,deploy,evm-reconciliation,open,rehearsal-nonce,rehearse,report-watch,start-rewind,startup}.fork.test.ts'",
     "test:fork:venues": "node --import tsx --import '#test-tmp' --test --test-concurrency=6 'test/fork/{bridge,bridge-lane-boundary,deposits,executor,executor.base,executor.resize,long,monitor,morpho,morpho.gas,price,snapshot,submission-admission,txlane}.fork.test.ts'",
     "test:testnet": "node --import tsx --import '#test-tmp' --test --test-concurrency=1 'test/testnet/*.test.ts'",
     "test:cross:diagnostics": "node --import tsx --import '#test-tmp' --test --test-concurrency=1 --test-name-pattern='C1/C3/C8|C2:' 'test/testnet/cross-margin.testnet.test.ts'",

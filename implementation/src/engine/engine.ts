@@ -335,12 +335,16 @@ class EpisodeEngine implements Engine {
     });
   }
 
-  reconcile(): Promise<ReconciliationResult> {
+  reconcile(options?: { evm: SettlementMode }): Promise<ReconciliationResult> {
+    if (options !== undefined && (!options || typeof options !== "object" || Array.isArray(options) || Object.keys(options).length !== 1 || !Object.hasOwn(options, "evm")))
+      throw new Error("invalid_reconciliation_options");
+    const evm = options === undefined ? "observe" : options.evm;
+    checkSettlementMode(evm);
     return this.exclusive(() => withTelemetry({ log: this.d.log }, async () => {
       const keys: ReconciliationResult["keys"] = [];
       for (const id of this.log.openIds()) {
         const ep = this.log.load(id);
-        for (const open of ep.open) keys.push({ episode: id, step: open.step, intent: open.intent, settlement: await this.settleKey(ep, open, "observe") });
+        for (const open of ep.open) keys.push({ episode: id, step: open.step, intent: open.intent, settlement: await this.settleKey(ep, open, open.key.kind === "baseTx" ? evm : "observe") });
       }
       await this.pollTransfers("observe");
       return { keys, unresolvedKeys: this.log.openIds().flatMap(id => this.log.load(id).open),

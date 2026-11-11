@@ -884,8 +884,8 @@ export interface Engine {
    * not found, does a new attempt sign anew (a restarted process fences the journaled nonce instead).
    */
   tick(goal: Goal, settlementMode?: SettlementMode): Promise<TickResult>;
-  /** Only reconcile existing requests/transfers. Never plans, retires an episode or starts a new action. */
-  reconcile(): Promise<ReconciliationResult>;
+  /** Observe existing requests/transfers by default; explicit EVM activity may replay/cancel existing keys only. Never plans or retires an episode. */
+  reconcile(options?: { evm: SettlementMode }): Promise<ReconciliationResult>;
   /** Journal-only handover after stop/reconciliation. Never settles, reads a venue or submits cleanup itself. */
   prepareFlat(): Promise<FlatPreparation>;
 }
