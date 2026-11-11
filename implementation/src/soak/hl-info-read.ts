@@ -4,27 +4,23 @@ import { configHash } from "../engine/types.ts";
 
 export type HlInfoMethod = "userRole" | "userAbstraction" | "clearinghouseState" | "spotClearinghouseState" |
   "activeAssetData" | "metaAndAssetCtxs" | "userFees" | "frontendOpenOrders";
+type ReadMethod = HlInfoMethod | "orderStatus" | "userFillsByTime";
 export interface HlInfoReadRecord {
-  ordinal: number; method: HlInfoMethod; requestSha256: string; responseSha256: string; responseBytes: number;
+  ordinal: number; method: ReadMethod; requestSha256: string; responseSha256: string; responseBytes: number;
   startedAtUtcMs: number; completedAtUtcMs: number; startedAtMonotonicNs: string; completedAtMonotonicNs: string;
 }
-export function hlInfoReader(o: { network: "mainnet" | "testnet"; user: string; coin: string; signal: AbortSignal;
-  now(): number; current(): void; perReadTimeoutMs: number; dispatch: typeof fetch }) {
+interface ReadOptions { network: "mainnet" | "testnet"; user: string; signal: AbortSignal;
+  now(): number; current(): void; perReadTimeoutMs: number; dispatch: typeof fetch }
+/** Module-private HTTP machinery; public factories construct only the supported read requests. */
+function boundedReader(o: ReadOptions, maxReads: number) {
   const url = o.network === "mainnet" ? "https://api.hyperliquid.xyz/info" : "https://api.hyperliquid-testnet.xyz/info";
   let count = 0, totalBytes = 0;
   const records: HlInfoReadRecord[] = [];
-  return { records, read: async (method: HlInfoMethod): Promise<unknown> => {
+  return { records, read: async (request: { type: ReadMethod; [key: string]: unknown }): Promise<unknown> => {
     o.current();
     const ordinal = count++;
-    if (count > 9) throw Error("hl-source:request-limit");
-    let request: Record<string, unknown>;
-    switch (method) {
-      case "metaAndAssetCtxs": request = { type: method, dex: "" }; break;
-      case "clearinghouseState": case "frontendOpenOrders": request = { type: method, user: o.user, dex: "" }; break;
-      case "activeAssetData": request = { type: method, user: o.user, coin: o.coin }; break;
-      case "userRole": case "userAbstraction": case "spotClearinghouseState": case "userFees": request = { type: method, user: o.user }; break;
-      default: throw Error("hl-source:unsupported-read");
-    }
+    if (count > maxReads) throw Error("hl-source:request-limit");
+    const method = request.type;
     const startedAtUtcMs = o.now(), startedAtMonotonicNs = String(process.hrtime.bigint());
     let latestUtc = startedAtUtcMs;
     const controller = new AbortController(), abort = () => controller.abort();
@@ -67,4 +63,29 @@ export function hlInfoReader(o: { network: "mainnet" | "testnet"; user: string; 
       if (reader) { void reader.cancel().catch(() => {}); try { reader.releaseLock(); } catch { /* A late cancelled read owns its lock until it settles. */ } }
       else if (responseBody) void responseBody.cancel().catch(() => {}); }
   } };
+}
+
+export function hlInfoReader(o: ReadOptions & { coin: string }) {
+  const source = boundedReader(o, 9);
+  return { records: source.records, read: (method: HlInfoMethod): Promise<unknown> => {
+    switch (method) {
+      case "metaAndAssetCtxs": return source.read({ type: method, dex: "" });
+      case "clearinghouseState": case "frontendOpenOrders": return source.read({ type: method, user: o.user, dex: "" });
+      case "activeAssetData": return source.read({ type: method, user: o.user, coin: o.coin });
+      case "userRole": case "userAbstraction": case "spotClearinghouseState": case "userFees": return source.read({ type: method, user: o.user });
+      default: throw Error("hl-source:unsupported-read");
+    }
+  } };
+}
+
+export function hlOrderInfoReader(o: ReadOptions & { cloid: string; maxPages: number }) {
+  if (!/^0x[0-9a-f]{32}$/i.test(o.cloid) || !Number.isSafeInteger(o.maxPages) || o.maxPages < 1 || o.maxPages > 8) throw Error("hl-source:unsupported-read");
+  const source = boundedReader(o, o.maxPages + 2);
+  return { records: source.records,
+    status: () => source.read({ type: "orderStatus", user: o.user, oid: o.cloid }),
+    fills: (startTime: number, endTime: number) => {
+      if (!Number.isSafeInteger(startTime) || startTime < 0 || !Number.isSafeInteger(endTime) || endTime < startTime) throw Error("hl-source:unsupported-read");
+      return source.read({ type: "userFillsByTime", user: o.user, startTime, endTime, aggregateByTime: false, reversed: false });
+    },
+  };
 }

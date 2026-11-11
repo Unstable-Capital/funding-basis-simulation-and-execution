@@ -94,7 +94,7 @@ export async function lookHlOrder(key: HlOrderKey, d: HlKeyDeps, mode: Settlemen
     return { settlement: { status: "pending", note: "unrecognized order lookup is not absence evidence" } };
   }
   if (st.status === "order") {
-    if (mode === "observe" && (!TERMINAL_ORDER_STATUSES.has(st.venueStatus) || !Number.isFinite(st.filled) || !Number.isFinite(st.origSize) || st.origSize <= 0 || st.filled < 0 || st.filled > st.origSize ||
+    if (mode === "observe" && (!isTerminalHlOrderStatus(st.venueStatus) || !Number.isFinite(st.filled) || !Number.isFinite(st.origSize) || st.origSize <= 0 || st.filled < 0 || st.filled > st.origSize ||
         st.cloid?.toLowerCase() !== key.cloid.toLowerCase() || st.side !== key.side || quantity(key.size) === undefined || quantity(key.size) !== quantity(String(st.origSize)) ||
         !Number.isSafeInteger(st.oid) || st.oid < 0 || !Number.isSafeInteger(st.timestamp) || st.timestamp < 0)) {
       return { settlement: { status: "pending", note: "order identity, quantity or terminal outcome is not established; observation retains its key" }, found: true };
@@ -259,3 +259,5 @@ const TERMINAL_ORDER_STATUSES = new Set([
   "marketOrderNoLiquidityRejected", "positionIncreaseAtOpenInterestCapRejected", "positionFlipAtOpenInterestCapRejected", "tooAggressiveAtOpenInterestCapRejected",
   "openInterestIncreaseRejected", "insufficientSpotBalanceRejected", "oracleRejected", "perpMaxPositionRejected", "tooManyOpenOrdersRejected",
 ]);
+/** Shared pinned-SDK classification; callers cannot mutate the internal status set. */
+export const isTerminalHlOrderStatus = (value: unknown): value is string => typeof value === "string" && TERMINAL_ORDER_STATUSES.has(value);
