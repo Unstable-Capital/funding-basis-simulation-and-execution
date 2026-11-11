@@ -102,6 +102,7 @@
  * that halts on a transfer marked CHECK MANUALLY or a venue it cannot read restores the hedge (L2) before it stops
  * (haltHedged); 8 noProgress() (a hedge restore that keeps failing too, on a shorter back-off).
  */
+import { baseFlatReadback, type BaseFlatReadback } from "../exec/actions.ts";
 import { HL_WITHDRAW_RESERVE_USD, maxWithdrawalUsd } from "../bridge/hypercore.ts";
 import { randomUUID } from "node:crypto";
 import { diagnosticClock, navReadQualification, observedStrategyNav, type NavReadWindow } from "../log/strategy-nav.ts";
@@ -207,7 +208,7 @@ const POLL: Pick<ActionContext, "record" | "settled" | "fault" | "urgent"> = {
 };
 
 type Outcome =
-  | { kind: "done"; expect: LegState; transferId?: string }
+  | { kind: "done"; expect: LegState; transferId?: string; baseFlatReadback?: BaseFlatReadback }
   | { kind: "failed"; rung: Rung }
   /** A new emergency appeared during the step's retries: it re-plans the episode (a pre-emption, not a rung). */
   | { kind: "preempted"; emergency: EpisodePlan }
@@ -833,6 +834,7 @@ class EpisodeEngine implements Engine {
      */
     let restoring: string | undefined;
     // While restoring, only L2's own escalation goes on: any other rung halts (a halted episode's goal is never re-planned).
+    let flatReadback: { readback: BaseFlatReadback; planBase: number } | undefined;
     const climb = (e: EpisodeState, index: number | undefined, rung: Rung): TickResult | undefined =>
       restoring && rung.level !== "L0" && rung.level !== "L5" && !(rung.level === "L2" && unhedged(this.snap!.policy, this.d.policy.maxNetDeltaRatio))
         ? this.finish("halted", e.id, `${restoring}; the hedge restore stopped at ${rung.level}: ${rung.reason}`)
@@ -875,8 +877,10 @@ class EpisodeEngine implements Engine {
         if (order.some(x => x.step.kind === "resizeLong") || ep.open.some(x => x.key.kind === "baseTx"))
           return this.finish("waiting", ep.id, "Base cleanup must settle before flat can continue");
         const base = this.baseFlatState(snap);
-        if (base === "unproved") return this.finish("waiting", ep.id, "flat requires a fresh raw-zero Base reading before short close or completion");
+        const followKnownClose = next?.step.kind === "resizeShort" && next.step.size === 0 && this.canFollowBaseFlat(ep, snap, flatReadback);
+        if (base === "unproved" && !followKnownClose) return this.finish("waiting", ep.id, "flat requires a fresh raw-zero Base reading before short close or completion");
         if (base === "residue") {
+          flatReadback = undefined;
           const r = climb(ep, next?.index, { level: "L1", reason: "flat Base boundary still has raw collateral or debt; replan cleanup" });
           if (r) return r;
           expect = undefined;
@@ -948,7 +952,10 @@ class EpisodeEngine implements Engine {
           continue;
         }
       }
-      const out = await this.runStep(ep, next.index, next.step);
+      const fallback = flatReadback;
+      flatReadback = undefined; // One immediate following step only; never reuse across replan or another action.
+      const out = await this.runStep(ep, next.index, next.step, fallback);
+      if (out.kind === "done" && out.baseFlatReadback) flatReadback = { readback: out.baseFlatReadback, planBase: ep.planBase };
       if (out.kind === "held") {
         // As for an ordinary failed rung, restore/judge on the venues now, never the pre-attempt snapshot.
         await this.reread(ep.id);
@@ -1161,12 +1168,19 @@ class EpisodeEngine implements Engine {
    * number (a new cloid) and its amount from that reading; a failure is journaled with its class, then nextRung picks
    * L0 (retry after its delay, or a partial fill's remainder) or hands the rung back.
    */
-  private async runStep(start: EpisodeState, index: number, step: Step): Promise<Outcome> {
+  private async runStep(start: EpisodeState, index: number, step: Step, fallback?: { readback: BaseFlatReadback; planBase: number }): Promise<Outcome> {
     let ep = start;
     let attempt = this.nextAttempt(ep, index);
     // L2's time limit, from when the hedge broke (journaled: a restart keeps it).
     const deadline = ep.l2Since !== undefined ? ep.l2Since + this.d.engine.maxUnhedgedSeconds * 1000 : undefined;
+    const flatBoundary = (): Outcome | undefined => {
+      if (ep.plan.kind !== "flat" || step.kind !== "resizeShort" || step.size !== 0) return;
+      const base = this.baseFlatState(this.snap!);
+      if (base === "residue") return { kind: "failed", rung: { level: "L1", reason: "fresh Base residue before flat short attempt" } };
+      if (base === "unproved" && !this.canFollowBaseFlat(ep, this.snap!, fallback)) return { kind: "held", reason: "raw Base flat readback unavailable or expired before short attempt" };
+    };
     for (let retries = 0, remainders = 0; ; attempt++) {
+      const beforeAdmission = flatBoundary(); if (beforeAdmission) return beforeAdmission;
       // After plan fitness/bridge prequote, and again on every retry. A denial must escape the venue-error
       // ladder: neither a new economic attempt nor automatic recovery may spend an unreserved remainder.
       if (this.d.groupAdmission) {
@@ -1178,6 +1192,7 @@ class EpisodeEngine implements Engine {
           sequence() === request.journalSequence && configHash(this.log.load(ep.id)) === configHash(request.episode) &&
           configHash(this.snap) === configHash(request.snapshot) && configHash(this.d.config) === ep.configHash);
       }
+      const afterAdmission = flatBoundary(); if (afterAdmission) return afterAdmission;
       const snap = this.snap!;
       const urgent = this.urgent(ep);
       const pre = preOf(snap);
@@ -1211,7 +1226,8 @@ class EpisodeEngine implements Engine {
         const expect = this.stepExpect(this.log.load(ep.id), index);
         this.confirm(step, res.observed, expect);
         if (STEP_VENUE[step.kind] === "hl") this.hlExpect = hlFields(Object.keys(res.observed).length > 0 ? res.observed : expect);
-        return { kind: "done", expect, ...(res.transferId && { transferId: res.transferId }) };
+        const rawFlat = ep.plan.kind === "flat" && step.kind === "resizeLong" && step.collateral === 0 ? baseFlatReadback(res, { episode: start.id, step: index, attempt }) : undefined;
+        return { kind: "done", expect, ...(res.transferId && { transferId: res.transferId }), ...(rawFlat && { baseFlatReadback: rawFlat }) };
       }
       const cls = res ? (res.kind === "partial" ? "partial" : "stale") : err!.failure;
       const error = res ? (res.kind === "partial" ? "filled short of the target" : "the venue no longer shows ctx.pre: nothing was done") : err!.message;
@@ -1608,6 +1624,15 @@ class EpisodeEngine implements Engine {
    * reached; not an L1's hedge first, after which the goal was re-planned: episode.ts `rewind`): then `aborted`
    * (`aborted:drill` when a drill caused it), so a goal that keeps failing trips the breaker.
    */
+  private canFollowBaseFlat(ep: EpisodeState, snap: EngineSnapshot, fallback?: { readback: BaseFlatReadback; planBase: number }): boolean {
+    if (!fallback || fallback.planBase !== ep.planBase || fallback.readback.episode !== ep.id || this.stale !== undefined || snap.down.base === undefined || snap.down.hl !== undefined) return false;
+    const p = snap.balances?.lendingPosition, wallet = snap.policy.walletCollateral;
+    if (!p || ![p.collateral, p.debt, p.borrowShares].every(x => typeof x === "bigint" && x >= 0n) || typeof wallet !== "number" || !Number.isFinite(wallet) || wallet < 0) return false;
+    const elapsed = this.d.now() - fallback.readback.startedAt, mono = process.hrtime.bigint() - fallback.readback.startedMonotonicNs;
+    const limit = this.d.engine.maxUnhedgedSeconds * 1000;
+    return elapsed >= 0 && elapsed <= limit && mono >= 0n && mono <= BigInt(limit) * 1000000n && !ep.open.some(x => x.key.kind === "baseTx");
+  }
+
   private baseFlatState(snap: EngineSnapshot): "flat" | "residue" | "unproved" {
     const p = snap.balances?.lendingPosition, wallet = snap.policy.walletCollateral;
     if (!p || this.stale !== undefined || snap.down.base !== undefined || typeof wallet !== "number" || !Number.isFinite(wallet) || wallet < 0 ||

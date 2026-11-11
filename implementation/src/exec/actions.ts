@@ -73,6 +73,14 @@ import { awaitHlOrder, hlGiveUpAt, settleOrder, settleSigned, type HlKeyDeps, ty
 import { baseLegs, casMismatches, fundingPayment, fundingSlack, hlLegs, hlShows, hoursCrossed, journaledBlock, pollHl, readHl, type BaseReading, type BaseReads, type HlReading, type PollDeps } from "./snapshot.ts";
 import { sleep } from "../time.ts";
 
+// A raw-zero reading from this process's actual full-close action, never reconstructed from a done row.
+export type BaseFlatReadback = Readonly<{ episode: string; step: number; attempt: number; block: number; startedAt: number; startedMonotonicNs: bigint }>;
+const flatReadbacks = new WeakMap<object, BaseFlatReadback>();
+export function baseFlatReadback(result: ActionResult, origin: Pick<ActionContext, "episode" | "step" | "attempt">): BaseFlatReadback | undefined {
+  const proof = flatReadbacks.get(result);
+  return proof && proof.episode === origin.episode && proof.step === origin.step && proof.attempt === origin.attempt ? proof : undefined;
+}
+
 /** The lending leg: TxLane for every transaction, the resize API for the long, borrow and repay calls, pinned reads. */
 export interface BaseSide {
   lane: TxLane;
@@ -317,13 +325,14 @@ class JournaledActions implements Actions {
   /** Full cleanup is explicit: no ordinary trade/dust shortcut and no inferred completion. */
   private async ensureBaseFlat(ctx: ActionContext): Promise<ActionResult> {
     const b = this.need(this.d.base, "Base"), K = "resizeLong";
+    const start = { startedAt: this.now(), startedMonotonicNs: process.hrtime.bigint() };
     try {
       this.fire(ctx, `before:${K}.quote`);
       const r = await this.readBase(), stale = this.stale(ctx, baseLegs(r, this.d.market), { collateralUnit: 1 / 10 ** this.d.market.collateral.decimals });
       if (stale) return stale;
       const { collateral, debt, borrowShares } = r.position;
       if ((debt === 0n) !== (borrowShares === 0n)) throw new ActionError("refused", "full Base close: inconsistent debt/share reading");
-      if (this.baseFlat(r)) return this.baseDone(r);
+      if (this.baseFlat(r)) return this.#flatDone(this.baseDone(r), r, ctx, start);
       let calls: Call[] = [], sale = r.walletCollateral, required: bigint | null = null;
       try {
         if (collateral > 0n && debt > 0n) {
@@ -358,7 +367,7 @@ class JournaledActions implements Actions {
       bindExecutionSizing(calls, { kind: "base-flat-sizing.v1", sourceBlock: r.block, positionCollateral: String(collateral),
         walletCollateral: String(r.walletCollateral), debt: String(debt), borrowShares: String(borrowShares), walletLoan: String(r.walletLoan),
         oraclePrice: String(r.oraclePrice), walletSale: String(sale), fullRepaymentRequired: required === null ? null : String(required) });
-      return await withTelemetry({ oracle: r.oracle }, () => this.sendCalls(K, calls, ctx, true));
+      return await withTelemetry({ oracle: r.oracle }, () => this.sendCalls(K, calls, ctx, start));
     } catch (err) { throw this.failure(err); }
   }
 
@@ -591,7 +600,7 @@ class JournaledActions implements Actions {
   }
 
   /** Send the calls in order through TxLane, one key each, each settled before the next; then read back at the last receipt's block. */
-  private async sendCalls(K: BaseStepKind, calls: Call[], ctx: ActionContext, requireFlat = false): Promise<ActionResult> {
+  private async sendCalls(K: BaseStepKind, calls: Call[], ctx: ActionContext, requireFlat?: { startedAt: number; startedMonotonicNs: bigint }): Promise<ActionResult> {
     const b = this.need(this.d.base, "Base");
     let costWei = 0n;
     let block = 0;
@@ -622,7 +631,14 @@ class JournaledActions implements Actions {
     if (requireFlat && !r) throw new ActionError("unknown", "Base close receipts are known but raw flat readback is unavailable", { costUsd });
     if (requireFlat && r && !this.baseFlat(r)) throw new ActionError("diverged", "Base close left raw collateral or debt; fresh cleanup required", { observed: baseLegs(r, this.d.market), costUsd });
     if (!r) return { kind: "done", observed: {}, prices: { block, ts: this.now() }, costUsd };
-    return { kind: "done", observed: baseLegs(r, this.d.market), prices: { oracle: r.oracle, block: r.block, ts: this.now() }, costUsd };
+    const result: ActionResult = { kind: "done", observed: baseLegs(r, this.d.market), prices: { oracle: r.oracle, block: r.block, ts: this.now() }, costUsd };
+    return requireFlat ? this.#flatDone(result, r, ctx, requireFlat) : result;
+  }
+
+  #flatDone(result: ActionResult, reading: BaseReading, ctx: ActionContext, start: { startedAt: number; startedMonotonicNs: bigint }): ActionResult {
+    if (reading.position.collateral !== 0n || reading.position.debt !== 0n || reading.position.borrowShares !== 0n || reading.walletCollateral !== 0n) throw new Error("raw Base flat proof requires exact zero");
+    flatReadbacks.set(result, Object.freeze({ episode: ctx.episode, step: ctx.step, attempt: ctx.attempt, block: reading.block, ...start }));
+    return result;
   }
 
   /**
