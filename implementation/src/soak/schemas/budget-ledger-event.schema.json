@@ -488,6 +488,40 @@
           "properties": {
             "type": {
               "enum": [
+                "reservation-outcome-proved"
+              ]
+            },
+            "reservationId": {
+              "type": "string",
+              "pattern": "^[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,127}$"
+            },
+            "signedKey": {
+              "$ref": "#/$defs/ActionKey"
+            },
+            "outcome": {
+              "enum": [
+                "applied",
+                "not-applied"
+              ]
+            },
+            "proof": {
+              "$ref": "#/$defs/Artifact"
+            }
+          },
+          "required": [
+            "type",
+            "reservationId",
+            "signedKey",
+            "outcome",
+            "proof"
+          ]
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "type": {
+              "enum": [
                 "reservation-released"
               ]
             },

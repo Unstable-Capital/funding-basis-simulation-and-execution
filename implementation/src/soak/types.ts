@@ -608,6 +608,12 @@ export type BudgetLedgerEvent = {
   "priorLedgerDigest": string;
   "stateAnchor": Anchor;
 } | {
+  "type": "reservation-outcome-proved";
+  "reservationId": string;
+  "signedKey": ActionKey;
+  "outcome": "applied" | "not-applied";
+  "proof": Artifact;
+} | {
   "type": "reservation-released";
   "reservationId": string;
   "signedKey": (ActionKey | null);

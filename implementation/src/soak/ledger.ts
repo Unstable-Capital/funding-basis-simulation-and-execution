@@ -12,7 +12,7 @@ import type { Journal } from "../state/journal.ts";
 import { boundedCanonicalJson as canonicalJson, CONTRACT_LIMITS, parseContract, parseContractBytes } from "./contracts.ts";
 import { parseUtc, signedUsd, usd, usdString } from "./primitives.ts";
 import type { ActionKey, Anchor, Artifact, BudgetLedgerEvent, BudgetLedgerRecord, CostIdentity, GroupReservation, ImportedSpend, Ledger, NativeLiability, NativeReserve, ProcessIdentity, Reservation, RunManifest } from "./types.ts";
-import type { CostVerificationContext, GroupProof, LedgerHead, LedgerPayload, LedgerProjection, LedgerReplayOptions, LedgerReplayCursor, LedgerStage, ReservationProof, VerifiedCost, VerifiedLedgerProjection } from "./ledger-types.ts";
+import type { CostVerificationContext, OutcomeVerificationContext, VerifiedActionOutcome, GroupProof, LedgerHead, LedgerPayload, LedgerProjection, LedgerReplayOptions, LedgerReplayCursor, LedgerStage, ReservationProof, VerifiedCost, VerifiedLedgerProjection } from "./ledger-types.ts";
 export type { LedgerPayload, LedgerProjection, LedgerReplayOptions, ReservationProof, GroupProof, VerifiedCost } from "./ledger-types.ts";
 import { assertFiniteSession, type FiniteStorageSession } from "./finite-storage.ts";
 import { fileFloor, publishJson, type FileFloor } from "./finite-storage-io.ts";
@@ -77,6 +77,7 @@ function requestKey(p: LedgerPayload): string | undefined {
     case "allocation-bound": return `binding:${p.reservationId}`;
     case "submission-permitted": return `permit:${p.permitId}`;
     case "cost-recognized": return `cost:${p.cost.costId}`;
+    case "reservation-outcome-proved": return `outcome:${p.reservationId}`;
     case "reservation-released": return `release:${p.reservationId}`;
     default: return undefined;
   }
@@ -233,9 +234,14 @@ function reserveGroup(s: State, g: GroupReservation, e: BudgetLedgerEvent, conve
   }
 }
 
+function proofResult(value: unknown): unknown {
+  if (nodeTypes.isPromise(value)) { void value.catch(() => {}); return fail("proof verifier must complete synchronously"); }
+  return JSON.parse(canonicalJson(value));
+}
 function facts(s: State, r: Bound, proof: Artifact, kind: "cost-reflection" | "reservation-release", e: BudgetLedgerEvent, o: LedgerReplayOptions): ReservationProof {
   check(o.verifyProof, "settlement needs an execution proof verifier");
-  const f = JSON.parse(canonicalJson(o.verifyProof({ kind, event: clone(e), reservation: clone(r.reservation) }, bytesOf(proof, o)))) as ReservationProof | GroupProof;
+  const f = proofResult(o.verifyProof({ kind, event: clone(e), reservation: clone(r.reservation) }, bytesOf(proof, o))) as ReservationProof | GroupProof | VerifiedActionOutcome;
+  check(!("kind" in f), "outcome-only facts cannot prove financial release or reflection");
   check("reservationId" in f && f.reservationId === r.reservation.reservationId && f.economicCostIdentity === r.reservation.economicCostIdentity && same(f.signedKey, r.reservation.signedKey), "settlement proof identity mismatch");
   unique(f.costIds, "proof cost IDs"); unique(f.nativeUnused.map(nativeKey), "proof native unused");
   for (const id of f.costIds) check(s.costs.get(id)?.reservationId === f.reservationId, "proof references another/unknown cost");
@@ -445,6 +451,21 @@ function apply(s: State, e: BudgetLedgerEvent, o: LedgerReplayOptions): void {
       r.reservation.evidence.push(...clone(c.evidence)); r.reservation.updatedAt = e.at;
       if (r.reservation.ceilingUsd !== null && usd(p.recognizedUsd) > usd(r.reservation.ceilingUsd)) s.violations.add("actual-cost-overrun"); break;
     }
+    case "reservation-outcome-proved": {
+      const r = reservationOf(s, p.reservationId);
+      check(r.binding && r.permit && !r.released && same(p.signedKey, r.reservation.signedKey), "outcome needs the original bound permitted key");
+      const bindingEvent = s.requests.get(`binding:${p.reservationId}`), permitEvent = s.requests.get(`permit:${r.permit.permitId}`);
+      check(bindingEvent?.payload.type === "allocation-bound" && bindingEvent.eventSeq === r.reservation.bindingEventSeq && bindingEvent.eventSeq < e.eventSeq &&
+        permitEvent?.payload.type === "submission-permitted" && permitEvent.eventSeq < e.eventSeq, "missing original outcome binding or permit");
+      check(o.verifyProof, "outcome needs an execution proof verifier");
+      const context = clone({ bindingEvent, permitEvent, knownCosts: r.costs }) as OutcomeVerificationContext;
+      const verified = proofResult(o.verifyProof({ kind: "reservation-outcome", event: clone(e), reservation: clone(r.reservation) }, bytesOf(p.proof, o), context)) as VerifiedActionOutcome;
+      check(same(verified, { kind: "verified-action-outcome.v1", reservationId: r.reservation.reservationId,
+        economicCostIdentity: r.reservation.economicCostIdentity, signedKey: r.reservation.signedKey, outcome: p.outcome }), "terminal outcome proof mismatch");
+      check(!["applied", "not-applied"].includes(r.reservation.actionOutcome) || r.reservation.actionOutcome === p.outcome, "contradicting final action outcome");
+      // No fee observation, reflection, release, native mutation or new dispatch entitlement.
+      r.reservation.actionOutcome = p.outcome; break;
+    }
     case "reservation-released": {
       const r = reservationOf(s, p.reservationId); check(!r.released && same(p.signedKey, r.reservation.signedKey), "release identity mismatch");
       const f = facts(s, r, p.proof, "reservation-release", e, o);
@@ -462,7 +483,8 @@ function apply(s: State, e: BudgetLedgerEvent, o: LedgerReplayOptions): void {
     }
     case "group-closed": {
       const g = groupOf(s, p.groupId); check(!g.closed && o.verifyProof, "group close needs verified unused-allocation proof");
-      const f = JSON.parse(canonicalJson(o.verifyProof({ kind: "group-close", event: clone(e), group: clone(g.value) }, bytesOf(p.proof, o)))) as ReservationProof | GroupProof;
+      const f = proofResult(o.verifyProof({ kind: "group-close", event: clone(e), group: clone(g.value) }, bytesOf(p.proof, o))) as ReservationProof | GroupProof | VerifiedActionOutcome;
+      check(!("kind" in f), "outcome-only facts cannot close a group");
       check("groupId" in f && f.groupId === p.groupId && same([...f.neverBoundAllocationIds].sort(), [...p.releasedUnboundAllocationIds].sort()) && same([...f.retainedReservationIds].sort(), [...p.retainedReservationIds].sort()), "group close proof mismatch");
       unique(p.releasedUnboundAllocationIds, "group release IDs"); unique(p.retainedReservationIds, "group retained IDs");
       for (const id of p.releasedUnboundAllocationIds) {
@@ -781,7 +803,7 @@ export class BudgetLedger {
         }
         eventBytes.set(id, bytes); return bytes;
       },
-      ...(original.verifyProof ? { verifyProof: (request, bytes) => checked(() => original.verifyProof!(request, bytes)) } : {}),
+      ...(original.verifyProof ? { verifyProof: (request, bytes, context) => checked(() => original.verifyProof!(request, bytes, context)) } : {}),
       ...(original.verifyCost ? { verifyCost: (cost, bytes, context) => checked(() => original.verifyCost!(cost, bytes, context)) } : {}),
       ...(original.verifyJournalAnchor ? { verifyJournalAnchor: a => checked(() => original.verifyJournalAnchor!(a)) } : {}),
       ...(original.verifyJournalIntent ? { verifyJournalIntent: (a, key, seq) => checked(() => original.verifyJournalIntent!(a, key, seq)) } : {}),
