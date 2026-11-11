@@ -11,6 +11,8 @@ import { ownerSigned } from "../state/hl-identity.ts";
 
 export const LIMITS = { journalBytes: 64 << 20, transactions: 500, orders: 500, requests: 2048, pageRows: 2000, pages: 32, records: 10_000, responseBytes: 8 << 20, responseBudgetBytes: 32 << 20, reportBytes: 8 << 20, requestMs: 10_000, totalMs: 120_000, windowMs: 7 * 86_400_000 } as const;
 export type { Network, JournalRange, Selection };
+/** Bundle inventory selects action context independently from the cash/funding window. */
+export interface RunSelection extends Selection { inventory?: { episodes: readonly string[]; bridges: readonly string[] } }
 export interface Token { address: string; symbol: string; decimals: number }
 export interface Ref { action: string; seq: number; step?: number; intent?: number }
 export interface SwapSpec { direction: "buy" | "sell"; collateral: Token; stable: Token; morpho: string }
@@ -49,10 +51,13 @@ function effectiveConfig(value: unknown) {
 }
 
 /** Read one complete prefix; compare the second read to the strict episode snapshot to detect replacement. */
-export async function runSnapshot(path: string, selection: Selection, o: { account: string; evmAccount: string; network: Network; now?: number }): Promise<RunSnapshot> {
+export async function runSnapshot(path: string, selection: RunSelection, o: { account: string; evmAccount: string; network: Network; now?: number }): Promise<RunSnapshot> {
   if (!addr(o.account) || !addr(o.evmAccount) || o.network !== "mainnet" && o.network !== "testnet") throw new Error("run evidence: invalid public account or network");
   if (selection.since !== undefined && (!Number.isSafeInteger(selection.since) || selection.since < 0) || selection.until !== undefined && (!Number.isSafeInteger(selection.until) || selection.until < 0) || selection.since !== undefined && selection.until !== undefined && selection.since > selection.until) throw new Error("run evidence: invalid time range");
-  const source = journalSnapshot(path, { episodes: selection.episodes, range: selection.range });
+  const inventory = selection.inventory;
+  if (inventory && (selection.episodes !== undefined || selection.range !== undefined || selection.since === undefined || selection.until === undefined ||
+    [inventory.episodes, inventory.bridges].some(ids => !Array.isArray(ids) || ids.length > 500 || new Set(ids).size !== ids.length || ids.some(id => !/^[A-Za-z0-9_.:-]{1,180}$/.test(id))))) throw new Error("run evidence: invalid explicit inventory");
+  const source = journalSnapshot(path, { episodes: inventory?.episodes ?? selection.episodes, range: selection.range });
   const bytes = readFileSync(path);
   if (bytes.length > LIMITS.journalBytes) throw new Error("run evidence: journal too large");
   const rows: { seq: number; at: string; id: string; kind: string; data: Record<string, unknown> }[] = [];
@@ -67,7 +72,7 @@ export async function runSnapshot(path: string, selection: Selection, o: { accou
   }
   if (createHash("sha256").update(bytes.subarray(0, end)).digest("hex") !== source.sha256 || rows.length !== source.throughSeq) throw new Error("run evidence: journal changed during snapshot");
   const inTime = (at: string) => (selection.since === undefined || Date.parse(at) >= selection.since) && (selection.until === undefined || Date.parse(at) <= selection.until);
-  const scoped: Snapshot = { ...source, episodes: source.episodes.filter(e => e.entries.some(r => inTime(r.at))) };
+  const scoped: Snapshot = { ...source, episodes: inventory ? source.episodes : source.episodes.filter(e => e.entries.some(r => inTime(r.at))) };
   const first = scoped.episodes.flatMap(e => e.entries.map(r => Date.parse(r.at)));
   const startTime = selection.since ?? Math.min(...(first.length ? first : rows.map(r => Date.parse(r.at))));
   const now = o.now ?? Date.now(); const endTime = selection.until ?? now;
@@ -138,9 +143,10 @@ export async function runSnapshot(path: string, selection: Selection, o: { accou
   }
   const bridges = new Map<string, typeof rows>();
   for (const r of rows) if (r.kind === "bridge") { const group = bridges.get(r.id) ?? []; group.push(r); bridges.set(r.id, group); }
+  if (inventory?.bridges.some(id => !bridges.has(id))) throw new Error("run evidence: requested bridge absent");
   let omittedBridgeRecords = 0;
   for (const [id, group] of bridges) {
-    if (selection.episodes && !links.has(id) || !group.some(r => inTime(r.at) && (!selection.range || r.seq > selection.range.fromSeqExclusive))) continue;
+    if (inventory ? !inventory.bridges.includes(id) : selection.episodes && !links.has(id) || !group.some(r => inTime(r.at) && (!selection.range || r.seq > selection.range.fromSeqExclusive))) continue;
     const data = Object.assign({}, ...group.map(r => r.data));
     if (data.network !== o.network || !["base", "ethereum"].includes(data.chain) || !["toHyperCore", "fromHyperCore"].includes(data.direction) || !addr(data.recipient) || data.recipient.toLowerCase() !== (data.direction === "toHyperCore" ? o.account : o.evmAccount).toLowerCase()) { omittedBridgeRecords++; continue; }
     const addresses = bridgeAddresses(o.network, data.chain);

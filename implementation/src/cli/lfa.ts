@@ -39,6 +39,7 @@ const COMMANDS: Record<string, { about: string; load: () => Promise<unknown> }> 
   failures: { about: "inspect deterministic holds; --ack <token> --note <what was fixed> permits one scoped retry", load: () => import("./failures.ts") },
   "execution-gaps": { about: "keyless block-timestamp evidence: --account ADDRESS --network mainnet|testnet --output NEW_ABSOLUTE_DIR [--episode ID]", load: () => import("./execution-gaps.ts") },
   "health-report": { about: "offline JSON/Markdown health report: --journal FILE --logs-dir DIR --since UTC --until UTC --output NEW_ABSOLUTE_DIR", load: () => import("./health-report.ts") },
+  "report-bundle": { about: "keyless frozen-input collection and health report; --journal FILE --logs-dir DIR --account ADDRESS --evm-account ADDRESS --network mainnet|testnet --since UTC --until UTC --output NEW_ABSOLUTE_DIR", load: () => import("./report-bundle.ts") },
   "run-evidence": { about: "keyless receipt/fill/funding evidence: --journal FILE --account ADDRESS --evm-account ADDRESS --network mainnet|testnet --output NEW_ABSOLUTE_DIR", load: () => import("./run-evidence.ts") },
   bridge: { about: "move USDC: --to base|hl --usd N|--all (rehearses; --execute)", load: () => import("./bridge.ts") },
   deploy: { about: "deploy the executor, allow the routers, authorize it, run a $20 canary (rehearses; --execute)", load: () => import("./deploy.ts") },
