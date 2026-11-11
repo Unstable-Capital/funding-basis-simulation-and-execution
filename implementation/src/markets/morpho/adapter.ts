@@ -1,7 +1,7 @@
 import { marketExecutionTerms, withExecutionTerms, type ExecutionTerms } from "../execution-terms.ts";
 import { encodeFunctionData, erc20Abi, getAddress, parseUnits, zeroAddress, type Address, type Hex, type PublicClient } from "viem";
 import type { MarketConfig } from "../../config/schema.ts";
-import { prepareApproval } from "../approval.ts";
+import { prepareApproval, prepareExactApproval } from "../approval.ts";
 import type { Call, LendingMarket, MarketSnapshot, PositionSnapshot } from "../types.ts";
 import { irmAbi, morphoBlueAbi, oracleAbi } from "./abi.ts";
 import { accrue, ORACLE_PRICE_SCALE, positionMetrics, ratio, rateToApy, toAssetsUp, type MarketTotals } from "./math.ts";
@@ -168,7 +168,9 @@ export class MorphoBlueMarket implements LendingMarket {
     ];
   }
 
-  async prepareRepay(user: Address, amount: bigint | "all"): Promise<Call[]> {
+  async prepareRepay(user: Address, amount: bigint | "all", options?: { maximumAssets: bigint }): Promise<Call[]> {
+    const maximumAssets = options?.maximumAssets;
+    if (options !== undefined && (amount !== "all" || typeof maximumAssets !== "bigint" || maximumAssets <= 0n || maximumAssets >= 2n ** 256n)) throw new Error("invalid full repayment asset cap");
     const p = await this.marketParams();
     const { loan } = this.config;
     let assets = 0n;
@@ -180,14 +182,15 @@ export class MorphoBlueMarket implements LendingMarket {
       const pos = await this.readPosition(user);
       shares = pos.borrowShares;
       observedDebt = String(pos.debt);
-      pull = withInterestBuffer(pos.debt);
+      if (maximumAssets !== undefined && maximumAssets < pos.debt) throw new Error("full repayment exceeds original asset cap");
+      pull = maximumAssets ?? withInterestBuffer(pos.debt);
     } else {
       assets = amount;
       pull = amount;
     }
     if (assets === 0n && shares === 0n) return [];
     return [
-      ...(await prepareApproval(this.client, p.loanToken, user, MORPHO_BLUE, pull, loan.symbol)),
+      ...(await (maximumAssets === undefined ? prepareApproval : prepareExactApproval)(this.client, p.loanToken, user, MORPHO_BLUE, pull, loan.symbol)),
       this.call(
         amount === "all" ? `repay all ${loan.symbol} debt (${shares} shares)` : `repay ${assets} ${loan.symbol} base units`,
         encodeFunctionData({ abi: morphoBlueAbi, functionName: "repay", args: [p, assets, shares, user, "0x"] }),
