@@ -886,6 +886,18 @@ export interface Engine {
   tick(goal: Goal, settlementMode?: SettlementMode): Promise<TickResult>;
   /** Only reconcile existing requests/transfers. Never plans, retires an episode or starts a new action. */
   reconcile(): Promise<ReconciliationResult>;
+  /** Journal-only handover after stop/reconciliation. Never settles, reads a venue or submits cleanup itself. */
+  prepareFlat(): Promise<FlatPreparation>;
+}
+export interface FlatPreparation {
+  status: "ready" | "blocked" | "retained-protective";
+  reasons: string[];
+  retiredEpisodeIds: string[];
+  retainedEpisodeIds: string[];
+  unresolvedKeys: OpenAction[];
+  unresolvedTransferIds: string[];
+  /** Arrival status alone never establishes credit/accounting proof. Caller must reconcile these separately. */
+  arrivedTransferIds: string[];
 }
 export interface ReconciliationResult {
   keys: { episode: string; step: number; intent: number; settlement: Settlement }[];

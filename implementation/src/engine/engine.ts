@@ -296,6 +296,45 @@ class EpisodeEngine implements Engine {
     return this.exclusive(() => withTelemetry({ log: this.d.log }, () => this.profile ? this.profile("tick", "tick", "execution", () => this.tickOnce(input, settlementMode)) : this.tickOnce(input, settlementMode)));
   }
 
+  prepareFlat(): Promise<import("./types.ts").FlatPreparation> {
+    return this.exclusive(async () => {
+      // Inspect the complete inventory before any append. No active settlement, venue callback or budget
+      // mutation belongs here: the finite controller stops authority and calls reconcile() separately.
+      const episodes = this.log.openIds().map(id => this.log.load(id));
+      const unresolvedKeys = episodes.flatMap(ep => ep.open);
+      const transfers = this.d.journal.actions(BRIDGE_KIND).map(transferFromJournal);
+      const unresolvedTransferIds = transfers.filter(t => !["arrived", "failed"].includes(t.status) ||
+        t.status === "failed" && !!(t.sourceTx || t.sourceMoved)).map(t => t.id);
+      const arrivedTransferIds = transfers.filter(t => t.status === "arrived").map(t => t.id);
+      const reasons = [
+        ...(unresolvedKeys.length ? ["unresolved-action-keys"] : []),
+        ...(unresolvedTransferIds.length ? ["unresolved-transfers"] : []),
+        ...(pendingArrival(this.d.journal) ? ["arrival-awaits-reconciliation"] : []),
+        ...(episodes.length > 1 ? ["ambiguous-open-episodes"] : []),
+      ];
+      const result = { reasons, retiredEpisodeIds: [] as string[], retainedEpisodeIds: episodes.map(ep => ep.id),
+        unresolvedKeys, unresolvedTransferIds, arrivedTransferIds };
+      if (reasons.length) return { ...result, status: "blocked" as const };
+      const ep = episodes[0];
+      if (ep && this.log.newestFirst().next().value?.id !== ep.id)
+        return { ...result, status: "blocked" as const, reasons: ["noncanonical-episode-order"] };
+      if (ep && (ep.plan.kind === "emergency" || ep.plan.kind === "hedge"))
+        return { ...result, status: "retained-protective" as const, reasons: ["existing-protective-plan"] };
+      if (ep?.goal.kind === "flat") return ep.goal.consolidate || ep.plan.steps.some(s => s.kind === "bridge")
+        ? { ...result, status: "blocked" as const, reasons: ["existing-flat-requires-consolidation"] }
+        : { ...result, status: "ready" as const };
+      if (!ep) {
+        const handover = handoverOf(this.log.newestFirst());
+        if (handover && (handover.goal.kind !== "flat" || handover.goal.consolidate))
+          return { ...result, status: "blocked" as const, reasons: ["incompatible-existing-handover"] };
+        return { ...result, status: "ready" as const };
+      }
+      this.log.end(ep.id, "aborted", { reason: `finite cleanup: ${ep.goal.kind} (${ep.plan.kind}) retired after reconciliation`,
+        costUsd: ep.costUsd, next: { kind: "flat" }, by: "operator" });
+      return { ...result, status: "ready" as const, retiredEpisodeIds: [ep.id], retainedEpisodeIds: [] };
+    });
+  }
+
   reconcile(): Promise<ReconciliationResult> {
     return this.exclusive(() => withTelemetry({ log: this.d.log }, async () => {
       const keys: ReconciliationResult["keys"] = [];
