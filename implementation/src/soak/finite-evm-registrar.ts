@@ -16,6 +16,7 @@ import { FinitePlanReservations, assertFinitePlanReservations } from "./finite-s
 import { BaseNativeCostSource, preparedEvmEncoding, type BaseNativeQuote } from "./base-native-costs.ts";
 import { BaseFundingStateSource, type BaseFundingPolicy, type BaseFundingState } from "./base-funding-state.ts";
 import { BaseReceiptCostSource, type BaseReceiptCostObservation } from "./base-receipt-costs.ts";
+import { readPinnedBaseExposure, type BaseExposureObservation } from "./base-exposure.ts";
 import { nativeCostClient } from "./native-cost-rpc.ts";
 import { byteHash, equal, jsonLine, publishJson, readExactFile } from "./finite-storage-io.ts";
 import { checkBaseFunding, checkBaseRequest, preparedBasePolicySchema, type PreparedBasePolicy } from "./prepared-base-checks.ts";
@@ -347,6 +348,100 @@ export class FiniteEvmRegistrar {
     if (this.#busy) fail(); this.#busy = true;
     try { for (const i of this.#indices()) { const key = this.#keyFor(i.value); if (key && fold(this.#entries(i.value.request.origin.episode)).open.some(o => o.key.kind === "baseTx" && o.key.hash === key.hash)) await this.#bind(i.value, i.ref, key); } }
     catch { fail(); } finally { this.#busy = false; }
+  }
+  /** Authenticate the exposure the current HL attempt actually used, after every completed Base prerequisite.
+   * Read-only evidence for later HL preparation. Completed Base keys do not regain signing/send authority.
+   */
+  async observeBaseExposure(origin: { episode: string; step: number; attempt: number }, options: { signal?: AbortSignal } = {}): Promise<Readonly<BaseExposureObservation>> {
+    if (this.#busy) fail(); this.#busy = true;
+    const controller = new AbortController(), cancel = () => controller.abort();
+    let signal: AbortSignal | undefined;
+    let timer: ReturnType<typeof setTimeout> | undefined, finished = false;
+    try {
+      const suppliedSignal = options.signal; check(suppliedSignal === undefined || suppliedSignal instanceof AbortSignal);
+      signal = suppliedSignal; origin = freeze(structuredClone(origin)); signal?.addEventListener("abort", cancel, { once: true });
+      if (signal?.aborted) cancel();
+      const a = this.#groups.admittedRequest(origin.episode, origin.step, origin.attempt), held = this.#groups.resolve(origin.episode, origin.step);
+      check(a.next.step.kind === "resizeShort" && !held.episode.open.length && configHash(a.episode) === configHash(fold(this.#entries(origin.episode).filter(e => e.seq <= a.journalSequence))));
+      const before = this.#journal.finiteSnapshot(this.#o.session), control = this.#o.lifecycle.snapshot(), ledger = held.ledger.head;
+      const boot = this.#o.lifecycle.dispatchClock(), start = parseUtc(boot.utc), mono = performance.now();
+      let until = Math.min(parseUtc(held.group.expiresAt), freshness(a, this.#groups.groupAdmission.maxSnapshotAgeMs), start + this.#policy.funding.maxAcquisitionMs);
+      const sourceMonoUntil = a.readWindow!.startedMonotonicMs + freshness(a, this.#groups.groupAdmission.maxSnapshotAgeMs) - a.readWindow!.startedAtMs;
+      let lifecycleUntil: bigint | undefined;
+      const bootUntil = () => { const source = BigInt(boot.monotonicNs) + BigInt(Math.floor(Math.min(until - start, sourceMonoUntil - mono) * 1e6));
+        return lifecycleUntil !== undefined && lifecycleUntil < source ? lifecycleUntil : source; };
+      const dispatchWindow = () => {
+        const sample = this.#o.sample(); if (sample instanceof Promise) { void sample.catch(() => {}); fail(); }
+        const window = this.#o.lifecycle.assertDispatch("ordinary", structuredClone(sample), new Date(until).toISOString());
+        until = Math.min(until, window.notAfterUtcMs);
+        const ns = BigInt(window.notAfterMonotonicMs) * 1_000_000n;
+        lifecycleUntil = lifecycleUntil === undefined || ns < lifecycleUntil ? ns : lifecycleUntil;
+      };
+      let latest = start, latestBootNs = BigInt(boot.monotonicNs);
+      const current = () => { const c = this.#o.lifecycle.dispatchClock(), utc = parseUtc(c.utc), at = performance.now(), ns = BigInt(c.monotonicNs);
+        check(!finished && !controller.signal.aborted && utc >= latest && utc < until && at >= mono && at < sourceMonoUntil && at - mono < until - start &&
+          c.bootId === boot.bootId && ns >= latestBootNs && ns < bootUntil()); latest = utc; latestBootNs = ns; return utc; };
+      dispatchWindow(); current();
+      timer = setTimeout(cancel, Math.max(1, Math.min(until - start, sourceMonoUntil - mono, Number(bootUntil() - latestBootNs) / 1e6)));
+      const aborted = new Promise<never>((_, reject) => controller.signal.addEventListener("abort", () => reject(new Error("finite-base:exposure-timeout")), { once: true }));
+      void aborted.catch(() => {});
+      return await Promise.race([(async () => {
+        const entries = this.#entries(origin.episode), indices = this.#indices(), predecessors: BaseExposureObservation["predecessors"] = [];
+        const prior = entries.filter(e => e.phase === "intent" && e.seq > held.group.stateAnchor.seq && e.data.key.kind === "baseTx");
+        check(prior.length <= 64 && prior.every(e => e.seq <= a.journalSequence));
+        for (const e of prior) {
+          if (e.phase !== "intent" || e.data.key.kind !== "baseTx") throw Error();
+          const key = e.data.key, indexed = indices.filter(i => this.#keyFor(i.value)?.hash === key.hash); check(indexed.length === 1);
+          const i = indexed[0]!, v = i.value, r = v.request, reservationId = `prepared-${r.requestSha256}`, permitId = `permit-${r.requestSha256}`;
+          check(i.seq < e.seq && v.groupId === held.group.groupId && equal(v.planEvidence, held.evidence) && v.allocationId === `step-${e.index}` && r.origin.episode === origin.episode);
+          const { requestSha256, ...body } = r; check(configHash(body) === requestSha256);
+          checkBaseRequest(r, this.#policy); checkPreparedPlan(r, JSON.parse(v.admissionJson), entries, key);
+          const bound = held.ledger.projection.events.filter(x => x.payload.type === "allocation-bound" && x.payload.reservationId === reservationId);
+          const permits = held.ledger.projection.events.filter(x => x.payload.type === "submission-permitted" && x.payload.permitId === permitId);
+          check(bound.length === 1 && permits.length === 1);
+          const b = bound[0]!, permit = permits[0]!.payload;
+          check(b.payload.type === "allocation-bound" && equal(b.payload, { type: "allocation-bound", reservationId, groupId: v.groupId, allocationId: v.allocationId,
+            attemptId: reservationId, economicCostIdentity: `evm-${key.hash}`, signedKey: signedKey(r, key), ceilingUsd: v.ceilingUsd, nativeLiabilities: v.nativeLiabilities }));
+          check(permit.type === "submission-permitted" && permit.reservationId === reservationId && permit.bindingEventSeq === b.eventSeq &&
+            equal(permit.signedKey, signedKey(r, key)) && permit.notAfter === new Date(v.notAfterUtcMs).toISOString() && permit.journalIntentAnchor.seq >= e.seq && permit.journalIntentAnchor.seq <= a.journalSequence);
+          const record = held.episode.steps.find(s => s.index === e.index), ordinal = record?.intents.findIndex(x => x.key.kind === "baseTx" && x.key.hash === key.hash);
+          const settled = record?.settled.find(s => s.intent === ordinal); check(settled);
+          current(); const receipt = await this.#receipts.observe(r, key, { minimumConfirmations: 1, signal: controller.signal }); current();
+          check(["verified", "incomplete"].includes(receipt.status) && receipt.block && receipt.block.confirmations >= 1 && receipt.receipt &&
+            BigInt(receipt.block.number) > BigInt(v.funding.block.number) && BigInt(receipt.block.timestampSeconds) >= BigInt(v.funding.block.timestampSeconds) &&
+            (settled!.status === "applied" ? receipt.receipt.outcome === "success" : settled!.status === "none" && receipt.receipt.outcome === "reverted"));
+          predecessors.push({ prepared: i.ref, key, receipt, bindingEventSeq: b.eventSeq, permitId });
+        }
+        const currentIndex = held.original.remaining.findIndex(x => x.index === origin.step); check(currentIndex >= 0);
+        for (const s of held.original.remaining.slice(0, currentIndex).filter(s => ["resizeLong", "borrow", "repay"].includes(s.step.kind))) {
+          const record = held.episode.steps.find(x => x.index === s.index); check(record?.done && record.intents.length > 0);
+          check(record!.intents.every(x => { const key = x.key; return key.kind === "baseTx" && predecessors.some(p => p.key.hash === key.hash); }));
+          const economic = predecessors.filter(p => {
+            const r = indices.find(i => equal(i.ref, p.prepared))!.value.request, terms = r.builder!.terms, sizing = r.builder!.sizing;
+            return r.origin.step === s.index && p.receipt.receipt?.outcome === "success" &&
+              r.origin.ordinal === r.origin.total! - 1 &&
+              (s.step.kind === "resizeLong" ? sizing?.kind === "long-sizing.v1" && (BigInt(sizing.trade) > 0n ? terms.kind === "executor-open" && BigInt(terms.minCollateral) > 0n :
+                BigInt(sizing.trade) < 0n ? terms.kind === "executor-close" && BigInt(terms.collateral) > 0n :
+                terms.kind === "morpho" && ["supplyCollateral", "withdrawCollateral"].includes(terms.method) && BigInt(terms.assets) > 0n)
+                : terms.kind === "morpho" && terms.method === s.step.kind && (BigInt(terms.assets) > 0n || BigInt(terms.shares) > 0n));
+          }); check(economic.length > 0);
+        }
+        const facts = await readPinnedBaseExposure({ rpc: this.#o.rpc, policy: this.#policy.funding, admission: a,
+          receipts: predecessors.map(p => p.receipt), signal: controller.signal, current, now: () => this.#now() }); current();
+        until = Math.min(until, facts.notAfterUtcMs); current();
+        dispatchWindow();
+        this.assertBinding(this.#o.session, this.#o.lifecycle);
+        check(equal(this.#groups.resolve(origin.episode, origin.step).group, held.group) && equal(control, this.#o.lifecycle.snapshot()));
+        this.#store.assertCurrent(this.#o.session, control); this.#ledger.assertCurrentHead(this.#o.session, ledger);
+        check(equal(before, this.#journal.finiteSnapshot(this.#o.session))); current();
+        const body: Omit<BaseExposureObservation, "sha256"> = { schemaVersion: 1, kind: "finite-base-exposure.v1", groupId: held.group.groupId, allocationId: held.allocation.allocationId,
+          admissionRequestSha256: a.requestSha256, policy: this.#policyRef, journalAnchor: { seq: before.seq, prefixSha256: before.floor.sha256, observedAt: new Date(start).toISOString() },
+          chainId: 8453, account: this.#policy.funding.owner, marketId: this.#policy.funding.marketId, ...facts,
+          predecessors, startedAtUtcMs: start, completedAtUtcMs: current(), notAfterUtcMs: until, freshnessBootId: boot.bootId,
+          freshnessUntilMonotonicNs: String(bootUntil()) };
+        const result = freeze({ ...body, sha256: configHash(body) }); current(); return result;
+      })(), aborted]);
+    } catch { return fail(); } finally { finished = true; if (timer) clearTimeout(timer); cancel(); signal?.removeEventListener("abort", cancel); this.#busy = false; }
   }
   /** Called by the existing physical gate after it verifies actual permit, signed bytes and durable intent. */
   verifyPhysical(raw: Hex, group: GroupReservation, allocation: ChildAllocation): { validUntilMs: number; validUntilMonotonicMs: number } {
