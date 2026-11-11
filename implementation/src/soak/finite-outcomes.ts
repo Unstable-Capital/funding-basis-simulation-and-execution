@@ -6,6 +6,7 @@ import { keccak256, parseTransaction, recoverTransactionAddress, serializeTransa
 import { configHash, episodeEntrySchema, type ActionKey as EngineKey } from "../engine/types.ts";
 import type { PreparedEvmRequest } from "../exec/evm-preparation.ts";
 import type { PreparedHlRequest } from "../perp/preparation.ts";
+import { isTerminalHlOrderStatus } from "../exec/hl-keys.ts";
 import { ownerSigned } from "../state/hl-identity.ts";
 import type { JournalEntry } from "../state/journal.ts";
 import { BaseReceiptCostSource, type BaseReceiptCostObservation } from "./base-receipt-costs.ts";
@@ -20,7 +21,7 @@ import { checkPreparedHlRequest, preparedHlPolicySchema } from "./prepared-hl-ch
 import { assertFiniteSession, type FiniteStorageSession } from "./finite-storage.ts";
 import { byteHash, canonicalDirectory, equal, fileFloor, jsonLine, physical, publishJson, readExactFile, type FileFloor } from "./finite-storage-io.ts";
 import type { NativeCostRpc } from "./native-cost-rpc.ts";
-import type { CostVerificationContext, LedgerReplayOptions, VerifiedCost } from "./ledger-types.ts";
+import type { CostVerificationContext, LedgerReplayOptions, OutcomeVerificationContext, ProofRequest, VerifiedActionOutcome, VerifiedCost } from "./ledger-types.ts";
 import type { ActionKey, Anchor, Artifact, BudgetLedgerEvent, CostIdentity, RunManifest } from "./types.ts";
 import { digest, parseUtc, usd, usdString } from "./primitives.ts";
 
@@ -47,18 +48,20 @@ export interface FiniteOutcomeOptions {
 }
 export interface FiniteOutcomeReport {
   schemaVersion: 1; kind: "finite-outcome-report.v1"; stageId: string; throughLedgerSeq: number;
-  entries: { reservationId: string; keyKind: ActionKey["kind"]; observation: Artifact | null; newCostIds: string[]; gaps: string[] }[];
+  entries: { reservationId: string; keyKind: ActionKey["kind"]; observation: Artifact | null; newCostIds: string[]; gaps: string[];
+    actionOutcome: "applied" | "not-applied" | "unknown"; outcomeProofEventSeq: number | null }[];
   /** Native/fill coverage only. Setup effects, swap economics, liability release and flatness remain separate. */
   coverage: "partial" | "complete";
 }
 
 /**
  * load() runs before storage replay and checks signatures while asynchronous verification is possible.
- * Install verifyCost in FiniteStorageOptions.adapters, then bind the genuine session once. Preloaded bytes alone
+ * Install verifyCost and verifyProof in FiniteStorageOptions.adapters, then bind the genuine session once. Preloaded bytes alone
  * grant no authority: the ledger verifies original histories; this adapter ties each cost to that exact prefix.
  */
 export class FiniteOutcomeCollector {
   readonly verifyCost: NonNullable<LedgerReplayOptions["verifyCost"]>;
+  readonly verifyProof: NonNullable<LedgerReplayOptions["verifyProof"]>;
   readonly #o: FiniteOutcomeOptions; readonly #manifest: RunManifest; readonly #directory: { dev: string; ino: string };
   readonly #groupPolicy: ReturnType<typeof finiteGroupPolicySchema.parse>; readonly #hlPolicy?: ReturnType<typeof preparedHlPolicySchema.parse>;
   readonly #receipts: BaseReceiptCostSource; readonly #orders?: HlOrderSource; readonly #now: () => number;
@@ -93,6 +96,7 @@ export class FiniteOutcomeCollector {
         this.#orders.policy.coin === this.#hlPolicy.coin && this.#orders.policy.asset === this.#hlPolicy.asset);
     }
     this.verifyCost = (cost, bytes, context) => { try { return this.#verify(cost, bytes, context); } catch { return fail(); } };
+    this.verifyProof = (request, bytes, context) => { try { return this.#verifyOutcome(request, bytes, context); } catch { return fail(); } };
     Object.freeze(this);
   }
   static async load(options: FiniteOutcomeOptions): Promise<FiniteOutcomeCollector> {
@@ -159,6 +163,8 @@ export class FiniteOutcomeCollector {
       equal(row.data.artifact, ref) && ref.path === join(this.#o.evidenceDirectory, id + ".json"));
     let v = JSON.parse(this.#artifact(ref).toString("utf8"));
     if (hl) { check(v.schemaVersion === 1 && v.kind === ref.kind && equal(v.policy, this.#groupPolicy.preparedHlPolicyArtifact) && typeof v.valueJson === "string"); v = decodeExecutionJson<any>(v.valueJson); }
+    // Protected execution artifacts need their own explicit enrollment; the shared v1 name is not sufficient.
+    check(v.cleanup === undefined);
     check(equal(v.policy, base ? this.#groupPolicy.preparedEvmPolicyArtifact : this.#groupPolicy.preparedHlPolicyArtifact));
     const r = v.request as PreparedEvmRequest | PreparedHlRequest, { requestSha256, ...body } = r; check(configHash(body) === requestSha256);
     const intents = this.#rows.filter(e => e.id === r.origin.episode).map(e => episodeEntrySchema.parse(e)).filter(e =>
@@ -217,6 +223,49 @@ export class FiniteOutcomeCollector {
     this.#links(c!, bindingEvent, permitEvent, event);
     const matches = c!.calculation.components.filter(v => this.#costId(v) === cost.costId); check(matches.length === 1); return structuredClone(matches[0]!);
   }
+  /** Pure physical classification. Source ownership, signatures and arithmetic were checked during capture/load. */
+  #terminal(c: Captured): "applied" | "not-applied" | null {
+    const o = c.value.observation;
+    if (o.kind === "base-receipt-cost.v1") {
+      if (!["verified", "incomplete"].includes(o.status) || !o.block || o.block.confirmations < 1 || !o.receipt) return null;
+      check(["success", "reverted"].includes(o.receipt.outcome));
+      return o.receipt.outcome === "success" ? "applied" : "not-applied";
+    }
+    if (o.terminalCoverage !== "verified" || o.quantityCoverage !== "verified") return null;
+    check(isTerminalHlOrderStatus(o.terminal.status) && exact(o.matchedSize) === exact(o.terminalFilledSize));
+    return exact(o.matchedSize) > 0n ? "applied" : "not-applied";
+  }
+  #verifyOutcome(request: ProofRequest, bytes: Uint8Array, context?: OutcomeVerificationContext): VerifiedActionOutcome {
+    // This callback is historical and prefix-local. Never call the live ledger or revalidate an expired dispatch window.
+    this.#stable(false); check(request.kind === "reservation-outcome" && context);
+    if (request.kind !== "reservation-outcome" || !context) return fail();
+    const event = request.event, payload = event.payload;
+    check(payload.type === "reservation-outcome-proved"); if (payload.type !== "reservation-outcome-proved") return fail();
+    const captured = this.#captured.get(payload.proof.sha256);
+    check(captured && equal(captured.ref, payload.proof) && byteHash(Buffer.from(bytes)) === captured.ref.sha256);
+    const { bindingEvent, permitEvent, knownCosts } = context, b = bindingEvent.payload, reservation = request.reservation;
+    check(permitEvent.payload.purpose === "ordinary" && reservation.stageId === this.#manifest.stageId && reservation.reservationId === b.reservationId && payload.reservationId === b.reservationId &&
+      reservation.economicCostIdentity === b.economicCostIdentity && same(reservation.signedKey, b.signedKey) && same(payload.signedKey, b.signedKey) &&
+      knownCosts.every(c => c.reservationId === b.reservationId && c.groupId === b.groupId && c.allocationId === b.allocationId && same(c.signedKey, b.signedKey)));
+    this.#links(captured!, bindingEvent, permitEvent, event);
+    const outcome = this.#terminal(captured!); check(outcome !== null && outcome === payload.outcome);
+    return { kind: "verified-action-outcome.v1", reservationId: b.reservationId, economicCostIdentity: b.economicCostIdentity,
+      signedKey: structuredClone(b.signedKey), outcome: outcome! };
+  }
+  async #prove(captured: Captured, binding: Binding): Promise<Pick<FiniteOutcomeReport["entries"][number], "actionOutcome" | "outcomeProofEventSeq">> {
+    const outcome = this.#terminal(captured);
+    if (!outcome) return { actionOutcome: "unknown", outcomeProofEventSeq: null };
+    this.#owned(); const p = this.#session!.ledger.verifiedProjection(), b = binding.payload;
+    const reservation = p.projection.record!.reservations.find(r => r.reservationId === b.reservationId); check(reservation);
+    const prior = p.projection.events.find(e => e.payload.type === "reservation-outcome-proved" && e.payload.reservationId === b.reservationId);
+    if (prior || ["applied", "not-applied"].includes(reservation!.actionOutcome)) {
+      if (reservation!.actionOutcome !== outcome) { await this.#stop("execution-terminal-conflict"); return fail(); }
+      return { actionOutcome: outcome, outcomeProofEventSeq: prior?.eventSeq ?? null };
+    }
+    const event = this.#session!.ledger.append({ type: "reservation-outcome-proved", reservationId: b.reservationId,
+      signedKey: b.signedKey, outcome, proof: captured.ref }, new Date(this.#now()).toISOString(), this.#anchor());
+    return { actionOutcome: outcome, outcomeProofEventSeq: event.eventSeq };
+  }
   #links(c: Captured, bindingEvent: Binding, permitEvent: CostVerificationContext["permitEvent"], boundary: Pick<BudgetLedgerEvent, "eventSeq" | "journalAnchor">) {
     const b = bindingEvent.payload;
     check(c.value.stageId === this.#manifest.stageId && c.value.bindingEventSeq === bindingEvent.eventSeq && c.value.permitEventSeq === (permitEvent?.eventSeq ?? null) &&
@@ -271,7 +320,7 @@ export class FiniteOutcomeCollector {
     check(!permit || permit.payload.type === "submission-permitted");
     this.#links(captured, binding, (permit ?? null) as CostVerificationContext["permitEvent"], { eventSeq: prefix.head.eventSeq + 1, journalAnchor: this.#anchor() });
     const risk = this.#risk(binding, captured.calculation, captured.value.observation);
-    if (risk) { await this.#stop(risk); if (risk === "execution-cost-conflict") return fail(); }
+    if (risk) { await this.#stop(risk); if (risk === "execution-cost-conflict" || risk === "execution-terminal-conflict") return fail(); }
     const history = session.ledger.verifiedProjection().projection.events;
     if (captured.calculation.coverage === "complete") {
       const calculatedIds = new Set(captured.calculation.components.map(c => this.#costId(c)));
@@ -301,29 +350,46 @@ export class FiniteOutcomeCollector {
     return ids;
   }
   /** Union stable components across partial observations BEFORE a write can fail; unknown coverage never erases facts. */
-  #risk(binding: Binding, calculation: ExecutionCostCalculation, observation: Outcome["observation"]): string | undefined {
+  #risk(binding: Binding, calculation: ExecutionCostCalculation, observation: Outcome["observation"], history?: readonly BudgetLedgerEvent[]): string | undefined {
     type Facts = Omit<VerifiedCost, "externalCostId">;
-    const costs = new Map<string, Facts>(); let conflict = false;
+    const costs = new Map<string, Facts>(); let conflict = false, terminalConflict = false;
     const add = (id: string, facts: Facts) => { const old = costs.get(id); if (old && !same(old, facts)) conflict = true; else costs.set(id, facts); };
     const addDerived = (c: VerifiedCost) => { const { externalCostId: _id, ...facts } = c; add(this.#costId(c), facts); };
-    for (const e of this.#session!.ledger.verifiedProjection().projection.events) if (e.payload.type === "cost-recognized" && e.payload.reservationId === binding.payload.reservationId) {
+    for (const e of history ?? this.#session!.ledger.verifiedProjection().projection.events) if (e.payload.type === "cost-recognized" && e.payload.reservationId === binding.payload.reservationId) {
       const c = e.payload.cost; add(c.costId, { signedKey: c.signedKey, component: c.component, nativeAsset: c.nativeAsset, chainId: c.chainId,
         decimals: c.decimals, amountUnits: c.amountUnits, chargedUsd: c.chargedUsd, pricingStatus: c.pricingStatus });
     }
+    const quantities = new Map<string, bigint>();
+    const remember = (o: Outcome["observation"]) => { if (o.kind === "hl-order-observation.v1") for (const f of o.fills) quantities.set(`${f.oid}/${f.tid}`, exact(f.sz)); };
+    remember(observation);
     for (const old of this.#captured.values()) if (old.value.bindingEventSeq === binding.eventSeq) {
+      this.#work?.(); remember(old.value.observation);
       old.calculation.components.forEach(addDerived); const a = old.value.observation, b = observation;
       if (a.kind === "hl-order-observation.v1" && b.kind === a.kind) {
+        const terminal = (o: HlOrderObservation) => ({ ...o.terminal, order: { ...o.terminal.order, cloid: o.terminal.order.cloid.toLowerCase(),
+          origSz: String(exact(o.terminal.order.origSz)), sz: String(exact(o.terminal.order.sz)), limitPx: String(exact(o.terminal.order.limitPx)), triggerPx: String(exact(o.terminal.order.triggerPx)) },
+          filled: String(exact(o.terminalFilledSize)) });
+        if (!same(terminal(a), terminal(b))) terminalConflict = true;
+        const fill = (f: HlOrderObservation["fills"][number]) => { const { fee: _fee, feeToken: _token, builderFee: _builder, feeTrialEscrow: _escrow, ...facts } = f;
+          return { ...facts, sz: String(exact(f.sz)), px: String(exact(f.px)), hash: f.hash.toLowerCase(),
+            ...(f.cloid !== undefined && { cloid: f.cloid.toLowerCase() }), ...(f.closedPnl !== undefined && { closedPnl: String(exact(f.closedPnl)) }) }; };
+        const subset = (partial: HlOrderObservation, complete: HlOrderObservation) => partial.fills.every(f => complete.fills.some(g => f.oid === g.oid && f.tid === g.tid && same(fill(f), fill(g))));
+        if (a.quantityCoverage === "verified" && !subset(b, a) || b.quantityCoverage === "verified" && !subset(a, b)) terminalConflict = true;
         for (const f of a.fills) { const next = b.fills.find(x => x.oid === f.oid && x.tid === f.tid); if (!next) continue;
-          if (exact(f.sz) !== exact(next.sz) || exact(f.px) !== exact(next.px) || f.hash !== next.hash || f.time !== next.time || f.side !== next.side ||
-            f.fee !== undefined && next.fee !== undefined && (exact(f.fee) !== exact(next.fee) || f.feeToken !== next.feeToken)) conflict = true;
+          if (!same(fill(f), fill(next))) terminalConflict = true;
+          if (f.feeToken !== undefined && next.feeToken !== undefined && f.feeToken !== next.feeToken) conflict = true;
+          for (const field of ["fee", "builderFee", "feeTrialEscrow"] as const)
+            if (f[field] !== undefined && next[field] !== undefined && exact(f[field]!) !== exact(next[field]!)) conflict = true;
         }
       } else if (a.kind === "base-receipt-cost.v1" && b.kind === a.kind && a.receipt && b.receipt) {
-        if (!same(a.block && { number: a.block.number, hash: a.block.hash, index: a.block.transactionIndex }, b.block && { number: b.block.number, hash: b.block.hash, index: b.block.transactionIndex }) || a.receipt.outcome !== b.receipt.outcome) conflict = true;
+        if (!same(a.block && { number: a.block.number, hash: a.block.hash, index: a.block.transactionIndex }, b.block && { number: b.block.number, hash: b.block.hash, index: b.block.transactionIndex }) || a.receipt.outcome !== b.receipt.outcome) terminalConflict = true;
         for (const field of ["executionWei", "l1DataWei", "operatorWei", "totalWei"] as const) if (a.receipt[field] !== null && b.receipt[field] !== null && a.receipt[field] !== b.receipt[field]) conflict = true;
       }
     }
+    if (observation.kind === "hl-order-observation.v1" && [...quantities.values()].reduce((n, q) => n + q, 0n) > exact(observation.terminalFilledSize)) terminalConflict = true;
     calculation.components.forEach(addDerived);
     if (calculation.coverage === "complete") { const ids = new Set(calculation.components.map(c => this.#costId(c))); if ([...costs.keys()].some(id => !ids.has(id))) conflict = true; }
+    if (terminalConflict) return "execution-terminal-conflict";
     if (conflict) return "execution-cost-conflict";
     if (binding.payload.ceilingUsd !== null && [...costs.values()].reduce((n, c) => n + usd(c.chargedUsd), 0n) > usd(binding.payload.ceilingUsd)) return "execution-cost-overrun";
     return undefined;
@@ -342,23 +408,35 @@ export class FiniteOutcomeCollector {
       this.#work = () => check(active());
       this.#owned();
       this.#readJournal(); await this.#loadIndices(); const original = this.#session!.ledger.verifiedProjection();
-      const groups = new Set(original.projection.events.flatMap(e => (e.payload.type === "group-reserved" || e.payload.type === "cleanup-reserve-converted") && e.payload.group.stageId === this.#manifest.stageId ? [e.payload.group.groupId] : []));
+      const groups = new Map(original.projection.events.flatMap(e => (e.payload.type === "group-reserved" || e.payload.type === "cleanup-reserve-converted") && e.payload.group.stageId === this.#manifest.stageId ? [[e.payload.group.groupId, e.payload.group.purpose] as const] : []));
       const seen = new Set<string>(), bindings = original.projection.events.filter((e): e is Binding => {
         if (e.payload.type !== "allocation-bound" || !groups.has(e.payload.groupId) || seen.has(e.payload.reservationId)) return false;
         seen.add(e.payload.reservationId); return true;
       }); check(bindings.length <= 256);
       const report: FiniteOutcomeReport = { schemaVersion: 1, kind: "finite-outcome-report.v1", stageId: this.#manifest.stageId,
         throughLedgerSeq: original.head.eventSeq, entries: [], coverage: "complete" };
+      // Validate ALL retained binding histories before the first recovered cost or outcome append.
+      // With incomplete early observations, checking only the first one would miss conflicts between later complete sets.
+      for (const binding of bindings) for (const c of this.#captured.values()) if (c.value.bindingEventSeq === binding.eventSeq) {
+        const risk = this.#risk(binding, c.calculation, c.value.observation, original.projection.events);
+        if (risk) { await this.#stop(risk); if (risk === "execution-cost-conflict" || risk === "execution-terminal-conflict") return fail(); }
+      }
       for (const binding of bindings) {
-        this.#owned(); const b = binding.payload, entry: FiniteOutcomeReport["entries"][number] = { reservationId: b.reservationId, keyKind: b.signedKey.kind, observation: null, newCostIds: [], gaps: [] };
+        this.#owned(); const b = binding.payload, entry: FiniteOutcomeReport["entries"][number] = { reservationId: b.reservationId, keyKind: b.signedKey.kind, observation: null,
+          newCostIds: [], gaps: [], actionOutcome: "unknown", outcomeProofEventSeq: null };
         report.entries.push(entry);
         if (!active()) { entry.gaps.push("collection-deadline-or-abort"); continue; }
+        if (groups.get(b.groupId) !== "ordinary") { entry.gaps.push("cleanup-outcome-unsupported"); continue; }
         if (b.signedKey.kind !== "evm" && b.signedKey.kind !== "hl-order") { entry.gaps.push("setup-or-key-outcome-unsupported"); continue; }
         const permit = original.projection.events.find(e => e.payload.type === "submission-permitted" && e.payload.reservationId === b.reservationId);
         if (!permit) { entry.gaps.push("submission-permit-missing"); continue; }
+        check(permit.payload.type === "submission-permitted");
+        if (permit.payload.type !== "submission-permitted" || permit.payload.purpose !== "ordinary") { entry.gaps.push("cleanup-outcome-unsupported"); continue; }
         // A crash between index and cost append must recover known costs even while both venues are offline.
         const retained = [...this.#captured.values()].filter(c => c.value.bindingEventSeq === binding.eventSeq).sort((a, z) => a.seq - z.seq);
-        for (const c of retained) { entry.newCostIds.push(...await this.#book(c, binding)); entry.observation = c.ref; }
+        // #book scans the union of retained terminal facts before its first mutation. Proof verification itself is prefix-local.
+        for (const c of retained) { entry.newCostIds.push(...await this.#book(c, binding)); entry.observation = c.ref;
+          const result = await this.#prove(c, binding); if (result.actionOutcome !== "unknown") Object.assign(entry, result); }
         const ref = this.#rows.flatMap(e => (e.kind === "finite-prepared-base" || e.kind === "finite-hl-prepared.v1") ? [e.data.artifact as Artifact] : [])
           .find(r => { let v = JSON.parse(this.#artifact(r).toString("utf8")); if (typeof v.valueJson === "string") v = decodeExecutionJson<any>(v.valueJson); return `prepared-${v.request?.requestSha256}` === b.reservationId; });
         check(ref); const prepared = await this.#prepared(ref!); check(same(this.#budgetKey(prepared), b.signedKey) && prepared.groupId === b.groupId && prepared.allocationId === b.allocationId);
@@ -374,12 +452,14 @@ export class FiniteOutcomeCollector {
         if (!active()) { entry.gaps.push("collection-deadline-or-abort"); continue; }
         const risk = this.#risk(binding, this.#calculate(prepared, observation), observation);
         if (risk) this.#controls?.groups.revoke();
+        if (risk === "execution-terminal-conflict") { await this.#stop(risk); return fail(); }
         let captured: Captured;
         try { captured = await this.#capture({ stageId: this.#manifest.stageId, manifestSha256: this.#o.manifest.sha256, prepared: ref!, keyJson: JSON.stringify(prepared.key),
           bindingEventSeq: binding.eventSeq, permitEventSeq: permit.eventSeq, journalBefore: { seq: before.seq, floor: before.floor }, observation }); }
         finally { if (risk) await this.#stop(risk); }
         if (risk === "execution-cost-conflict") return fail();
         entry.observation = captured.ref; entry.gaps.push(...captured.calculation.gaps); entry.newCostIds.push(...await this.#book(captured, binding));
+        const result = await this.#prove(captured, binding); if (result.actionOutcome !== "unknown") Object.assign(entry, result);
         if (prepared.request.kind === "prepared-evm-request.v1" && ["executor-open", "executor-close"].includes(prepared.request.builder?.terms.kind ?? "")) entry.gaps.push("base-swap-economics-unreconciled");
       }
       report.coverage = report.entries.some(e => e.gaps.length) ? "partial" : "complete";
