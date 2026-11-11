@@ -1,7 +1,7 @@
 /** Offline health projection. Source journals remain private; signed payloads never enter the report. */
 import { createHash } from "node:crypto";
 import { readFileSync, statSync } from "node:fs";
-import { strategyNavSchema, type StrategyNav } from "../log/strategy-nav.ts";
+import { observedActionReadSchema, strategyNavSchema, type StrategyNav } from "../log/strategy-nav.ts";
 
 export type Row = Record<string, unknown>;
 export const object = (x: unknown): Row => x !== null && typeof x === "object" && !Array.isArray(x) ? x as Row : {};
@@ -49,16 +49,75 @@ export interface Sample {
   baseBlock?: number; sourceAtMs?: number; borrowAprContinuous?: number; fundingRateHourly?: number;
   strategyNav?: StrategyNav;
 }
-export interface Attempt { step: number; attempt: number; operation?: string; firstIntentAtMs?: number; outcomeAtMs?: number; outcome: string; costEstimateUsd: number; intents: number; failureClass?: string; retryGapObservedMs?: number }
+const OPERATIONS = ["resizeLong", "resizeShort", "borrow", "repay", "bridge", "addMargin", "removeMargin"] as const;
+type Operation = typeof OPERATIONS[number];
+const operationOf = (x: unknown): Operation | undefined => OPERATIONS.includes(x as Operation) ? x as Operation : undefined;
+const STATE_FIELDS = ["collateral", "debt", "short", "margin", "freeMargin", "wallet", "perpLeverage", "rawMargin"] as const;
+export type RecordedState = Partial<Record<typeof STATE_FIELDS[number], number>>;
+export interface RecordedTarget { kind: Operation; collateral?: number; size?: number; usd?: number; keep?: number; direction?: "toHyperCore" | "fromHyperCore" }
+export interface IntentDetail {
+  journalSeq: number; index: number; atMs: number; target?: RecordedTarget;
+  before: RecordedState; expected: RecordedState; preRead?: { base: boolean; hl: boolean };
+  key?: { kind: "baseTx" | "hlOrder" | "hlMargin" | "hlLeverage" | "bridge"; hash?: string; cloid?: string; nonce?: number; cancelOf?: string };
+  settlement?: { journalSeq: number; atMs: number; status: "applied" | "none"; transferId?: string };
+}
+export interface Attempt {
+  step: number; attempt: number; operation?: string; firstIntentAtMs?: number; outcomeAtMs?: number; outcome: string;
+  costEstimateUsd: number; intents: number; failureClass?: string; retryGapObservedMs?: number;
+  /** Additive journal observations, not receipt/fill verification. The old intents field remains a count. */
+  journalSeq: number; intentDetails: IntentDetail[]; observed?: RecordedState;
+  attemptNumberSource: "recorded" | "inferred-no-intent";
+  planKind?: string; cause?: string; recoveryLevel?: string;
+  observedRead?: { readStartedAtMs: number; readCompletedAtMs: number; readElapsedMs: number; mark?: number };
+  transferId?: string;
+}
 export interface Episode {
   id: string; startMs: number; lastMs: number; outcome: string; planKind?: string; cause?: string; configHash?: string;
+  configuredMode?: "fork" | "testnet" | "live";
   stepsPlanned: number; completedSteps: number; failureEvents: number; replans: number; recoveries: string[]; unresolvedKeys: number;
   journalCostEstimateUsd: number; attempts: Attempt[]; triggerSnapshot?: Sample; endingSnapshot?: Sample;
+}
+
+/** Deliberately never copies arbitrary keys, signed payloads, error strings or configuration. */
+function recordedState(raw: unknown): RecordedState {
+  const state = object(raw);
+  return Object.fromEntries(STATE_FIELDS.flatMap(k => number(state[k]) === undefined ? [] : [[k, number(state[k])!]]));
+}
+function recordedTarget(raw: unknown): RecordedTarget | undefined {
+  const t = object(raw), kind = operationOf(t.kind); if (!kind) return;
+  const out: RecordedTarget = { kind };
+  for (const field of kind === "resizeLong" ? ["collateral", "keep"] as const : kind === "resizeShort" ? ["size"] as const : ["usd"] as const) {
+    const value = number(t[field]); if (value !== undefined && value >= 0) out[field] = value;
+  }
+  if (kind === "bridge" && (t.direction === "toHyperCore" || t.direction === "fromHyperCore")) out.direction = t.direction;
+  return out;
+}
+function publicKey(raw: unknown): IntentDetail["key"] {
+  const k = object(raw);
+  const hex = (x: unknown, length: number): string | undefined => typeof x === "string" && new RegExp(`^0x[0-9a-fA-F]{${length}}$`).test(x) ? x : undefined;
+  const nonce = number(k.nonce);
+  if (k.kind === "baseTx") return { kind: k.kind, hash: hex(k.hash, 64), cancelOf: hex(k.cancelOf, 64), nonce: nonce !== undefined && Number.isSafeInteger(nonce) && nonce >= 0 ? nonce : undefined };
+  if (k.kind === "hlOrder") return { kind: k.kind, cloid: hex(k.cloid, 32) };
+  if (k.kind === "hlMargin" || k.kind === "hlLeverage" || k.kind === "bridge") return { kind: k.kind };
 }
 export interface BridgeRecord {
   id: string; startMs: number; lastMs: number; direction?: string; route?: string; status?: string;
   amountUsd?: number; routeFeeAllowanceUsd?: number; attestedProtocolFeeUsd?: number; attestedProtocolFeeBaseUnits?: string; burnedUsd?: number; sourceTx?: string; destinationTx?: string;
   observedDurationMs?: number; phases: { phase: string; atMs: number }[];
+}
+
+/** A conservative contiguous as-of prefix: a clock rollback must not reconnect a future intent to an earlier outcome. */
+export function journalAsOf(rows: readonly Row[], until: number) {
+  let end = rows.length, clockRegressions = 0, ambiguousCutoff = false;
+  for (let i = 0; i < rows.length; i++) {
+    const at = timestamp(rows[i]!.at);
+    if (at === undefined) throw new Error("invalid_journal_time");
+    const prior = i ? timestamp(rows[i - 1]!.at) : undefined;
+    if (prior !== undefined && at < prior && at <= until) clockRegressions++;
+    if (at > until && end === rows.length) end = i;
+    if (i > end && at <= until) ambiguousCutoff = true;
+  }
+  return { rows: rows.slice(0, end), lastSequence: end ? number(rows[end - 1]!.seq) : 0, clockRegressions, ambiguousCutoff };
 }
 
 /** Only explicit numeric state and fixed identities leave a runtime record. No errors, payloads or endpoint URLs. */
@@ -103,6 +162,8 @@ export function episodesOf(rows: readonly Row[], window: Window, samples: readon
   for (const e of rows) {
     if (e.seq !== ++seq) throw new Error("invalid_journal_sequence");
     if (timestamp(e.at) === undefined) throw new Error("invalid_journal_time");
+  }
+  for (const e of journalAsOf(rows, window.until).rows) {
     if (e.kind !== "episode") continue;
     const id = label(e.id); if (!id) throw new Error("invalid_episode_id");
     const group = groups.get(id) ?? []; group.push(e); groups.set(id, group);
@@ -112,9 +173,13 @@ export function episodesOf(rows: readonly Row[], window: Window, samples: readon
     const startMs = timestamp(events[0]!.at)!, lastMs = timestamp(events.at(-1)!.at)!;
     const atBoundary = events.filter(e => timestamp(e.at)! <= window.until);
     const ended = atBoundary.some(e => ["completed", "aborted", "aborted:drill"].includes(String(e.step)));
-    if (startMs > window.until || (lastMs < window.since && ended)) continue;
+    const touched = atBoundary.some(e => timestamp(e.at)! >= window.since);
+    if (startMs > window.until || (lastMs < window.since && ended && !touched)) continue;
     const planEntry = events.find(e => e.step === "planned"), initial = object(planEntry?.data), plan = object(initial.plan);
     const attempts = new Map<string, Attempt>(); const intentions = new Map<number, number>(); const settlements = new Set<string>();
+    const intentDetails = new Map<number, IntentDetail[]>();
+    const plannedSteps = [...array(plan.steps)];
+    const contexts: { planKind?: string; cause?: string; recoveryLevel?: string }[] = plannedSteps.map(() => ({ planKind: label(plan.kind), cause: label(plan.cause) }));
     let completedSteps = 0, failureEvents = 0, replans = 0, cost = 0, steps = array(plan.steps).length;
     const recoveries: string[] = [];
     let outcome = "pending";
@@ -123,21 +188,44 @@ export function episodesOf(rows: readonly Row[], window: Window, samples: readon
       const d = object(e.data), match = /^step:(\d+):(intent|settled|done|failed)$/.exec(String(e.step));
       if (match) {
         const step = Number(match[1]), phase = match[2];
-        if (phase === "settled") { const intent = number(d.intent); if (intent !== undefined) settlements.add(`${step}:${intent}`); continue; }
-        const attempt = number(d.attempt) ?? [...attempts.values()].filter(a => a.step === step).at(-1)?.attempt ?? 0;
+        if (phase === "settled") {
+          const intent = number(d.intent);
+          if (intent !== undefined && (d.status === "applied" || d.status === "none")) {
+            settlements.add(`${step}:${intent}`);
+            const detail = intentDetails.get(step)?.[intent];
+            if (detail) detail.settlement = { journalSeq: Number(e.seq), atMs: at, status: d.status, ...(d.status === "applied" && label(d.transferId) ? { transferId: label(d.transferId) } : {}) };
+          }
+          continue;
+        }
+        const latest = [...attempts.values()].filter(a => a.step === step).at(-1), explicit = number(d.attempt);
+        // done has no attempt field. A terminal readback after a failed attempt must not rewrite that failure.
+        const attempt = explicit ?? (latest ? latest.attempt + (phase === "done" && latest.outcome === "failed" ? 1 : 0) : 0);
         const key = `${step}:${attempt}`;
-        const a = attempts.get(key) ?? { step, attempt, outcome: "unresolved", costEstimateUsd: 0, intents: 0 };
+        const a: Attempt = attempts.get(key) ?? { step, attempt, outcome: "unresolved", costEstimateUsd: 0, intents: 0, journalSeq: Number(e.seq), intentDetails: [], attemptNumberSource: explicit === undefined ? "inferred-no-intent" : "recorded", operation: operationOf(object(plannedSteps[step]).kind), ...contexts[step] };
         if (phase === "intent") {
-          a.firstIntentAtMs ??= at; a.intents++; a.operation = label(object(d.target).kind);
+          a.firstIntentAtMs ??= at; a.intents++; a.operation = operationOf(object(d.target).kind) ?? a.operation;
+          const details = intentDetails.get(step) ?? [], pre = object(d.preRead);
+          const detail: IntentDetail = { journalSeq: Number(e.seq), index: details.length, atMs: at, target: recordedTarget(d.target), before: recordedState(d.pre), expected: recordedState(d.expectedPost), key: publicKey(d.key),
+            ...(typeof pre.base === "boolean" && typeof pre.hl === "boolean" ? { preRead: { base: pre.base, hl: pre.hl } } : {}) };
+          details.push(detail); intentDetails.set(step, details); a.intentDetails.push(detail);
           intentions.set(step, (intentions.get(step) ?? 0) + 1);
         } else {
           const paid = number(d.costUsd) ?? 0; a.costEstimateUsd += paid; cost += paid;
           a.outcomeAtMs = at; a.outcome = phase === "done" ? "completed" : "failed";
+          a.observed = recordedState(d.observed);
+          const read = observedActionReadSchema.safeParse(d.observedRead);
+          if (read.success && read.data.readCompletedAtMs <= at && at - read.data.readStartedAtMs <= 30_000) a.observedRead = read.data;
+          a.transferId = label(d.transferId);
           if (phase === "failed") { failureEvents++; a.failureClass = label(d.class); } else completedSteps++;
         }
         attempts.set(key, a);
-      } else if (e.step === "replanned") { replans++; steps += array(object(d.plan).steps).length; }
-      else if (e.step === "recovery") { const level = label(d.level); if (level) recoveries.push(level); steps += array(d.steps).length; }
+      } else if (e.step === "replanned") {
+        replans++; const replanned = object(d.plan), next = array(replanned.steps); steps += next.length; plannedSteps.push(...next);
+        contexts.push(...next.map(() => ({ planKind: label(replanned.kind), cause: label(replanned.cause) })));
+      } else if (e.step === "recovery") {
+        const level = label(d.level); if (level) recoveries.push(level); const next = array(d.steps); steps += next.length; plannedSteps.push(...next);
+        contexts.push(...next.map(() => ({ planKind: "recovery", recoveryLevel: level })));
+      }
       else if (["completed", "aborted", "aborted:drill", "halted"].includes(String(e.step))) outcome = String(e.step);
     }
     const list = [...attempts.values()];
@@ -149,19 +237,23 @@ export function episodesOf(rows: readonly Row[], window: Window, samples: readon
     for (const [step, count] of intentions) for (let i = 0; i < count; i++) if (!settlements.has(`${step}:${i}`)) unresolvedKeys++;
     const local = samples.filter(s => s.atMs >= startMs - 30_000 && s.atMs <= Math.min(lastMs, window.until) && (!s.configHash || !initial.configHash || s.configHash === initial.configHash)).toSorted((a, b) => a.atMs - b.atMs);
     const triggerSnapshot = local.findLast(s => s.atMs <= startMs && s.readable);
-    out.push({ id, startMs, lastMs: Math.min(lastMs, window.until), outcome, planKind: label(plan.kind), cause: label(plan.cause), configHash: label(initial.configHash), stepsPlanned: steps, completedSteps, failureEvents, replans, recoveries, unresolvedKeys, journalCostEstimateUsd: cost, attempts: list, triggerSnapshot, endingSnapshot: local.findLast(s => s.readable && s.episode === id) });
+    const mode = object(initial.config).mode;
+    out.push({ id, startMs, lastMs: Math.min(lastMs, window.until), outcome, planKind: label(plan.kind), cause: label(plan.cause), configHash: label(initial.configHash),
+      ...(mode === "fork" || mode === "testnet" || mode === "live" ? { configuredMode: mode } : {}),
+      stepsPlanned: steps, completedSteps, failureEvents, replans, recoveries, unresolvedKeys, journalCostEstimateUsd: cost, attempts: list, triggerSnapshot, endingSnapshot: local.findLast(s => s.readable && s.episode === id) });
   }
   return out;
 }
 
 export function bridgesOf(rows: readonly Row[], window: Window): BridgeRecord[] {
   const groups = new Map<string, Row[]>();
-  for (const row of rows) if (row.kind === "bridge" && label(row.id)) { const list = groups.get(String(row.id)) ?? []; list.push(row); groups.set(String(row.id), list); }
+  for (const row of journalAsOf(rows, window.until).rows) if (row.kind === "bridge" && label(row.id)) { const list = groups.get(String(row.id)) ?? []; list.push(row); groups.set(String(row.id), list); }
   const out: BridgeRecord[] = [];
   for (const [id, all] of groups) {
     const startMs = timestamp(all[0]!.at)!, lastMs = timestamp(all.at(-1)!.at)!;
     const events = all.filter(e => timestamp(e.at)! <= window.until);
-    if (startMs > window.until || (lastMs < window.since && ["arrived", "failed"].includes(String(events.at(-1)?.step)))) continue;
+    const touched = events.some(e => timestamp(e.at)! >= window.since);
+    if (startMs > window.until || (lastMs < window.since && !touched && ["arrived", "failed"].includes(String(events.at(-1)?.step)))) continue;
     const d = Object.assign({}, ...events.map(e => object(e.data))) as Row;
     const phases = events.map(e => ({ phase: label(e.step) ?? "other", atMs: timestamp(e.at)! }));
     const status = label(events.at(-1)?.step);

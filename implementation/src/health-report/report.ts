@@ -1,8 +1,9 @@
-import { array, bridgesOf, decimal, episodesOf, exposureOf, label, number, object, sampleOf, statistics, timestamp, type InputFile, type Row, type Window } from "./model.ts";
+import { array, bridgesOf, decimal, episodesOf, exposureOf, journalAsOf, label, number, object, sampleOf, statistics, timestamp, type InputFile, type Row, type Window } from "./model.ts";
 import { decodeTelemetry, intervalHasTelemetryBreak } from "./telemetry.ts";
 import { createHash } from "node:crypto";
 import { auditEvidenceCoverage } from "./evidence-coverage.ts";
 import { navOf } from "./nav.ts";
+import { activityMarkdown } from "./activity.ts";
 
 const FIELDS = new Set(("schemaVersion observedAtMs eventSeq processRunId episode step attempt event status phase operation outcome durationMs requestedMs actualMs stage txHash submissionId oracle quotes aggregator via tokenIn tokenOut tokenInDecimals tokenOutDecimals amountIn amountOut minAmountOut slippageBps gasEstimate cloid side size limitPrice refMid refMark reduceOnly oid filledSize avgPrice feeBasis chainId blockNumber blockHash gasUsed effectiveGasPrice l1FeeWei nativeCostWei nativeSymbol source nativeWei usd ethUsd priceAtMs priceSource nativeCostIsComplete").split(" "));
 /** Retain structured execution diagnostics only, never arbitrary log messages or nested signed envelopes. */
@@ -126,6 +127,7 @@ export function buildHealthReport(input: ReportInputs) {
   });
   const samples = rows.flatMap(r => { const s = sampleOf(r); return s ? [s] : []; });
   const episodes = episodesOf(input.journal.rows, window, samples), bridges = bridgesOf(input.journal.rows, window);
+  const { rows: _prefixRows, ...journalCutoff } = journalAsOf(input.journal.rows, window.until);
   const events = rows.filter(r => r.schemaVersion === 1 && r.event !== "telemetry.snapshot" && String(r.event).startsWith("telemetry.") && (number(r.observedAtMs) ?? timestamp(r.ts)!) >= window.since).map(diagnostic);
   const runCoverage = new Map(decoded.coverage.runs.map(r => [r.processRunId, r]));
   const exposure = exposureOf(samples, window, maxSampleGapMs, (a, b) => a.eventSeq !== undefined && b.eventSeq !== undefined && !intervalHasTelemetryBreak(runCoverage.get(a.processRunId!), a.eventSeq, b.eventSeq));
@@ -225,6 +227,7 @@ export function buildHealthReport(input: ReportInputs) {
   if (exposure.overlappingSegments) attention("overlapping_observations", "Process observation intervals overlap; overlapping time was counted only once.");
   if (samples.some(s => s.readable && ((s.lendingDistance !== undefined && s.lendingEmergency !== undefined && s.lendingDistance < s.lendingEmergency) || (s.perpDistance !== undefined && s.perpEmergency !== undefined && s.perpDistance < s.perpEmergency)))) attention("emergency_risk_observed", "A sampled leg crossed its emergency distance. Inspect the emergency episode, minimum achieved distance, and remaining position.");
   if (episodes.some(e => e.unresolvedKeys > 0 || e.outcome === "halted")) attention("unresolved_actions", "An action outcome or halted episode remains unresolved. Reconcile the existing identities before further ordinary trading.");
+  if (journalCutoff.clockRegressions || journalCutoff.ambiguousCutoff) attention("journal_clock_inversion", "Journal timestamps regress. Episode/action/bridge history uses a contiguous sequence prefix ending before the first timestamp beyond the cutoff; later earlier-dated records are censored. Local times do not establish unambiguous as-of execution order.");
   if (episodes.some(e => e.failureEvents > 0)) attention("execution_failures", "Failures/partial fills occurred; inspect attempt outcomes and scheduled versus observed retry delays.");
   if (bridges.some(b => b.status !== "arrived" && b.status !== "failed")) attention("pending_bridges", "At least one bridge had no final journal outcome at the report boundary; arrival is not established.");
   if (bridges.some(b => b.status === "failed")) attention("failed_bridges", "A bridge ended failed; source and destination cash require reconciliation.");
@@ -248,7 +251,7 @@ export function buildHealthReport(input: ReportInputs) {
     summary: { verdict: findings.some(f => f.severity === "attention") ? "attention" : "observed; accounting remains qualified", episodes: episodes.length, completedEpisodes: episodes.filter(e => e.outcome === "completed").length,
       failureEvents: episodes.reduce((n, e) => n + e.failureEvents, 0), unresolvedKeys: episodes.reduce((n, e) => n + e.unresolvedKeys, 0), bridges: bridges.length, arrivedBridges: bridges.filter(b => b.status === "arrived").length,
       journalCostEstimateUsd: episodes.reduce((n, e) => n + e.journalCostEstimateUsd, 0) },
-    coverage, findings, exposure, strategyNav, timings, requestTimings, waits, spans, accounting, receiptCosts, quotes, blockIntervals: intervals, episodes,
+    coverage, journalCutoff, findings, exposure, strategyNav, timings, requestTimings, waits, spans, accounting, receiptCosts, quotes, blockIntervals: intervals, episodes,
     bridges: bridges.map(b => ({ ...b, precedingSnapshot: samples.findLast(s => s.readable && s.atMs <= b.startMs && s.atMs >= b.startMs - 30_000) })),
     samples: samples.filter(s => s.atMs >= window.since), executionEvents: events, economics,
     qualifications: [
@@ -266,7 +269,9 @@ const cell = (x: unknown) => String(x ?? "unavailable").replace(/[|\r\n<>]/g, " 
 const fixed = (x: number | undefined, places = 2) => x === undefined ? "unavailable" : x.toFixed(places);
 const pct = (x: number | undefined) => x === undefined ? "unavailable" : `${(x * 100).toFixed(2)}%`;
 export function healthMarkdown(r: HealthReport): string {
-  const lines = ["# Live strategy health report", "", `**${r.summary.verdict.toUpperCase()}** — ${r.window.since} to ${r.window.until}.`, "",
+  const modes = [...new Set(r.episodes.map(e => e.configuredMode ?? "unknown"))];
+  const lines = ["# Strategy health report", "", `**${r.summary.verdict.toUpperCase()}** — ${r.window.since} to ${r.window.until}.`, "",
+    `Configured modes: ${modes.join(", ") || "unknown"}. Configuration alone does not establish live execution; fork/paper/simulated venue evidence must be identified separately.`, "",
     `${r.summary.completedEpisodes}/${r.summary.episodes} episodes completed; ${r.summary.failureEvents} failure events; ${r.summary.unresolvedKeys} unresolved action keys. ${r.summary.arrivedBridges}/${r.summary.bridges} bridges recorded arrived.`, "",
     "## What needs attention", "", ...r.findings.map(f => `- **${f.code}**: ${f.message}`), "", "## Exposure and risk", "",
     `Observed position samples: ${r.coverage.snapshotCount}; unavailable: ${r.coverage.unavailableSnapshots}; process runs: ${r.coverage.processRuns.length}.`, "",
@@ -287,8 +292,9 @@ export function healthMarkdown(r: HealthReport): string {
   for (const w of r.waits.slice(-50)) lines.push(`| ${cell(w.episode)} / ${cell(w.step)} / ${cell(w.attempt)} | ${cell(w.operation)} | ${cell(w.outcome)} / ${cell(w.spanStatus)} | ${fixed(number(w.requestedMs))} | ${fixed(number(w.actualMs))} |`);
   lines.push("", "| Episode / step / attempt | Action outcome | Failure class | Failure-to-next-intent ms |", "|---|---|---|---:|");
   for (const e of r.episodes.slice(-50)) for (const a of e.attempts) if (a.failureClass || a.retryGapObservedMs !== undefined) lines.push(`| ${cell(e.id)} / ${a.step} / ${a.attempt} | ${cell(a.outcome)} | ${cell(a.failureClass)} | ${fixed(a.retryGapObservedMs)} |`);
-  lines.push("", "## Rebalances and recovery", "", "Trigger values are the nearest preceding readable sample within 30 seconds, not reconstructed from plan prose. Full history is in JSON.", "", "| Episode | Cause / outcome | Long room | Short room | Leverage gap | Allocation gap USD | Failures / replans |", "|---|---|---:|---:|---:|---:|---:|");
-  for (const e of r.episodes.slice(-50)) lines.push(`| ${cell(e.id)} | ${cell(e.cause)} / ${cell(e.outcome)} | ${pct(e.triggerSnapshot?.lendingDistance)} | ${pct(e.triggerSnapshot?.perpDistance)} | ${pct(e.triggerSnapshot?.leverageGapRatio)} | ${fixed(e.triggerSnapshot?.allocationGapUsd)} | ${e.failureEvents} / ${e.replans} |`);
+  lines.push("", "## Rebalances and recovery", "", "Trigger values are the nearest preceding readable sample within 30 seconds, not reconstructed from plan prose. Startup, rebalance, arrival and cleanup episodes are separate; a completed episode is not proof of every risk target. Full history is in JSON.", "", "| Reference / episode | Plan / cause / outcome | Long room | Short room | Leverage gap | Allocation gap USD | Failures / replans |", "|---|---|---:|---:|---:|---:|---:|");
+  for (const [index, e] of r.episodes.entries()) lines.push(`| E${index + 1} / ${cell(e.id)} | ${cell(e.planKind)} / ${cell(e.cause)} / ${cell(e.outcome)} | ${pct(e.triggerSnapshot?.lendingDistance)} | ${pct(e.triggerSnapshot?.perpDistance)} | ${pct(e.triggerSnapshot?.leverageGapRatio)} | ${fixed(e.triggerSnapshot?.allocationGapUsd)} | ${e.failureEvents} / ${e.replans} |`);
+  lines.push("", ...activityMarkdown(r.episodes, r.bridges));
   lines.push("", "## Bridges", "", "Durations below use local journal observations, including polling delay. A reported arrival and spendable destination balance are distinct observations.", "", "| Transfer | Direction | Amount USD | Outcome | Observed seconds |", "|---|---|---:|---|---:|");
   for (const b of r.bridges.slice(-50)) lines.push(`| ${cell(b.id)} | ${cell(b.direction)} | ${fixed(b.amountUsd)} | ${cell(b.status)} | ${fixed(b.observedDurationMs === undefined ? undefined : b.observedDurationMs / 1000)} |`);
   lines.push("", "| Transfer | Route fee allowance USD | Attested protocol fee USD |", "|---|---:|---:|");
