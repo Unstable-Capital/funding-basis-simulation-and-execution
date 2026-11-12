@@ -24,6 +24,7 @@ import { byteHash, equal, jsonLine, publishJson, readExactFile } from "./finite-
 import { checkBaseFunding, checkBaseRequest, preparedBasePolicySchema, type PreparedBasePolicy } from "./prepared-base-checks.ts";
 import { checkPreparedPlan, checkPreparedCleanupPlan } from "./prepared-plan-checks.ts";
 import { checkBaseCleanupRequest, checkBaseCleanupFunding } from "./prepared-base-cleanup.ts";
+import { checkPreparedBaseEnvelope } from "./prepared-base-envelope.ts";
 import { parseUtc, usd, usdString } from "./primitives.ts";
 import type { Anchor, Artifact, ChildAllocation, GroupReservation, NativeLiability } from "./types.ts";
 import type { FiniteStorageSession } from "./finite-storage.ts";
@@ -222,18 +223,9 @@ export class FiniteEvmRegistrar {
       policy.lltvWad === String(parseUnits(String(market.lltv), 18)) && BigInt(this.#policy.maxLtvWad) <= parseUnits((market.lltv * (1 - market.rebalance.lending.emergency)).toFixed(18), 18));
     check(held.purpose === (v.cleanup ? "cleanup" : "ordinary") && (!v.cleanup || configHash(a) === configHash(held.original)));
     preparedEvmEncoding(r); this.#checkPlan(r, a, entries, !!v.cleanup);
-    const { sha256: qh, ...qb } = v.native, { sha256: fh, ...fb } = v.funding;
-    check(configHash(qb) === qh && configHash(fb) === fh && v.native.requestSha256 === r.requestSha256 && v.native.policySha256 === this.#groups.policy.nativePolicySha256 &&
-      v.funding.requestSha256 === r.requestSha256 && v.funding.nativeQuoteSha256 === qh && v.funding.policySha256 === configHash(this.#funding.policy) && equal(v.native.block, v.funding.block));
-    check(v.notAfterUtcMs <= Math.min(r.deadline, v.native.notAfterUtcMs, v.funding.notAfterUtcMs, parseUtc(group.expiresAt), freshness(a, this.#groups.groupAdmission.maxSnapshotAgeMs)));
-    const calculated = this.#economics(r, v.funding, a, !!v.cleanup);
-    check(calculated.economicUsd === v.economicUsd && v.nativeLiabilities.length === 1);
-    const n = v.nativeLiabilities[0]!, parent = allocation.nativeLiabilities[0]!;
-    check(equal({ ...n, ceilingUnits: parent.ceilingUnits }, parent) && n.ceilingUnits === v.native.allowance.totalWei &&
-      usd(v.native.allowance.fxCeilingUsdPerEth) <= usd(parent.fxCeilingUsdPerToken!) &&
-      usd(v.ceilingUsd) === usd(v.economicUsd) + (BigInt(n.ceilingUnits) * usd(parent.fxCeilingUsdPerToken!) + 10n ** 18n - 1n) / 10n ** 18n);
-    const cap = this.#groups.policy.evm;
-    check(BigInt(r.gas) <= BigInt(cap.gas) && BigInt(r.maxFeePerGas) <= BigInt(cap.maxFeePerGas) && BigInt(r.maxPriorityFeePerGas) <= BigInt(cap.maxPriorityFeePerGas) && (r.data.length - 2) / 2 <= cap.calldataBytes);
+    checkPreparedBaseEnvelope(v, { policy: this.#policy, nativePolicy: this.#o.nativePolicy, caps: this.#groups.policy, allocation,
+      groupExpiresAt: group.expiresAt, ...(v.cleanup && { cleanup: cfg.execution }) });
+    check(v.notAfterUtcMs <= freshness(a, this.#groups.groupAdmission.maxSnapshotAgeMs));
     check(v.executor.blockHash === v.funding.block.hash && v.executor.codeHash === this.#policy.executorCodeHash && sameAddress(v.executor.owner, this.#policy.funding.owner) &&
       sameAddress(v.executor.morpho, MORPHO_BLUE) && equal(v.executor.routers, this.#policy.routers));
     const prior = this.#prior(group, r.origin.episode).filter(e => e.phase === "intent" && (e.data.key.kind !== "baseTx" || e.data.key.hash !== this.#keyFor(v)?.hash));
