@@ -1,4 +1,16 @@
 import { generatePrivateKey as generateDisposableKey, privateKeyToAccount as disposableAccountFromKey } from "viem/accounts";
+import { engineVenue, type EngineVenue } from "./engine-venue.ts";
+import { assertFinitePlanReservationsOwnership, type FinitePlanReservationOptions, type FinitePlanReservations } from "../soak/finite-stage-groups.ts";
+import { assertFiniteEvmRegistrarOwnership, type FiniteEvmRegistrar } from "../soak/finite-evm-registrar.ts";
+import { assertFiniteHlRegistrarOwnership, type FiniteHlRegistrar } from "../soak/finite-hl-registrar.ts";
+import { finiteEngineEvmAdmission } from "../soak/engine-evm-admission.ts";
+import { assertFiniteSession } from "../soak/finite-storage.ts";
+import { byteHash, readExactFile } from "../soak/finite-storage-io.ts";
+import { preparedBasePolicySchema, type PreparedBasePolicy } from "../soak/prepared-base-checks.ts";
+import { checkedBaseFundingPolicy } from "../soak/base-funding-state.ts";
+import { configHash, NO_FAULTS, episodeEntrySchema } from "../engine/types.ts";
+import { createAlerter, type Alerter } from "../monitor/alerts.ts";
+import { selectMarket } from "../config/load.ts";
 import type { HlPreparation } from "../perp/preparation.ts";
 import { ExchangeClient, HttpTransport, InfoClient } from "@nktkas/hyperliquid";
 import { createWalletClient, fallback, formatUnits, http, isAddressEqual, parseEther, parseUnits, zeroAddress, type Account, type Address, type Chain, type PublicClient, type TransactionReceipt, type Transport, type WalletClient } from "viem";
@@ -404,6 +416,68 @@ async function rehearseThenExecuteAs(
  */
 export function liveVenue(ctx: Context, signer: PrivateKeyAccount, o: { executor: Address; executorBlock?: bigint }): Venue {
   return buildLiveVenue(ctx, signer, o);
+}
+
+export interface FiniteEngineOptions {
+  registration: FinitePlanReservationOptions; groups: FinitePlanReservations; base: FiniteEvmRegistrar; hl: FiniteHlRegistrar;
+  signer: PrivateKeyAccount; executor: Address; executorBlock?: bigint; alerter?: Alerter;
+}
+
+/** Explicit first-profile composition: one finite owner for both legs, no bridge or convenience-send path.
+ * Enrollment, supervision, source reports and completion are the caller's separate required lifecycle. */
+export async function buildFiniteEngine(ctx: Context, input: FiniteEngineOptions): Promise<EngineVenue> {
+  const check = (ok: unknown): void => { if (!ok) throw new SubmissionDeniedError("verification-failed"); };
+  const original = input.registration, registration = { ...original, rpc: { ...original.rpc }, nativePolicy: structuredClone(original.nativePolicy) };
+  const { session, lifecycle } = registration, { groups, base, hl, signer, executor, executorBlock, alerter } = input;
+  assertFiniteSession(session);
+  const config = structuredClone(ctx.config), selected = selectMarket(config), env = { ...ctx.env }, endpoints = ctx.chain.healthy.map(e => e.url);
+  const owned = () => {
+    session.assertOwnership(); assertFinitePlanReservationsOwnership(groups, original, registration);
+    assertFiniteEvmRegistrarOwnership(base, session, lifecycle); assertFiniteHlRegistrarOwnership(hl, session, lifecycle, groups, base);
+  };
+  owned(); const stage = session.ledger.verifiedProjection().projection.stages.find(s => s.stageId === session.binding().stageId)!;
+  check(stage && !stage.closed); const manifest = stage.origin.manifest, identity = manifest.identity;
+  const account = env.HL_ACCOUNT_ADDRESS, key = env.HL_SIGNER_PRIVATE_KEY;
+  check(config.mode === "live" && identity.network === "mainnet" && identity.chainId === 8453 && selected.chain.chainId === 8453 &&
+    selected.market.chain === "base" && selected.market.hedge.coin === identity.hedgeCoin && selected.market.marketId?.toLowerCase() === identity.marketId.toLowerCase() &&
+    configHash(config) === manifest.build.configSha256 && configHash(ctx.market) === configHash(selected.market) && configHash(ctx.chainCfg) === configHash(selected.chain) && ctx.key === selected.key &&
+    ctx.chain.client.chain?.id === 8453 && endpoints.length > 0 && signer.address.toLowerCase() === identity.evmAccount.toLowerCase() &&
+    account?.toLowerCase() === identity.hlAccount.toLowerCase() && identity.hlAccount.toLowerCase() === identity.hlSigner.toLowerCase() && key);
+  try { check(privateKeyToAccount(key!).address.toLowerCase() === identity.hlSigner.toLowerCase()); }
+  catch { throw new SubmissionDeniedError("verification-failed"); }
+  const freeze = <T>(value: T): T => { if (value && typeof value === "object") { Object.values(value).forEach(freeze); Object.freeze(value); } return value; };
+  freeze(config);
+  const policyRef = groups.policy.preparedEvmPolicyArtifact; check(policyRef);
+  const policyBytes = readExactFile(policyRef!.path, 64 << 10); check(byteHash(policyBytes) === policyRef!.sha256);
+  const decoded = preparedBasePolicySchema.parse(JSON.parse(policyBytes.toString("utf8")));
+  const policy: PreparedBasePolicy = { ...decoded, funding: checkedBaseFundingPolicy(decoded.funding as PreparedBasePolicy["funding"]) };
+  check(executor.toLowerCase() === policy.funding.executor.toLowerCase() && policy.funding.owner.toLowerCase() === signer.address.toLowerCase());
+  // Never report an empty bridge inventory by ignoring existing transfer history.
+  const noBridge = () => {
+    owned(); for (const kind of ["bridge", "bridge-command", "startup", "open", "close", "start", "rebalance"]) check(session.journal.actions(kind).length === 0);
+    for (const a of session.journal.actions("episode")) for (const row of a.steps) {
+      const e = episodeEntrySchema.parse(row);
+      if (e.phase === "planned" || e.phase === "replanned") check(e.data.plan.steps.every(s => s.kind !== "bridge") && e.data.staged.chainUsd === 0 && e.data.staged.hlUsd === 0);
+      if (e.phase === "intent") check(e.data.key.kind !== "bridge" && e.data.staged.chainUsd === 0 && e.data.staged.hlUsd === 0);
+    }
+  };
+  noBridge(); const refuse = async (): Promise<never> => { throw new SubmissionDeniedError("verification-failed"); };
+  const bridge: Bridge = Object.freeze({ quote: refuse, send: refuse, status: refuse, resume: async () => { noBridge(); return []; }, inFlight: () => { noBridge(); return []; } });
+  const captured = { ...ctx, config, env, key: selected.key, market: selected.market, chainCfg: selected.chain,
+    chain: { ...ctx.chain, healthy: ctx.chain.healthy.map(e => ({ ...e })) } };
+  const admission = finiteEngineEvmAdmission({ session, lifecycle, sample: registration.sample.bind(original), registrar: base });
+  const sendRaw = admittedRawSender({ chainId: 8453, endpoints, admit: admission.admit, clock: admission.clock });
+  const trader = HyperliquidTrader.fromKey("mainnet", account!, key!, { transport: hl.transport, prepare: hl.prepareHl, readForPreparation: hl.readForPreparation });
+  const venue: Venue = { live: true, client: captured.chain.client, lending: captured.lending, user: signer.address, executor,
+    ...(executorBlock !== undefined && { executorBlock }), swap: venueSwap(config), send: refuse, perp: async () => trader,
+    bridge: async journal => { check(journal === session.journal); noBridge(); return bridge; },
+    chain: { wallet: liveWallet(captured, signer), sendRaw, reader: createPinnedReader(endpoints, 8453, { floor: captured.chain.floor }),
+      floor: captured.chain.floor, route: { chain: "base", network: "mainnet" } } };
+  const result = await engineVenue(captured, venue, { journal: session.journal, config, groupAdmission: groups.groupAdmission, prepareEvm: base.prepareEvm,
+    faults: NO_FAULTS, alerter: alerter ?? createAlerter(ctx.log) });
+  owned(); assertFiniteHlRegistrarOwnership(hl, session, lifecycle, groups, base, result.targets); noBridge();
+  check(configHash(result.config) === manifest.build.configSha256 && byteHash(readExactFile(policyRef!.path, 64 << 10)) === policyRef!.sha256);
+  return result;
 }
 
 /** One admission callback for every physical write in a live engine venue, including bridge continuation. */
