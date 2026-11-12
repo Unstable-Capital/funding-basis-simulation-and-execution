@@ -165,12 +165,20 @@ export class LifecycleController {
         this.d.policy.proofMaxAgeSeconds > manifest.maxAccountingAgeSeconds) throw new Error("dispatch controller binding mismatch");
   }
 
-  /** Shared boot-wide clock for the finite transport adapter; never substitute performance.now(). */
+  /** Fresh clock sample for owned evidence seals, including during lifecycle proof verification/persistence.
+   * This returns time only: no dispatch permission, deadline refresh or completion assertion. */
+  evidenceClock(): ClockOrigin { return this.#checkedEvidenceClock(); }
+
+  /** Shared boot-wide clock for the finite transport adapter; active operations still refuse dispatch. */
   dispatchClock(): ClockOrigin {
-    if (this.poisoned || this.active) throw new Error("lifecycle dispatch unavailable");
+    if (this.active) throw new Error("lifecycle dispatch unavailable");
+    return this.#checkedEvidenceClock();
+  }
+  #checkedEvidenceClock(): ClockOrigin {
+    if (this.poisoned) throw new Error("lifecycle dispatch unavailable");
     const state = this.state(), c = this.now();
     if (this.clockReasons(state, c).length) throw new Error("lifecycle dispatch clock invalid");
-    return c;
+    return copy(c);
   }
 
   /**
