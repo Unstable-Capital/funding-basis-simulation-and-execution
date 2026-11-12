@@ -94,7 +94,8 @@ export class LegacyBaselineReads {
     } catch { this.#fail(); throw error(); }
   }
   #window(): BaselineWindow { return { startedAtUtcMs: this.#start, startedAtMonotonicNs: String(this.#hr), notAfterUtcMs: this.#until, notAfterMonotonicNs: String(this.#untilHr) }; }
-  snapshot() { this.current(); return copy({ window: this.#window(), reads: this.#records, requestCount: this.#requests, responseBytes: this.#bytes }); }
+  snapshot() { this.current(); return copy({ window: this.#window(), observedAtUtcMs: this.#lastUtc, observedAtMonotonicNs: String(this.#lastHr),
+    reads: this.#records, requestCount: this.#requests, responseBytes: this.#bytes }); }
   #started() { this.current(); return { utc: Date.now(), hr: process.hrtime.bigint() }; }
   #acquisition(start: { utc: number; hr: bigint }): Acquisition { this.current(); return { startedAtUtcMs: start.utc, startedAtMonotonicNs: String(start.hr),
     completedAtUtcMs: Date.now(), completedAtMonotonicNs: String(process.hrtime.bigint()), window: this.#window() }; }

@@ -105,7 +105,7 @@ export class RetirementReads {
 }
 
 /** A larger private envelope, separate from fixed one-MiB public wire contracts. Never adopts an existing path. */
-export function publishRetirementBytes(directory: string, bytes: Buffer, seal: () => void): { path: string; sha256: string } {
+export function publishRetirementBytes(directory: string, bytes: Buffer, seal: () => void): { path: string; sha256: string; identity: Readonly<{ dev: string; ino: string }> } {
   check(bytes.length > 0 && bytes.length <= LEGACY_ARTIFACT_BYTES); const sha256 = byteHash(bytes), name = `finite-legacy-retirement-${sha256}.json`;
   const dir = directoryFd(directory), expected = physical(fstatSync(dir, { bigint: true })); let fd = -1;
   const guard = () => { seal(); const st = fstatSync(dir, { bigint: true }), named = lstatSync(directory, { bigint: true });
@@ -119,6 +119,7 @@ export function publishRetirementBytes(directory: string, bytes: Buffer, seal: (
     check(JSON.stringify(physical(lstatSync(temporary, { bigint: true }))) === JSON.stringify(held));
     unlinkSync(temporary); fsyncSync(dir); guard();
     const actual = readExactFileWithIdentity(path, LEGACY_ARTIFACT_BYTES); check(actual.bytes.equals(bytes) && JSON.stringify(actual.identity) === JSON.stringify(held));
-    guard(); return { path, sha256 };
+    guard(); check(JSON.stringify(physical(lstatSync(target, { bigint: true }))) === JSON.stringify(held));
+    return { path, sha256, identity: Object.freeze(held) };
   } finally { if (fd >= 0) closeSync(fd); closeSync(dir); }
 }

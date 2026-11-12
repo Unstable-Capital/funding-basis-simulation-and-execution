@@ -37,7 +37,7 @@ function privateDirectory(path: string) {
   check(s.uid === BigInt(process.getuid!()) && (s.mode & 0o7777n) === 0o700n); return { ...physical(s), mode: String(s.mode), uid: String(s.uid) };
 }
 /** Exact JSON size before allocation, including escaped controls and lone UTF-16 surrogates. */
-function boundedJson(value: unknown, limit = LEGACY_ARTIFACT_BYTES): string {
+export function legacyEvidenceJson(value: unknown, limit = LEGACY_ARTIFACT_BYTES): string {
   let bytes = 0, nodes = 0; const active = new Set<object>();
   const add = (n: number) => { bytes += n; check(bytes <= limit); };
   const string = (s: string) => {
@@ -133,18 +133,18 @@ export class FiniteLegacyRetirementSource {
       reads = new RetirementReads(this.#base, this.#hyper, this.#iris, () => this.#owned(), signal);
       const routes = await collectRetirementRoutes(reads, history); reads.current(); const acquisition = reads.snapshot();
       const { reads: rawReads, ...timing } = acquisition;
-      const historyJson = boundedJson(history);
+      const historyJson = legacyEvidenceJson(history);
       const value: LegacyRetirementObservation = { kind: "finite-legacy-retirement.v1", authority: false, context: this.#context,
         contextSha256: byteHash(this.#contextJson), protocolProfile: "base-hypercore-cctp-v2-simple-forward.v1", history: { snapshot: history, snapshotSha256: byteHash(historyJson) },
         acquisition: { ...timing, processIdentity: this.#process, completedAtUtcMs: Date.now(), completedAtMonotonicNs: String(process.hrtime.bigint()) },
         ...routes, reads: rawReads, attribution: { historicExecutionCosts: "not-reconstructed", historicalCreditSuccess: "not-proved",
           pendingCoreProcessing: "requires-fresh-S2b-boundary", currentReplayFlatnessAndEquity: "not-proved", importedFloor: "unchanged" } };
-      const valueJson = boundedJson(value), outer = boundedJson({ kind: "finite-legacy-retirement-artifact.v1", valueJson }, LEGACY_ARTIFACT_BYTES - 1);
+      const valueJson = legacyEvidenceJson(value), outer = legacyEvidenceJson({ kind: "finite-legacy-retirement-artifact.v1", valueJson }, LEGACY_ARTIFACT_BYTES - 1);
       reads.current(); const result = publishRetirementBytes(this.#directory, Buffer.from(outer + "\n"), () => reads!.current());
       reads.current(); const before = lstatSync(result.path, { bigint: true }), disk = readExactFileWithIdentity(result.path, LEGACY_ARTIFACT_BYTES);
       const named = lstatSync(result.path, { bigint: true });
-      check(byteHash(disk.bytes) === result.sha256 && statToken(before) === statToken(named) && same(physical(named), disk.identity) && Number(named.size) === disk.bytes.length); reads.current();
-      const ref = Object.freeze({ ...result, kind: "finite-legacy-retirement-artifact.v1" });
+      check(byteHash(disk.bytes) === result.sha256 && statToken(before) === statToken(named) && same(physical(named), disk.identity) && same(disk.identity, result.identity) && Number(named.size) === disk.bytes.length); reads.current();
+      const ref = Object.freeze({ path: result.path, sha256: result.sha256, kind: "finite-legacy-retirement-artifact.v1" });
       this.#artifactToken = statToken(named); this.#artifactIdentity = disk.identity; this.#artifactBytes = disk.bytes.length; this.#value = freeze(value); this.#ref = ref;
       // No await between the final original-window seal and making the exact ref observable.
       reads.current(); this.#namedArtifact(); return ref;
