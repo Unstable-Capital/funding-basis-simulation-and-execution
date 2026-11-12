@@ -39,6 +39,13 @@ const uint = (n: bigint) => typeof n === "bigint" && n >= 0n && n < 2n ** 256n;
 function freeze<T>(x: T): T { if (x && typeof x === "object") { for (const v of Object.values(x)) freeze(v); Object.freeze(x); } return x; }
 const strings = (m: MarketTotals): Strings<MarketTotals> => Object.fromEntries(Object.entries(m).map(([k, v]) => [k, String(v)])) as Strings<MarketTotals>;
 
+/** Shared immutable policy validation for owned Base readers; supplies no execution authority. */
+export function checkedBaseFundingPolicy(policy: BaseFundingPolicy): Readonly<BaseFundingPolicy> {
+  const p = freeze(schema.parse(structuredClone(policy)));
+  check(BigInt(p.lltvWad) > 0n && BigInt(p.lltvWad) <= 10n ** 18n && !sameAddress(p.loan.address, p.collateral.address));
+  return p;
+}
+
 export class BaseFundingStateSource {
   readonly policy: Readonly<BaseFundingPolicy>;
   private readonly rpc: NativeCostRpc;
@@ -46,9 +53,7 @@ export class BaseFundingStateSource {
     try {
       const url = new URL(rpc.url); check(["http:", "https:"].includes(url.protocol) && !url.hash);
       this.rpc = Object.freeze({ url: url.href, ...(rpc.dispatch && { dispatch: rpc.dispatch.bind(rpc) }) });
-      this.policy = freeze(schema.parse(structuredClone(policy)));
-      check(BigInt(this.policy.lltvWad) > 0n && BigInt(this.policy.lltvWad) <= 10n ** 18n &&
-        !sameAddress(this.policy.loan.address, this.policy.collateral.address));
+      this.policy = checkedBaseFundingPolicy(policy);
     } catch { throw new Error("base-funding:invalid-policy"); }
   }
   async observe(request: PreparedEvmRequest, options: { nativeQuote: Readonly<BaseNativeQuote>; notAfterUtcMs: number; signal?: AbortSignal }): Promise<Readonly<BaseFundingState>> {
