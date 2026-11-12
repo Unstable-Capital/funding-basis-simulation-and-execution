@@ -60,6 +60,43 @@ export function preparedEvmEncoding(request: PreparedEvmRequest): { unsigned: He
   } catch { throw new Error("native-cost:invalid-prepared-request"); }
 }
 
+function allowanceFor(r: PreparedEvmRequest, price: bigint, decimals: number, l1: bigint, operator: bigint, p: BaseNativeCostPolicy): BaseNativeQuote["allowance"] {
+  const uplift = (n: bigint) => ceil(n * BigInt(10_000 + p.feeUpliftBps), 10_000n);
+  const execution = BigInt(r.gas) * BigInt(r.maxFeePerGas), l1Data = uplift(l1), op = uplift(operator), total = execution + l1Data + op;
+  const fx = ceil(price * 10n ** 18n * BigInt(10_000 + p.fxUpliftBps), 10n ** BigInt(decimals) * 10_000n);
+  return { executionWei: String(execution), l1DataWei: String(l1Data), operatorWei: String(op), totalWei: String(total),
+    fxCeilingUsdPerEth: usdString(fx), totalUsd: usdString(ceil(total * fx, 10n ** 18n)) };
+}
+
+/** Pure historical consistency check, not fresh spendability or authentication of unowned bytes.
+ * The original allowance is still an estimate: missing final receipt fees require actual cost evidence. */
+export function validateRetainedBaseNativeQuote(request: PreparedEvmRequest, quote: Readonly<BaseNativeQuote>, policy: BaseNativeCostPolicy): void {
+  try {
+    const r = structuredClone(request), q = structuredClone(quote), p = policySchema.parse(structuredClone(policy));
+    check(p.ethUsdFeed.toLowerCase() !== p.sequencerFeed.toLowerCase(), "feed-identity");
+    const encoding = preparedEvmEncoding(r), { sha256, ...body } = q, s = q.source;
+    check(q.schemaVersion === 1 && q.kind === "base-native-cost-quote.v1" && sha256 === digest(body) &&
+      q.requestSha256 === r.requestSha256 && q.policySha256 === digest(p) && q.chainId === 8453 && q.account.toLowerCase() === r.account.toLowerCase(), "retained-binding");
+    const n = (v: string): bigint => { check(typeof v === "string" && /^(0|[1-9][0-9]{0,77})$/.test(v), "retained-units");
+      const value = BigInt(v); check(uint(value), "retained-units"); return value; };
+    n(q.block.number); n(q.balanceWei); const timestamp = n(q.block.timestampSeconds), blockAt = Number(timestamp * 1000n);
+    check(/^0x[0-9a-fA-F]{64}$/.test(q.block.hash) && time(blockAt) && [q.startedAtUtcMs, q.completedAtUtcMs, q.notAfterUtcMs].every(time) &&
+      blockAt <= q.startedAtUtcMs && q.startedAtUtcMs - blockAt < p.maxHeadAgeMs && q.startedAtUtcMs <= q.completedAtUtcMs &&
+      q.completedAtUtcMs < q.notAfterUtcMs && q.completedAtUtcMs - q.startedAtUtcMs < p.maxAcquisitionMs, "retained-window");
+    check(configHash(q.transaction) === configHash({ unsignedBytes: size(encoding.unsigned), worstSignedBytes: size(encoding.worstSigned), gas: r.gas, maxFeePerGas: r.maxFeePerGas }) &&
+      s.oracle === BASE_GAS_ORACLE && s.version === p.oracleVersion && s.ethUsdFeed.toLowerCase() === p.ethUsdFeed.toLowerCase() &&
+      s.sequencerFeed.toLowerCase() === p.sequencerFeed.toLowerCase() && Number.isSafeInteger(s.decimals) && s.decimals >= 0 && s.decimals <= 18, "retained-source");
+    check(Array.isArray(s.priceRound) && s.priceRound.length === 5 && Array.isArray(s.sequencerRound) && s.sequencerRound.length === 5, "retained-rounds");
+    const price = s.priceRound.map(n), seq = s.sequencerRound.map(n);
+    check(price[0]! > 0n && price[1]! > 0n && price[2]! > 0n && price[2]! <= price[3]! && price[3]! <= timestamp && price[4]! >= price[0]!, "retained-price");
+    check(seq[0]! > 0n && seq[1] === 0n && seq[2]! > 0n && seq[2]! <= seq[3]! && seq[3]! <= timestamp && seq[4]! >= seq[0]! &&
+      timestamp - seq[2]! > BigInt(p.sequencerGraceSeconds), "retained-sequencer");
+    const priceExpiry = Number(price[3]! * 1000n) + p.maxPriceAgeSeconds * 1000;
+    check(time(priceExpiry) && q.notAfterUtcMs <= Math.min(r.deadline, q.startedAtUtcMs + p.validityMs, blockAt + p.maxHeadAgeMs, priceExpiry), "retained-expiry");
+    check(configHash(q.allowance) === configHash(allowanceFor(r, price[1]!, s.decimals, n(s.l1UpperWei), n(s.operatorUpperWei), p)), "retained-arithmetic");
+  } catch { throw Error("native-cost:invalid-retained-quote"); }
+}
+
 /**
  * One owned bounded RPC transport, no fallback-to-zero and no reusable "verified" flag. All on-chain reads use one named
  * block, whose canonical hash is rechecked. The caller must supply the journal's read-your-writes floor and must
@@ -139,16 +176,14 @@ export class BaseNativeCostSource {
     const [sameBlock, chainId] = await Promise.all([client.getBlock({ blockNumber }), client.getChainId()]); current();
     check(chainId === 8453 && sameBlock.hash === block.hash && sameBlock.number === blockNumber && sameBlock.timestamp === block.timestamp, "block-changed");
     const completed = this.now(); check(time(completed) && completed < until, "stale-quote");
-    const uplift = (n: bigint) => ceil(n * BigInt(10_000 + p.feeUpliftBps), 10_000n);
-    const execution = BigInt(r.gas) * BigInt(r.maxFeePerGas), l1Data = uplift(l1), op = uplift(operator), total = execution + l1Data + op;
-    const fx = ceil(price[1] * 10n ** 18n * BigInt(10_000 + p.fxUpliftBps), 10n ** BigInt(decimals) * 10_000n);
     const body: Omit<BaseNativeQuote, "sha256"> = { schemaVersion: 1, kind: "base-native-cost-quote.v1", requestSha256: r.requestSha256, policySha256: digest(p), chainId: 8453,
       account: r.account, startedAtUtcMs: started, completedAtUtcMs: completed, notAfterUtcMs: until,
       block: { number: String(blockNumber), hash: block.hash!, timestampSeconds: String(block.timestamp) }, balanceWei: String(balance),
       transaction: { unsignedBytes: size(encoding.unsigned), worstSignedBytes: size(encoding.worstSigned), gas: r.gas, maxFeePerGas: r.maxFeePerGas },
       source: { oracle: BASE_GAS_ORACLE, version, l1UpperWei: String(l1), operatorUpperWei: String(operator), ethUsdFeed: p.ethUsdFeed, decimals,
         priceRound: price.map(String), sequencerFeed: p.sequencerFeed, sequencerRound: sequencer.map(String) },
-      allowance: { executionWei: String(execution), l1DataWei: String(l1Data), operatorWei: String(op), totalWei: String(total), fxCeilingUsdPerEth: usdString(fx), totalUsd: usdString(ceil(total * fx, 10n ** 18n)) } };
-    current(); return freeze({ ...body, sha256: digest(body) });
+      allowance: allowanceFor(r, price[1], decimals, l1, operator, p) };
+    const result = freeze({ ...body, sha256: digest(body) }); validateRetainedBaseNativeQuote(r, result, p);
+    current(); return result;
   }
 }
