@@ -312,10 +312,11 @@ export class FiniteOutcomeCollector {
       };
       const value = await Promise.race([acquire(), aborted]); current();
       const names = readdirSync(this.#o.evidenceDirectory).filter(n => n.startsWith("finite-final-flat-"));
-      const bytes = jsonLine(value); this.#room(bytes.length); check(bytes.length <= MAX_ARTIFACT);
+      const outer = { schemaVersion: 1, kind: value.kind, valueJson: JSON.stringify(value) };
+      const bytes = jsonLine(outer); this.#room(bytes.length); check(bytes.length <= MAX_ARTIFACT);
       check(names.length < 64 && names.reduce((n, name) => n + Number(lstatSync(join(this.#o.evidenceDirectory, name)).size), 0) + bytes.length <= 16 << 20);
       const sha256 = byteHash(bytes), id = `finite-final-flat-${sha256}`, ref = frozen({ path: join(this.#o.evidenceDirectory, id + ".json"), sha256, kind: value.kind });
-      publishJson(this.#o.evidenceDirectory, id + ".json", value, true, current); check(this.#artifact(ref).equals(bytes)); current();
+      publishJson(this.#o.evidenceDirectory, id + ".json", outer, true, current); check(this.#artifact(ref).equals(bytes)); current();
       const before = journal; session.journal.append(id, value.kind, "indexed", { artifact: ref });
       this.#readJournal(); journal = session.journal.finiteSnapshot(session);
       const last = this.#rows.at(-1)!; check(journal.seq === before.seq + 1 && last.id === id && last.kind === value.kind && last.step === "indexed" && equal(last.data, { artifact: ref }));
