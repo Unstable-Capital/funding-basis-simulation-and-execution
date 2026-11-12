@@ -1,6 +1,9 @@
 import type { LifecycleController } from "./lifecycle.ts";
 /** Finite HL owner with separate ordinary and protected-flat authority. Exact preparation, durable permit, physical send and private reply evidence. */
 import { encodeExecutionJson, decodeExecutionJson } from "./finite-execution-json.ts";
+import { randomUUID } from "node:crypto";
+import { currentProcessIdentity, assertCurrentProcessIdentity } from "./process-identity.ts";
+import type { ProcessIdentity } from "./types.ts";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { lstatSync, readdirSync } from "node:fs";
 import { join } from "node:path";
@@ -52,10 +55,16 @@ const originOf = (r: PreparedHlRequest) => ({ episode: r.origin.episode, step: r
 type Indexed<T> = { ref: Artifact; value: T; seq: number };
 type Certificate = { prepared: Artifact; request: Extract<Submission, { venue: "hyperliquid" }>; keyJson: string;
   permitId: string; reservationId: string; bindingEventSeq: number; journal: { seq: number; floor: ReturnType<typeof fileFloor> };
-  ledger: LedgerHead; writer: unknown; notAfterUtcMs: number; notAfterMonotonicMs: number };
+  ledger: LedgerHead; writer: unknown; notAfterUtcMs: number; notAfterMonotonicMs: number;
+  possibleDispatch?: { artifact: Artifact; completed: MarkerClock; transportClockId?: string } };
+type MarkerClock = { utcMs: number; monotonicNs: string; process: ProcessIdentity };
+type PossibleDispatch = { schemaVersion: 1; kind: "finite-hl-possible-dispatch.v1"; markerId: string; certificate: Certificate;
+  lifecycleBootId: string; untilMonotonicNs: string; created: MarkerClock; binding: ReturnType<FiniteStorageSession["binding"]> };
 type Reply = { certificate: Certificate; observation: HlExchangeObservation };
-type Frame = { closed: boolean; reserved: boolean; request: Extract<Submission, { venue: "hyperliquid" }>; certificate?: Certificate; recorded: boolean };
+type Frame = { closed: boolean; reserved: boolean; request: Extract<Submission, { venue: "hyperliquid" }>; certificate?: Certificate; recorded: boolean;
+  markerReserved: boolean; marker?: { artifact: Artifact; value: PossibleDispatch; completed: MarkerClock } };
 const PREP = "finite-hl-prepared.v1", SOURCE = "finite-hl-account.v1", REPLY = "finite-hl-reply.v1";
+const POSSIBLE = "finite-hl-possible-dispatch.v1";
 const MAX_ARTIFACT = 160 << 10, REPLY_ROOM = 160 << 10;
 // Pending HTTP evidence reservations must have one owner across all facades for a live session.
 const owners = new WeakSet<FiniteStorageSession>();
@@ -76,7 +85,7 @@ export class FiniteHlRegistrar {
   readonly #policy!: FiniteHlOwnerPolicy; readonly #policyRef!: Artifact; readonly #directory!: { dev: string; ino: string };
   readonly #source!: HlAccountSource; readonly #orders!: HlOrderSource; readonly #targets!: Targets; readonly #baseAccount!: string;
   readonly #frames = new AsyncLocalStorage<Frame>();
-  #busy = false; #activeReplies = 0;
+  #busy = false; #activeReplies = 0; #activeMarkers = 0;
   constructor(input: FinitePlanReservationOptions, groups: FinitePlanReservations, base: FiniteEvmRegistrar,
     options: { engineTargets: Targets; dispatch?: typeof fetch }) {
     let claimed: FiniteStorageSession | undefined;
@@ -101,7 +110,7 @@ export class FiniteHlRegistrar {
         a.coin === identity.hedgeCoin && identity.network === a.network);
       for (const s of [this.#source.policy, this.#orders.policy]) check(s.network === a.network && s.account.toLowerCase() === a.account.toLowerCase() && s.coin === a.coin && s.asset === a.asset && s.szDecimals === a.szDecimals);
       this.#directory = physical(lstatSync(this.#o.evidenceDirectory, { bigint: true })); this.#owned();
-      this.#assertNoRecordedOverrun("historical");
+      this.#assertNoRecordedOverrun("historical"); this.#inventory();
       this.groupAdmission = groups.groupAdmission;
       this.prepareHl = r => this.#exclusive(() => this.#prepare(r));
       this.readForPreparation = async coin => { try { this.#owned(); const r = await this.#source.read(coin, { notAfterUtcMs: this.#now() + this.#policy.account.maxAcquisitionMs }); this.#owned(); return r; } catch { return fail(); } };
@@ -112,14 +121,15 @@ export class FiniteHlRegistrar {
       this.transport = Object.freeze({ isTestnet: transport.isTestnet, apiUrl: transport.apiUrl,
         request: async <T>(endpoint: "info" | "exchange", payload: unknown, signal?: AbortSignal): Promise<T> => {
           if (endpoint === "info") return transport.request<T>(endpoint, payload, signal);
-          let r: Submission;
+          let r: Submission, setup = false;
           try { this.#owned(); r = submissionRequest({ venue: "hyperliquid", network: a.network, signedPayload: JSON.stringify(payload) });
-            check(endpoint === "exchange" && Buffer.byteLength(r.signedPayload) < 48 << 10 && r.venue === "hyperliquid"); this.#room(REPLY_ROOM, true); }
+            check(endpoint === "exchange" && Buffer.byteLength(r.signedPayload) < 48 << 10 && r.venue === "hyperliquid"); setup = JSON.parse(r.signedPayload).action?.type !== "order"; this.#room(REPLY_ROOM * (setup ? 2 : 1), true, setup); }
           catch { return fail(); }
           if (r.venue !== "hyperliquid") return fail();
-          const frame: Frame = { request: r, recorded: false, closed: false, reserved: true }; this.#activeReplies++;
+          const frame: Frame = { request: r, recorded: false, closed: false, reserved: true, markerReserved: setup }; this.#activeReplies++; if (setup) this.#activeMarkers++;
           try { return await this.#frames.run(frame, () => transport.request<T>(endpoint, JSON.parse(r.signedPayload), signal)); }
-          finally { frame.closed = true; if (frame.reserved) { frame.reserved = false; this.#activeReplies--; } }
+          finally { frame.closed = true; if (frame.reserved) { frame.reserved = false; this.#activeReplies--; }
+            if (frame.markerReserved) { frame.markerReserved = false; this.#activeMarkers--; } }
         } });
       branded.add(this); Object.freeze(this);
     } catch { if (claimed) owners.delete(claimed); return fail(); }
@@ -144,14 +154,15 @@ export class FiniteHlRegistrar {
   #entries(id: string): EpisodeEntry[] { return this.#o.session.journal.action(id)!.steps.map(e => episodeEntrySchema.parse(e)); }
   #anchor(): Anchor { const s = this.#o.session.journal.finiteSnapshot(this.#o.session); return { seq: s.seq, prefixSha256: s.floor.sha256, observedAt: new Date(this.#now()).toISOString() }; }
   async #exclusive<T>(fn: () => Promise<T>): Promise<T> { if (this.#busy) return fail(); this.#busy = true; try { return await fn(); } catch { return fail(); } finally { this.#busy = false; } }
-  #room(bytes: number, reply = false) {
+  #room(bytes: number, reply = false, marker = false) {
     this.#owned(); const names = readdirSync(this.#o.evidenceDirectory).filter(n => n.startsWith("finite-hl-"));
     const journal = this.#o.session.journal.finiteSnapshot(this.#o.session);
-    check(journal.seq + this.#activeReplies + 1 < 500000 && journal.floor.bytes + (this.#activeReplies + 1) * 8192 < 64 << 20);
-    check(names.length < (this.#policy.maxPreparations * 12 + this.#policy.maxReplies) * 2);
+    check(journal.seq + this.#activeReplies + this.#activeMarkers + (marker ? 2 : 1) < 500000 && journal.floor.bytes + (this.#activeReplies + this.#activeMarkers + (marker ? 2 : 1)) * 8192 < 64 << 20);
+    check(names.length < (this.#policy.maxPreparations * 12 + this.#policy.maxReplies * 2) * 2);
     const used = names.reduce((n, name) => n + Number(lstatSync(join(this.#o.evidenceDirectory, name)).size), 0);
-    check(used + bytes + this.#activeReplies * REPLY_ROOM <= this.#policy.maxEvidenceBytes);
+    check(used + bytes + (this.#activeReplies + this.#activeMarkers) * REPLY_ROOM <= this.#policy.maxEvidenceBytes);
     if (reply) check(this.#indices<Reply>(REPLY).length + this.#activeReplies < this.#policy.maxReplies);
+    if (marker) check(this.#indices<PossibleDispatch>(POSSIBLE).length + this.#activeMarkers < this.#policy.maxReplies);
   }
   #indices<T>(kind: string): Indexed<T>[] {
     this.#owned(); return this.#o.session.journal.actions(kind).map(a => {
@@ -180,7 +191,7 @@ export class FiniteHlRegistrar {
   }
   #publish<T>(kind: string, value: T): Artifact {
     const outer = { schemaVersion: 1, kind, policy: this.#policyRef, valueJson: encodeExecutionJson(value) }, bytes = jsonLine(outer);
-    check(bytes.length <= MAX_ARTIFACT); this.#room(bytes.length, kind === REPLY);
+    check(bytes.length <= MAX_ARTIFACT); this.#room(bytes.length, kind === REPLY, kind === POSSIBLE);
     const sha256 = byteHash(bytes), id = `finite-hl-${sha256}`, ref = { path: join(this.#o.evidenceDirectory, `${id}.json`), sha256, kind };
     // Never adopt an unindexed orphan, even if its bytes match. Only an existing durable index is reusable.
     const prior = this.#indices<T>(kind).find(i => equal(i.ref, ref)); if (prior) { check(same(prior.value, value)); return ref; }
@@ -209,14 +220,67 @@ export class FiniteHlRegistrar {
     check(hlSetupEffectMatches(before, after, key));
   }
   #replies(key: HlJournalKey): Indexed<Reply>[] {
-    const replies = this.#indices<Reply>(REPLY).filter(x => same(JSON.parse(x.value.certificate.keyJson), key));
+    return this.#inventory().replies.filter(x => same(JSON.parse(x.value.certificate.keyJson), key));
+  }
+  #inventory() {
+    this.#owned();
+    const before = this.#o.session.journal.finiteSnapshot(this.#o.session), ledgerBefore = fileFloor(this.#o.session.paths().ledger, 64 << 20), writer = this.#o.session.writer();
+    const markers = this.#indices<PossibleDispatch>(POSSIBLE), replies = this.#indices<Reply>(REPLY), prepared = this.#indices<Prepared>(PREP);
+    const verified = this.#o.session.ledger.verifiedProjection();
+    const ids = new Set<string>(), linked = new Set<string>(), attempts = new Set<string>();
+    for (const m of markers) {
+      const v = m.value, c = v.certificate;
+      check(Object.keys(v).sort().join(",") === "binding,certificate,created,kind,lifecycleBootId,markerId,schemaVersion,untilMonotonicNs" &&
+        v.schemaVersion === 1 && v.kind === POSSIBLE && /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/.test(v.markerId) && !ids.has(v.markerId)); ids.add(v.markerId);
+      check(!Object.hasOwn(c, "possibleDispatch") && same(v.binding, this.#o.session.binding()));
+      this.#markerClock(v.created); check(equal(v.created.process, c.writer) && v.created.utcMs < c.notAfterUtcMs); this.#historical(c, verified);
+      const prep = prepared.find(p => equal(p.ref, c.prepared)); check(prep); const k = this.#key(prep!.value); check(k && ["hlMargin", "hlLeverage"].includes(k.key.kind));
+      check(prep!.seq < k!.seq && k!.seq <= c.journal.seq && c.journal.seq < m.seq && same(JSON.parse(c.keyJson), k!.key));
+      const payload = JSON.parse(c.request.signedPayload);
+      check(Object.keys(payload).every(k => ["action", "nonce", "expiresAfter", "signature", "vaultAddress"].includes(k)) && payload.vaultAddress == null);
+      check(same(submissionRequest(c.request), c.request) && k!.key.signed && same(signedHlActionSchema.parse({ action: payload.action, nonce: payload.nonce, expiresAfter: payload.expiresAfter, signature: payload.signature }), k!.key.signed));
+      check(JSON.stringify(payload.action) === JSON.stringify(prep!.value.request.action) && payload.nonce === prep!.value.request.nonce && payload.expiresAfter === prep!.value.request.expiresAfter);
+      check(c.permitId === `permit-${prep!.value.request.requestSha256}` && c.reservationId === `prepared-${prep!.value.request.requestSha256}`);
+      check(c.request.network === prep!.value.request.network && v.lifecycleBootId === prep!.value.bootId && v.untilMonotonicNs === prep!.value.untilMonotonicNs &&
+        c.notAfterUtcMs <= prep!.value.notAfterUtcMs && Number.isSafeInteger(c.notAfterUtcMs) && c.notAfterUtcMs > 0 && Number.isSafeInteger(c.notAfterMonotonicMs) && c.notAfterMonotonicMs > 0 &&
+        c.notAfterMonotonicMs <= Number(BigInt(prep!.value.untilMonotonicNs) / 1000000n));
+      const binding = verified.projection.events.find(e => e.eventSeq === c.bindingEventSeq), permit = verified.projection.events.find(e => e.payload.type === "submission-permitted" && e.payload.permitId === c.permitId);
+      check(binding && same(binding.payload, this.#binding(prep!.value, k!.key)) && binding.journalAnchor.seq <= c.journal.seq);
+      check(permit?.payload.type === "submission-permitted" && permit.payload.reservationId === c.reservationId && permit.payload.bindingEventSeq === c.bindingEventSeq &&
+        same(permit.payload.signedKey, this.#budgetKey(prep!.value.request, k!.key)) && permit.payload.purpose === (prep!.value.cleanup ? "cleanup" : "ordinary") && permit.payload.notAfter === new Date(prep!.value.notAfterUtcMs).toISOString() && permit.payload.journalIntentAnchor.seq <= c.journal.seq && permit.journalAnchor.seq <= c.journal.seq);
+    }
+    check(markers.length <= this.#policy.maxReplies);
+
     for (const x of replies) { const { observation: e, certificate: c } = x.value, { sha256, ...body } = e;
       check(sha256 === configHash(body) && same(e.request, c.request) && e.wireBodySha256 === byteHash(e.request.signedPayload) && e.normalizedReplySha256 === configHash(e.normalizedReply));
-      const prep = this.#indices<Prepared>(PREP).find(i => equal(i.ref, c.prepared)); check(prep && prep.seq < c.journal.seq && c.journal.seq < x.seq);
-      this.#historical(c); check(this.#key(prep!.value) && same(this.#key(prep!.value)!.key, key));
+      const prep = prepared.find(i => equal(i.ref, c.prepared)); check(prep && prep.seq < c.journal.seq && c.journal.seq < x.seq);
+      this.#historical(c, verified); const key = JSON.parse(c.keyJson) as HlJournalKey; check(this.#key(prep!.value) && same(this.#key(prep!.value)!.key, key));
+      check(!attempts.has(e.attemptId)); attempts.add(e.attemptId);
+      if (Object.hasOwn(c, "possibleDispatch")) {
+        const link = c.possibleDispatch; check(link && Object.keys(link).sort().join(",") === "artifact,completed,transportClockId");
+        const uuid = /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/;
+        check(typeof e.attemptId === "string" && uuid.test(e.attemptId) && typeof link!.transportClockId === "string" && uuid.test(link!.transportClockId));
+        const marker = markers.find(m => equal(m.ref, link!.artifact)); check(marker && !linked.has(marker.ref.sha256)); linked.add(marker!.ref.sha256);
+        const original = marker!.value.certificate;
+        check(marker!.seq <= c.journal.seq && equal(original.prepared, c.prepared) && same(original.request, c.request) && original.keyJson === c.keyJson &&
+          original.permitId === c.permitId && original.reservationId === c.reservationId && original.bindingEventSeq === c.bindingEventSeq && equal(original.writer, c.writer) &&
+          equal(original.ledger, c.ledger) && original.notAfterUtcMs === c.notAfterUtcMs && original.notAfterMonotonicMs === c.notAfterMonotonicMs);
+        this.#markerClock(link!.completed); check(equal(marker!.value.created.process, link!.completed.process) && link!.transportClockId === e.timing.clockId &&
+          link!.completed.utcMs >= marker!.value.created.utcMs && BigInt(link!.completed.monotonicNs) >= BigInt(marker!.value.created.monotonicNs) &&
+          e.timing.dispatchStartedAtUtcMs >= link!.completed.utcMs && BigInt(e.timing.dispatchStartedAtMonotonicNs) >= BigInt(link!.completed.monotonicNs));
+      }
     }
-    return replies;
+    this.#owned(); check(equal(writer, this.#o.session.writer()) && equal(ledgerBefore, fileFloor(this.#o.session.paths().ledger, 64 << 20)));
+    this.#o.session.ledger.assertCurrentHead(this.#o.session, verified.head); check(equal(before, this.#o.session.journal.finiteSnapshot(this.#o.session)));
+    return { markers, replies };
   }
+  #markerClock(c: MarkerClock) {
+    check(c && Object.keys(c).sort().join(",") === "monotonicNs,process,utcMs" && Number.isSafeInteger(c.utcMs) && c.utcMs >= 0 && /^(0|[1-9][0-9]{0,29})$/.test(c.monotonicNs));
+    const p = c.process; check(p && Object.keys(p).sort().join(",") === "bootId,pid,processRunId,startIdentity" && Number.isSafeInteger(p.pid) && p.pid > 0 &&
+      /^(0|[1-9][0-9]*)$/.test(p.startIdentity) && /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/.test(p.bootId) && /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/.test(p.processRunId));
+  }
+  #clock(): MarkerClock { return freeze({ utcMs: Date.now(), monotonicNs: String(process.hrtime.bigint()), process: currentProcessIdentity() }); }
+
   #ack(key: HlJournalKey, readback?: HlAccountObservation) {
     const replies = this.#replies(key);
     if (key.kind !== "hlOrder") check(replies.some(x => x.value.observation.normalizedReply.status === "ok" && typeof x.value.observation.normalizedReply.response === "object" && x.value.observation.normalizedReply.response.type === "default" && (!readback || (x.value.observation.timing.replyObservedAtUtcMs <= readback.startedAtUtcMs && BigInt(x.value.observation.timing.replyObservedAtMonotonicNs) <= BigInt(readback.startedAtMonotonicNs)))));
@@ -248,6 +312,7 @@ export class FiniteHlRegistrar {
     const c = this.#o.lifecycle.dispatchClock(), hr = process.hrtime.bigint();
     check(c.bootId === v.bootId && this.#now() < v.notAfterUtcMs && BigInt(c.monotonicNs) < BigInt(v.untilMonotonicNs));
     check(observations.every(o => this.#now() >= o.completedAtUtcMs && hr < BigInt(o.notAfterMonotonicNs)));
+    check(observations.length > 0); return observations.reduce((until, o) => BigInt(o.notAfterMonotonicNs) < until ? BigInt(o.notAfterMonotonicNs) : until, BigInt(observations[0]!.notAfterMonotonicNs));
   }
   #knownCost(v: Prepared, o: HlOrderObservation): bigint {
     check(v.cost.referencePrice);
@@ -535,7 +600,7 @@ export class FiniteHlRegistrar {
       const signed = signedHlActionSchema.parse({ action: payload.action, nonce: payload.nonce, expiresAfter: payload.expiresAfter, signature: payload.signature }), items = this.#indices<Prepared>(PREP).filter(i => this.#key(i.value)?.key.signed && same(this.#key(i.value)!.key.signed, signed));
       check(items.length === 1); const i = items[0]!, v = i.value, k = this.#key(v)!.key;
       check(JSON.stringify(signed.action) === JSON.stringify(v.request.action) && await ownerSigned(k, { network: v.request.network, account: v.request.account.toLowerCase() as `0x${string}`, signer: v.request.account.toLowerCase() as `0x${string}` }));
-      const current = () => {
+      const current = (mark = false, expected?: { journal: ReturnType<FiniteStorageSession["journal"]["finiteSnapshot"]>; ledger: LedgerHead; control: ReturnType<LifecycleController["snapshot"]>; writer: unknown }): ReturnType<LifecycleController["assertDispatch"]> => {
         const held = this.#seal(v, i.ref); check(held.episode.open.some(o => same(o.key, k)));
         const bound = this.#bound(v, k), before = this.#o.session.journal.finiteSnapshot(this.#o.session), control = this.#o.lifecycle.snapshot(), supplied = this.#o.sample();
         if (supplied instanceof Promise) { void supplied.catch(() => {}); return fail(); }
@@ -548,24 +613,51 @@ export class FiniteHlRegistrar {
         check(equal(control, this.#o.lifecycle.snapshot()));
         this.#o.session.store.assertCurrent(this.#o.session, control); this.#o.session.ledger.assertCurrentHead(this.#o.session, bound.ledger.head);
         check(equal(before, this.#o.session.journal.finiteSnapshot(this.#o.session))); this.#owned();
+        if (frame!.marker) {
+          assertCurrentProcessIdentity(frame!.marker.completed.process);
+          const retained = this.#inventory().markers.find(x => equal(x.ref, frame!.marker!.artifact)); check(retained && same(retained.value, frame!.marker.value));
+        }
+        const writer = this.#o.session.writer(), sourceUntil = this.#fresh(v);
         const final = this.#o.lifecycle.dispatchClock(); check(final.bootId === v.bootId && this.#now() < v.notAfterUtcMs && BigInt(final.monotonicNs) < BigInt(v.untilMonotonicNs));
-        this.#fresh(v);
+        if (expected) check(equal(expected.journal, before) && equal(expected.ledger, bound.ledger.head) && equal(expected.control, control) && equal(expected.writer, writer));
+        // After every callback-bearing validation, retain the exact originally expected heads.
+        check(equal(control, this.#o.lifecycle.snapshot())); this.#o.session.store.assertCurrent(this.#o.session, control);
+        this.#o.session.ledger.assertCurrentHead(this.#o.session, bound.ledger.head); check(equal(before, this.#o.session.journal.finiteSnapshot(this.#o.session)));
+        check(process.hrtime.bigint() < sourceUntil);
         const notAfterMonotonicMs = Math.min(window.notAfterMonotonicMs, Number(BigInt(v.untilMonotonicNs) / 1000000n));
         frame!.certificate = freeze({ prepared: i.ref, request: r as Certificate["request"], keyJson: JSON.stringify(k), permitId: bound.permitId, reservationId: bound.reservationId,
-          bindingEventSeq: bound.binding.eventSeq, journal: { seq: before.seq, floor: before.floor }, ledger: bound.ledger.head, writer: this.#o.session.writer(), notAfterUtcMs: window.notAfterUtcMs, notAfterMonotonicMs });
+          bindingEventSeq: bound.binding.eventSeq, journal: { seq: before.seq, floor: before.floor }, ledger: bound.ledger.head, writer, notAfterUtcMs: window.notAfterUtcMs, notAfterMonotonicMs,
+          ...(frame!.marker && { possibleDispatch: { artifact: frame!.marker.artifact, completed: frame!.marker.completed } }) });
+        if (mark && k.kind !== "hlOrder") {
+          if (!frame!.marker) {
+            check(frame!.markerReserved); const certificate = frame!.certificate!;
+            const value: PossibleDispatch = freeze({ schemaVersion: 1, kind: POSSIBLE, markerId: randomUUID(), certificate,
+              lifecycleBootId: v.bootId, untilMonotonicNs: v.untilMonotonicNs, created: this.#clock(), binding: this.#o.session.binding() });
+            this.#markerClock(value.created); check(equal(value.created.process, certificate.writer) && value.created.utcMs < certificate.notAfterUtcMs);
+            frame!.markerReserved = false; this.#activeMarkers--;
+            const artifact = this.#publish(POSSIBLE, value), after = this.#o.session.journal.finiteSnapshot(this.#o.session);
+            check(after.seq === before.seq + 1); fileFloor(this.#o.session.paths().journal, 64 << 20, before.floor);
+            const index = this.#indices<PossibleDispatch>(POSSIBLE).find(x => equal(x.ref, artifact)); check(index?.seq === after.seq);
+            this.#o.session.store.assertCurrent(this.#o.session, control); this.#o.session.ledger.assertCurrentHead(this.#o.session, bound.ledger.head);
+            check(equal(control, this.#o.lifecycle.snapshot()) && equal(certificate.writer, this.#o.session.writer()));
+            const completed = this.#clock(); check(completed.utcMs >= value.created.utcMs && BigInt(completed.monotonicNs) >= BigInt(value.created.monotonicNs));
+            frame!.marker = { artifact, value, completed };
+            return current(false, { journal: after, ledger: bound.ledger.head, control, writer: certificate.writer });
+          }
+        }
         return { ...window, notAfterMonotonicMs };
       };
       const w = current(); return { payloadSha256: r.payloadSha256, notAfterUtcMs: w.notAfterUtcMs, notAfterMonotonicMs: w.notAfterMonotonicMs,
-        assertCurrent: () => { try { const later = current(); check(later.notAfterUtcMs >= w.notAfterUtcMs && later.notAfterMonotonicMs >= w.notAfterMonotonicMs); } catch { fail(); } } };
+        assertCurrent: () => { try { const later = current(true); check(later.notAfterUtcMs >= w.notAfterUtcMs && later.notAfterMonotonicMs >= w.notAfterMonotonicMs); } catch { fail(); } } };
     } catch { return fail(); }
   }
-  #historical(c: Certificate) {
+  #historical(c: Certificate, verified = this.#o.session.ledger.verifiedProjection()) {
     this.#owned(); fileFloor(this.#o.session.paths().journal, 64 << 20, c.journal.floor);
     const head = structuredClone(c.ledger);
     check(head && typeof head === "object" && !Array.isArray(head) && Object.keys(head).sort().join(",") === "eventSeq,eventSha256" &&
       Number.isSafeInteger(head.eventSeq) && head.eventSeq >= 0 &&
       (head.eventSeq === 0 ? head.eventSha256 === null : typeof head.eventSha256 === "string" && /^[a-f0-9]{64}$/.test(head.eventSha256)));
-    const p = this.#o.session.ledger.verifiedProjection(), events = p.projection.events;
+    const events = verified.projection.events;
     // This predicate needs historical event membership, not an historical financial projection.
     // Full current replay still authenticates every suffix event/artifact; authenticate the exact
     // certificate prefix and constrain BOTH memberships to it instead of replaying that prefix again.
@@ -582,12 +674,23 @@ export class FiniteHlRegistrar {
     this.#historical(c!); check(equal(c!.writer, this.#o.session.writer()));
     // Its reserved slot is consumed by the synchronous publication; no await/callback can race this transition.
     frame!.reserved = false; this.#activeReplies--;
-    this.#publish(REPLY, { certificate: c!, observation: e }); frame!.recorded = true;
+    let certificate = c!;
+    if (JSON.parse(c!.keyJson).kind !== "hlOrder") {
+      check(frame!.marker && c!.possibleDispatch && equal(c!.possibleDispatch.artifact, frame!.marker.artifact));
+      assertCurrentProcessIdentity(frame!.marker!.completed.process);
+      check(e.timing.dispatchStartedAtUtcMs >= frame!.marker!.completed.utcMs && BigInt(e.timing.dispatchStartedAtMonotonicNs) >= BigInt(frame!.marker!.completed.monotonicNs));
+      certificate = freeze({ ...c!, possibleDispatch: { ...c!.possibleDispatch!, transportClockId: e.timing.clockId } });
+    }
+    this.#publish(REPLY, { certificate, observation: e }); frame!.recorded = true;
+  }
+  /** Private possible-send inventory. An absent linked reply is unknown, never proof of dispatch or zero cost. */
+  possibleDispatches(): readonly { artifact: Artifact; observation: PossibleDispatch; reply: Artifact | null }[] {
+    try { const inventory = this.#inventory(); return freeze(inventory.markers.map(m => ({ artifact: m.ref, observation: m.value,
+      reply: inventory.replies.find(r => r.value.certificate.possibleDispatch && equal(r.value.certificate.possibleDispatch.artifact, m.ref))?.ref ?? null }))); } catch { return fail(); }
   }
   /** Read-only private evidence, including refusals and distinct same-key physical replays. */
   replies(): readonly { artifact: Artifact; observation: HlExchangeObservation }[] {
-    try { return freeze(this.#indices<Reply>(REPLY).map(x => { const key = JSON.parse(x.value.certificate.keyJson) as HlJournalKey;
-      this.#replies(key); return { artifact: x.ref, observation: x.value.observation }; })); } catch { return fail(); }
+    try { return freeze(this.#inventory().replies.map(x => ({ artifact: x.ref, observation: x.value.observation }))); } catch { return fail(); }
   }
 }
 Object.freeze(FiniteHlRegistrar.prototype);
