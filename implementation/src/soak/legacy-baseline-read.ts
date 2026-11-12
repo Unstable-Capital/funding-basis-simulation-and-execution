@@ -136,7 +136,8 @@ export class LegacyBaselineReads {
           this.#records.push({ id, source, methodOrPath: core ? "blockDetails" : method, requestJson, responseText, responseSha256: byteHash(responseText), responseBytes: bytes,
             startedAtUtcMs: start.utc, startedAtMonotonicNs: String(start.hr), completedAtUtcMs: Date.now(), completedAtMonotonicNs: String(process.hrtime.bigint()) });
           active(); return { value: decoded, readId: id };
-        } finally { if (reader) void reader.cancel().catch(() => {}); else if (body) void body.cancel().catch(() => {}); }
+        } catch { this.#fail(); throw error(); }
+        finally { if (reader) void reader.cancel().catch(() => {}); else if (body) void body.cancel().catch(() => {}); }
       })(); void task.catch(() => {});
       try { const result = await Promise.race([task, aborted]); active(); return result; }
       catch { this.#fail(); throw error(); }
