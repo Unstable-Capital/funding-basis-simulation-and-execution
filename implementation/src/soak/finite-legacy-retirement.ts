@@ -120,9 +120,10 @@ export class FiniteLegacyRetirementSource {
     }
   }
   async observe(input: { signal?: AbortSignal } = {}): Promise<Artifact> {
+    check(!this.#attempted); // A rejected repeat cannot revoke an already published historical reference.
     let reads: RetirementReads | undefined;
     try {
-      this.#owned(); check(!this.#attempted); this.#attempted = true; const signal = input.signal;
+      this.#owned(); this.#attempted = true; const signal = input.signal;
       check(!signal || signal instanceof AbortSignal); check(!signal?.aborted);
       this.#inputBound(); const history = await inspectFiniteLegacyHistory(this.#input); this.#owned(); check(!signal?.aborted);
       this.#history = history; const ds = lstatSync(history.stateDirectory.path, { bigint: true });
