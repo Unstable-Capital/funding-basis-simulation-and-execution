@@ -27,7 +27,7 @@ import { checkPreparedBaseEnvelope } from "./prepared-base-envelope.ts";
 import { MORPHO_BLUE } from "../markets/morpho/adapter.ts";
 import { checkBaseCleanupRequest } from "./prepared-base-cleanup.ts";
 import { preparedBasePolicySchema, type PreparedBasePolicy } from "./prepared-base-checks.ts";
-import { LifecycleController } from "./lifecycle.ts";
+import { LifecycleController, type LifecycleDeps, type ProofReceipt } from "./lifecycle.ts";
 import { readFinalBaseFlat, type BaseInclusionFloor, type FinalBaseState } from "./final-base-state.ts";
 import { checkPreparedHlCleanup, checkPreparedHlPlan } from "./prepared-hl-plan-checks.ts";
 import { deriveTargets } from "../strategy/targets.ts";
@@ -37,7 +37,7 @@ import { assertFiniteSession, type FiniteStorageSession } from "./finite-storage
 import { byteHash, canonicalDirectory, equal, fileFloor, jsonLine, physical, publishJson, readExactFile, type FileFloor } from "./finite-storage-io.ts";
 import type { NativeCostRpc } from "./native-cost-rpc.ts";
 import type { CostVerificationContext, GroupProof, LedgerHead, LedgerPayload, LedgerReplayOptions, OutcomeVerificationContext, ProofRequest, ReservationProof, VerifiedActionOutcome, VerifiedCost } from "./ledger-types.ts";
-import type { ActionKey, Anchor, Artifact, BudgetLedgerEvent, CostIdentity, GroupReservation, Reservation, RunManifest } from "./types.ts";
+import type { ActionKey, Anchor, Artifact, BudgetLedgerEvent, CostIdentity, GroupReservation, Reservation, RunManifest, Proof } from "./types.ts";
 import { digest, parseUtc, usd, usdString } from "./primitives.ts";
 
 const KIND = "finite-execution-outcome.v1", PREFIX = "finite-outcome-", MAX_HISTORY = 64 << 20, MAX_ARTIFACT = 1 << 20;
@@ -96,6 +96,11 @@ interface LiveFinalSource extends FinalSourceIndex {
   journal: JournalHead; ledger: LedgerHead;
   steps: { journal: JournalHead; ledger: LedgerHead; artifact: Artifact | null; event: BudgetLedgerEvent }[];
 }
+interface LiveFlatProof {
+  source: LiveFinalSource; proof: Proof; receipt: ProofReceipt;
+  classification: FiniteFinalAccountingClassification;
+  store: ReturnType<FiniteStorageSession["store"]["finiteSnapshot"]>;
+}
 export interface FiniteFinalAccountingReport {
   schemaVersion: 1; kind: "finite-final-accounting-report.v1"; source: Artifact; journal: JournalHead; ledger: LedgerHead;
   closedGroupIds: string[]; releasedParentIds: string[]; retainedReservations: Reservation[];
@@ -124,6 +129,8 @@ export interface FiniteOutcomeReport {
  */
 export class FiniteOutcomeCollector {
   readonly verifyCost: NonNullable<LedgerReplayOptions["verifyCost"]>;
+  readonly verifyFinalProof: LifecycleDeps["verifyProof"];
+  readonly assertFinalProofCurrent: LifecycleDeps["assertProofCurrent"];
   readonly verifyProof: NonNullable<LedgerReplayOptions["verifyProof"]>;
   readonly #o: FiniteOutcomeOptions; readonly #manifest: RunManifest; readonly #directory: { dev: string; ino: string };
   readonly #groupPolicy: ReturnType<typeof finiteGroupPolicySchema.parse>; readonly #hlPolicy?: ReturnType<typeof preparedHlPolicySchema.parse>;
@@ -134,6 +141,7 @@ export class FiniteOutcomeCollector {
   #work?: () => void;
   #finalLifecycle?: LifecycleController;
   readonly #finalSources = new Map<string, LiveFinalSource>();
+  readonly #flatProofs = new Map<string, LiveFlatProof>();
   readonly #sourceHistory = new Map<string, FinalSourceIndex>();
   readonly #accountingHistory = new Map<string, { ref: Artifact; value: FinalAccounting; seq: number }>();
   readonly #pins = new Map<string, Artifact>(); readonly #preparedCache = new Map<string, Prepared>();
@@ -171,6 +179,21 @@ export class FiniteOutcomeCollector {
         this.#orders.policy.coin === this.#hlPolicy.coin && this.#orders.policy.asset === this.#hlPolicy.asset);
     }
     this.verifyCost = (cost, bytes, context) => { try { return this.#verify(cost, bytes, context); } catch { return fail(); } };
+    this.verifyFinalProof = async (proof, context) => {
+      check(!this.#busy); this.#busy = true;
+      try {
+        const c = this.#flatProofs.get(digest(proof)); check(c && equal(c.proof, proof) && context.purpose === "flat" &&
+          context.manifestSha256 === this.#o.manifest.sha256 && equal(context.minimumAnchor, c.proof.journal) &&
+          parseUtc(context.now) >= parseUtc(c.proof.observedAt) && parseUtc(context.now) < parseUtc(c.receipt.validUntil));
+        this.#flatProofCurrent(c!); return frozen(structuredClone(c!.receipt));
+      } catch { return fail(); } finally { this.#busy = false; this.#work = undefined; }
+    };
+    this.assertFinalProofCurrent = (proof, receipt) => {
+      check(!this.#busy); this.#busy = true;
+      try {
+        const c = this.#flatProofs.get(digest(proof)); check(c && equal(c.proof, proof) && equal(c.receipt, receipt)); this.#flatProofCurrent(c!);
+      } catch { return fail(); } finally { this.#busy = false; this.#work = undefined; }
+    };
     this.verifyProof = (request, bytes, context) => { try { return request.kind === "reservation-outcome" ? this.#verifyOutcome(request, bytes, context) : this.#verifyAccounting(request, bytes); } catch { return fail(); } };
     Object.freeze(this);
   }
@@ -457,24 +480,94 @@ export class FiniteOutcomeCollector {
     } catch { return fail(); }
     finally { this.#work = undefined; this.#busy = false; }
   }
-  #classificationCurrent(c: LiveFinalSource): () => void {
+  /** Flat/accounting completion only. The experiment's duration, behavior and PASS gate are separate. */
+  finalProof(source: Artifact): Proof {
+    check(!this.#busy); this.#busy = true;
+    try {
+      this.#owned(); const c = this.#finalSources.get(source.sha256); check(c && equal(c.ref, source) && c.value.lifecycle.state.phase === "fresh-proof");
+      const current = this.#classificationCurrent(c!); current();
+      const classification = frozen(this.#classify(c!, current)); check(classification.executionCostsReconciled); current();
+      const v = c!.value, iso = (ms: number) => new Date(ms).toISOString();
+      const floors = v.inventory.baseFloors; check(floors.length > 0);
+      const floor = floors.reduce((a, b) => BigInt(a.number) > BigInt(b.number) ? a : b);
+      const distinct = (refs: Artifact[]) => [...new Map(refs.map(ref => [ref.sha256, ref])).values()];
+      const sealedAt = current();
+      const proof: Proof = frozen(structuredClone({ status: "flat", observedAt: iso(sealedAt), journal: classification.journal,
+        base: { status: "known", observedAt: iso(v.base.completedAtUtcMs), source, reasonCodes: [], state: {
+          blockNumber: v.base.block.number, blockHash: v.base.block.hash, suppliedCollateralUnits: v.base.suppliedCollateralUnits,
+          walletCollateralUnits: v.base.walletCollateralUnits, collateralDecimals: v.base.collateralDecimals, debtUnits: v.base.debtUnits, debtDecimals: v.base.debtDecimals } },
+        hl: { status: "known", observedAt: iso(v.hl.completedAtUtcMs), source, reasonCodes: [], state: {
+          sourceObservedAt: iso(v.hl.facts.closing.time), coin: this.#manifest.identity.hedgeCoin, signedPositionCoins: "0", openOrderIds: [],
+          positionMarginUsd: "0", freeCashUsd: v.hl.facts.closing.withdrawable } },
+        unsettledActionKeys: [], unknownActionKeys: [], openBridgeIds: [], pendingArrivalIds: [], protection: null,
+        inclusionFloors: { baseBlockNumber: floor.number, baseBlockHash: floor.hash, hlNotBefore: iso(v.inventory.hlNotBeforeUtcMs),
+          lastExecutionEvidence: distinct(v.inventory.entries.map(e => e.outcome)) },
+        evidence: distinct([source, ...c!.steps.flatMap(s => s.artifact ? [s.artifact] : [])]) } satisfies Proof));
+      const receipt = frozen({ proofSha256: digest(proof), accountingReconciled: true,
+        validUntil: iso(Math.min(v.notAfterUtcMs, v.base.notAfterUtcMs, v.hl.notAfterUtcMs, parseUtc(v.lifecycle.state.window.cleanupDeadlineAt!))) });
+      const store = this.#session!.store.finiteSnapshot(this.#session!); current();
+      const captured = frozen({ source: c!, proof, receipt, classification, store });
+      const previous = this.#flatProofs.get(receipt.proofSha256);
+      check(!previous || previous.source === c && equal(previous.proof, proof) && equal(previous.receipt, receipt) && equal(previous.classification, classification) && equal(previous.store, store)); check(previous || this.#flatProofs.size < 64);
+      if (!previous) this.#flatProofs.set(receipt.proofSha256, captured);
+      this.#flatProofCurrent(previous ?? captured); return proof;
+    } catch { return fail(); } finally { this.#busy = false; this.#work = undefined; }
+  }
+  #flatProofCurrent(c: LiveFlatProof): void {
+    check(c.classification.executionCostsReconciled && equal(c.proof.journal, c.classification.journal));
+    // The original source object/head is immutable; no digest can be rebound after another accounting write.
+    check(this.#finalSources.get(c.source.ref.sha256) === c.source);
+    this.#classificationCurrent(c.source, c)();
+  }
+  #proofLifecycle(c: LiveFlatProof): void {
+    const session = this.#session!, lifecycle = this.#finalLifecycle!, original = c.source.value.lifecycle;
+    const snap = lifecycle.snapshot(); session.store.assertCurrent(session, snap);
+    const store = session.store.finiteSnapshot(session);
+    if (equal(snap, original)) { check(equal(store, c.store)); return; }
+    check(original.state.phase === "fresh-proof" && snap.state.phase === "complete" &&
+      snap.receipt.revision === original.receipt.revision + 1 && equal(snap.state.window.cleanupEndAnchor, c.proof.journal));
+    const normalized = structuredClone(snap.state), before = original.state;
+    normalized.phase = before.phase; normalized.updatedAt = before.updatedAt;
+    normalized.window.lastObservedUtc = before.window.lastObservedUtc; normalized.window.lastMonotonicNs = before.window.lastMonotonicNs;
+    normalized.window.cleanupEndAnchor = before.window.cleanupEndAnchor; check(equal(normalized, before));
+    // Owned replay already checks the full commit chain; this check binds the sole allowed successor to THIS proof.
+    const raw = readExactFile(join(session.paths().lifecycle, "events.ndjson"), MAX_HISTORY);
+    check(raw.length === store.floor.bytes && byteHash(raw) === store.floor.sha256 &&
+      byteHash(raw.subarray(0, c.store.floor.bytes)) === c.store.floor.sha256);
+    const suffix = raw.subarray(c.store.floor.bytes).toString("utf8").split("\n"); check(suffix.length === 2 && suffix[1] === "");
+    const record = JSON.parse(suffix[0]!); check(equal(record.control, snap.state) && equal(record.receipt, snap.receipt) &&
+      record.previousCommitSha256 === c.store.witness!.commitSha256 && record.previousStateSha256 === original.receipt.sha256 &&
+      record.commitSha256 === store.witness!.commitSha256 && equal(record.ledgerPrefix, c.source.ledger) &&
+      record.event.operation === "cleanup" && record.event.previousPhase === "fresh-proof" && record.event.phase === "complete" &&
+      record.event.evidenceSha256 === c.receipt.proofSha256);
+  }
+  #classificationCurrent(c: LiveFinalSource, proof?: LiveFlatProof): () => number {
     const session = this.#session!, lifecycle = this.#finalLifecycle!, v = c.value;
     check(lifecycle && ["close-recover", "fresh-proof"].includes(v.lifecycle.state.phase));
     const latest = Math.max(v.completedAtUtcMs, ...c.steps.map(s => parseUtc(s.event.at)));
     const until = Math.min(v.notAfterUtcMs, v.base.notAfterUtcMs, v.hl.notAfterUtcMs);
     let hrUntil = [v.notAfterMonotonicNs, v.base.notAfterMonotonicNs, v.hl.notAfterMonotonicNs].map(BigInt).reduce((a, b) => a < b ? a : b), lastUtc = latest;
     this.#work = () => check(process.hrtime.bigint() < hrUntil);
-    return () => {
+    const timeCurrent = () => {
       const hr = process.hrtime.bigint(), utc = this.#now(), boot = genuineEvidenceClock.call(lifecycle);
       check(Number.isSafeInteger(utc) && utc >= lastUtc && utc < until && hr >= BigInt(v.completedAtMonotonicNs) &&
         boot.bootId === v.acquisitionClock.bootId && BigInt(boot.monotonicNs) >= BigInt(v.acquisitionClock.monotonicNs) &&
         BigInt(boot.monotonicNs) < BigInt(v.notAfterBootMonotonicNs) && parseUtc(boot.utc) >= latest && parseUtc(boot.utc) < until);
       lastUtc = utc;
       for (const bound of [hr + BigInt(v.notAfterBootMonotonicNs) - BigInt(boot.monotonicNs), hr + BigInt(until - utc) * 1000000n]) if (bound < hrUntil) hrUntil = bound;
-      // All caller clocks ran before these exact owned file/head/store checks. End without another callback.
-      this.#owned(); check(equal(v.writer, session.writer()) && equal(v.lifecycle, lifecycle.snapshot()) &&
-        equal(c.ledger, session.ledger.verifiedProjection().head) && equal(c.journal, session.journal.finiteSnapshot(session)));
-      session.store.assertCurrent(session, v.lifecycle); check(process.hrtime.bigint() < hrUntil);
+      check(process.hrtime.bigint() < hrUntil); return utc;
+    };
+    return () => {
+      timeCurrent();
+      // Replay may invoke evidence callbacks. Recheck clocks afterward, before the final resource seal.
+      check(equal(c.ledger, session.ledger.verifiedProjection().head));
+      if (proof) this.#proofLifecycle(proof);
+      const snapshot = lifecycle.snapshot(); check(proof || equal(v.lifecycle, snapshot));
+      const utc = timeCurrent();
+      this.#owned(); check(equal(v.writer, session.writer()));
+      session.ledger.assertCurrentHead(session, c.ledger);
+      check(equal(c.journal, session.journal.finiteSnapshot(session)) && equal(snapshot, lifecycle.snapshot()));
+      session.store.assertCurrent(session, snapshot); check(process.hrtime.bigint() < hrUntil); return utc;
     };
   }
   #classify(c: LiveFinalSource, current: () => void): FiniteFinalAccountingClassification {
