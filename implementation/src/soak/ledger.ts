@@ -252,6 +252,24 @@ function facts(s: State, r: Bound, proof: Artifact, kind: "cost-reflection" | "r
   return f;
 }
 
+/** A closed allocation's never-submitted residual is distinct from every child ever bound to it.
+ * Conservation is already established by full replay: binding transfers USD/native ceilings from
+ * this parent into retained children; repricing adjusts the selected reservation and allocation USD together.
+ * Costs, outcomes, releases and emitted-inventory compaction never erase those child ceilings.
+ * No external proof callback or compacted projection supplies these historical facts.
+ */
+function closedParent(s: State, r: Bound, e: BudgetLedgerEvent): void {
+  const p = r.reservation, g = groupOf(s, p.groupId), close = s.requests.get(`group-close:${p.groupId}`);
+  check(g.closed && close?.payload.type === "group-closed" && close.payload.groupId === p.groupId && close.eventSeq < e.eventSeq,
+    "parent remainder requires prior verified group closure");
+  const id = allocationId(p.groupId, p.allocationId);
+  check(g.value.allocations.some(a => a.allocationId === p.allocationId) && p.reservationId === id && p.economicCostIdentity === id &&
+    p.signedKey === null && p.bindingEventSeq === null && p.journalIntentAnchor === null && !r.binding && !r.permit &&
+    r.costs.length === 0 && r.nativeReflected.size === 0 && p.actionOutcome === "never-submitted" && p.recognizedCostUsd === "0" &&
+    p.ceilingUsd !== null && p.outstandingUsd !== null && usd(p.outstandingUsd) === usd(p.ceilingUsd) && p.nativeLiabilities.every(n => BigInt(n.recognizedUnits) === 0n),
+    "parent remainder is not an untouched allocation residual");
+}
+
 function recalculate(s: State): void {
   s.high = max(s.high, s.recognized, s.lossStatus === "valid" && s.loss !== null && s.nativeGas !== null ? s.loss + s.nativeGas : 0n);
   s.peak = max(s.peak, s.high + outstanding(s));
@@ -468,6 +486,7 @@ function apply(s: State, e: BudgetLedgerEvent, o: LedgerReplayOptions): void {
     }
     case "reservation-released": {
       const r = reservationOf(s, p.reservationId); check(!r.released && same(p.signedKey, r.reservation.signedKey), "release identity mismatch");
+      if (!r.binding) closedParent(s, r, e);
       const f = facts(s, r, p.proof, "reservation-release", e, o);
       check(same([...f.costIds].sort(), [...p.finalCostIds].sort()) && same([...p.finalCostIds].sort(), r.costs.map((c) => c.costId).sort()), "release must retain all incurred costs");
       check(usd(p.retainedCostUsd) === usd(r.reservation.recognizedCostUsd) && usd(f.recognizedUsd) === usd(p.retainedCostUsd), "release erased retained cost");
