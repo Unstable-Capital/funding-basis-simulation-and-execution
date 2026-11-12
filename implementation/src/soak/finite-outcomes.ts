@@ -1,4 +1,4 @@
-/** Stage-wide, read-only execution collection and conservative cost booking. No send or release authority. */
+/** Stage-wide execution evidence, conservative cost booking and closed allocation remainder accounting. No send authority. */
 import { decodeExecutionJson } from "./finite-execution-json.ts";
 import { lstatSync, readdirSync } from "node:fs";
 import { join } from "node:path";
@@ -34,11 +34,12 @@ import { checkPreparedHlRequest, preparedHlPolicySchema, nominalHlCost } from ".
 import { assertFiniteSession, type FiniteStorageSession } from "./finite-storage.ts";
 import { byteHash, canonicalDirectory, equal, fileFloor, jsonLine, physical, publishJson, readExactFile, type FileFloor } from "./finite-storage-io.ts";
 import type { NativeCostRpc } from "./native-cost-rpc.ts";
-import type { CostVerificationContext, LedgerReplayOptions, OutcomeVerificationContext, ProofRequest, VerifiedActionOutcome, VerifiedCost } from "./ledger-types.ts";
-import type { ActionKey, Anchor, Artifact, BudgetLedgerEvent, CostIdentity, RunManifest } from "./types.ts";
+import type { CostVerificationContext, GroupProof, LedgerHead, LedgerPayload, LedgerReplayOptions, OutcomeVerificationContext, ProofRequest, ReservationProof, VerifiedActionOutcome, VerifiedCost } from "./ledger-types.ts";
+import type { ActionKey, Anchor, Artifact, BudgetLedgerEvent, CostIdentity, GroupReservation, Reservation, RunManifest } from "./types.ts";
 import { digest, parseUtc, usd, usdString } from "./primitives.ts";
 
 const KIND = "finite-execution-outcome.v1", PREFIX = "finite-outcome-", MAX_HISTORY = 64 << 20, MAX_ARTIFACT = 1 << 20;
+const FINAL_KIND = "finite-final-flat-sources.v1", ACCOUNTING_KIND = "finite-final-accounting.v1";
 const collectors = new WeakSet<FiniteStorageSession>();
 const check = (ok: unknown): void => { if (!ok) throw Error("finite-outcomes:verification-failed"); };
 const fail = (): never => { throw Error("finite-outcomes:verification-failed"); };
@@ -79,6 +80,23 @@ interface FinalSources {
   startedAtMonotonicNs: string; completedAtMonotonicNs: string; notAfterMonotonicNs: string;
 }
 interface Captured { ref: Artifact; seq: number; value: Outcome; prepared: Prepared; calculation: ExecutionCostCalculation; setup?: { reply: SetupReply; applied: boolean } }
+type JournalHead = ReturnType<FiniteStorageSession["journal"]["finiteSnapshot"]>;
+type AccountingPayload = Omit<Extract<LedgerPayload, { type: "group-closed" }>, "proof"> | Omit<Extract<LedgerPayload, { type: "reservation-released" }>, "proof">;
+interface FinalAccounting {
+  schemaVersion: 1; kind: "finite-final-accounting.v1"; manifestSha256: string; stageId: string; source: Artifact;
+  journalBefore: JournalHead; ledgerBefore: LedgerHead; payload: AccountingPayload;
+  subject: { operation: "group-close"; group: GroupReservation } | { operation: "parent-release"; parent: Reservation };
+  capture: { lifecycle: FinalSources["lifecycle"]; notAfterUtcMs: number; notAfterMonotonicNs: string; notAfterBootMonotonicNs: string };
+}
+interface FinalSourceIndex { ref: Artifact; value: FinalSources; seq: number }
+interface LiveFinalSource extends FinalSourceIndex {
+  journal: JournalHead; ledger: LedgerHead;
+  steps: { journal: JournalHead; ledger: LedgerHead; artifact: Artifact | null; event: BudgetLedgerEvent }[];
+}
+export interface FiniteFinalAccountingReport {
+  schemaVersion: 1; kind: "finite-final-accounting-report.v1"; source: Artifact; journal: JournalHead; ledger: LedgerHead;
+  closedGroupIds: string[]; releasedParentIds: string[]; retainedReservations: Reservation[];
+}
 export interface FiniteOutcomeOptions {
   journalPath: string; evidenceDirectory: string; manifest: Artifact;
   rpc: NativeCostRpc; nativePolicy: BaseNativeCostPolicy; dispatch?: typeof fetch; now?: () => number;
@@ -107,7 +125,9 @@ export class FiniteOutcomeCollector {
   #controls?: { lifecycle: LifecycleController; groups: FinitePlanReservations };
   #work?: () => void;
   #finalLifecycle?: LifecycleController;
-  readonly #finalSources = new Map<string, { ref: Artifact; value: FinalSources; seq: number }>();
+  readonly #finalSources = new Map<string, LiveFinalSource>();
+  readonly #sourceHistory = new Map<string, FinalSourceIndex>();
+  readonly #accountingHistory = new Map<string, { ref: Artifact; value: FinalAccounting; seq: number }>();
   readonly #pins = new Map<string, Artifact>(); readonly #preparedCache = new Map<string, Prepared>();
   readonly #pinSizes = new Map<string, number>(); #pinnedBytes = 0;
   readonly #captured = new Map<string, Captured>();
@@ -143,7 +163,7 @@ export class FiniteOutcomeCollector {
         this.#orders.policy.coin === this.#hlPolicy.coin && this.#orders.policy.asset === this.#hlPolicy.asset);
     }
     this.verifyCost = (cost, bytes, context) => { try { return this.#verify(cost, bytes, context); } catch { return fail(); } };
-    this.verifyProof = (request, bytes, context) => { try { return this.#verifyOutcome(request, bytes, context); } catch { return fail(); } };
+    this.verifyProof = (request, bytes, context) => { try { return request.kind === "reservation-outcome" ? this.#verifyOutcome(request, bytes, context) : this.#verifyAccounting(request, bytes); } catch { return fail(); } };
     Object.freeze(this);
   }
   static async load(options: FiniteOutcomeOptions): Promise<FiniteOutcomeCollector> {
@@ -321,9 +341,112 @@ export class FiniteOutcomeCollector {
       this.#readJournal(); journal = session.journal.finiteSnapshot(session);
       const last = this.#rows.at(-1)!; check(journal.seq === before.seq + 1 && last.id === id && last.kind === value.kind && last.step === "indexed" && equal(last.data, { artifact: ref }));
       this.#prefix({ seq: before.seq, prefixSha256: before.floor.sha256 }); current();
-      this.#finalSources.set(sha256, { ref, value, seq: journal.seq }); return ref;
+      this.#loadFinalIndices(); current();
+      this.#finalSources.set(sha256, frozen({ ref, value, seq: journal.seq, journal, ledger, steps: [] })); return ref;
     } catch { return fail(); }
     finally { done = true; this.#work = undefined; this.#busy = false; abort(); if (timer) clearTimeout(timer); external?.removeEventListener("abort", abort); }
+  }
+  /** Close groups without direct allocation release, then release only untouched closed parent residuals.
+   * Bound-child costs/liabilities remain. This report is not a final proof or permission to advance. */
+  async closeFinalAccounting(source: Artifact, input: { notAfterUtcMs: number; signal?: AbortSignal }): Promise<FiniteFinalAccountingReport> {
+    check(!this.#busy); this.#busy = true;
+    try {
+      this.#owned(); const captured = this.#finalSources.get(source.sha256);
+      check(captured && equal(captured.ref, source) && this.#finalLifecycle);
+      const c = captured!, session = this.#session!, lifecycle = this.#finalLifecycle!, value = c.value;
+      const requested = input.notAfterUtcMs, signal = input.signal;
+      check(Number.isSafeInteger(requested) && (!signal || signal instanceof AbortSignal));
+      let journal = c.journal, ledger = c.ledger, steps = c.steps, latestUtc = Math.max(value.completedAtUtcMs, ...c.steps.map(s => parseUtc(s.event.at)));
+      const until = Math.min(requested, value.notAfterUtcMs, value.base.notAfterUtcMs, value.hl.notAfterUtcMs);
+      let hrUntil = [value.notAfterMonotonicNs, value.base.notAfterMonotonicNs, value.hl.notAfterMonotonicNs].map(BigInt).reduce((a, b) => a < b ? a : b);
+      const timeCurrent = () => {
+        const hr = process.hrtime.bigint(), utc = this.#now(), boot = lifecycle.dispatchClock();
+        check(!signal?.aborted && Number.isSafeInteger(utc) && utc >= latestUtc && utc < until &&
+          hr >= BigInt(value.completedAtMonotonicNs) && hr < hrUntil && boot.bootId === value.acquisitionClock.bootId &&
+          BigInt(boot.monotonicNs) >= BigInt(value.acquisitionClock.monotonicNs) && BigInt(boot.monotonicNs) < BigInt(value.notAfterBootMonotonicNs) && parseUtc(boot.utc) < until);
+        // Sample before the callback; a slow or mutating clock cannot extend either original bound.
+        for (const bound of [hr + BigInt(value.notAfterBootMonotonicNs) - BigInt(boot.monotonicNs), hr + BigInt(until - utc) * 1000000n]) if (bound < hrUntil) hrUntil = bound;
+        latestUtc = utc; check(process.hrtime.bigint() < hrUntil);
+      };
+      this.#work = timeCurrent;
+      const current = () => {
+        timeCurrent(); this.#owned(); timeCurrent();
+        check(equal(value.writer, session.writer()) && equal(value.lifecycle, lifecycle.snapshot()) &&
+          equal(ledger, session.ledger.verifiedProjection().head) && equal(journal, session.journal.finiteSnapshot(session)));
+        session.store.assertCurrent(session, value.lifecycle); check(process.hrtime.bigint() < hrUntil);
+      };
+      current(); const initial = session.ledger.verifiedProjection().projection, stage = initial.stages[0]!;
+      check(stage.stopped && !stage.closed && ["close-recover", "fresh-proof"].includes(value.lifecycle.state.phase));
+      this.#readJournal(); this.#loadFinalIndices(); current();
+      const advance = (event: BudgetLedgerEvent, artifact: Artifact | null) => {
+        check(event.eventSeq === ledger.eventSeq + 1 && event.previousEventSha256 === ledger.eventSha256 &&
+          event.journalAnchor.seq === journal.seq && event.journalAnchor.prefixSha256 === journal.floor.sha256);
+        ledger = { eventSeq: event.eventSeq, eventSha256: event.eventSha256 }; current();
+        steps = [...steps, frozen({ journal, ledger, artifact, event })]; check(steps.length <= 512);
+        this.#finalSources.set(source.sha256, frozen({ ...c, journal, ledger, steps }));
+      };
+      const append = (payload: AccountingPayload, subject: FinalAccounting["subject"]) => {
+        current(); const record: FinalAccounting = frozen({ schemaVersion: 1, kind: ACCOUNTING_KIND, manifestSha256: this.#o.manifest.sha256,
+          stageId: this.#manifest.stageId, source: c.ref, journalBefore: journal, ledgerBefore: ledger, payload, subject,
+          capture: { lifecycle: value.lifecycle, notAfterUtcMs: value.notAfterUtcMs, notAfterMonotonicNs: value.notAfterMonotonicNs, notAfterBootMonotonicNs: value.notAfterBootMonotonicNs } });
+        const outer = { schemaVersion: 1, kind: ACCOUNTING_KIND, valueJson: JSON.stringify(record) }, bytes = jsonLine(outer);
+        this.#room(bytes.length); check(bytes.length <= MAX_ARTIFACT && this.#accountingHistory.size < 512);
+        const names = readdirSync(this.#o.evidenceDirectory).filter(n => n.startsWith("finite-final-accounting-"));
+        check(names.length < 1024 && names.reduce((n, name) => n + Number(lstatSync(join(this.#o.evidenceDirectory, name)).size), 0) + bytes.length <= 16 << 20);
+        const sha256 = byteHash(bytes), id = `finite-final-accounting-${sha256}`, ref = frozen({ path: join(this.#o.evidenceDirectory, id + ".json"), sha256, kind: ACCOUNTING_KIND });
+        publishJson(this.#o.evidenceDirectory, id + ".json", outer, true, current); check(this.#artifact(ref).equals(bytes)); current();
+        const before = journal; session.journal.append(id, ACCOUNTING_KIND, "indexed", { artifact: ref });
+        this.#readJournal(); journal = session.journal.finiteSnapshot(session); const row = this.#rows.at(-1)!;
+        check(journal.seq === before.seq + 1 && row.id === id && row.kind === ACCOUNTING_KIND && row.step === "indexed" && equal(row.data, { artifact: ref }));
+        this.#prefix({ seq: before.seq, prefixSha256: before.floor.sha256 }); this.#loadFinalIndices(); current();
+        const at = new Date(this.#now()).toISOString(), anchor = { seq: journal.seq, prefixSha256: journal.floor.sha256, observedAt: at }; current();
+        const event = session.ledger.append({ ...payload, proof: ref }, at, anchor); advance(event, ref);
+      };
+      const ids = [...new Set(initial.events.flatMap(e => (e.payload.type === "group-reserved" || e.payload.type === "cleanup-reserve-converted") &&
+        e.payload.group.stageId === this.#manifest.stageId ? [e.payload.group.groupId] : []))]; check(ids.length <= 256);
+      for (const groupId of ids) {
+        current(); const p = session.ledger.verifiedProjection().projection;
+        if (p.events.some(e => e.payload.type === "group-closed" && e.payload.groupId === groupId)) continue;
+        const group = p.record!.groups.find(g => g.groupId === groupId); check(group);
+        const retained = p.record!.reservations.filter(r => r.groupId === groupId && r.releaseProof === null &&
+          (r.outstandingUsd === null || usd(r.outstandingUsd) > 0n || r.actionOutcome === "pending" || r.status === "key-bound")).map(r => r.reservationId).sort();
+        append({ type: "group-closed", groupId, releasedUnboundAllocationIds: [], retainedReservationIds: retained }, { operation: "group-close", group: group! });
+      }
+      for (const groupId of ids) {
+        current(); const p = session.ledger.verifiedProjection().projection;
+        check(p.events.some(e => e.payload.type === "group-closed" && e.payload.groupId === groupId));
+        const parents = p.record!.reservations.filter(r => r.groupId === groupId && r.reservationId === `allocation-${digest([groupId, r.allocationId])}` && r.releaseProof === null);
+        for (const parent of parents) {
+          current(); this.#parentFacts(parent);
+          if (usd(parent.outstandingUsd!) === 0n && parent.nativeLiabilities.every(n => n.ceilingUnits === "0")) continue;
+          append({ type: "reservation-released", reservationId: parent.reservationId, signedKey: null, reason: "never-bound-never-submitted",
+            retainedCostUsd: "0", releasedUnusedUsd: parent.outstandingUsd!, finalCostIds: [] }, { operation: "parent-release", parent });
+        }
+      }
+      current(); const p = session.ledger.verifiedProjection().projection, last = p.events.at(-1)!;
+      if (last.journalAnchor.seq !== journal.seq || last.journalAnchor.prefixSha256 !== journal.floor.sha256) {
+        // Metadata only: public phase is the coarse cleanup category, not a lifecycle transition.
+        const at = new Date(this.#now()).toISOString(), anchor = { seq: journal.seq, prefixSha256: journal.floor.sha256, observedAt: at }; current();
+        advance(session.ledger.append({ type: "stop-latched", campaignId: this.#manifest.campaignId, stageId: this.#manifest.stageId,
+          phase: "close-recover", reasonCodes: ["final-proof-boundary"], anchor }, at, anchor), null);
+      }
+      current(); const final = session.ledger.verifiedProjection().projection;
+      const result: FiniteFinalAccountingReport = { schemaVersion: 1, kind: "finite-final-accounting-report.v1", source: c.ref, journal, ledger,
+        closedGroupIds: steps.flatMap(s => s.event.payload.type === "group-closed" ? [s.event.payload.groupId] : []),
+        releasedParentIds: steps.flatMap(s => s.event.payload.type === "reservation-released" ? [s.event.payload.reservationId] : []),
+        retainedReservations: final.record!.reservations.filter(r => r.releaseProof === null) };
+      const report = frozen(structuredClone(result)); current(); return report;
+    } catch { return fail(); }
+    finally { this.#work = undefined; this.#busy = false; }
+  }
+  #parentFacts(parent: Reservation): ReservationProof {
+    const id = `allocation-${digest([parent.groupId, parent.allocationId])}`;
+    check(parent.reservationId === id && parent.economicCostIdentity === id && parent.stageId === this.#manifest.stageId &&
+      parent.signedKey === null && parent.bindingEventSeq === null && parent.journalIntentAnchor === null && parent.releaseProof === null &&
+      parent.actionOutcome === "never-submitted" && parent.recognizedCostUsd === "0" && parent.ceilingUsd !== null && parent.outstandingUsd !== null &&
+      usd(parent.ceilingUsd!) === usd(parent.outstandingUsd!) && parent.nativeLiabilities.every(n => BigInt(n.recognizedUnits) === 0n));
+    return { reservationId: id, economicCostIdentity: id, signedKey: null, outcome: "never-submitted", costIds: [], recognizedUsd: "0",
+      releasedUnusedUsd: parent.outstandingUsd!, nativeUnused: parent.nativeLiabilities.map(n => ({ chainId: n.chainId, network: n.network, asset: n.asset, decimals: n.decimals, units: n.ceilingUnits })) };
   }
   #artifact(ref: Artifact): Buffer {
     this.#work?.(); const b = readExactFile(ref.path, MAX_ARTIFACT); check(byteHash(b) === ref.sha256);
@@ -638,6 +761,85 @@ export class FiniteOutcomeCollector {
       const captured = frozen({ ref, seq: row.seq, value, prepared, calculation: this.#calculate(prepared, value.observation, setup), ...(setup && { setup }) });
       const old = this.#captured.get(ref.sha256); if (old) check(same(old, captured)); else this.#captured.set(ref.sha256, captured);
     }
+    this.#loadFinalIndices();
+  }
+  #loadFinalIndices() {
+    // Historical provenance only. Loading these bytes never populates current-process source eligibility.
+    for (const kind of [FINAL_KIND, ACCOUNTING_KIND]) {
+      const indices = this.#rows.filter(e => e.kind === kind); check(indices.length <= (kind === FINAL_KIND ? 64 : 512)); let total = 0;
+      for (const row of indices) {
+        this.#work?.(); const prefix = kind === FINAL_KIND ? "finite-final-flat-" : "finite-final-accounting-", ref = row.data.artifact as Artifact;
+        check(row.step === "indexed" && this.#rows.filter(e => e.id === row.id).length === 1 && ref && ref.kind === kind &&
+          row.id === prefix + ref.sha256 && ref.path === join(this.#o.evidenceDirectory, row.id + ".json") && equal(row.data, { artifact: ref }));
+        const bytes = this.#artifact(ref); total += bytes.length; check(total <= 16 << 20);
+        const previous = kind === FINAL_KIND ? this.#sourceHistory.get(ref.sha256) : this.#accountingHistory.get(ref.sha256);
+        if (previous) { check(equal(previous.ref, ref) && previous.seq === row.seq); continue; }
+        const outer = JSON.parse(bytes.toString("utf8"));
+        check(outer.schemaVersion === 1 && outer.kind === kind && typeof outer.valueJson === "string");
+        const value = JSON.parse(outer.valueJson) as FinalSources | FinalAccounting;
+        check(value.schemaVersion === 1 && value.kind === kind && value.stageId === this.#manifest.stageId && value.manifestSha256 === this.#o.manifest.sha256 &&
+          value.journalBefore.seq === row.seq - 1 && Number.isSafeInteger(value.ledgerBefore.eventSeq) && value.ledgerBefore.eventSeq > 0 && /^[a-f0-9]{64}$/.test(value.ledgerBefore.eventSha256!));
+        fileFloor(this.#o.journalPath, MAX_HISTORY, value.journalBefore.floor); this.#prefix({ seq: value.journalBefore.seq, prefixSha256: value.journalBefore.floor.sha256 });
+        if (value.kind === FINAL_KIND) {
+          check(this.#basePolicy && this.#accounts);
+          const b = value.base, { sha256, ...body } = b, p = this.#basePolicy!.funding;
+          check(b.kind === "final-base-zero.v1" && b.schemaVersion === 1 && configHash(body) === sha256 && b.policySha256 === configHash(p) &&
+            b.chainId === 8453 && b.account.toLowerCase() === this.#manifest.identity.evmAccount.toLowerCase() && b.marketId.toLowerCase() === this.#manifest.identity.marketId.toLowerCase() &&
+            [b.suppliedCollateralUnits, b.walletCollateralUnits, b.borrowSharesUnits, b.debtUnits].every(n => n === "0"));
+          validateRetainedHlAccount(value.hl, this.#accounts!.policy);
+          check(value.hl.facts.initial.assetPositions.length === 0 && value.hl.facts.closing.assetPositions.length === 0 && value.hl.facts.standingOrders === 0 &&
+            value.inventory.entries.length > 0 && value.inventory.entries.length <= 256 && value.inventory.baseFloors.length > 0 && value.inventory.baseFloors.length <= 64);
+          check(value.lifecycle.state.stageId === value.stageId && value.lifecycle.state.manifestSha256 === value.manifestSha256 &&
+            ["close-recover", "fresh-proof"].includes(value.lifecycle.state.phase) && equal(value.writer, value.lifecycle.state.writer) &&
+            value.acquisitionClock.bootId === value.writer.bootId && Number.isSafeInteger(value.startedAtUtcMs) && Number.isSafeInteger(value.completedAtUtcMs) &&
+            Number.isSafeInteger(value.notAfterUtcMs) && value.startedAtUtcMs <= value.completedAtUtcMs && value.completedAtUtcMs < value.notAfterUtcMs &&
+            value.notAfterUtcMs <= Math.min(b.notAfterUtcMs, value.hl.notAfterUtcMs) &&
+            BigInt(value.startedAtMonotonicNs) <= BigInt(value.completedAtMonotonicNs) && BigInt(value.completedAtMonotonicNs) < BigInt(value.notAfterMonotonicNs) &&
+            BigInt(value.notAfterMonotonicNs) <= BigInt(b.notAfterMonotonicNs) && BigInt(value.notAfterMonotonicNs) <= BigInt(value.hl.notAfterMonotonicNs) &&
+            BigInt(value.notAfterBootMonotonicNs) > BigInt(value.acquisitionClock.monotonicNs));
+          const seen = new Set<number>();
+          for (const entry of value.inventory.entries) {
+            const c = this.#captured.get(entry.outcome.sha256);
+            check(c && equal(c.ref, entry.outcome) && equal(c.prepared.ref, entry.preparation) && c.prepared.intentSeq === entry.intentSeq &&
+              configHash(c.prepared.key) === entry.keySha256 && c.seq <= value.journalBefore.seq && !seen.has(entry.intentSeq) &&
+              Number.isSafeInteger(entry.outcomeEventSeq) && entry.outcomeEventSeq > c.value.bindingEventSeq && entry.outcomeEventSeq <= value.ledgerBefore.eventSeq);
+            seen.add(entry.intentSeq);
+          }
+          check(value.inventory.baseFloors.every(f => b.inclusionFloors.some(g => same(f, g))) && b.inclusionFloors.every(f => value.inventory.baseFloors.some(g => same(f, g))));
+          this.#sourceHistory.set(ref.sha256, frozen({ ref, value, seq: row.seq }));
+        } else {
+          const s = this.#sourceHistory.get(value.source.sha256); check(s && equal(s.ref, value.source) && s.seq <= value.journalBefore.seq &&
+            s.value.ledgerBefore.eventSeq <= value.ledgerBefore.eventSeq && equal(value.capture, { lifecycle: s.value.lifecycle,
+              notAfterUtcMs: s.value.notAfterUtcMs, notAfterMonotonicNs: s.value.notAfterMonotonicNs, notAfterBootMonotonicNs: s.value.notAfterBootMonotonicNs }));
+          check(value.subject.operation === "group-close" ? value.payload.type === "group-closed" && value.payload.groupId === value.subject.group.groupId &&
+            value.subject.group.stageId === this.#manifest.stageId && value.payload.releasedUnboundAllocationIds.length === 0 :
+            value.subject.operation === "parent-release" && value.payload.type === "reservation-released" && value.payload.reservationId === value.subject.parent.reservationId);
+          if (value.subject.operation === "parent-release") this.#parentFacts(value.subject.parent);
+          this.#accountingHistory.set(ref.sha256, frozen({ ref, value, seq: row.seq }));
+        }
+      }
+    }
+  }
+  #verifyAccounting(request: ProofRequest, bytes: Uint8Array): GroupProof | ReservationProof {
+    // No live ledger, freshness callback or RPC here: this runs during historical replay.
+    this.#stable(false); check(request.kind === "group-close" || request.kind === "reservation-release");
+    const event = request.event, p = event.payload;
+    if (p.type !== "group-closed" && p.type !== "reservation-released") return fail();
+    const c = this.#accountingHistory.get(p.proof.sha256); check(c && equal(c.ref, p.proof) && byteHash(Buffer.from(bytes)) === c.ref.sha256);
+    const v = c!.value, { proof: _proof, ...payload } = p;
+    const source = this.#sourceHistory.get(v.source.sha256)!;
+    check(equal(event.writer, source.value.writer) && parseUtc(event.at) >= source.value.completedAtUtcMs && parseUtc(event.at) < v.capture.notAfterUtcMs);
+    check(equal(payload, v.payload) && event.eventSeq === v.ledgerBefore.eventSeq + 1 && event.previousEventSha256 === v.ledgerBefore.eventSha256 &&
+      event.journalAnchor.seq === c!.seq); this.#prefix(event.journalAnchor);
+    if (request.kind === "group-close" && p.type === "group-closed" && v.subject.operation === "group-close") {
+      check(equal(request.group, v.subject.group) && p.releasedUnboundAllocationIds.length === 0);
+      return { groupId: p.groupId, neverBoundAllocationIds: [], retainedReservationIds: [...p.retainedReservationIds] };
+    }
+    if (request.kind === "reservation-release" && p.type === "reservation-released" && v.subject.operation === "parent-release") {
+      check(equal(request.reservation, v.subject.parent) && p.signedKey === null && p.reason === "never-bound-never-submitted" && p.retainedCostUsd === "0" && p.finalCostIds.length === 0);
+      const facts = this.#parentFacts(request.reservation); check(p.releasedUnusedUsd === facts.releasedUnusedUsd); return facts;
+    }
+    return fail();
   }
   #verify(cost: CostIdentity, bytes: readonly Uint8Array[], context: CostVerificationContext): VerifiedCost {
     // Immutable historical truth must not poison storage because a separate collection was cancelled.
