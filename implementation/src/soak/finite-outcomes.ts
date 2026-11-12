@@ -26,6 +26,7 @@ import { checkPreparedCleanupPlan } from "./prepared-plan-checks.ts";
 import { checkBaseCleanupRequest } from "./prepared-base-cleanup.ts";
 import { preparedBasePolicySchema, type PreparedBasePolicy } from "./prepared-base-checks.ts";
 import { LifecycleController } from "./lifecycle.ts";
+import { readFinalBaseFlat, type BaseInclusionFloor, type FinalBaseState } from "./final-base-state.ts";
 import { checkPreparedHlCleanup, checkPreparedHlPlan } from "./prepared-hl-plan-checks.ts";
 import { deriveTargets } from "../strategy/targets.ts";
 import { validateRetainedHlAccount, HlAccountSource, type HlAccountObservation } from "./hl-account-source.ts";
@@ -65,6 +66,18 @@ interface Outcome {
   journalBefore: { seq: number; floor: FileFloor };
   observation: BaseReceiptCostObservation | HlOrderObservation | SetupObservation;
 }
+interface FinalInventory {
+  entries: { intentSeq: number; keySha256: string; preparation: Artifact; outcome: Artifact; outcomeEventSeq: number }[];
+  baseFloors: BaseInclusionFloor[]; hlNotBeforeUtcMs: number; hlReadNotBeforeUtcMs: number;
+}
+interface FinalSources {
+  schemaVersion: 1; kind: "finite-final-flat-sources.v1"; manifestSha256: string; stageId: string;
+  writer: ReturnType<FiniteStorageSession["writer"]>; acquisitionClock: ReturnType<LifecycleController["dispatchClock"]>; notAfterBootMonotonicNs: string; lifecycle: ReturnType<LifecycleController["snapshot"]>;
+  journalBefore: { seq: number; floor: FileFloor }; ledgerBefore: { eventSeq: number; eventSha256: string | null };
+  inventory: FinalInventory; base: Readonly<FinalBaseState>; hl: Readonly<HlAccountObservation>;
+  startedAtUtcMs: number; completedAtUtcMs: number; notAfterUtcMs: number;
+  startedAtMonotonicNs: string; completedAtMonotonicNs: string; notAfterMonotonicNs: string;
+}
 interface Captured { ref: Artifact; seq: number; value: Outcome; prepared: Prepared; calculation: ExecutionCostCalculation; setup?: { reply: SetupReply; applied: boolean } }
 export interface FiniteOutcomeOptions {
   journalPath: string; evidenceDirectory: string; manifest: Artifact;
@@ -93,6 +106,8 @@ export class FiniteOutcomeCollector {
   #rows: JournalEntry[] = []; #raw: Buffer = Buffer.alloc(0); #floor!: FileFloor; #session?: FiniteStorageSession; #busy = false;
   #controls?: { lifecycle: LifecycleController; groups: FinitePlanReservations };
   #work?: () => void;
+  #finalLifecycle?: LifecycleController;
+  readonly #finalSources = new Map<string, { ref: Artifact; value: FinalSources; seq: number }>();
   readonly #pins = new Map<string, Artifact>(); readonly #preparedCache = new Map<string, Prepared>();
   readonly #pinSizes = new Map<string, number>(); #pinnedBytes = 0;
   readonly #captured = new Map<string, Captured>();
@@ -156,6 +171,158 @@ export class FiniteOutcomeCollector {
       const current = session.journal.finiteSnapshot(session); check(current.seq >= this.#rows.length);
       this.#session = session;
     } catch { if (claimed) collectors.delete(session); return fail(); }
+  }
+  /** Identity attachment only, usable after a stopped restart. Grants no dispatch or completion authority. */
+  bindFinalLifecycle(lifecycle: LifecycleController): void {
+    try {
+      this.#owned(); check(!this.#busy && (!this.#finalLifecycle || this.#finalLifecycle === lifecycle) &&
+        Object.getPrototypeOf(lifecycle) === LifecycleController.prototype);
+      const session = this.#session!, stage = session.ledger.verifiedProjection().projection.stages[0]!;
+      check(stage.stopped && !stage.closed && (!this.#controls || this.#controls.lifecycle === lifecycle));
+      lifecycle.assertDispatchBinding(session.store, session.writer(), this.#manifest, this.#o.manifest.sha256, stage.origin.manifestIntentSha256);
+      session.store.assertCurrent(session, lifecycle.snapshot()); lifecycle.dispatchClock();
+      this.#finalLifecycle = lifecycle;
+    } catch { return fail(); }
+  }
+  /** Complete physical inventory, deliberately independent of the ledger's emitted reservation projection. */
+  async #finalInventory(current: () => void): Promise<FinalInventory> {
+    current(); const events = this.#session!.ledger.verifiedProjection().projection.events;
+    const episodes = new Map<string, JournalEntry[]>();
+    check(!this.#rows.some(e => ["bridge", "bridge-command", "startup", "open", "close", "start", "rebalance"].includes(e.kind)));
+    for (const row of this.#rows.filter(e => e.kind === "episode")) {
+      const rows = episodes.get(row.id) ?? []; rows.push(row); episodes.set(row.id, rows);
+    }
+    const result: FinalInventory = { entries: [], baseFloors: [], hlNotBeforeUtcMs: 0, hlReadNotBeforeUtcMs: parseUtc(this.#manifest.plannedStartAt) };
+    const used = new Set<number>();
+    for (const rows of episodes.values()) {
+      const parsed = rows.map(e => episodeEntrySchema.parse(e)), episode = fold(parsed);
+      check(episode.open.length === 0 && episode.staged.chainUsd === 0 && episode.staged.hlUsd === 0);
+      for (const row of parsed) {
+        if (row.phase === "planned" || row.phase === "replanned") check(!row.data.plan.steps.some(s => s.kind === "bridge") &&
+          row.data.staged.chainUsd === 0 && row.data.staged.hlUsd === 0);
+        if (row.phase !== "intent") continue;
+        const key = row.data.key; check(["baseTx", "hlOrder", "hlMargin", "hlLeverage"].includes(key.kind) &&
+          row.data.staged.chainUsd === 0 && row.data.staged.hlUsd === 0 && result.entries.length < 256);
+        const step = episode.steps.find(s => s.index === row.index)!;
+        const ordinal = step.intents.findIndex(i => same(i.key, key));
+        check(ordinal >= 0 && step.intents.filter(i => same(i.key, key)).length === 1);
+        const settled = step.settled.find(s => s.intent === ordinal); check(settled);
+        // Enumerating proofs cannot hide an unbound, unpermitted or unsettled signed intent.
+        const outcomes = events.filter(e => e.payload.type === "reservation-outcome-proved" &&
+          this.#captured.get(e.payload.proof.sha256)?.prepared.intentSeq === row.seq);
+        check(outcomes.length === 1); const event = outcomes[0]!, payload = event.payload;
+        if (payload.type !== "reservation-outcome-proved") return fail();
+        const c = this.#captured.get(payload.proof.sha256)!;
+        check(equal(c.ref, payload.proof) && same(c.prepared.key, key) && !used.has(c.value.bindingEventSeq));
+        const prepared = await this.#prepared(c.prepared.ref); current();
+        const binding = events.find(e => e.eventSeq === c.value.bindingEventSeq), permit = events.find(e => e.eventSeq === c.value.permitEventSeq);
+        check(binding?.payload.type === "allocation-bound" && permit?.payload.type === "submission-permitted");
+        if (binding?.payload.type !== "allocation-bound" || permit?.payload.type !== "submission-permitted") return fail();
+        this.#links(c, binding as Binding, permit as NonNullable<CostVerificationContext["permitEvent"]>, event);
+        const groups = events.filter(e => (e.payload.type === "group-reserved" || e.payload.type === "cleanup-reserve-converted") && e.payload.group.groupId === prepared.groupId);
+        check(groups.length === 1); const group = groups[0]!.payload;
+        check((group.type === "group-reserved" || group.type === "cleanup-reserve-converted") && group.group.stageId === this.#manifest.stageId);
+        const risk = this.#risk(binding as Binding, c.calculation, c.value.observation, events);
+        check(risk !== "execution-terminal-conflict" && risk !== "execution-cost-conflict");
+        const terminal = this.#terminal(c); check(terminal && terminal === payload.outcome && terminal === (settled!.status === "applied" ? "applied" : "not-applied"));
+        const o = c.value.observation;
+        if (o.kind === "base-receipt-cost.v1") {
+          check(key.kind === "baseTx" && o.block && o.receipt && result.baseFloors.length < 64);
+          const b = o.block!; check(settled!.block === Number(b.number));
+          result.baseFloors.push({ number: b.number, hash: b.hash, timestampSeconds: b.timestampSeconds });
+        } else if (o.kind === "hl-order-observation.v1") {
+          check(key.kind === "hlOrder" && (settled!.status !== "applied" || typeof settled!.filled === "number" && exact(String(settled!.filled)) === exact(o.matchedSize)));
+          result.hlNotBeforeUtcMs = Math.max(result.hlNotBeforeUtcMs, o.terminal.statusTimestamp, ...o.fills.map(f => f.time));
+          result.hlReadNotBeforeUtcMs = Math.max(result.hlReadNotBeforeUtcMs, o.completedAtUtcMs);
+        } else {
+          check(c.setup?.applied);
+          const { after } = this.#setupAfter(prepared, o);
+          result.hlNotBeforeUtcMs = Math.max(result.hlNotBeforeUtcMs, after.facts.initial.time, after.facts.closing.time);
+          result.hlReadNotBeforeUtcMs = Math.max(result.hlReadNotBeforeUtcMs, after.completedAtUtcMs);
+        }
+        used.add(binding.eventSeq); result.entries.push({ intentSeq: row.seq, keySha256: configHash(key), preparation: c.prepared.ref, outcome: c.ref, outcomeEventSeq: event.eventSeq });
+      }
+    }
+    const bindings = events.filter(e => e.payload.type === "allocation-bound");
+    check(bindings.length === used.size && bindings.every(e => used.has(e.eventSeq)));
+    // Until enrollment has an authenticated original preflight source, a no-receipt run cannot prove its floor.
+    check(result.baseFloors.length > 0); current(); return frozen(result);
+  }
+  /** Fresh source facts only. Does not close groups, release reserves, settle keys or certify accounting/completion. */
+  async observeFinalFlat(input: { notAfterUtcMs: number; signal?: AbortSignal }): Promise<Artifact> {
+    check(!this.#busy); this.#busy = true;
+    const external = input.signal, controller = new AbortController(), abort = () => controller.abort();
+    let timer: ReturnType<typeof setTimeout> | undefined, done = false;
+    try {
+      this.#owned(); check(this.#finalLifecycle && this.#basePolicy && this.#accounts && this.#finalSources.size < 64);
+      const session = this.#session!, lifecycle = this.#finalLifecycle!, state = lifecycle.snapshot(), clock = lifecycle.dispatchClock();
+      const stage = session.ledger.verifiedProjection().projection.stages[0]!;
+      check(stage.stopped && !stage.closed && ["close-recover", "fresh-proof"].includes(state.state.phase) && state.state.window.cleanupDeadlineAt);
+      const started = this.#now(), mono = process.hrtime.bigint(), cleanup = parseUtc(state.state.window.cleanupDeadlineAt!);
+      check(Number.isSafeInteger(started) && Number.isSafeInteger(input.notAfterUtcMs) && (!external || external instanceof AbortSignal) && !external?.aborted);
+      let until = Math.min(input.notAfterUtcMs, cleanup, started + this.#basePolicy!.funding.maxAcquisitionMs, started + this.#accounts!.policy.maxAcquisitionMs);
+      let hrUntil = mono + BigInt(until - started) * 1000000n;
+      const origins = [state.state.window.startupClockOrigin, state.state.window.normalClockOrigin].filter(o => o && o.bootId === clock.bootId);
+      check(origins.length > 0 && clock.bootId === session.writer().bootId);
+      const bootEnd = origins.map(o => BigInt(o!.monotonicNs) + BigInt(cleanup - parseUtc(o!.utc)) * 1000000n).reduce((a, b) => a < b ? a : b);
+      let utcLast = started;
+      const timeCurrent = () => {
+        const utc = this.#now(), elapsed = process.hrtime.bigint() - mono, boot = lifecycle.dispatchClock();
+        check(!done && !controller.signal.aborted && Number.isSafeInteger(utc) && utc >= utcLast && utc < until &&
+          elapsed >= 0n && mono + elapsed < hrUntil && boot.bootId === clock.bootId &&
+          BigInt(boot.monotonicNs) >= BigInt(clock.monotonicNs) && BigInt(boot.monotonicNs) < bootEnd &&
+          BigInt(boot.monotonicNs) < BigInt(clock.monotonicNs) + (hrUntil - mono) && parseUtc(boot.utc) < until);
+        utcLast = utc;
+      };
+      this.#work = timeCurrent; timeCurrent(); this.#readJournal();
+      let journal = session.journal.finiteSnapshot(session); const ledger = session.ledger.verifiedProjection().head;
+      const current = () => { timeCurrent(); this.#owned(); timeCurrent();
+        // Clock callables run before the last owned head checks. Finish without another injected callback.
+        check(equal(state, lifecycle.snapshot()) && equal(ledger, session.ledger.verifiedProjection().head) && equal(journal, session.journal.finiteSnapshot(session)));
+        session.store.assertCurrent(session, state); check(process.hrtime.bigint() < hrUntil); };
+      const aborted = new Promise<never>((_, reject) => controller.signal.addEventListener("abort", () => reject(Error("finite-outcomes:verification-failed")), { once: true }));
+      void aborted.catch(() => {}); external?.addEventListener("abort", abort, { once: true }); if (external?.aborted) abort();
+      const arm = () => { current(); if (timer) clearTimeout(timer);
+        const acquisitionEnd = BigInt(clock.monotonicNs) + (hrUntil - mono);
+        const bootRemaining = Number((bootEnd < acquisitionEnd ? bootEnd : acquisitionEnd) - BigInt(lifecycle.dispatchClock().monotonicNs)) / 1000000;
+        timer = setTimeout(abort, Math.max(1, Math.min(until - this.#now(), Number(hrUntil - process.hrtime.bigint()) / 1000000, bootRemaining)));
+      };
+      const retainWindow = <T extends { notAfterUtcMs: number; notAfterMonotonicNs: string }>(value: T): T => {
+        until = Math.min(until, value.notAfterUtcMs);
+        for (const bound of [BigInt(value.notAfterMonotonicNs), mono + BigInt(until - started) * 1000000n]) if (bound < hrUntil) hrUntil = bound;
+        arm(); return value;
+      };
+      arm();
+      const acquire = async () => {
+        await this.#loadIndices(); current(); const inventory = await this.#finalInventory(current); current();
+        const [base, hl] = await Promise.all([
+          readFinalBaseFlat({ rpc: this.#o.rpc, policy: this.#basePolicy!.funding, receiptFloors: inventory.baseFloors,
+            notAfterUtcMs: until, signal: controller.signal, current, now: this.#now }).then(retainWindow),
+          this.#accounts!.observe({ notAfterUtcMs: until, signal: controller.signal }).then(retainWindow),
+        ]); current(); validateRetainedHlAccount(hl, this.#accounts!.policy);
+        check(hl.facts.initial.assetPositions.length === 0 && hl.facts.closing.assetPositions.length === 0 && hl.facts.standingOrders === 0 &&
+          hl.facts.initial.time >= inventory.hlNotBeforeUtcMs && hl.facts.closing.time >= inventory.hlNotBeforeUtcMs && hl.startedAtUtcMs >= inventory.hlReadNotBeforeUtcMs);
+        until = Math.min(until, base.notAfterUtcMs, hl.notAfterUtcMs); current();
+        const value: FinalSources = frozen({ schemaVersion: 1, kind: "finite-final-flat-sources.v1", manifestSha256: this.#o.manifest.sha256, stageId: this.#manifest.stageId,
+          writer: session.writer(), acquisitionClock: clock, notAfterBootMonotonicNs: String(bootEnd < BigInt(clock.monotonicNs) + (hrUntil - mono) ? bootEnd : BigInt(clock.monotonicNs) + (hrUntil - mono)),
+          lifecycle: state, journalBefore: journal, ledgerBefore: ledger, inventory, base, hl,
+          startedAtUtcMs: started, completedAtUtcMs: this.#now(), notAfterUtcMs: until, startedAtMonotonicNs: String(mono),
+          completedAtMonotonicNs: String(process.hrtime.bigint()), notAfterMonotonicNs: String(hrUntil) });
+        current(); return value;
+      };
+      const value = await Promise.race([acquire(), aborted]); current();
+      const names = readdirSync(this.#o.evidenceDirectory).filter(n => n.startsWith("finite-final-flat-"));
+      const bytes = jsonLine(value); this.#room(bytes.length); check(bytes.length <= MAX_ARTIFACT);
+      check(names.length < 64 && names.reduce((n, name) => n + Number(lstatSync(join(this.#o.evidenceDirectory, name)).size), 0) + bytes.length <= 16 << 20);
+      const sha256 = byteHash(bytes), id = `finite-final-flat-${sha256}`, ref = frozen({ path: join(this.#o.evidenceDirectory, id + ".json"), sha256, kind: value.kind });
+      publishJson(this.#o.evidenceDirectory, id + ".json", value, true, current); check(this.#artifact(ref).equals(bytes)); current();
+      const before = journal; session.journal.append(id, value.kind, "indexed", { artifact: ref });
+      this.#readJournal(); journal = session.journal.finiteSnapshot(session);
+      const last = this.#rows.at(-1)!; check(journal.seq === before.seq + 1 && last.id === id && last.kind === value.kind && last.step === "indexed" && equal(last.data, { artifact: ref }));
+      this.#prefix({ seq: before.seq, prefixSha256: before.floor.sha256 }); current();
+      this.#finalSources.set(sha256, { ref, value, seq: journal.seq }); return ref;
+    } catch { return fail(); }
+    finally { done = true; this.#work = undefined; this.#busy = false; abort(); if (timer) clearTimeout(timer); external?.removeEventListener("abort", abort); }
   }
   #artifact(ref: Artifact): Buffer {
     this.#work?.(); const b = readExactFile(ref.path, MAX_ARTIFACT); check(byteHash(b) === ref.sha256);
