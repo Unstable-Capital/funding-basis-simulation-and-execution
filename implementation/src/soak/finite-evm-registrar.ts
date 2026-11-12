@@ -454,6 +454,14 @@ export class FiniteEvmRegistrar {
    * Read-only evidence for later HL preparation. Completed Base keys do not regain signing/send authority.
    */
   async observeBaseExposure(origin: { episode: string; step: number; attempt: number }, options: { signal?: AbortSignal } = {}): Promise<Readonly<BaseExposureObservation>> {
+    return this.#observeExposure(origin, options);
+  }
+  /** Canonical zero Base inventory after every actual stage receipt. No send or ordinary permission. */
+  async observeCleanupBaseFlat(origin: { episode: string; step: number; attempt: number }, admissionEvidence: Artifact,
+    options: { signal?: AbortSignal } = {}): Promise<Readonly<BaseExposureObservation>> {
+    return this.#observeExposure(origin, options, freeze(structuredClone(admissionEvidence)));
+  }
+  async #observeExposure(origin: { episode: string; step: number; attempt: number }, options: { signal?: AbortSignal }, cleanupAdmission?: Artifact): Promise<Readonly<BaseExposureObservation>> {
     if (this.#busy) fail(); this.#busy = true;
     const controller = new AbortController(), cancel = () => controller.abort();
     let signal: AbortSignal | undefined;
@@ -462,7 +470,12 @@ export class FiniteEvmRegistrar {
       const suppliedSignal = options.signal; check(suppliedSignal === undefined || suppliedSignal instanceof AbortSignal);
       signal = suppliedSignal; origin = freeze(structuredClone(origin)); signal?.addEventListener("abort", cancel, { once: true });
       if (signal?.aborted) cancel();
-      const a = this.#groups.admittedRequest(origin.episode, origin.step, origin.attempt), held = this.#groups.resolve(origin.episode, origin.step);
+      const cleanup = cleanupAdmission ? this.#groups.resolveCleanup(origin, cleanupAdmission) : undefined;
+      const a = cleanup?.admission ?? this.#groups.admittedRequest(origin.episode, origin.step, origin.attempt);
+      const held = cleanup ? { ...cleanup, original: a, evidence: cleanup.programEvidence } : this.#groups.resolve(origin.episode, origin.step);
+      const purpose = cleanup ? "cleanup" : "ordinary";
+      if (cleanup) check(cleanup.allocation.allocationId === "hl-flat" && a.next.step.kind === "resizeShort" && a.next.step.size === 0 &&
+        a.snapshot.balances.lendingPosition?.collateral === 0n && a.snapshot.balances.lendingPosition.debt === 0n && a.snapshot.balances.lendingPosition.borrowShares === 0n);
       check(["resizeShort", "addMargin", "removeMargin"].includes(a.next.step.kind) && !held.episode.open.length && configHash(a.episode) === configHash(fold(this.#entries(origin.episode).filter(e => e.seq <= a.journalSequence))));
       const before = this.#journal.finiteSnapshot(this.#o.session), control = this.#o.lifecycle.snapshot(), ledger = held.ledger.head;
       const boot = this.#o.lifecycle.dispatchClock(), start = parseUtc(boot.utc), mono = performance.now();
@@ -473,7 +486,7 @@ export class FiniteEvmRegistrar {
         return lifecycleUntil !== undefined && lifecycleUntil < source ? lifecycleUntil : source; };
       const dispatchWindow = () => {
         const sample = this.#o.sample(); if (sample instanceof Promise) { void sample.catch(() => {}); fail(); }
-        const window = this.#o.lifecycle.assertDispatch("ordinary", structuredClone(sample), new Date(until).toISOString());
+        const window = this.#o.lifecycle.assertDispatch(purpose, structuredClone(sample), new Date(until).toISOString());
         until = Math.min(until, window.notAfterUtcMs);
         const ns = BigInt(window.notAfterMonotonicMs) * 1_000_000n;
         lifecycleUntil = lifecycleUntil === undefined || ns < lifecycleUntil ? ns : lifecycleUntil;
@@ -488,7 +501,8 @@ export class FiniteEvmRegistrar {
       void aborted.catch(() => {});
       return await Promise.race([(async () => {
         const entries = this.#entries(origin.episode), indices = this.#indices(), predecessors: BaseExposureObservation["predecessors"] = [];
-        const prior = entries.filter(e => e.phase === "intent" && e.seq > held.group.stateAnchor.seq && e.data.key.kind === "baseTx");
+        if (cleanup) predecessors.push(...await this.#cleanupExposurePredecessors(cleanup, controller.signal, current));
+        const prior = cleanup ? [] : entries.filter(e => e.phase === "intent" && e.seq > held.group.stateAnchor.seq && e.data.key.kind === "baseTx");
         check(prior.length <= 64 && prior.every(e => e.seq <= a.journalSequence));
         for (const e of prior) {
           if (e.phase !== "intent" || e.data.key.kind !== "baseTx") throw Error();
@@ -514,7 +528,7 @@ export class FiniteEvmRegistrar {
           predecessors.push({ prepared: i.ref, key, receipt, bindingEventSeq: b.eventSeq, permitId });
         }
         const currentIndex = held.original.remaining.findIndex(x => x.index === origin.step); check(currentIndex >= 0);
-        for (const s of held.original.remaining.slice(0, currentIndex).filter(s => ["resizeLong", "borrow", "repay"].includes(s.step.kind))) {
+        for (const s of (cleanup ? [] : held.original.remaining.slice(0, currentIndex)).filter(s => ["resizeLong", "borrow", "repay"].includes(s.step.kind))) {
           const record = held.episode.steps.find(x => x.index === s.index); check(record?.done && record.intents.length > 0);
           check(record!.intents.every(x => { const key = x.key; return key.kind === "baseTx" && predecessors.some(p => p.key.hash === key.hash); }));
           const economic = predecessors.filter(p => {
@@ -529,20 +543,64 @@ export class FiniteEvmRegistrar {
         }
         const facts = await readPinnedBaseExposure({ rpc: this.#o.rpc, policy: this.#policy.funding, admission: a,
           receipts: predecessors.map(p => p.receipt), signal: controller.signal, current, now: () => this.#now() }); current();
+        if (cleanup) check(facts.positionCollateralUnits === "0" && facts.walletCollateralUnits === "0" && facts.borrowSharesUnits === "0");
         until = Math.min(until, facts.notAfterUtcMs); current();
         dispatchWindow();
-        this.assertBinding(this.#o.session, this.#o.lifecycle);
-        check(equal(this.#groups.resolve(origin.episode, origin.step).group, held.group) && equal(control, this.#o.lifecycle.snapshot()));
+        this.#assertPurpose(!!cleanup);
+        const retained = cleanup ? this.#groups.resolveCleanup(origin, cleanupAdmission!) : this.#groups.resolve(origin.episode, origin.step);
+        check(equal(retained.group, held.group) && equal(control, this.#o.lifecycle.snapshot()));
         this.#store.assertCurrent(this.#o.session, control); this.#ledger.assertCurrentHead(this.#o.session, ledger);
         check(equal(before, this.#journal.finiteSnapshot(this.#o.session))); current();
         const body: Omit<BaseExposureObservation, "sha256"> = { schemaVersion: 1, kind: "finite-base-exposure.v1", groupId: held.group.groupId, allocationId: held.allocation.allocationId,
           admissionRequestSha256: a.requestSha256, policy: this.#policyRef, journalAnchor: { seq: before.seq, prefixSha256: before.floor.sha256, observedAt: new Date(start).toISOString() },
           chainId: 8453, account: this.#policy.funding.owner, marketId: this.#policy.funding.marketId, ...facts,
+          ...(cleanup && { cleanup: { programEvidence: cleanup.programEvidence, admissionEvidence: cleanupAdmission!, debtUnits: "0" as const } }),
           predecessors, startedAtUtcMs: start, completedAtUtcMs: current(), notAfterUtcMs: until, freshnessBootId: boot.bootId,
           freshnessUntilMonotonicNs: String(bootUntil()) };
         const result = freeze({ ...body, sha256: configHash(body) }); current(); return result;
       })(), aborted]);
     } catch { return fail(); } finally { finished = true; if (timer) clearTimeout(timer); cancel(); signal?.removeEventListener("abort", cancel); this.#busy = false; }
+  }
+  async #cleanupExposurePredecessors(held: ReturnType<FinitePlanReservations["resolveCleanup"]>, signal: AbortSignal, current: () => number): Promise<BaseExposureObservation["predecessors"]> {
+    const a = held.admission, all = this.#journal.actions("episode").map(x => this.#entries(x.id));
+    check(all.every(entries => fold(entries).open.length === 0));
+    const intents = all.flat().filter(e => e.phase === "intent" && e.data.key.kind === "baseTx").sort((x, y) => x.seq - y.seq);
+    check(intents.length <= 64 && intents.every(e => e.seq <= a.journalSequence));
+    const indices = this.#indices(), events = held.ledger.projection.events, result: BaseExposureObservation["predecessors"] = [], hashes = new Set<string>();
+    for (const e of intents) {
+      current(); if (e.phase !== "intent" || e.data.key.kind !== "baseTx") return fail();
+      const key = e.data.key, matches = indices.filter(i => this.#keyFor(i.value)?.hash === key.hash); check(matches.length === 1 && !hashes.has(key.hash)); hashes.add(key.hash);
+      const i = matches[0]!, v = i.value, r = v.request, entries = this.#entries(e.id), admission = decodeExecutionJson<GroupAdmissionRequest>(v.admissionJson);
+      const { requestSha256, ...body } = r; check(configHash(body) === requestSha256 && i.seq < e.seq && r.origin.episode === e.id);
+      const tx = parseTransaction(key.raw), { r: _r, s: _s, v: _v, yParity: _y, ...unsigned } = tx;
+      check(key.hash === keccak256(key.raw) && key.nonce === r.nonce && key.deadline === r.deadline && !key.cancelOf && r.cancelOf === null &&
+        serializeTransaction(unsigned) === preparedEvmEncoding(r).unsigned && sameAddress(await recoverTransactionAddress({ serializedTransaction: key.raw as TransactionSerialized }), r.account)); current();
+      this.#checkPlan(r, admission, entries, !!v.cleanup, key);
+      if (!v.cleanup) checkBaseRequest(r, this.#policy);
+      const groupEvents = events.filter(x => (x.payload.type === "group-reserved" || x.payload.type === "cleanup-reserve-converted") && x.payload.group.groupId === v.groupId);
+      check(groupEvents.length === 1); const gp = groupEvents[0]!.payload;
+      if (gp.type !== "group-reserved" && gp.type !== "cleanup-reserve-converted") return fail();
+      const group = gp.group, allocation = group.allocations.find(x => x.allocationId === v.allocationId);
+      check(group.stageId === this.#o.session.binding().stageId && group.purpose === (v.cleanup ? "cleanup" : "ordinary") &&
+        allocation?.boundEvidence.some(x => equal(x, v.planEvidence)));
+      if (v.cleanup) check(group.groupId === held.group.groupId && v.allocationId === "base-flat" && equal(v.cleanup.programEvidence, held.programEvidence));
+      const reservationId = `prepared-${r.requestSha256}`, permitId = `permit-${r.requestSha256}`;
+      const bindings = events.filter(x => x.payload.type === "allocation-bound" && x.payload.reservationId === reservationId);
+      const permits = events.filter(x => x.payload.type === "submission-permitted" && x.payload.reservationId === reservationId); check(bindings.length === 1 && permits.length === 1);
+      const b = bindings[0]!, p = permits[0]!.payload;
+      check(equal(b.payload, { type: "allocation-bound", reservationId, groupId: v.groupId, allocationId: v.allocationId, attemptId: reservationId,
+        economicCostIdentity: `evm-${key.hash}`, signedKey: signedKey(r, key), ceilingUsd: v.ceilingUsd, nativeLiabilities: v.nativeLiabilities }));
+      check(p.type === "submission-permitted" && p.permitId === permitId && p.purpose === group.purpose && p.bindingEventSeq === b.eventSeq &&
+        equal(p.signedKey, signedKey(r, key)) && p.notAfter === new Date(v.notAfterUtcMs).toISOString() && p.journalIntentAnchor.seq >= e.seq && p.journalIntentAnchor.seq <= a.journalSequence);
+      const step = fold(entries).steps.find(x => x.index === e.index), ordinal = step?.intents.findIndex(x => x.key.kind === "baseTx" && x.key.hash === key.hash);
+      const settled = step?.settled.find(x => x.intent === ordinal); check(settled);
+      const receipt = await this.#receipts.observe(r, key, { minimumConfirmations: 1, signal }); current();
+      check(["verified", "incomplete"].includes(receipt.status) && receipt.block && receipt.block.confirmations >= 1 && receipt.receipt &&
+        BigInt(receipt.block.number) > BigInt(v.funding.block.number) && BigInt(receipt.block.timestampSeconds) >= BigInt(v.funding.block.timestampSeconds) &&
+        (settled!.status === "applied" ? receipt.receipt.outcome === "success" : settled!.status === "none" && receipt.receipt.outcome === "reverted"));
+      result.push({ prepared: i.ref, key, receipt, bindingEventSeq: b.eventSeq, permitId });
+    }
+    return result;
   }
   /** Called by the existing physical gate after it verifies actual permit, signed bytes and durable intent. */
   verifyPhysical(raw: Hex, group: GroupReservation, allocation: ChildAllocation): { validUntilMs: number; validUntilMonotonicMs: number } {

@@ -1,4 +1,4 @@
-/** Ordinary finite HL owner. Exact preparation, durable permit, physical send and private reply evidence. */
+/** Finite HL owner with separate ordinary and protected-flat authority. Exact preparation, durable permit, physical send and private reply evidence. */
 import { encodeExecutionJson, decodeExecutionJson } from "./finite-execution-json.ts";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { lstatSync, readdirSync } from "node:fs";
@@ -16,13 +16,13 @@ import type { HlExchangeObservation } from "../perp/hl-exchange-observation.ts";
 import type { HlPreparation, HlPreparationReceipt, PreparedHlRequest } from "../perp/preparation.ts";
 import { isHlJournalKey, ownerSigned, type HlJournalKey } from "../state/hl-identity.ts";
 import type { Targets } from "../strategy/targets.ts";
-import { assertFiniteEvmRegistrar, FiniteEvmRegistrar } from "./finite-evm-registrar.ts";
-import { FinitePlanReservations, assertFinitePlanReservations, type FinitePlanReservationOptions } from "./finite-stage-groups.ts";
+import { assertFiniteEvmRegistrarOwnership, FiniteEvmRegistrar } from "./finite-evm-registrar.ts";
+import { FinitePlanReservations, assertFinitePlanReservationsOwnership, type FinitePlanReservationOptions } from "./finite-stage-groups.ts";
 import { HlAccountSource, type HlAccountPolicy, type HlAccountObservation } from "./hl-account-source.ts";
 import { HlOrderSource, type HlOrderPolicy, type HlOrderObservation } from "./hl-order-source.ts";
 import { exact } from "./hl-account-decode.ts";
 import { checkPreparedHlRequest, nominalHlCost, preparedHlPolicySchema, type NominalHlCost } from "./prepared-hl-checks.ts";
-import { checkPreparedHlPlan } from "./prepared-hl-plan-checks.ts";
+import { checkPreparedHlPlan, checkPreparedHlCleanup } from "./prepared-hl-plan-checks.ts";
 import type { BaseExposureObservation } from "./base-exposure.ts";
 import { byteHash, canonicalDirectory, equal, fileFloor, jsonLine, physical, publishJson, readExactFile } from "./finite-storage-io.ts";
 import { parseUtc, usd } from "./primitives.ts";
@@ -41,9 +41,12 @@ const ownerPolicySchema = z.strictObject({ schemaVersion: z.literal(1), kind: z.
 export type FiniteHlOwnerPolicy = z.infer<typeof ownerPolicySchema> & { account: HlAccountPolicy; order: HlOrderPolicy };
 type Prepared = {
   request: PreparedHlRequest; admission: GroupAdmissionRequest; groupId: string; allocationId: string; planEvidence: Artifact; policy: Artifact;
+  cleanup?: { programEvidence: Artifact; admissionEvidence: Artifact };
   sources: Artifact[]; base: BaseExposureObservation | null; priorOrders: { prepared: Artifact; observation: HlOrderObservation }[];
   notAfterUtcMs: number; bootId: string; untilMonotonicNs: string; cost: NominalHlCost;
 };
+type Held = Pick<ReturnType<FinitePlanReservations["resolve"]>, "ledger" | "group" | "allocation" | "episode" | "original" | "evidence">;
+const originOf = (r: PreparedHlRequest) => ({ episode: r.origin.episode, step: r.origin.step, attempt: r.origin.attempt });
 type Indexed<T> = { ref: Artifact; value: T; seq: number };
 type Certificate = { prepared: Artifact; request: Extract<Submission, { venue: "hyperliquid" }>; keyJson: string;
   permitId: string; reservationId: string; bindingEventSeq: number; journal: { seq: number; floor: ReturnType<typeof fileFloor> };
@@ -73,7 +76,7 @@ export class FiniteHlRegistrar {
       check(!owners.has(session)); owners.add(session); claimed = session;
       const rpc = input.rpc, captured = { session, lifecycle: input.lifecycle, evidenceDirectory: input.evidenceDirectory,
         rpc: Object.freeze({ url: rpc.url, dispatch: rpc.dispatch ?? fetch }), nativePolicy: freeze(structuredClone(input.nativePolicy)), sample: input.sample };
-      assertFinitePlanReservations(groups, input, captured); assertFiniteEvmRegistrar(base, captured.session, captured.lifecycle);
+      assertFinitePlanReservationsOwnership(groups, input, captured); assertFiniteEvmRegistrarOwnership(base, captured.session, captured.lifecycle);
       check(base.groupAdmission === groups.groupAdmission);
       this.#o = Object.freeze({ ...captured, sample: captured.sample.bind(input) }); this.#groups = groups; this.#base = base;
       this.#targets = freeze(structuredClone(options.engineTargets));
@@ -89,7 +92,7 @@ export class FiniteHlRegistrar {
         a.coin === identity.hedgeCoin && identity.network === a.network);
       for (const s of [this.#source.policy, this.#orders.policy]) check(s.network === a.network && s.account.toLowerCase() === a.account.toLowerCase() && s.coin === a.coin && s.asset === a.asset && s.szDecimals === a.szDecimals);
       this.#directory = physical(lstatSync(this.#o.evidenceDirectory, { bigint: true })); this.#owned();
-      this.#assertNoRecordedOverrun();
+      this.#assertNoRecordedOverrun("historical");
       this.groupAdmission = groups.groupAdmission;
       this.prepareHl = r => this.#exclusive(() => this.#prepare(r));
       this.readForPreparation = async coin => { try { this.#owned(); const r = await this.#source.read(coin, { notAfterUtcMs: this.#now() + this.#policy.account.maxAcquisitionMs }); this.#owned(); return r; } catch { return fail(); } };
@@ -139,7 +142,22 @@ export class FiniteHlRegistrar {
       const bytes = readExactFile(ref.path, MAX_ARTIFACT); check(byteHash(bytes) === ref.sha256);
       const outer = JSON.parse(bytes.toString("utf8"));
       check(outer.schemaVersion === 1 && outer.kind === kind && equal(outer.policy, this.#policyRef) && typeof outer.valueJson === "string");
-      return { ref, value: freeze(decodeExecutionJson<T>(outer.valueJson)), seq: a.steps[0]!.seq };
+      const value = freeze(decodeExecutionJson<T>(outer.valueJson));
+      if (kind === PREP) {
+        const v = value as Prepared;
+        if (v.cleanup) {
+          check(Object.keys(v.cleanup).sort().join(",") === "admissionEvidence,programEvidence");
+          const ar = v.cleanup.admissionEvidence, pr = v.cleanup.programEvidence, ab = readExactFile(ar.path, 3 << 20), pb = readExactFile(pr.path, 1 << 20);
+          const admission = JSON.parse(ab.toString("utf8")), program = JSON.parse(pb.toString("utf8"));
+          check(ar.kind === "finite-cleanup-admission.v1" && byteHash(ab) === ar.sha256 && admission.schemaVersion === 1 && admission.kind === ar.kind &&
+            admission.allocationId === "hl-flat" && same(decodeExecutionJson(admission.engineRequestJson), v.admission) && equal(admission.programEvidence, pr) &&
+            v.allocationId === "hl-flat" && equal(v.planEvidence, pr) && pr.kind === "finite-cleanup-program.v1" && byteHash(pb) === pr.sha256 &&
+            program.schemaVersion === 1 && program.kind === pr.kind && program.groupId === v.groupId &&
+            pr.path === join(this.#o.evidenceDirectory, `${v.groupId}.json`) &&
+            ar.path === join(this.#o.evidenceDirectory, `cleanup-admission-${configHash({ groupId: v.groupId, ...originOf(v.request) })}.json`));
+        }
+      }
+      return { ref, value, seq: a.steps[0]!.seq };
     });
   }
   #publish<T>(kind: string, value: T): Artifact {
@@ -228,25 +246,112 @@ export class FiniteHlRegistrar {
     const fees = o.fills.reduce((n, f) => n + (f.feeToken === "USDC" && f.fee !== undefined && exact(f.fee) > 0n ? exact(f.fee) : 0n), 0n);
     return (adverse + 10n ** 42n - 1n) / 10n ** 42n + (fees + 10n ** 12n - 1n) / 10n ** 12n;
   }
-  #assertNoRecordedOverrun() {
+  #assertNoRecordedOverrun(purpose: "ordinary" | "cleanup" | "historical") {
     const prepared = this.#indices<Prepared>(PREP);
     for (const item of this.#indices<{ prepared: Artifact; observation: HlOrderObservation }>("finite-hl-terminal.v1")) {
       const p = prepared.find(x => equal(x.ref, item.value.prepared)); check(p && p.seq < item.seq);
       const o = item.value.observation, { sha256, ...body } = o;
       check(configHash(body) === sha256 && o.policySha256 === this.#policy.preparation.orderPolicySha256 && same(o.key, this.#key(p!.value)?.key));
       if (this.#knownCost(p!.value, o) > usd(p!.value.cost.ceilingUsd)) {
-        this.#groups.revoke(); return fail();
+        this.#groups.revoke(); if (purpose === "ordinary" || purpose === "cleanup" && p!.value.cleanup) return fail();
       }
     }
   }
+  #compatibleTerminalHistory(prepared: Artifact, observation: HlOrderObservation) {
+    const prior = [
+      ...this.#indices<{ prepared: Artifact; observation: HlOrderObservation }>("finite-hl-terminal.v1").filter(x => equal(x.value.prepared, prepared)).map(x => x.value.observation),
+      ...this.#indices<Prepared>(PREP).flatMap(x => x.value.priorOrders.filter(o => equal(o.prepared, prepared)).map(o => o.observation)),
+    ];
+    check(prior.length <= this.#policy.maxPreparations * 64 + this.#policy.maxReplies);
+    const terminal = (o: HlOrderObservation) => ({ ...o.terminal, order: { ...o.terminal.order, cloid: o.terminal.order.cloid.toLowerCase(),
+      origSz: String(exact(o.terminal.order.origSz)), sz: String(exact(o.terminal.order.sz)), limitPx: String(exact(o.terminal.order.limitPx)), triggerPx: String(exact(o.terminal.order.triggerPx)) }, filled: String(exact(o.terminalFilledSize)) });
+    const fill = (f: HlOrderObservation["fills"][number]) => { const { fee: _fee, feeToken: _token, builderFee: _builder, feeTrialEscrow: _escrow, ...facts } = f;
+      return { ...facts, sz: String(exact(f.sz)), px: String(exact(f.px)), hash: f.hash.toLowerCase(), ...(f.cloid !== undefined && { cloid: f.cloid.toLowerCase() }), ...(f.closedPnl !== undefined && { closedPnl: String(exact(f.closedPnl)) }) }; };
+    const quantities = new Map<string, bigint>(), observations = [...prior, observation];
+    for (const o of observations) {
+      const { sha256, ...body } = o; check(configHash(body) === sha256 && o.policySha256 === this.#policy.preparation.orderPolicySha256 && same(o.key, observation.key));
+      check(same(terminal(o), terminal(observation)));
+      for (const f of o.fills) quantities.set(`${f.oid}/${f.tid}`, exact(f.sz));
+    }
+    // One canonical complete set plus the union of immutable fill facts is sufficient; avoid quadratic history work.
+    const complete = observations.find(o => o.quantityCoverage === "verified"), completeIds = complete && new Set(complete.fills.map(f => `${f.oid}/${f.tid}`));
+    const facts = new Map<string, HlOrderObservation["fills"][number]>();
+    for (const o of observations) {
+      if (complete && o.quantityCoverage === "verified") check(o.fills.length === complete.fills.length);
+      for (const f of o.fills) {
+        const id = `${f.oid}/${f.tid}`, g = facts.get(id); check(!completeIds || completeIds.has(id));
+        if (g) {
+          check(same(fill(f), fill(g)) && (f.feeToken === undefined || g.feeToken === undefined || f.feeToken === g.feeToken));
+          for (const field of ["fee", "builderFee", "feeTrialEscrow"] as const) check(f[field] === undefined || g[field] === undefined || exact(f[field]!) === exact(g[field]!));
+          facts.set(id, { ...f, ...g, ...Object.fromEntries(Object.entries(f).filter(([, value]) => value !== undefined)) });
+        } else facts.set(id, f);
+      }
+    }
+    check([...quantities.values()].reduce((n, q) => n + q, 0n) <= exact(observation.terminalFilledSize));
+  }
+  #resolve(r: PreparedHlRequest, cleanup?: Prepared["cleanup"]): Held {
+    if (!cleanup) return this.#groups.resolve(r.origin.episode, r.origin.step);
+    const held = this.#groups.resolveCleanup(originOf(r), cleanup.admissionEvidence);
+    check(held.allocation.allocationId === "hl-flat" && equal(held.programEvidence, cleanup.programEvidence));
+    return { ...held, original: held.admission, evidence: held.programEvidence };
+  }
+  #checkPlan(v: Prepared, entries: readonly EpisodeEntry[], key?: HlJournalKey) {
+    (v.cleanup ? checkPreparedHlCleanup : checkPreparedHlPlan)(v.request, v.admission, entries, { engineTargets: this.#targets,
+      engineMaxLeverage: this.#policy.preparation.engineMaxLeverage, baseAccount: this.#baseAccount,
+      groupId: v.groupId, allocationId: v.allocationId, ...(v.base && { baseExposure: v.base }), ...(key && { key }) });
+  }
+  #cleanupOrderIntents(a: GroupAdmissionRequest) {
+    const all = this.#o.session.journal.actions("episode").map(x => this.#entries(x.id));
+    const entries = all.flat().filter(e => e.phase === "intent" && e.data.key.kind === "hlOrder" && e.seq <= a.journalSequence).sort((x, y) => x.seq - y.seq);
+    check(entries.length <= 64);
+    for (const rows of all) check(fold(rows.filter(e => e.seq <= a.journalSequence)).open.length === 0);
+    return entries;
+  }
+  #validateCleanup(v: Prepared, held: Held, sources: HlAccountObservation[]) {
+    check(v.cleanup && same(v.admission, held.original) && v.request.action.type === "order" && v.sources.length === 1 && v.base?.cleanup &&
+      equal(v.base.cleanup.programEvidence, v.cleanup.programEvidence) && equal(v.base.cleanup.admissionEvidence, v.cleanup.admissionEvidence) && v.base.cleanup.debtUnits === "0" &&
+      held.allocation.dependsOnAllocationIds.length === 1 && held.allocation.dependsOnAllocationIds[0] === "base-flat");
+    const priors = this.#cleanupOrderIntents(v.admission); check(priors.length === v.priorOrders.length);
+    const indices = this.#indices<Prepared>(PREP), events = held.ledger.projection.events;
+    let position: bigint | undefined;
+    for (let n = 0; n < priors.length; n++) {
+      const e = priors[n]!, proof = v.priorOrders[n]!; if (e.phase !== "intent" || e.data.key.kind !== "hlOrder") return fail();
+      const i = indices.find(x => equal(x.ref, proof.prepared)); check(i && i.seq < e.seq && this.#key(i.value)?.seq === e.seq);
+      const pv = i!.value, ownEntries = this.#entries(e.id), prefix = ownEntries.filter(x => x.seq <= e.seq);
+      checkPreparedHlRequest(pv.request, this.#policy.preparation); this.#checkPlan(pv, prefix, e.data.key); this.#prefix(pv, prefix);
+      const groupEvents = events.filter(x => (x.payload.type === "group-reserved" || x.payload.type === "cleanup-reserve-converted") && x.payload.group.groupId === pv.groupId);
+      check(groupEvents.length === 1); const gp = groupEvents[0]!.payload;
+      if (gp.type !== "group-reserved" && gp.type !== "cleanup-reserve-converted") return fail();
+      check(gp.group.stageId === this.#o.session.binding().stageId && gp.group.purpose === (pv.cleanup ? "cleanup" : "ordinary") &&
+        gp.group.allocations.find(x => x.allocationId === pv.allocationId)?.boundEvidence.some(x => equal(x, pv.planEvidence)));
+      if (pv.cleanup) check(pv.groupId === v.groupId && equal(pv.cleanup.programEvidence, v.cleanup!.programEvidence));
+      const previous = this.#sources(pv).at(-1)!, beforePosition = exact(previous.facts.initial.assetPositions[0]?.position.szi ?? "0");
+      if (position !== undefined) check(position === beforePosition); position = beforePosition;
+      this.#bound(pv, e.data.key); const oid = this.#ack(e.data.key), o = proof.observation, { sha256, ...body } = o;
+      check(configHash(body) === sha256 && same(o.key, e.data.key) && o.keyJson === JSON.stringify(e.data.key) && o.keyJsonSha256 === byteHash(o.keyJson) &&
+        o.policySha256 === this.#policy.preparation.orderPolicySha256 && o.quantityCoverage === "verified" && (oid === undefined || o.terminal.order.oid === oid) &&
+        o.feeCoverage === "verified-usdc" && (!pv.cleanup || this.#knownCost(pv, o) <= usd(pv.cost.ceilingUsd)));
+      this.#compatibleTerminalHistory(proof.prepared, o);
+      position += (e.data.key.side === "buy" ? 1n : -1n) * exact(o.matchedSize);
+      check(sources[0]!.facts.initial.time >= o.terminal.statusTimestamp && sources[0]!.startedAtUtcMs >= previous.completedAtUtcMs);
+      // Process-local source monotonic stamps are not comparable across cold restart. Current source freshness is separately sealed.
+      const replies = this.#replies(e.data.key).filter(x => x.value.observation.normalizedReply.status === "ok");
+      if (replies.length) check(replies.some(x => x.value.observation.timing.replyObservedAtUtcMs <= sources[0]!.startedAtUtcMs));
+      const step = fold(ownEntries).steps.find(x => x.index === e.index), ordinal = step?.intents.findIndex(x => same(x.key, e.data.key));
+      const settlement = step?.settled.find(x => x.intent === ordinal);
+      check(settlement && (exact(o.matchedSize) === 0n ? settlement.status === "none" : settlement.status === "applied" && settlement.filled === Number(o.matchedSize)));
+    }
+    if (position !== undefined) check(position === exact(sources[0]!.facts.initial.assetPositions[0]?.position.szi ?? "0"));
+    return held;
+  }
   #validate(v: Prepared, key?: HlJournalKey) {
-    const r = v.request, held = this.#groups.resolve(r.origin.episode, r.origin.step), entries = this.#entries(r.origin.episode), p = this.#policy.preparation;
+    const r = v.request, held = this.#resolve(r, v.cleanup), entries = this.#entries(r.origin.episode), p = this.#policy.preparation;
     check(v.groupId === held.group.groupId && v.allocationId === held.allocation.allocationId && equal(v.planEvidence, held.evidence) && equal(v.policy, this.#policyRef));
     const credit = creditInFlight(this.#o.session.journal); check(credit.wallet === 0 && credit.freeMargin === 0);
-    checkPreparedHlRequest(r, p); checkPreparedHlPlan(r, v.admission, entries, { engineTargets: this.#targets, engineMaxLeverage: p.engineMaxLeverage,
-      baseAccount: this.#baseAccount, groupId: v.groupId, allocationId: v.allocationId, ...(v.base && { baseExposure: v.base }), ...(key && { key }) });
+    checkPreparedHlRequest(r, p); this.#checkPlan(v, entries, key);
     const sources = this.#sources(v); this.#prefix(v, entries);
     if (v.base) { const b = v.base; check(v.notAfterUtcMs <= b.notAfterUtcMs && b.freshnessBootId === v.bootId && BigInt(v.untilMonotonicNs) <= BigInt(b.freshnessUntilMonotonicNs)); }
+    if (v.cleanup) return this.#validateCleanup(v, held, sources);
     const priors = entries.filter(e => e.phase === "intent" && e.data.key.kind === "hlOrder" && e.seq > held.group.stateAnchor.seq && e.seq <= v.admission.journalSequence);
     check(priors.length === v.priorOrders.length);
     const provenSetup: HlJournalKey[] = []; let position: bigint | undefined;
@@ -282,9 +387,11 @@ export class FiniteHlRegistrar {
     return held;
   }
   #seal(v: Prepared, ref?: Artifact) {
-    this.#owned(); this.#assertNoRecordedOverrun(); const { session, lifecycle } = this.#o, before = session.journal.finiteSnapshot(session), control = lifecycle.snapshot();
+    this.#owned(); this.#assertNoRecordedOverrun(v.cleanup ? "cleanup" : "ordinary"); const { session, lifecycle } = this.#o, before = session.journal.finiteSnapshot(session), control = lifecycle.snapshot();
     const supplied = this.#o.sample(); if (supplied instanceof Promise) { void supplied.catch(() => {}); return fail(); } const sample = structuredClone(supplied);
     const key = this.#key(v)?.key, held = this.#validate(v, key), indices = this.#indices<Prepared>(PREP), own = indices.filter(i => i.value.request.requestSha256 === v.request.requestSha256);
+    if (v.cleanup) for (const action of session.journal.actions("episode"))
+      check(fold(this.#entries(action.id)).open.every(o => key && same(o.key, key)));
     check(ref ? own.length === 1 && equal(own[0]!.ref, ref) && same(own[0]!.value, v) : own.length === 0);
     const values = indices.filter(i => i.value.groupId === v.groupId && i.value.allocationId === v.allocationId).map(i => i.value); if (!ref) values.push(v);
     check(indices.length + (ref ? 0 : 1) <= this.#policy.maxPreparations && values.length <= held.allocation.maximumAttempts &&
@@ -295,7 +402,7 @@ export class FiniteHlRegistrar {
       v.admission.snapshot.prices.ts + this.groupAdmission.maxSnapshotAgeMs, v.admission.snapshot.hlAt! + this.groupAdmission.maxSnapshotAgeMs);
     check(v.notAfterUtcMs <= until);
     const clock = lifecycle.dispatchClock(); check(clock.bootId === v.bootId && BigInt(clock.monotonicNs) < BigInt(v.untilMonotonicNs) && this.#now() < v.notAfterUtcMs);
-    lifecycle.assertDispatch("ordinary", sample, new Date(v.notAfterUtcMs).toISOString());
+    lifecycle.assertDispatch(v.cleanup ? "cleanup" : "ordinary", sample, new Date(v.notAfterUtcMs).toISOString());
     const stage = held.ledger.projection.stages.find(x => x.stageId === session.binding().stageId)!;
     lifecycle.assertDispatchBinding(session.store, session.writer(), stage.origin.manifest, stage.manifest.sha256, stage.origin.manifestIntentSha256);
     check(equal(control, lifecycle.snapshot())); session.store.assertCurrent(session, control); session.ledger.assertCurrentHead(session, held.ledger.head);
@@ -307,24 +414,55 @@ export class FiniteHlRegistrar {
     const r = freeze(structuredClone(input)); checkPreparedHlRequest(r, this.#policy.preparation);
     const prior = this.#indices<Prepared>(PREP).filter(i => i.value.request.requestSha256 === r.requestSha256);
     if (prior.length) { check(prior.length === 1); this.#seal(prior[0]!.value, prior[0]!.ref); return this.#receipt(prior[0]!.value, prior[0]!.ref); }
-    const a = this.#groups.admittedRequest(r.origin.episode, r.origin.step, r.origin.attempt), held = this.#groups.resolve(r.origin.episode, r.origin.step);
+    const meta = r.sizing?.context.slippageFrom === "context" ? this.#groups.admittedCleanupRequest(originOf(r)) : undefined;
+    const cleanup = meta && { programEvidence: this.#groups.resolveCleanup(originOf(r), meta.admissionEvidence).programEvidence, admissionEvidence: meta.admissionEvidence };
+    const a = meta?.request ?? this.#groups.admittedRequest(r.origin.episode, r.origin.step, r.origin.attempt), held = this.#resolve(r, cleanup);
     check(held.episode.open.length === 0);
     const start = this.#o.lifecycle.dispatchClock(), observations = r.sizing!.decisions.map(d => this.#source.resolve(d.reading)); this.#source.resolve(r.sizing!.initial);
-    const previous = this.#indices<Prepared>(PREP).filter(i => i.value.admission.requestSha256 === a.requestSha256);
+    const originalUntil = Math.min(r.expiresAfter, parseUtc(held.group.expiresAt), a.readWindow!.startedAtMs + this.groupAdmission.maxSnapshotAgeMs,
+      a.snapshot.prices.ts + this.groupAdmission.maxSnapshotAgeMs, a.snapshot.hlAt! + this.groupAdmission.maxSnapshotAgeMs, ...observations.map(o => o.notAfterUtcMs));
+    const sourceMono = a.readWindow!.startedMonotonicMs + Math.min(a.readWindow!.startedAtMs, a.snapshot.prices.ts, a.snapshot.hlAt!) + this.groupAdmission.maxSnapshotAgeMs - a.readWindow!.startedAtMs;
+    const outerStart = performance.now(), hrStart = process.hrtime.bigint(), bootStart = BigInt(start.monotonicNs);
+    const supplied = this.#o.sample(); if (supplied instanceof Promise) { void supplied.catch(() => {}); return fail(); }
+    const dispatch = this.#o.lifecycle.assertDispatch(cleanup ? "cleanup" : "ordinary", structuredClone(supplied), new Date(originalUntil).toISOString());
+    let remainingMs = Math.min(originalUntil - this.#now(), sourceMono - outerStart,
+      ...observations.map(o => Number(BigInt(o.notAfterMonotonicNs) - hrStart) / 1e6), dispatch.notAfterMonotonicMs - Number(bootStart / 1000000n));
+    check(remainingMs > 0); const controller = new AbortController(); let finished = false;
+    let currentUntil = originalUntil;
+    const current = () => { const c = this.#o.lifecycle.dispatchClock(), now = this.#now(), ns = BigInt(c.monotonicNs), hr = process.hrtime.bigint();
+      check(!finished && !controller.signal.aborted && now >= parseUtc(start.utc) && now < currentUntil && c.bootId === start.bootId && ns >= bootStart &&
+        Number(ns - bootStart) / 1e6 < remainingMs && performance.now() - outerStart < remainingMs && hr >= hrStart && Number(hr - hrStart) / 1e6 < remainingMs); };
+    current(); let timer = setTimeout(() => controller.abort(), Math.max(1, remainingMs));
+    const tighten = (utc: number, bootNs?: bigint, sourceNs?: bigint) => {
+      const clock = this.#o.lifecycle.dispatchClock(); currentUntil = Math.min(currentUntil, utc);
+      const elapsed = performance.now() - outerStart;
+      remainingMs = Math.min(remainingMs, elapsed + currentUntil - this.#now(),
+        ...(bootNs === undefined ? [] : [Number(bootNs - bootStart) / 1e6]),
+        ...(sourceNs === undefined ? [] : [Number(sourceNs - hrStart) / 1e6]));
+      check(clock.bootId === start.bootId); current(); clearTimeout(timer);
+      timer = setTimeout(() => controller.abort(), Math.max(1, remainingMs - elapsed));
+    };
+    const aborted = new Promise<never>((_, reject) => controller.signal.addEventListener("abort", () => reject(new SubmissionDeniedError("verification-failed")), { once: true }));
+    void aborted.catch(() => {});
+    try { return await Promise.race([(async () => {
+    current(); const previous = this.#indices<Prepared>(PREP).filter(i => i.value.admission.requestSha256 === a.requestSha256);
     const needsBase = r.origin.operation === "resizeShort" || this.#entries(r.origin.episode).some(e => e.seq > held.group.stateAnchor.seq && e.phase === "intent" && e.data.key.kind === "baseTx");
-    const base = needsBase ? previous.length ? previous[0]!.value.base : await this.#base.observeBaseExposure(r.origin) : null;
+    const base = needsBase ? previous.length ? previous[0]!.value.base : cleanup ? await this.#base.observeCleanupBaseFlat(originOf(r), cleanup.admissionEvidence, { signal: controller.signal }) : await this.#base.observeBaseExposure(r.origin, { signal: controller.signal }) : null;
+    current(); if (base) tighten(base.notAfterUtcMs, BigInt(base.freshnessUntilMonotonicNs));
     const priorOrders: Prepared["priorOrders"] = [];
     let until = Math.min(r.expiresAfter, parseUtc(held.group.expiresAt), a.readWindow!.startedAtMs + this.groupAdmission.maxSnapshotAgeMs,
       a.snapshot.prices.ts + this.groupAdmission.maxSnapshotAgeMs, a.snapshot.hlAt! + this.groupAdmission.maxSnapshotAgeMs, ...observations.map(o => o.notAfterUtcMs), ...(base ? [base.notAfterUtcMs] : []));
-    for (const e of this.#entries(r.origin.episode).filter(e => e.seq > held.group.stateAnchor.seq && e.seq <= a.journalSequence && e.phase === "intent" && e.data.key.kind === "hlOrder")) {
+    for (const e of cleanup ? this.#cleanupOrderIntents(a) : this.#entries(r.origin.episode).filter(e => e.seq > held.group.stateAnchor.seq && e.seq <= a.journalSequence && e.phase === "intent" && e.data.key.kind === "hlOrder")) {
       if (e.phase !== "intent" || e.data.key.kind !== "hlOrder") return fail();
       const indices = this.#indices<Prepared>(PREP).filter(i => this.#key(i.value)?.seq === e.seq); check(indices.length === 1);
-      const observation = await this.#orders.observe(e.data.key, { notAfterUtcMs: until, acknowledgedOid: this.#ack(e.data.key) }); this.#orders.resolve(observation);
+      const acknowledgedOid = this.#ack(e.data.key); current();
+      const observation = await this.#orders.observe(e.data.key, { notAfterUtcMs: until, acknowledgedOid, signal: controller.signal }); current(); tighten(observation.notAfterUtcMs, undefined, BigInt(observation.notAfterMonotonicNs)); this.#orders.resolve(observation);
+      this.#compatibleTerminalHistory(indices[0]!.ref, observation); current();
       const overrun = this.#knownCost(indices[0]!.value, observation) > usd(indices[0]!.value.cost.ceilingUsd);
       if (overrun) this.#groups.revoke();
       try { this.#publish("finite-hl-terminal.v1", { prepared: indices[0]!.ref, observation }); }
-      catch { if (!overrun) return fail(); /* Still attempt both durable stop records after evidence I/O failure. */ }
-      if (overrun) {
+      catch { if (!overrun || cleanup && !indices[0]!.value.cleanup) return fail(); /* Still attempt both durable stop records after evidence I/O failure. */ }
+      if (overrun && (!cleanup || indices[0]!.value.cleanup)) {
         try { await this.#o.lifecycle.stop("hl-actual-cost-overrun", this.#anchor()); }
         finally { const b = this.#o.session.binding();
           this.#o.session.ledger.append({ type: "stop-latched", campaignId: b.campaignId, stageId: b.stageId, reasonCodes: ["hl-actual-cost-overrun"], phase: "stop-normal", anchor: this.#anchor() }, new Date(this.#now()).toISOString(), this.#anchor()); }
@@ -333,16 +471,17 @@ export class FiniteHlRegistrar {
       check(observation.quantityCoverage === "verified" && observation.feeCoverage === "verified-usdc");
       priorOrders.push({ prepared: indices[0]!.ref, observation }); until = Math.min(until, observation.notAfterUtcMs);
     }
-    const sourceMono = a.readWindow!.startedMonotonicMs + Math.min(a.readWindow!.startedAtMs, a.snapshot.prices.ts, a.snapshot.hlAt!) + this.groupAdmission.maxSnapshotAgeMs - a.readWindow!.startedAtMs;
-    const end = this.#o.lifecycle.dispatchClock(), hr = process.hrtime.bigint(); check(end.bootId === start.bootId);
+    current(); const end = this.#o.lifecycle.dispatchClock(), hr = process.hrtime.bigint(); check(end.bootId === start.bootId);
     let remaining = BigInt(Math.floor(Math.min(until - parseUtc(end.utc), sourceMono - performance.now()) * 1e6));
     for (const o of [...observations, ...priorOrders.map(p => p.observation)]) { const left = BigInt(o.notAfterMonotonicNs) - hr; if (left < remaining) remaining = left; }
     let ns = BigInt(end.monotonicNs) + remaining;
     if (base && BigInt(base.freshnessUntilMonotonicNs) < ns) ns = BigInt(base.freshnessUntilMonotonicNs);
-    const sources = observations.map(o => this.#publish(SOURCE, o));
+    const outerNs = bootStart + BigInt(Math.floor(remainingMs * 1e6)); if (outerNs < ns) ns = outerNs;
+    const sources = observations.map(o => { current(); return this.#publish(SOURCE, o); });
     const v: Prepared = freeze({ request: r, admission: a, groupId: held.group.groupId, allocationId: held.allocation.allocationId, planEvidence: held.evidence, policy: this.#policyRef,
-      sources, base, priorOrders, notAfterUtcMs: until, bootId: start.bootId, untilMonotonicNs: String(ns), cost: nominalHlCost(r, observations.at(-1)!, this.#policy.preparation, this.#groups.policy.maxNotionalUsd) });
-    this.#seal(v); const ref = this.#publish(PREP, v); this.#seal(v, ref); return this.#receipt(v, ref);
+      ...(cleanup && { cleanup }), sources, base, priorOrders, notAfterUtcMs: until, bootId: start.bootId, untilMonotonicNs: String(ns), cost: nominalHlCost(r, observations.at(-1)!, this.#policy.preparation, this.#groups.policy.maxNotionalUsd) });
+    current(); this.#seal(v); current(); const ref = this.#publish(PREP, v); current(); this.#seal(v, ref); current(); return this.#receipt(v, ref);
+    })(), aborted]); } finally { finished = true; clearTimeout(timer); controller.abort(); }
   }
   #receipt(v: Prepared, ref: Artifact): HlPreparationReceipt {
     return { requestSha256: v.request.requestSha256, notAfterUtcMs: v.notAfterUtcMs, assertCurrent: () => { try { this.#seal(v, ref); } catch { fail(); } },
@@ -354,7 +493,7 @@ export class FiniteHlRegistrar {
     const permits = ledger.projection.events.filter(e => e.payload.type === "submission-permitted" && e.payload.permitId === permitId);
     check(bindings.length === 1 && permits.length === 1); const binding = bindings[0]!, permit = permits[0]!.payload;
     check(same(binding.payload, this.#binding(v, key)) && permit.type === "submission-permitted" && permit.reservationId === reservationId && permit.bindingEventSeq === binding.eventSeq &&
-      same(permit.signedKey, this.#budgetKey(v.request, key)) && permit.purpose === "ordinary" && permit.notAfter === new Date(v.notAfterUtcMs).toISOString() && permit.journalIntentAnchor.seq >= this.#key(v)!.seq);
+      same(permit.signedKey, this.#budgetKey(v.request, key)) && permit.purpose === (v.cleanup ? "cleanup" : "ordinary") && permit.notAfter === new Date(v.notAfterUtcMs).toISOString() && permit.journalIntentAnchor.seq >= this.#key(v)!.seq);
     return { ledger, binding, permitId, reservationId };
   }
   #binding(v: Prepared, key: HlJournalKey) {
@@ -372,7 +511,7 @@ export class FiniteHlRegistrar {
     const permitId = `permit-${v.request.requestSha256}`, permits = this.#o.session.ledger.verifiedProjection().projection.events.filter(e => e.payload.type === "submission-permitted" && e.payload.permitId === permitId);
     check(permits.length <= 1);
     if (!permits.length) this.#o.session.ledger.append({ type: "submission-permitted", permitId, reservationId: bound.reservationId, bindingEventSeq: event.eventSeq,
-      journalIntentAnchor: this.#anchor(), signedKey: bound.signedKey, purpose: "ordinary", leaseGeneration: held.group.leaseGeneration, notAfter: new Date(v.notAfterUtcMs).toISOString() }, new Date(this.#now()).toISOString(), this.#anchor());
+      journalIntentAnchor: this.#anchor(), signedKey: bound.signedKey, purpose: v.cleanup ? "cleanup" : "ordinary", leaseGeneration: held.group.leaseGeneration, notAfter: new Date(v.notAfterUtcMs).toISOString() }, new Date(this.#now()).toISOString(), this.#anchor());
     this.#bound(v, key!.key); this.#seal(v, ref);
   }
   async recoverBindings(): Promise<void> { return this.#exclusive(async () => {
@@ -391,11 +530,11 @@ export class FiniteHlRegistrar {
         const bound = this.#bound(v, k), before = this.#o.session.journal.finiteSnapshot(this.#o.session), control = this.#o.lifecycle.snapshot(), supplied = this.#o.sample();
         if (supplied instanceof Promise) { void supplied.catch(() => {}); return fail(); }
         const sample = structuredClone(supplied);
-        let window = this.#o.lifecycle.assertDispatch("ordinary", structuredClone(sample), new Date(v.notAfterUtcMs).toISOString());
+        let window = this.#o.lifecycle.assertDispatch(v.cleanup ? "cleanup" : "ordinary", structuredClone(sample), new Date(v.notAfterUtcMs).toISOString());
         this.#o.session.ledger.assertSubmissionPermit(bound.permitId, window.effectiveAt, this.#anchor());
         const stage = held.ledger.projection.stages.find(x => x.stageId === this.#o.session.binding().stageId)!;
         this.#o.lifecycle.assertDispatchBinding(this.#o.session.store, this.#o.session.writer(), stage.origin.manifest, stage.manifest.sha256, stage.origin.manifestIntentSha256);
-        window = this.#o.lifecycle.assertDispatch("ordinary", structuredClone(sample), new Date(v.notAfterUtcMs).toISOString());
+        window = this.#o.lifecycle.assertDispatch(v.cleanup ? "cleanup" : "ordinary", structuredClone(sample), new Date(v.notAfterUtcMs).toISOString());
         check(equal(control, this.#o.lifecycle.snapshot()));
         this.#o.session.store.assertCurrent(this.#o.session, control); this.#o.session.ledger.assertCurrentHead(this.#o.session, bound.ledger.head);
         check(equal(before, this.#o.session.journal.finiteSnapshot(this.#o.session))); this.#owned();

@@ -3,7 +3,7 @@ import { encodeExecutionJson, decodeExecutionJson } from "./finite-execution-jso
 import { join } from "node:path";
 import { existsSync, lstatSync, opendirSync } from "node:fs";
 import { z } from "zod";
-import { formatUnits } from "viem";
+import { formatUnits, parseTransaction, serializeTransaction } from "viem";
 import { parseConfig } from "../config/load.ts";
 import { configHash, EPISODE_KIND, episodeEntrySchema } from "../engine/types.ts";
 import { fold, type EpisodeState } from "../engine/episode.ts";
@@ -113,9 +113,17 @@ export class FinitePlanReservations {
       assertFiniteSession(options.session); check(options.lifecycle instanceof LifecycleController);
       this.#journal = options.session.journal; this.#ledger = options.session.ledger; this.#storeHandle = options.session.store;
       const binding = options.session.binding();
-      const stage = this.#ledger.verifiedProjection().projection.stages.find(s => s.stageId === binding.stageId);
+      const projection = this.#ledger.verifiedProjection().projection;
+      const stage = projection.stages.find(s => s.stageId === binding.stageId);
       check(stage && !stage.closed && stage.manifest.sha256 === binding.manifestSha256);
       this.#manifest = freeze(structuredClone(stage!.origin.manifest));
+      check(projection.stages.length === 1 && this.#manifest.stageOrdinal === 0 && this.#manifest.parentStageId === null &&
+        this.#manifest.parentRunIds.length === 0 && this.#manifest.previousStageResult === null);
+      // This first-stage profile has no migration of a preexisting execution journal. Reject it before any ordinary permission.
+      const intents = this.#journal.actions(EPISODE_KIND).flatMap(a => a.steps).filter(e => e.step.endsWith(":intent"));
+      check(intents.every(e => e.seq > this.#manifest.preflightAnchor.seq));
+      const enrolledGroups = projection.events.some(e => (e.payload.type === "group-reserved" || e.payload.type === "cleanup-reserve-converted") && e.payload.group.stageId === binding.stageId);
+      check(enrolledGroups || intents.length === 0);
       check(this.#manifest.normalDurationSeconds === 600 && this.#manifest.identity.chainId === 8453 && ["mainnet", "fork"].includes(this.#manifest.identity.network));
       check(this.#manifest.identity.hlAccount.toLowerCase() === this.#manifest.identity.hlSigner.toLowerCase() &&
         this.#manifest.entryPolicy === "start-from-flat" && this.#manifest.exitPolicy === "flatten-no-consolidation");
@@ -128,6 +136,7 @@ export class FinitePlanReservations {
       const raw = readExactFile(this.#policyArtifact.path, 64 << 10);
       check(byteHash(raw) === this.#policyArtifact.sha256);
       this.policy = freeze(finiteGroupPolicySchema.parse(JSON.parse(raw.toString("utf8"))));
+      this.#checkOwnedHistory(projection.events);
       check(usd(this.policy.maxNotionalUsd) > 0n && usd(this.policy.maxNotionalUsd) <= usd("1000000") &&
         BigInt(this.policy.evm.maxPriorityFeePerGas) <= BigInt(this.policy.evm.maxFeePerGas));
       for (const x of [...Object.values(this.policy.operations), this.policy.cleanup]) check(usd(x.economicCeilingUsd) <= usd("15"));
@@ -152,6 +161,53 @@ export class FinitePlanReservations {
   }
 
   /** Refuse a resolver composed with another storage owner or lifecycle. No public values can substitute. */
+  /** Enrollment/reconstruction refuses legacy keys; exact execution proof remains each venue owner's responsibility. */
+  #checkOwnedHistory(events: readonly BudgetLedgerEvent[]): void {
+    const episodes = this.#journal.actions(EPISODE_KIND).map(a => a.steps.map(e => episodeEntrySchema.parse(e)));
+    const intents = episodes.flat().filter(e => e.phase === "intent"); check(intents.length <= 256);
+    if (!intents.length) return;
+    const preparations = this.#journal.actions().filter(a => a.kind === "finite-prepared-base" || a.kind === "finite-hl-prepared.v1").map(a => {
+      check(a.steps.length === 1); const ref = a.steps[0]!.data.artifact as Artifact, base = a.kind === "finite-prepared-base";
+      check(ref && ref.kind === (base ? "finite-prepared-base.v1" : "finite-hl-prepared.v1") &&
+        a.id === `${base ? "prepared" : "finite-hl"}-${ref.sha256}` && ref.path === join(this.#options.evidenceDirectory, `${a.id}.json`));
+      const bytes = readExactFile(ref.path, 2 << 20); check(byteHash(bytes) === ref.sha256);
+      const outer = JSON.parse(bytes.toString("utf8")), value = base ? outer : decodeExecutionJson<any>(outer.valueJson);
+      check(equal(value.policy, base ? this.policy.preparedEvmPolicyArtifact : this.policy.preparedHlPolicyArtifact));
+      return { value, seq: a.steps[0]!.seq };
+    }); check(preparations.length <= 256);
+    for (const e of intents) {
+      if (e.phase !== "intent") return fail(); const k = e.data.key;
+      check(k.kind === "baseTx" || k.kind === "hlOrder" || k.kind === "hlMargin" || k.kind === "hlLeverage");
+      const nonce = k.kind === "baseTx" ? k.nonce : "signed" in k ? k.signed?.nonce : undefined;
+      const matches = preparations.filter(p => {
+        const r = p.value.request;
+        if (!(r?.origin.episode === e.id && r.origin.step === e.index && r.origin.attempt === e.data.attempt && r.nonce === nonce && p.seq < e.seq)) return false;
+        if (k.kind === "baseTx") {
+          const { r: _r, s: _s, v: _v, yParity: _y, ...unsigned } = parseTransaction(k.raw);
+          return r.kind === "prepared-evm-request.v1" && r.deadline === k.deadline && r.cancelOf === (k.cancelOf ?? null) && serializeTransaction(unsigned) === preparedEvmEncoding(r).unsigned;
+        }
+        return "signed" in k && k.signed && r.kind === "prepared-hl-request.v1" && r.expiresAfter === k.signed.expiresAfter && JSON.stringify(r.action) === JSON.stringify(k.signed.action);
+      }); check(matches.length === 1);
+      const v = matches[0]!.value, r = v.request, { requestSha256, ...body } = r; check(requestSha256 === configHash(body));
+      const groups = events.filter(x => (x.payload.type === "group-reserved" || x.payload.type === "cleanup-reserve-converted") && x.payload.group.groupId === v.groupId);
+      check(groups.length === 1); const gp = groups[0]!.payload;
+      check((gp.type === "group-reserved" || gp.type === "cleanup-reserve-converted") && gp.group.stageId === this.#manifest.stageId);
+      const ep = fold(episodes.find(rows => rows[0]?.id === e.id)!), step = ep.steps.find(x => x.index === e.index)!;
+      const ordinal = step.intents.findIndex(x => configHash(x.key) === configHash(k));
+      if (step.settled.some(x => x.intent === ordinal)) {
+        const rid = `prepared-${requestSha256}`, bindings = events.filter(x => x.payload.type === "allocation-bound" && x.payload.reservationId === rid);
+        const permits = events.filter(x => x.payload.type === "submission-permitted" && x.payload.reservationId === rid);
+        check(bindings.length === 1 && permits.length === 1);
+        const b = bindings[0]!.payload, permit = permits[0]!.payload;
+        check(b.type === "allocation-bound" && permit.type === "submission-permitted" && permit.bindingEventSeq === bindings[0]!.eventSeq &&
+          b.groupId === v.groupId && b.allocationId === v.allocationId && equal(b.signedKey, permit.signedKey));
+        if (b.type !== "allocation-bound") return fail();
+        check(k.kind === "baseTx" ? b.signedKey.kind === "evm" && b.signedKey.transactionHash === k.hash && b.signedKey.nonce === String(k.nonce) :
+          b.signedKey.kind !== "evm" && "nonce" in b.signedKey && b.signedKey.nonce === String(nonce) &&
+          (k.kind !== "hlOrder" || b.signedKey.kind === "hl-order" && b.signedKey.cloid === k.cloid));
+      }
+    }
+  }
   assertBinding(session: FiniteStorageSession, lifecycle: LifecycleController, directory: string, input?: FinitePlanReservationOptions, captured: FinitePlanReservationOptions | undefined = input): void {
     this.assertOwnershipBinding(session, lifecycle, directory, input, captured); this.#assertOrdinary();
   }

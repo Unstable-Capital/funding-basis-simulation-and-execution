@@ -19,6 +19,8 @@ export interface BaseExposureObservation {
   positionCollateralUnits: string; walletCollateralUnits: string; collateralDecimals: number;
   /** Raw Morpho borrow shares at the same canonical block. Zero hedge exposure alone does not prove zero debt. */
   borrowSharesUnits: string;
+  /** Present only for the owned protected flat proof; zero debt follows from canonical zero shares. */
+  cleanup?: { programEvidence: Artifact; admissionEvidence: Artifact; debtUnits: "0" };
   /** Exact Number-to-string representations of the existing engine formula, not additional decimal arithmetic. */
   ratio: string; hedgeExposure: string;
   predecessors: { prepared: Artifact; key: BaseTxKey; receipt: BaseReceiptCostObservation; bindingEventSeq: number; permitId: string }[];
