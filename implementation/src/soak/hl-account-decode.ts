@@ -45,12 +45,23 @@ export function decodeHlFacts(raw: Record<string, unknown>, p: { account: string
   const asset = meta.universe[p.asset], context = ctx.parse(contexts[p.asset]);
   check(asset && context && asset.name === p.coin && asset.szDecimals === p.szDecimals && !asset.isDelisted && !asset.growthMode && !asset.marginMode && !asset.onlyIsolated);
   const marginTable = meta.marginTables.find(([id]) => id === asset!.marginTableId)?.[1]; check(marginTable);
-  const tiers = marginTable!.marginTiers; check(exact(tiers[0]!.lowerBound) === 0n && tiers[0]!.maxLeverage === asset!.maxLeverage);
+  return validateHlFacts({ role, abstraction, initial, closing, active, spot, asset, context, marginTable, fees: fee, standingOrders: 0 }, p);
+}
+
+/** Validate retained selected fields directly; no missing HTTP responses are reconstructed. */
+export function validateHlFacts(value: unknown, p: { account: string; coin: string; asset: number; szDecimals: number }): HlAccountFacts {
+  const facts = z.strictObject({ role: z.literal("user"), abstraction: z.enum(["default", "disabled"]), initial: clearinghouse,
+    closing: clearinghouse, active: activeAsset, spot: spotState, asset: universe, context: ctx, marginTable: table, fees,
+    standingOrders: z.literal(0) }).parse(value);
+  const { initial, closing, active, spot, asset, marginTable, fees: fee } = facts;
+  check(active.user.toLowerCase() === p.account.toLowerCase() && active.coin === p.coin);
+  check(asset.name === p.coin && asset.szDecimals === p.szDecimals && !asset.isDelisted && !asset.growthMode && !asset.marginMode && !asset.onlyIsolated);
+  const tiers = marginTable.marginTiers; check(exact(tiers[0]!.lowerBound) === 0n && tiers[0]!.maxLeverage === asset.maxLeverage);
   for (let i = 1; i < tiers.length; i++) check(exact(tiers[i]!.lowerBound) > exact(tiers[i - 1]!.lowerBound) && tiers[i]!.maxLeverage <= tiers[i - 1]!.maxLeverage);
   for (const state of [initial, closing]) {
     check(unique(state.assetPositions, x => x.position.coin) && state.assetPositions.every(x => x.position.coin === p.coin));
     for (const { position: x } of state.assetPositions) check(exact(x.szi) < 0n && exact(x.szi) % (10n ** BigInt(30 - p.szDecimals)) === 0n &&
-      x.leverage.type === "isolated" && x.leverage.value <= asset!.maxLeverage && x.maxLeverage === asset!.maxLeverage && exact(x.entryPx) > 0n);
+      x.leverage.type === "isolated" && x.leverage.value <= asset.maxLeverage && x.maxLeverage === asset.maxLeverage && exact(x.entryPx) > 0n);
     check(exact(state.crossMaintenanceMarginUsed) === 0n && exact(state.crossMarginSummary.totalNtlPos) === 0n && exact(state.crossMarginSummary.totalMarginUsed) === 0n);
   }
   const structural = (x: z.infer<typeof clearinghouse>) => ({ raw: exact(x.crossMarginSummary.totalRawUsd).toString(),
@@ -58,7 +69,7 @@ export function decodeHlFacts(raw: Record<string, unknown>, p: { account: string
       { type: a.leverage.type, value: a.leverage.value, raw: exact(a.leverage.rawUsd).toString() } : a.leverage })) });
   check(JSON.stringify(structural(initial)) === JSON.stringify(structural(closing)) && closing.time >= initial.time);
   const pos = initial.assetPositions[0]?.position;
-  check(active.leverage.value <= asset!.maxLeverage);
+  check(active.leverage.value <= asset.maxLeverage);
   if (pos) check(active.leverage.type === "isolated" && pos.leverage.type === "isolated" && active.leverage.value === pos.leverage.value && exact(active.leverage.rawUsd) === exact(pos.leverage.rawUsd));
   check(!spot.portfolioMarginEnabled && unique(spot.balances, x => x.coin) && unique(spot.balances, x => x.token));
   for (const x of spot.balances) check((x.coin === "USDC") === (x.token === 0) && exact(x.total) >= 0n && exact(x.hold) >= 0n && exact(x.hold) <= exact(x.total) &&
@@ -67,5 +78,5 @@ export function decodeHlFacts(raw: Record<string, unknown>, p: { account: string
   check(fee.feeTrialEscrow !== undefined || fee.feeTrialReward !== undefined);
   check((fee.feeTrialEscrow === undefined || exact(fee.feeTrialEscrow) === 0n) && (fee.feeTrialReward === undefined || exact(fee.feeTrialReward) === 0n) &&
     fee.stakingLink === null && exact(fee.userCrossRate) <= exact("0.01") && exact(fee.feeSchedule.cross) <= exact("0.01") && exact(fee.activeReferralDiscount) <= exact("1"));
-  return { role, abstraction, initial, closing, active, spot, asset: asset!, context: context!, marginTable: marginTable!, fees: fee, standingOrders: 0 };
+  return facts;
 }

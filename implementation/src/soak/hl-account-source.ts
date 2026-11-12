@@ -3,7 +3,7 @@ import { randomUUID } from "node:crypto";
 import { z } from "zod";
 import { configHash } from "../engine/types.ts";
 import type { HlReading } from "../exec/snapshot.ts";
-import { decodeHlFacts, exact, type HlAccountFacts } from "./hl-account-decode.ts";
+import { decodeHlFacts, exact, validateHlFacts, type HlAccountFacts } from "./hl-account-decode.ts";
 import { hlInfoReader, type HlInfoMethod, type HlInfoReadRecord } from "./hl-info-read.ts";
 
 const count = z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER);
@@ -21,6 +21,43 @@ export interface HlAccountObservation {
   /** Original normalized reading, not a splice with the closing structural check; source ref is added after hashing. */
   reading: HlReading;
   sha256: string;
+}
+
+/** The same deterministic normalization is used for live reads and retained evidence. */
+function accountReading(facts: HlAccountFacts, p: { coin: string; asset: number; szDecimals: number }, started: number,
+  acquisition: NonNullable<HlReading["acquisition"]>): HlReading {
+  const x = facts.initial.assetPositions[0]?.position, setting = x?.leverage ?? facts.active.leverage;
+  const usdc = facts.spot.balances.find(b => b.coin === "USDC");
+  const freeSpot = usdc ? Number(exact(usdc.total) - exact(usdc.hold)) / 1e30 : 0;
+  return { at: started, acquisition,
+    market: { coin: p.coin, asset: p.asset, szDecimals: p.szDecimals, maxLeverage: facts.asset.maxLeverage,
+      mid: Number(facts.context.midPx ?? facts.context.markPx), mark: Number(facts.context.markPx), fundingRateHourly: Number(facts.context.funding) },
+    state: { leverage: { type: setting.type, value: setting.value }, position: x ? { size: Number(x.szi), entryPrice: Number(x.entryPx),
+      rawMargin: x.leverage.type === "isolated" ? Number(x.leverage.rawUsd) : Number(x.marginUsed), margin: Number(x.marginUsed), liquidationPrice: x.liquidationPx === null ? null : Number(x.liquidationPx) } : null,
+      account: { abstraction: facts.abstraction, perpEquity: Number(facts.initial.marginSummary.accountValue), withdrawable: Number(facts.initial.withdrawable), spotUsdc: freeSpot,
+        positions: x ? [{ coin: x.coin, size: Number(x.szi), entryPrice: Number(x.entryPx), liquidationPrice: x.liquidationPx === null ? null : Number(x.liquidationPx),
+    marginUsed: Number(x.marginUsed), fundingSinceOpen: Number(x.cumFunding.sinceOpen), leverage: { type: x.leverage.type, value: x.leverage.value } }] : [] } } };
+}
+
+/** Historical validation checks internal coherence without applying a new live deadline. */
+export function validateRetainedHlAccount(o: HlAccountObservation, p: Readonly<HlAccountPolicy>): void {
+  const { sha256, ...body } = o;
+  check(o.schemaVersion === 1 && o.kind === "hl-account-observation.v1" && sha256 === configHash(body) &&
+    o.policySha256 === configHash(p) && o.network === p.network && o.account.toLowerCase() === p.account.toLowerCase() &&
+    o.coin === p.coin && o.asset === p.asset && o.dex === "" && typeof o.sourceId === "string" && o.sourceId.length > 0);
+  const facts = validateHlFacts(o.facts, p);
+  check(configHash(facts) === configHash(o.facts));
+  check([o.requestedNotAfterUtcMs, o.startedAtUtcMs, o.completedAtUtcMs, o.notAfterUtcMs].every(validTime) &&
+    o.startedAtUtcMs <= o.completedAtUtcMs && o.completedAtUtcMs < o.notAfterUtcMs && o.notAfterUtcMs <= o.requestedNotAfterUtcMs &&
+    o.notAfterUtcMs - o.startedAtUtcMs <= Math.min(p.maxAcquisitionMs, p.maxObservationAgeMs));
+  check([o.startedAtMonotonicNs, o.completedAtMonotonicNs, o.notAfterMonotonicNs].every(n => typeof n === "string" && /^(0|[1-9][0-9]{0,29})$/.test(n)));
+  for (const state of [facts.initial, facts.closing]) check(state.time <= o.completedAtUtcMs + p.maxServerSkewMs &&
+    o.notAfterUtcMs <= state.time + p.maxObservationAgeMs - p.maxServerSkewMs);
+  const start = BigInt(o.startedAtMonotonicNs), end = BigInt(o.completedAtMonotonicNs), until = BigInt(o.notAfterMonotonicNs);
+  check(start <= end && end < until && until === start + BigInt(o.notAfterUtcMs - o.startedAtUtcMs) * 1000000n);
+  const acquisition = { clockId: o.sourceId, startedAtUtcMs: o.startedAtUtcMs, completedAtUtcMs: o.completedAtUtcMs,
+    startedAtMonotonicNs: o.startedAtMonotonicNs, completedAtMonotonicNs: o.completedAtMonotonicNs };
+  check(configHash(o.reading) === configHash(accountReading(facts, p, o.startedAtUtcMs, acquisition)));
 }
 const check = (x: unknown): void => { if (!x) throw Error("hl-source:observation-unavailable"); };
 const freeze = <T>(x: T): T => { if (x && typeof x === "object") { Object.values(x).forEach(freeze); Object.freeze(x); } return x; };
@@ -100,17 +137,7 @@ export class HlAccountSource {
         }
         const completed = this.#now(), end = process.hrtime.bigint(), acquisition = { clockId: this.#id, startedAtUtcMs: started, completedAtUtcMs: completed,
           startedAtMonotonicNs: String(mono), completedAtMonotonicNs: String(end) };
-        const x = facts.initial.assetPositions[0]?.position, setting = x?.leverage ?? facts.active.leverage;
-        const usdc = facts.spot.balances.find(b => b.coin === "USDC");
-        const freeSpot = usdc ? Number(exact(usdc.total) - exact(usdc.hold)) / 1e30 : 0;
-        const reading: HlReading = { at: started, acquisition,
-          market: { coin: p.coin, asset: p.asset, szDecimals: p.szDecimals, maxLeverage: facts.asset.maxLeverage,
-            mid: Number(facts.context.midPx ?? facts.context.markPx), mark: Number(facts.context.markPx), fundingRateHourly: Number(facts.context.funding) },
-          state: { leverage: { type: setting.type, value: setting.value }, position: x ? { size: Number(x.szi), entryPrice: Number(x.entryPx),
-            rawMargin: x.leverage.type === "isolated" ? Number(x.leverage.rawUsd) : Number(x.marginUsed), margin: Number(x.marginUsed), liquidationPrice: x.liquidationPx === null ? null : Number(x.liquidationPx) } : null,
-            account: { abstraction: facts.abstraction, perpEquity: Number(facts.initial.marginSummary.accountValue), withdrawable: Number(facts.initial.withdrawable), spotUsdc: freeSpot,
-              positions: x ? [{ coin: x.coin, size: Number(x.szi), entryPrice: Number(x.entryPx), liquidationPrice: x.liquidationPx === null ? null : Number(x.liquidationPx),
-                marginUsed: Number(x.marginUsed), fundingSinceOpen: Number(x.cumFunding.sinceOpen), leverage: { type: x.leverage.type, value: x.leverage.value } }] : [] } } };
+        const reading = accountReading(facts, p, started, acquisition);
         const body: Omit<HlAccountObservation, "sha256"> = { schemaVersion: 1, kind: "hl-account-observation.v1", sourceId: this.#id, policySha256: configHash(p), network: p.network,
           account: p.account, coin: p.coin, asset: p.asset, dex: "", requestedNotAfterUtcMs: expiry, startedAtUtcMs: started, completedAtUtcMs: completed,
           startedAtMonotonicNs: String(mono), completedAtMonotonicNs: String(end), notAfterUtcMs: until, notAfterMonotonicNs: String(mono + BigInt(until - started) * 1000000n),

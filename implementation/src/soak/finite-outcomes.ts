@@ -10,6 +10,9 @@ import { fold } from "../engine/episode.ts";
 import type { PreparedEvmRequest } from "../exec/evm-preparation.ts";
 import type { PreparedHlRequest } from "../perp/preparation.ts";
 import { isTerminalHlOrderStatus } from "../exec/hl-keys.ts";
+import { submissionRequest } from "../exec/admission.ts";
+import type { HlExchangeObservation } from "../perp/hl-exchange-observation.ts";
+import { hlSetupEffectMatches } from "./hl-setup-effects.ts";
 import { ownerSigned } from "../state/hl-identity.ts";
 import type { JournalEntry } from "../state/journal.ts";
 import { BaseReceiptCostSource, type BaseReceiptCostObservation } from "./base-receipt-costs.ts";
@@ -23,9 +26,9 @@ import { checkPreparedCleanupPlan } from "./prepared-plan-checks.ts";
 import { checkBaseCleanupRequest } from "./prepared-base-cleanup.ts";
 import { preparedBasePolicySchema, type PreparedBasePolicy } from "./prepared-base-checks.ts";
 import { LifecycleController } from "./lifecycle.ts";
-import { checkPreparedHlCleanup } from "./prepared-hl-plan-checks.ts";
+import { checkPreparedHlCleanup, checkPreparedHlPlan } from "./prepared-hl-plan-checks.ts";
 import { deriveTargets } from "../strategy/targets.ts";
-import type { HlAccountObservation } from "./hl-account-source.ts";
+import { validateRetainedHlAccount, HlAccountSource, type HlAccountObservation } from "./hl-account-source.ts";
 import { checkPreparedHlRequest, preparedHlPolicySchema, nominalHlCost } from "./prepared-hl-checks.ts";
 import { assertFiniteSession, type FiniteStorageSession } from "./finite-storage.ts";
 import { byteHash, canonicalDirectory, equal, fileFloor, jsonLine, physical, publishJson, readExactFile, type FileFloor } from "./finite-storage-io.ts";
@@ -41,17 +44,28 @@ const fail = (): never => { throw Error("finite-outcomes:verification-failed"); 
 const same = (a: unknown, b: unknown) => configHash(a) === configHash(b);
 const frozen = <T>(v: T): T => { if (v && typeof v === "object") { Object.values(v).forEach(frozen); Object.freeze(v); } return v; };
 type Binding = BudgetLedgerEvent & { payload: Extract<BudgetLedgerEvent["payload"], { type: "allocation-bound" }> };
+interface IndexedHlSource { ref: Artifact; seq: number; value: HlAccountObservation }
 interface Prepared {
   ref: Artifact; seq: number; request: PreparedEvmRequest | PreparedHlRequest; key: EngineKey; intentSeq: number;
   groupId: string; allocationId: string; referencePrice: string | null; notAfterUtcMs: number;
   cleanup?: { programEvidence: Artifact; admissionEvidence: Artifact };
+  setup?: { value: any; sources: IndexedHlSource[] };
 }
+interface SetupObservation {
+  schemaVersion: 1; kind: "hl-setup-observation.v1"; keyJson: string; keySha256: string;
+  beforeSource: Artifact; reply: Artifact; startedAtUtcMs: number; completedAtUtcMs: number;
+  journalSequence: number;
+  after: { kind: "indexed-owner-after"; source: Artifact; successorPreparation: Artifact } |
+    { kind: "collector-after"; observation: HlAccountObservation };
+  sha256: string;
+}
+interface SetupReply { ref: Artifact; seq: number; certificate: any; observation: HlExchangeObservation }
 interface Outcome {
   stageId: string; manifestSha256: string; prepared: Artifact; keyJson: string; bindingEventSeq: number; permitEventSeq: number | null;
   journalBefore: { seq: number; floor: FileFloor };
-  observation: BaseReceiptCostObservation | HlOrderObservation;
+  observation: BaseReceiptCostObservation | HlOrderObservation | SetupObservation;
 }
-interface Captured { ref: Artifact; seq: number; value: Outcome; prepared: Prepared; calculation: ExecutionCostCalculation }
+interface Captured { ref: Artifact; seq: number; value: Outcome; prepared: Prepared; calculation: ExecutionCostCalculation; setup?: { reply: SetupReply; applied: boolean } }
 export interface FiniteOutcomeOptions {
   journalPath: string; evidenceDirectory: string; manifest: Artifact;
   rpc: NativeCostRpc; nativePolicy: BaseNativeCostPolicy; dispatch?: typeof fetch; now?: () => number;
@@ -74,8 +88,8 @@ export class FiniteOutcomeCollector {
   readonly verifyProof: NonNullable<LedgerReplayOptions["verifyProof"]>;
   readonly #o: FiniteOutcomeOptions; readonly #manifest: RunManifest; readonly #directory: { dev: string; ino: string };
   readonly #groupPolicy: ReturnType<typeof finiteGroupPolicySchema.parse>; readonly #hlPolicy?: ReturnType<typeof preparedHlPolicySchema.parse>;
-  readonly #basePolicy?: PreparedBasePolicy;
-  readonly #receipts: BaseReceiptCostSource; readonly #orders?: HlOrderSource; readonly #now: () => number;
+  readonly #basePolicy?: PreparedBasePolicy; readonly #hlTimeoutMs?: number;
+  readonly #receipts: BaseReceiptCostSource; readonly #orders?: HlOrderSource; readonly #accounts?: HlAccountSource; readonly #now: () => number;
   #rows: JournalEntry[] = []; #raw: Buffer = Buffer.alloc(0); #floor!: FileFloor; #session?: FiniteStorageSession; #busy = false;
   #controls?: { lifecycle: LifecycleController; groups: FinitePlanReservations };
   #work?: () => void;
@@ -98,8 +112,15 @@ export class FiniteOutcomeCollector {
     this.#receipts = new BaseReceiptCostSource(this.#o.rpc, this.#o.nativePolicy, this.#now);
     const ref = this.#groupPolicy.preparedHlPolicyArtifact;
     if (ref) {
-      const p = JSON.parse(this.#artifact(ref).toString("utf8")); this.#hlPolicy = frozen(preparedHlPolicySchema.parse(p.preparation));
+      const p = JSON.parse(this.#artifact(ref).toString("utf8"));
+      check(Number.isSafeInteger(p.transportTimeoutMs) && p.transportTimeoutMs > 0 && p.transportTimeoutMs <= 60000); this.#hlTimeoutMs = p.transportTimeoutMs;
+      this.#hlPolicy = frozen(preparedHlPolicySchema.parse(p.preparation));
       this.#orders = new HlOrderSource(p.order as HlOrderPolicy, { dispatch, now: this.#now });
+      this.#accounts = new HlAccountSource(p.account, { dispatch, now: this.#now });
+      check(configHash(this.#accounts.policy) === this.#hlPolicy.accountPolicySha256);
+      for (const source of [this.#accounts.policy, this.#orders.policy]) check(source.network === this.#hlPolicy.network &&
+        source.account.toLowerCase() === this.#hlPolicy.account.toLowerCase() && source.coin === this.#hlPolicy.coin &&
+        source.asset === this.#hlPolicy.asset && source.szDecimals === this.#hlPolicy.szDecimals);
       check(p.kind === "finite-hl-owner-policy.v1" && configHash(this.#orders.policy) === this.#hlPolicy.orderPolicySha256 &&
         this.#hlPolicy.network === m.identity.network && this.#hlPolicy.account.toLowerCase() === m.identity.hlAccount.toLowerCase() &&
         m.identity.hlSigner.toLowerCase() === m.identity.hlAccount.toLowerCase() && this.#hlPolicy.coin === m.identity.hedgeCoin &&
@@ -187,14 +208,17 @@ export class FiniteOutcomeCollector {
       check(keccak256(key.raw) === key.hash && key.nonce === r.nonce && key.deadline === r.deadline && (key.cancelOf ?? null) === r.cancelOf &&
         serializeTransaction(unsigned) === preparedEvmEncoding(r).unsigned && (await recoverTransactionAddress({ serializedTransaction: key.raw as TransactionSerialized })).toLowerCase() === r.account.toLowerCase());
     } else {
-      check(hl && this.#hlPolicy && key.kind === "hlOrder" && key.signed); if (key.kind !== "hlOrder" || !key.signed || !this.#hlPolicy) return fail();
-      checkPreparedHlRequest(r, this.#hlPolicy); check(JSON.stringify(r.action) === JSON.stringify(key.signed.action) && r.nonce === key.signed.nonce && r.expiresAfter === key.expiresAfter &&
+      check(hl && this.#hlPolicy && ["hlOrder", "hlMargin", "hlLeverage"].includes(key.kind) && "signed" in key && key.signed);
+      if ((key.kind !== "hlOrder" && key.kind !== "hlMargin" && key.kind !== "hlLeverage") || !key.signed || !this.#hlPolicy) return fail();
+      checkPreparedHlRequest(r, this.#hlPolicy); check(JSON.stringify(r.action) === JSON.stringify(key.signed.action) && r.nonce === key.signed.nonce && r.expiresAfter === key.signed.expiresAfter &&
+        (key.kind !== "hlOrder" || r.expiresAfter === key.expiresAfter) &&
         await ownerSigned(key, { network: r.network, account: r.account.toLowerCase() as `0x${string}`, signer: r.account.toLowerCase() as `0x${string}` }));
     }
     const cleanup = v.cleanup === undefined ? undefined : this.#cleanupPrepared(v, row.seq, intent.seq, key);
+    const setup = key.kind === "hlMargin" || key.kind === "hlLeverage" ? this.#setupPrepared(v, row.seq, intent.seq, key) : undefined;
     check(Number.isSafeInteger(v.notAfterUtcMs) && v.notAfterUtcMs >= 0);
     this.#work?.(); const result = frozen({ ref: structuredClone(ref), seq: row.seq, request: r, key, intentSeq: intent.seq, groupId: v.groupId, allocationId: v.allocationId,
-      referencePrice: base ? null : v.cost.referencePrice, notAfterUtcMs: v.notAfterUtcMs, ...(cleanup && { cleanup }) });
+      referencePrice: base ? null : v.cost.referencePrice, notAfterUtcMs: v.notAfterUtcMs, ...(cleanup && { cleanup }), ...(setup && { setup }) });
     this.#preparedCache.set(ref.sha256, result); return result;
   }
   #cleanupPrepared(v: any, preparationSeq: number, intentSeq: number, key: EngineKey): NonNullable<Prepared["cleanup"]> {
@@ -240,26 +264,51 @@ export class FiniteOutcomeCollector {
         [b.startedAtUtcMs, b.completedAtUtcMs, b.notAfterUtcMs].every(n => Number.isSafeInteger(n) && n >= 0) &&
         b.startedAtUtcMs <= b.completedAtUtcMs && b.completedAtUtcMs < b.notAfterUtcMs);
       this.#prefix(b.journalAnchor);
-      check(Array.isArray(v.sources) && v.sources.length === 1); const ref = v.sources[0] as Artifact;
-      check(ref && Object.keys(ref).sort().join(",") === "kind,path,sha256" && ref.kind === "finite-hl-account.v1" &&
-        ref.path === join(this.#o.evidenceDirectory, `finite-hl-${ref.sha256}.json`));
-      const rows = this.#rows.filter(row => row.id === `finite-hl-${ref.sha256}`);
-      check(rows.length === 1 && rows[0]!.kind === ref.kind && rows[0]!.step === "indexed" && rows[0]!.seq < preparationSeq && equal(rows[0]!.data.artifact, ref));
-      const outer = JSON.parse(this.#artifact(ref).toString("utf8"));
-      check(outer.schemaVersion === 1 && outer.kind === ref.kind && equal(outer.policy, this.#groupPolicy.preparedHlPolicyArtifact) && typeof outer.valueJson === "string");
-      const o = decodeExecutionJson<HlAccountObservation>(outer.valueJson), { sha256, ...body } = o;
-      check(sha256 === configHash(body) && o.schemaVersion === 1 && o.kind === "hl-account-observation.v1" &&
-        o.policySha256 === this.#hlPolicy.accountPolicySha256 && o.network === r.network && o.account.toLowerCase() === r.account.toLowerCase() &&
-        o.coin === this.#hlPolicy.coin && o.asset === this.#hlPolicy.asset && o.dex === "" &&
-        [o.startedAtUtcMs, o.completedAtUtcMs, o.notAfterUtcMs].every(n => Number.isSafeInteger(n) && n >= 0) &&
-        o.startedAtUtcMs <= o.completedAtUtcMs && o.completedAtUtcMs < o.notAfterUtcMs && v.notAfterUtcMs <= o.notAfterUtcMs);
-      const reading = { ...o.reading, source: { kind: "hl-account-source.v1", sourceId: o.sourceId, policySha256: o.policySha256, observationSha256: o.sha256 } };
-      check(same(reading, r.sizing!.initial) && r.sizing!.decisions.length === 1 && same(reading, r.sizing!.decisions[0]!.reading) &&
-        same(v.cost, nominalHlCost(r, o, this.#hlPolicy, this.#groupPolicy.maxNotionalUsd)));
+      check(Array.isArray(v.sources) && v.sources.length === 1); this.#hlPreparedSources(v, preparationSeq);
+
     }
     check(Number.isSafeInteger(v.notAfterUtcMs) && v.notAfterUtcMs <= Math.min(base ? r.deadline : r.expiresAfter, parseUtc(program.cleanupDeadlineAt), program.nativeEnvelope.notAfterUtcMs) &&
       parseUtc(program.cleanupStartedAt) <= v.notAfterUtcMs);
     return frozen({ programEvidence: programRef, admissionEvidence: admissionRef });
+  }
+  #hlSource(ref: Artifact, beforeSeq: number): IndexedHlSource {
+    check(this.#hlPolicy && ref && Object.keys(ref).sort().join(",") === "kind,path,sha256" && ref.kind === "finite-hl-account.v1" &&
+      ref.path === join(this.#o.evidenceDirectory, `finite-hl-${ref.sha256}.json`));
+    const rows = this.#rows.filter(row => row.id === `finite-hl-${ref.sha256}`);
+    check(rows.length === 1 && rows[0]!.kind === ref.kind && rows[0]!.step === "indexed" && rows[0]!.seq < beforeSeq && equal(rows[0]!.data.artifact, ref));
+    const outer = JSON.parse(this.#artifact(ref).toString("utf8"));
+    check(outer.schemaVersion === 1 && outer.kind === ref.kind && equal(outer.policy, this.#groupPolicy.preparedHlPolicyArtifact) && typeof outer.valueJson === "string");
+    const o = decodeExecutionJson<HlAccountObservation>(outer.valueJson), { sha256, ...body } = o, p = this.#hlPolicy!;
+    check(sha256 === configHash(body) && o.schemaVersion === 1 && o.kind === "hl-account-observation.v1" &&
+      o.policySha256 === p.accountPolicySha256 && o.network === p.network && o.account.toLowerCase() === p.account.toLowerCase() &&
+      o.coin === p.coin && o.asset === p.asset && o.dex === "" &&
+      [o.startedAtUtcMs, o.completedAtUtcMs, o.notAfterUtcMs].every(n => Number.isSafeInteger(n) && n >= 0) &&
+      o.startedAtUtcMs <= o.completedAtUtcMs && o.completedAtUtcMs < o.notAfterUtcMs);
+    validateRetainedHlAccount(o, this.#accounts!.policy);
+    return { ref, seq: rows[0]!.seq, value: o };
+  }
+  #hlPreparedSources(v: any, preparationSeq: number): IndexedHlSource[] {
+    const r = v.request as PreparedHlRequest; check(this.#hlPolicy && r.sizing && Array.isArray(v.sources) && v.sources.length > 0 &&
+      v.sources.length <= 64 && v.sources.length === r.sizing!.decisions.length);
+    const sources = (v.sources as Artifact[]).map(ref => this.#hlSource(ref, preparationSeq));
+    for (let n = 0; n < sources.length; n++) {
+      const { value: o, seq } = sources[n]!, reading = { ...o.reading, source: { kind: "hl-account-source.v1", sourceId: o.sourceId, policySha256: o.policySha256, observationSha256: o.sha256 } };
+      check((n === 0 || sources[n - 1]!.seq < seq) && v.notAfterUtcMs <= o.notAfterUtcMs && same(reading, r.sizing!.decisions[n]!.reading) &&
+        (n !== 0 || same(reading, r.sizing!.initial)));
+    }
+    check(same(v.cost, nominalHlCost(r, sources.at(-1)!.value, this.#hlPolicy!, this.#groupPolicy.maxNotionalUsd))); return sources;
+  }
+  #setupPrepared(v: any, preparationSeq: number, intentSeq: number, key: Extract<EngineKey, { kind: "hlOrder" | "hlMargin" | "hlLeverage" }>): NonNullable<Prepared["setup"]> {
+    check(v.cleanup === undefined && this.#hlPolicy);
+    const r = v.request as PreparedHlRequest, a = v.admission as GroupAdmissionRequest;
+    const entries = this.#rows.filter(e => e.id === r.origin.episode && e.seq <= intentSeq).map(e => episodeEntrySchema.parse(e));
+    check(a && a.episode.configHash === this.#manifest.build.configSha256 && a.journalSequence < preparationSeq && preparationSeq < intentSeq);
+    const cfg = a.episode.config as Config, market = cfg.markets[cfg.strategy.market]!;
+    checkPreparedHlPlan(r, a, entries, { engineTargets: deriveTargets(market.rebalance, market.lltv, this.#hlPolicy!.engineMaxLeverage),
+      engineMaxLeverage: this.#hlPolicy!.engineMaxLeverage, groupId: v.groupId, allocationId: v.allocationId,
+      baseAccount: this.#manifest.identity.evmAccount, ...(v.base && { baseExposure: v.base }), key });
+    check(v.notAfterUtcMs <= r.expiresAfter);
+    return { value: v, sources: this.#hlPreparedSources(v, preparationSeq) };
   }
   #enrollment(p: Prepared, reservation: CostVerificationContext["reservation"], permit: CostVerificationContext["permitEvent"]) {
     check(permit && permit.payload.purpose === (p.cleanup ? "cleanup" : "ordinary") && reservation.groupId === p.groupId && reservation.allocationId === p.allocationId);
@@ -271,10 +320,135 @@ export class FiniteOutcomeCollector {
     const r = p.request, k = p.key;
     if (r.kind === "prepared-evm-request.v1" && k.kind === "baseTx") return { kind: "evm", chainId: 8453, account: r.account, nonce: String(k.nonce), transactionHash: k.hash };
     if (r.kind === "prepared-hl-request.v1" && k.kind === "hlOrder") return { kind: "hl-order", network: r.network, account: r.account, nonce: String(r.nonce), cloid: k.cloid, expiresAt: new Date(k.expiresAfter).toISOString() };
+    if (r.kind === "prepared-hl-request.v1" && (k.kind === "hlMargin" || k.kind === "hlLeverage")) return { kind: "hl-action", network: r.network,
+      account: r.account, nonce: String(r.nonce), actionKind: String(r.action.type), expiresAt: new Date(r.expiresAfter).toISOString() };
     return fail();
   }
-  #calculate(p: Prepared, observation: Outcome["observation"]) {
+  #setupReplies(p: Prepared, through: number): SetupReply[] {
+    check(p.setup && this.#hlPolicy && p.request.kind === "prepared-hl-request.v1" && "signed" in p.key && p.key.signed);
+    if (p.request.kind !== "prepared-hl-request.v1") return fail();
+    const result: SetupReply[] = [], attempts = new Set<string>();
+    for (const row of this.#rows.filter(e => e.kind === "finite-hl-reply.v1" && e.seq <= through)) {
+      const ref = row.data.artifact as Artifact;
+      check(ref && ref.kind === row.kind && row.step === "indexed" && row.id === `finite-hl-${ref.sha256}` &&
+        this.#rows.filter(e => e.id === row.id).length === 1 && ref.path === join(this.#o.evidenceDirectory, `${row.id}.json`));
+      const outer = JSON.parse(this.#artifact(ref).toString("utf8"));
+      check(outer.schemaVersion === 1 && outer.kind === ref.kind && equal(outer.policy, this.#groupPolicy.preparedHlPolicyArtifact));
+      const value = decodeExecutionJson<any>(outer.valueJson), c = value.certificate, o = value.observation as HlExchangeObservation;
+      check(typeof o.attemptId === "string" && o.attemptId.length > 0 && o.attemptId.length <= 128 && !attempts.has(o.attemptId)); attempts.add(o.attemptId);
+      if (!equal(c.prepared, p.ref)) continue;
+      const { sha256, ...body } = o, wire = c.request;
+      check(c.keyJson === JSON.stringify(p.key) && p.seq < p.intentSeq && p.intentSeq <= c.journal.seq && c.journal.seq < row.seq &&
+        o.schemaVersion === 1 && o.kind === "hl-exchange-observation.v1" && sha256 === configHash(body) &&
+        same(o.request, wire) && wire.venue === "hyperliquid" && wire.network === this.#hlPolicy!.network &&
+        same(wire, submissionRequest({ venue: "hyperliquid", network: wire.network, signedPayload: wire.signedPayload })) &&
+        o.wireBodySha256 === byteHash(wire.signedPayload) && o.normalizedReplySha256 === configHash(o.normalizedReply));
+      const payload = JSON.parse(wire.signedPayload);
+      check(Object.keys(payload).every(k => ["action", "nonce", "expiresAfter", "signature", "vaultAddress"].includes(k)) && payload.vaultAddress == null &&
+        "signed" in p.key && p.key.signed && same({ action: payload.action, nonce: payload.nonce, expiresAfter: payload.expiresAfter, signature: payload.signature }, p.key.signed) &&
+        JSON.stringify(payload.action) === JSON.stringify(p.request.action));
+      this.#prefix({ seq: c.journal.seq, prefixSha256: c.journal.floor.sha256 }); fileFloor(this.#o.journalPath, MAX_HISTORY, c.journal.floor);
+      const t = o.timing;
+      check([t.attemptStartedAtUtcMs, t.dispatchStartedAtUtcMs, t.replyObservedAtUtcMs, t.transportDeadlineUtcMs, c.notAfterUtcMs].every(n => Number.isSafeInteger(n) && n >= 0) &&
+        t.attemptStartedAtUtcMs <= t.dispatchStartedAtUtcMs && t.dispatchStartedAtUtcMs <= t.replyObservedAtUtcMs &&
+        t.dispatchStartedAtUtcMs < c.notAfterUtcMs && c.notAfterUtcMs <= p.notAfterUtcMs &&
+        c.ledger && Object.keys(c.ledger).sort().join(",") === "eventSeq,eventSha256" && Number.isSafeInteger(c.ledger.eventSeq) && c.ledger.eventSeq > 0 && /^[a-f0-9]{64}$/.test(c.ledger.eventSha256));
+      check(typeof t.clockId === "string" && t.clockId.length > 0 && t.clockId.length <= 128 &&
+        [t.attemptStartedAtMonotonicNs, t.dispatchStartedAtMonotonicNs, t.replyObservedAtMonotonicNs, t.transportDeadlineMonotonicNs]
+          .every(n => typeof n === "string" && /^(0|[1-9][0-9]{0,29})$/.test(n)));
+      const started = BigInt(t.attemptStartedAtMonotonicNs), dispatched = BigInt(t.dispatchStartedAtMonotonicNs),
+        replied = BigInt(t.replyObservedAtMonotonicNs), deadline = BigInt(t.transportDeadlineMonotonicNs);
+      check(started <= dispatched && dispatched <= replied && replied < deadline &&
+        t.replyObservedAtUtcMs < t.transportDeadlineUtcMs && t.transportDeadlineUtcMs - t.attemptStartedAtUtcMs === this.#hlTimeoutMs &&
+        deadline - started === BigInt(this.#hlTimeoutMs!) * 1000000n);
+      if (o.normalizedReply.status === "ok" && o.normalizedReply.response.type === "default") result.push({ ref, seq: row.seq, certificate: c, observation: o });
+    }
+    return result;
+  }
+  #setupFrontier(p: Prepared, through: number): boolean {
+    check(Number.isSafeInteger(through) && through >= p.intentSeq && through <= this.#rows.length);
+    const rows = this.#rows.filter(e => e.seq <= through);
+    if (rows.some(e => e.kind === "bridge")) return false;
+    const groups = new Map<string, JournalEntry[]>();
+    for (const e of rows.filter(e => e.kind === "episode")) { const list = groups.get(e.id) ?? []; list.push(e); groups.set(e.id, list); }
+    for (const es of groups.values()) {
+      const entries = es.map(e => episodeEntrySchema.parse(e));
+      if (entries.some(e => e.phase === "intent" && e.seq > p.intentSeq && !same(e.data.key, p.key))) return false;
+      if (fold(entries).open.some(o => !same(o.key, p.key))) return false;
+    }
+    return true;
+  }
+  #setupAfter(p: Prepared, o: SetupObservation): { reply: SetupReply; after: HlAccountObservation } {
+    check(p.setup && this.#hlPolicy && (p.key.kind === "hlMargin" || p.key.kind === "hlLeverage"));
+    const { sha256, ...body } = o; check(o.schemaVersion === 1 && o.kind === "hl-setup-observation.v1" && sha256 === configHash(body) &&
+      o.keyJson === JSON.stringify(p.key) && o.keySha256 === configHash(p.key) && equal(o.beforeSource, p.setup!.sources.at(-1)!.ref));
+    const matches = this.#setupReplies(p, o.journalSequence).filter(r => equal(r.ref, o.reply)); check(matches.length === 1); const reply = matches[0]!;
+    let after: HlAccountObservation;
+    if (o.after.kind === "indexed-owner-after") {
+      const ref = o.after.successorPreparation, rows = this.#rows.filter(e => e.id === `finite-hl-${ref.sha256}`);
+      check(ref.kind === "finite-hl-prepared.v1" && rows.length === 1 && rows[0]!.seq <= o.journalSequence && rows[0]!.step === "indexed" &&
+        rows[0]!.kind === ref.kind && equal(rows[0]!.data.artifact, ref) && ref.path === join(this.#o.evidenceDirectory, `finite-hl-${ref.sha256}.json`));
+      const outer = JSON.parse(this.#artifact(ref).toString("utf8")); check(outer.schemaVersion === 1 && outer.kind === ref.kind && equal(outer.policy, this.#groupPolicy.preparedHlPolicyArtifact));
+      const next = decodeExecutionJson<any>(outer.valueJson), old = p.setup!.value, sources = this.#hlPreparedSources(next, rows[0]!.seq);
+      checkPreparedHlRequest(next.request, this.#hlPolicy!);
+      const cfg = old.admission.episode.config as Config, market = cfg.markets[cfg.strategy.market]!;
+      const entries = this.#rows.filter(e => e.id === next.request.origin.episode && e.seq <= rows[0]!.seq).map(e => episodeEntrySchema.parse(e));
+      check(next.groupId === p.groupId && next.allocationId === p.allocationId && equal(next.planEvidence, old.planEvidence) && equal(next.policy, old.policy));
+      checkPreparedHlPlan(next.request, next.admission, entries, { engineTargets: deriveTargets(market.rebalance, market.lltv, this.#hlPolicy!.engineMaxLeverage),
+        engineMaxLeverage: this.#hlPolicy!.engineMaxLeverage, groupId: p.groupId, allocationId: p.allocationId,
+        baseAccount: this.#manifest.identity.evmAccount, ...(next.base && { baseExposure: next.base }) });
+      check(next.cleanup === undefined && same(next.admission, old.admission) && sources.length === p.setup!.sources.length + 1 &&
+        p.setup!.sources.every((s, n) => equal(s.ref, sources[n]!.ref)) &&
+        same(next.request.sizing.decisions.slice(0, -1), old.request.sizing.decisions) && equal(sources.at(-1)!.ref, o.after.source));
+      const chosen = sources.at(-1)!; check(reply.seq < chosen.seq && this.#setupFrontier(p, chosen.seq)); after = chosen.value;
+      // This indexed witness is the next read of the same source instance in the same sequential preparation prefix.
+      check(after.sourceId === p.setup!.sources.at(-1)!.value.sourceId && BigInt(after.startedAtMonotonicNs) >= BigInt(reply.observation.timing.replyObservedAtMonotonicNs));
+    } else { check(o.after.kind === "collector-after" && this.#setupFrontier(p, o.journalSequence)); after = o.after.observation; }
+    const { sha256: digest, ...afterBody } = after, policy = this.#hlPolicy!, before = p.setup!.sources.at(-1)!.value;
+    check(after.schemaVersion === 1 && after.kind === "hl-account-observation.v1" && digest === configHash(afterBody) &&
+      after.policySha256 === policy.accountPolicySha256 && after.network === policy.network && after.account.toLowerCase() === policy.account.toLowerCase() &&
+      after.coin === policy.coin && after.asset === policy.asset && after.dex === "" &&
+      [after.startedAtUtcMs, after.completedAtUtcMs, after.notAfterUtcMs].every(n => Number.isSafeInteger(n) && n >= 0) &&
+      after.startedAtUtcMs <= after.completedAtUtcMs && after.completedAtUtcMs < after.notAfterUtcMs &&
+      after.startedAtUtcMs >= reply.observation.timing.replyObservedAtUtcMs && after.startedAtUtcMs >= before.completedAtUtcMs &&
+      o.startedAtUtcMs === after.startedAtUtcMs && o.completedAtUtcMs === after.completedAtUtcMs);
+    validateRetainedHlAccount(before, this.#accounts!.policy); validateRetainedHlAccount(after, this.#accounts!.policy);
+    return { reply, after };
+  }
+  async #collectSetup(p: Prepared, through: number, until: number, signal: AbortSignal): Promise<{ observation?: SetupObservation; gap?: string }> {
+    check(p.setup && this.#accounts);
+    const replies = this.#setupReplies(p, through);
+    if (!replies.length) return { gap: "setup-ack-unavailable" };
+    const make = (reply: SetupReply, after: SetupObservation["after"], reading: HlAccountObservation): SetupObservation => {
+      const body: Omit<SetupObservation, "sha256"> = { schemaVersion: 1, kind: "hl-setup-observation.v1", keyJson: JSON.stringify(p.key), keySha256: configHash(p.key),
+        beforeSource: p.setup!.sources.at(-1)!.ref, reply: reply.ref, after, journalSequence: through,
+        startedAtUtcMs: reading.startedAtUtcMs, completedAtUtcMs: reading.completedAtUtcMs };
+      const o = { ...body, sha256: configHash(body) }; this.#setupAfter(p, o); return o;
+    };
+    for (const row of this.#rows.filter(e => e.kind === "finite-hl-prepared.v1" && e.seq > p.seq && e.seq <= through)) {
+      const ref = row.data.artifact as Artifact, outer = JSON.parse(this.#artifact(ref).toString("utf8")), next = decodeExecutionJson<any>(outer.valueJson), old = p.setup!.value;
+      if (next.cleanup !== undefined || !same(next.admission, old.admission) || !Array.isArray(next.sources) || next.sources.length !== p.setup!.sources.length + 1 ||
+        !p.setup!.sources.every((s, n) => equal(s.ref, next.sources[n]))) continue;
+      const source = this.#hlSource(next.sources.at(-1), row.seq);
+      const reply = replies.find(r => r.seq < source.seq && r.observation.timing.replyObservedAtUtcMs <= source.value.startedAtUtcMs);
+      if (reply && this.#setupFrontier(p, source.seq)) return { observation: make(reply, { kind: "indexed-owner-after", source: source.ref, successorPreparation: ref }, source.value) };
+    }
+    if (!this.#setupFrontier(p, through)) return { gap: "setup-causal-window-missing" };
+    const after = await this.#accounts!.observe({ notAfterUtcMs: until, signal });
+    return { observation: make(replies[0]!, { kind: "collector-after", observation: after }, after) };
+  }
+  #setupResult(p: Prepared, o: SetupObservation): NonNullable<Captured["setup"]> {
+    const { reply, after } = this.#setupAfter(p, o);
+    if (p.key.kind !== "hlMargin" && p.key.kind !== "hlLeverage") return fail();
+    return { reply, applied: hlSetupEffectMatches(p.setup!.sources.at(-1)!.value, after, p.key, { requireTransition: true }) };
+  }
+  #calculate(p: Prepared, observation: Outcome["observation"], setup?: Captured["setup"]) {
     const k = this.#budgetKey(p);
+    if (observation.kind === "hl-setup-observation.v1") {
+      const { applied } = setup ?? this.#setupResult(p, observation);
+      return { components: [], coverage: "partial" as const, gaps: ["setup-cost-coverage-unproved", ...applied ? [] : ["setup-effect-unproved"]] };
+    }
+    check(observation.kind === "base-receipt-cost.v1" || observation.kind === "hl-order-observation.v1");
     if (observation.kind === "base-receipt-cost.v1") { check(p.request.kind === "prepared-evm-request.v1" && observation.requestSha256 === p.request.requestSha256 && observation.policySha256 === this.#groupPolicy.nativePolicySha256); return baseReceiptCosts(k, observation, 1); }
     check(p.request.kind === "prepared-hl-request.v1" && this.#hlPolicy && observation.policySha256 === this.#hlPolicy!.orderPolicySha256 && same(observation.key, p.key) && p.referencePrice);
     return hlOrderCosts(k, observation, p.referencePrice!);
@@ -291,7 +465,9 @@ export class FiniteOutcomeCollector {
       const value = JSON.parse(outer.valueJson) as Outcome; check(value.stageId === this.#manifest.stageId && value.manifestSha256 === this.#o.manifest.sha256);
       const prepared = await this.#prepared(value.prepared); check(JSON.stringify(prepared.key) === value.keyJson && value.journalBefore.seq < row.seq && prepared.intentSeq <= value.journalBefore.seq);
       fileFloor(this.#o.journalPath, MAX_HISTORY, value.journalBefore.floor); this.#prefix({ seq: value.journalBefore.seq, prefixSha256: value.journalBefore.floor.sha256 });
-      const captured = frozen({ ref, seq: row.seq, value, prepared, calculation: this.#calculate(prepared, value.observation) });
+      if (value.observation.kind === "hl-setup-observation.v1") check(value.observation.journalSequence === value.journalBefore.seq);
+      const setup = value.observation.kind === "hl-setup-observation.v1" ? this.#setupResult(prepared, value.observation) : undefined;
+      const captured = frozen({ ref, seq: row.seq, value, prepared, calculation: this.#calculate(prepared, value.observation, setup), ...(setup && { setup }) });
       const old = this.#captured.get(ref.sha256); if (old) check(same(old, captured)); else this.#captured.set(ref.sha256, captured);
     }
   }
@@ -307,6 +483,7 @@ export class FiniteOutcomeCollector {
   }
   /** Pure physical classification. Source ownership, signatures and arithmetic were checked during capture/load. */
   #terminal(c: Captured): "applied" | "not-applied" | null {
+    if (c.value.observation.kind === "hl-setup-observation.v1") { check(c.setup); return c.setup!.applied ? "applied" : null; }
     const o = c.value.observation;
     if (o.kind === "base-receipt-cost.v1") {
       if (!["verified", "incomplete"].includes(o.status) || !o.block || o.block.confirmations < 1 || !o.receipt) return null;
@@ -362,6 +539,17 @@ export class FiniteOutcomeCollector {
         permitEvent.eventSeq < boundary.eventSeq && permitEvent.journalAnchor.seq <= c.value.journalBefore.seq && c.value.observation.startedAtUtcMs >= parseUtc(permitEvent.at) &&
         c.prepared.intentSeq <= permitEvent.payload.journalIntentAnchor.seq && permitEvent.payload.journalIntentAnchor.seq <= c.value.journalBefore.seq);
       this.#prefix(permitEvent.journalAnchor); this.#prefix(permitEvent.payload.journalIntentAnchor);
+      if (c.value.observation.kind === "hl-setup-observation.v1") {
+        check(c.setup); const { reply } = c.setup!, certificate = reply.certificate;
+        check(certificate.reservationId === b.reservationId && certificate.bindingEventSeq === bindingEvent.eventSeq &&
+          certificate.permitId === permitEvent.payload.permitId && permitEvent.payload.purpose === "ordinary" &&
+          bindingEvent.eventSeq < permitEvent.eventSeq && permitEvent.eventSeq <= certificate.ledger.eventSeq &&
+          permitEvent.payload.journalIntentAnchor.seq <= permitEvent.journalAnchor.seq && permitEvent.journalAnchor.seq <= certificate.journal.seq &&
+          bindingEvent.journalAnchor.seq <= certificate.journal.seq && reply.seq <= c.value.journalBefore.seq &&
+          certificate.notAfterUtcMs <= parseUtc(permitEvent.payload.notAfter) &&
+          reply.observation.timing.dispatchStartedAtUtcMs >= parseUtc(bindingEvent.at) &&
+          reply.observation.timing.dispatchStartedAtUtcMs >= parseUtc(permitEvent.at));
+      }
     }
   }
   #costId(c: VerifiedCost) { return `execution-cost-${digest([c.signedKey, c.component, c.externalCostId])}`; }
@@ -511,7 +699,10 @@ export class FiniteOutcomeCollector {
         report.entries.push(entry);
         if (!active()) { entry.gaps.push("collection-deadline-or-abort"); continue; }
         if (groups.get(b.groupId) === "cleanup" && b.signedKey.kind !== "evm" && b.signedKey.kind !== "hl-order") { entry.gaps.push("cleanup-outcome-unsupported"); continue; }
-        if (b.signedKey.kind !== "evm" && b.signedKey.kind !== "hl-order") { entry.gaps.push("setup-or-key-outcome-unsupported"); continue; }
+        if (b.signedKey.kind !== "evm" && b.signedKey.kind !== "hl-order" &&
+          !(b.signedKey.kind === "hl-action" && ["updateIsolatedMargin", "updateLeverage"].includes(b.signedKey.actionKind))) {
+          entry.gaps.push("setup-or-key-outcome-unsupported"); continue;
+        }
         const permit = original.projection.events.find(e => e.payload.type === "submission-permitted" && e.payload.reservationId === b.reservationId);
         if (!permit) { entry.gaps.push("submission-permit-missing"); continue; }
         if (permit.payload.type !== "submission-permitted") return fail();
@@ -521,6 +712,9 @@ export class FiniteOutcomeCollector {
         // #book scans the union of retained terminal facts before its first mutation. Proof verification itself is prefix-local.
         for (const c of retained) { entry.newCostIds.push(...await this.#book(c, binding)); entry.observation = c.ref;
           const result = await this.#prove(c, binding); if (result.actionOutcome !== "unknown") Object.assign(entry, result); }
+        if (b.signedKey.kind === "hl-action" && entry.actionOutcome === "applied") {
+          entry.gaps.push("setup-cost-coverage-unproved"); continue;
+        }
         const ref = this.#rows.flatMap(e => (e.kind === "finite-prepared-base" || e.kind === "finite-hl-prepared.v1") ? [e.data.artifact as Artifact] : [])
           .find(r => { let v = JSON.parse(this.#artifact(r).toString("utf8")); if (typeof v.valueJson === "string") v = decodeExecutionJson<any>(v.valueJson); return `prepared-${v.request?.requestSha256}` === b.reservationId; });
         check(ref); const prepared = await this.#prepared(ref!); check(same(this.#budgetKey(prepared), b.signedKey) && prepared.groupId === b.groupId && prepared.allocationId === b.allocationId &&
@@ -529,7 +723,10 @@ export class FiniteOutcomeCollector {
         let observation: Outcome["observation"];
         try {
           this.#room();
-          if (prepared.request.kind === "prepared-evm-request.v1" && prepared.key.kind === "baseTx") observation = await this.#receipts.observe(prepared.request, prepared.key, { minimumConfirmations: 1, signal: controller.signal });
+          if (prepared.setup) {
+            const collected = await this.#collectSetup(prepared, before.seq, until, controller.signal);
+            if (!collected.observation) { entry.gaps.push(collected.gap!); continue; } observation = collected.observation;
+          } else if (prepared.request.kind === "prepared-evm-request.v1" && prepared.key.kind === "baseTx") observation = await this.#receipts.observe(prepared.request, prepared.key, { minimumConfirmations: 1, signal: controller.signal });
           else { check(this.#orders && prepared.key.kind === "hlOrder"); if (prepared.key.kind !== "hlOrder" || !this.#orders) return fail();
             observation = await this.#orders.observe(prepared.key, { notAfterUtcMs: until, signal: controller.signal }); this.#orders.resolve(observation); }
         } catch { entry.gaps.push("source-observation-unavailable"); continue; }

@@ -27,6 +27,7 @@ import type { BaseExposureObservation } from "./base-exposure.ts";
 import { byteHash, canonicalDirectory, equal, fileFloor, jsonLine, physical, publishJson, readExactFile } from "./finite-storage-io.ts";
 import { parseUtc, usd } from "./primitives.ts";
 import type { Anchor, Artifact, ActionKey as BudgetKey } from "./types.ts";
+import { hlSetupEffectMatches } from "./hl-setup-effects.ts";
 import type { LedgerHead } from "./ledger-types.ts";
 import { assertFiniteSession, type FiniteStorageSession } from "./finite-storage.ts";
 
@@ -185,18 +186,10 @@ export class FiniteHlRegistrar {
       check(configHash(body) === sha256 && o.policySha256 === this.#policy.preparation.accountPolicySha256); return o; });
   }
   #setup(before: HlAccountObservation, after: HlAccountObservation, key: HlJournalKey) {
-    check(key.kind !== "hlOrder" && before.account === after.account && before.coin === after.coin && before.network === after.network &&
-      after.startedAtUtcMs >= before.completedAtUtcMs && BigInt(after.startedAtMonotonicNs) >= BigInt(before.completedAtMonotonicNs) && same(before.facts.spot, after.facts.spot));
-    const b = before.facts.initial.assetPositions[0]?.position, a = after.facts.initial.assetPositions[0]?.position;
-    const move = key.kind === "hlMargin" ? BigInt(key.signed!.action.ntli as number) * 10n ** 24n : 0n;
-    check(exact(after.facts.initial.crossMarginSummary.totalRawUsd) - exact(before.facts.initial.crossMarginSummary.totalRawUsd) === -move);
-    check(after.reading.state.leverage.type === "isolated" && after.reading.state.leverage.value === (key.kind === "hlLeverage" ? key.leverage : before.reading.state.leverage.value));
-    if (!b || !a) { check(!b && !a && key.kind === "hlLeverage"); return; }
-    check(b.leverage.type === "isolated" && a.leverage.type === "isolated" && exact(a.szi) === exact(b.szi) && exact(a.entryPx) === exact(b.entryPx));
-    if (b.leverage.type !== "isolated" || a.leverage.type !== "isolated") return fail();
-    const funding = exact(a.cumFunding.sinceOpen) - exact(b.cumFunding.sinceOpen);
-    check(["allTime", "sinceChange"].every(k => exact(a.cumFunding[k as "allTime"]) - exact(b.cumFunding[k as "allTime"]) === funding));
-    check(exact(a.leverage.rawUsd) - exact(b.leverage.rawUsd) + funding === move);
+    check(key.kind !== "hlOrder" && after.startedAtUtcMs >= before.completedAtUtcMs &&
+      BigInt(after.startedAtMonotonicNs) >= BigInt(before.completedAtMonotonicNs));
+    if (key.kind === "hlOrder") return fail();
+    check(hlSetupEffectMatches(before, after, key));
   }
   #replies(key: HlJournalKey): Indexed<Reply>[] {
     const replies = this.#indices<Reply>(REPLY).filter(x => same(JSON.parse(x.value.certificate.keyJson), key));
