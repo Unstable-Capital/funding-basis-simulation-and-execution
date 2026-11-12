@@ -40,30 +40,36 @@ export interface RetirementRoute {
   historicalStatus: "message-consumed-supported-route";
 }
 export async function retirementHeader(reads: RetirementReads, chainId: 8453 | 999, selector: string, byHash = false) {
-  const r = await reads.rpc(chainId, byHash ? "eth_getBlockByHash" : "eth_getBlockByNumber", [selector, false]), h = object(r.value);
-  const number = quantity(h.number), timestamp = quantity(h.timestamp), bh = hash(h.hash);
-  check(timestamp * 1000n <= BigInt(Date.now()) && timestamp > 0n && Array.isArray(h.transactions) && h.transactions.length <= 100000);
-  const transactions: Hex[] = h.transactions.map(hash); check(new Set(transactions).size === transactions.length);
-  if (byHash) check(bh === hash(selector)); else if (selector !== "latest") check(number === quantity(selector));
-  return { block: { chainId, number: String(number), hash: bh, timestampSeconds: String(timestamp), readId: r.readId } as RetirementBlock, transactions };
+  try {
+    const r = await reads.rpc(chainId, byHash ? "eth_getBlockByHash" : "eth_getBlockByNumber", [selector, false]), h = object(r.value);
+    const number = quantity(h.number), timestamp = quantity(h.timestamp), bh = hash(h.hash);
+    check(timestamp * 1000n <= BigInt(Date.now()) && timestamp > 0n && Array.isArray(h.transactions) && h.transactions.length <= 100000);
+    const transactions: Hex[] = h.transactions.map(hash); check(new Set(transactions).size === transactions.length);
+    if (byHash) check(bh === hash(selector)); else if (selector !== "latest") check(number === quantity(selector));
+    return { block: { chainId, number: String(number), hash: bh, timestampSeconds: String(timestamp), readId: r.readId } as RetirementBlock, transactions };
+  } catch { reads.fail(); throw Error("finite-legacy-retirement: route-unproved"); }
 }
 const equivalent = (a: RetirementBlock, b: RetirementBlock) => same({ ...a, readId: 0 }, { ...b, readId: 0 });
 async function canonical(reads: RetirementReads, block: RetirementBlock, txHash?: Hex) {
-  const h = await retirementHeader(reads, block.chainId, toHex(BigInt(block.number)));
-  check(equivalent(h.block, block) && (!txHash || h.transactions.filter(x => x === txHash).length === 1)); return h.block.readId;
+  try {
+    const h = await retirementHeader(reads, block.chainId, toHex(BigInt(block.number)));
+    check(equivalent(h.block, block) && (!txHash || h.transactions.filter(x => x === txHash).length === 1)); return h.block.readId;
+  } catch { reads.fail(); throw Error("finite-legacy-retirement: route-unproved"); }
 }
 async function receipt(reads: RetirementReads, chainId: 8453 | 999, txHash: Hex): Promise<Receipt> {
-  const r = await reads.rpc(chainId, "eth_getTransactionReceipt", [txHash]), v = object(r.value);
-  check(hash(v.transactionHash) === txHash && quantity(v.status) === 1n && Array.isArray(v.logs) && v.logs.length <= 10000);
-  const h = await retirementHeader(reads, chainId, hash(v.blockHash), true);
-  check(BigInt(h.block.number) === quantity(v.blockNumber) && h.transactions.filter(x => x === txHash).length === 1);
-  const index = quantity(v.transactionIndex); check(index < BigInt(h.transactions.length) && h.transactions[Number(index)] === txHash);
-  let previous = -1n;
-  const logs = v.logs.map((raw: unknown) => { const l = object(raw), li = quantity(l.logIndex);
-    check(l.removed === false && hash(l.transactionHash) === txHash && hash(l.blockHash) === h.block.hash && quantity(l.blockNumber) === BigInt(h.block.number) &&
-      quantity(l.transactionIndex) === index && li > previous && Array.isArray(l.topics) && l.topics.length <= 4);
-    previous = li; return { ...l, address: address(l.address), data: hex(l.data), topics: l.topics.map(hash), logIndex: String(li) }; });
-  await canonical(reads, h.block, txHash); return { block: h.block, receiptReadId: r.readId, value: v, logs };
+  try {
+    const r = await reads.rpc(chainId, "eth_getTransactionReceipt", [txHash]), v = object(r.value);
+    check(hash(v.transactionHash) === txHash && quantity(v.status) === 1n && Array.isArray(v.logs) && v.logs.length <= 10000);
+    const h = await retirementHeader(reads, chainId, hash(v.blockHash), true);
+    check(BigInt(h.block.number) === quantity(v.blockNumber) && h.transactions.filter(x => x === txHash).length === 1);
+    const index = quantity(v.transactionIndex); check(index < BigInt(h.transactions.length) && h.transactions[Number(index)] === txHash);
+    let previous = -1n;
+    const logs = v.logs.map((raw: unknown) => { const l = object(raw), li = quantity(l.logIndex);
+      check(l.removed === false && hash(l.transactionHash) === txHash && hash(l.blockHash) === h.block.hash && quantity(l.blockNumber) === BigInt(h.block.number) &&
+        quantity(l.transactionIndex) === index && li > previous && Array.isArray(l.topics) && l.topics.length <= 4);
+      previous = li; return { ...l, address: address(l.address), data: hex(l.data), topics: l.topics.map(hash), logIndex: String(li) }; });
+    await canonical(reads, h.block, txHash); return { block: h.block, receiptReadId: r.readId, value: v, logs };
+  } catch { reads.fail(); throw Error("finite-legacy-retirement: route-unproved"); }
 }
 function events(receipt: Receipt, issuer: Address, abi: any, name: string) {
   const topic = encodeEventTopics({ abi, eventName: name })[0];
@@ -107,33 +113,37 @@ function systemMatches(values: any, block: RetirementBlock, sourceHash: Hex, own
   return matches;
 }
 async function systemSource(reads: RetirementReads, d: Record<string, any>, owner: Address, sourceHash: Hex, amount: bigint) {
-  check(Number.isSafeInteger(d.hlNonce) && d.hlNonce > 0 && d.withdrawMint === "forwarded");
-  const from = uint(d.hyperEvmFromBlock), head = await retirementHeader(reads, 999, "latest"), max = from + 99n;
-  check(from <= BigInt(head.block.number));
-  for (let n = from; n <= max && n <= BigInt(head.block.number); n++) {
-    const header = await retirementHeader(reads, 999, toHex(n)), r = await reads.rpc(999, "eth_getSystemTxsByBlockHash", [header.block.hash]);
-    const matches = systemMatches(r.value, header.block, sourceHash, owner, amount, BigInt(d.hlNonce));
-    if (!matches.length) continue;
-    const exactSystemCall = one(matches); const last = await canonical(reads, header.block);
-    return { block: header.block, readIds: [head.block.readId, header.block.readId, r.readId, last], exactSystemCall };
-  }
-  throw Error("finite-legacy-retirement: route-unproved");
+  try {
+    check(Number.isSafeInteger(d.hlNonce) && d.hlNonce > 0 && d.withdrawMint === "forwarded");
+    const from = uint(d.hyperEvmFromBlock), head = await retirementHeader(reads, 999, "latest"), max = from + 99n;
+    check(from <= BigInt(head.block.number));
+    for (let n = from; n <= max && n <= BigInt(head.block.number); n++) {
+      const header = await retirementHeader(reads, 999, toHex(n)), r = await reads.rpc(999, "eth_getSystemTxsByBlockHash", [header.block.hash]);
+      const matches = systemMatches(r.value, header.block, sourceHash, owner, amount, BigInt(d.hlNonce));
+      if (!matches.length) continue;
+      const exactSystemCall = one(matches); const last = await canonical(reads, header.block);
+      return { block: header.block, readIds: [head.block.readId, header.block.readId, r.readId, last], exactSystemCall };
+    }
+    throw Error("finite-legacy-retirement: route-unproved");
+  } catch { reads.fail(); throw Error("finite-legacy-retirement: route-unproved"); }
 }
 async function baseSource(reads: RetirementReads, bridge: Bridge, d: Record<string, any>, history: LegacyHistorySnapshot, owner: Address, sourceHash: Hex, amount: bigint, fee: bigint) {
-  const key = one(history.evmKeys.filter(k => k.hash.toLowerCase() === sourceHash && k.refs.some(r => r.file === bridge.file && r.actionId === bridge.id)));
-  const slots = bridge.rows.flatMap(row => [row.data.tx, row.data.txLaneKey]).filter((x: any) => x && x.hash?.toLowerCase() === sourceHash) as { raw: TransactionSerialized }[];
-  check(slots.length > 0 && slots.every(x => x.raw === slots[0]!.raw));
-  const tx = parseTransaction(slots[0]!.raw);
-  check(tx.chainId === 8453 && tx.nonce === key.nonce && tx.to?.toLowerCase() === a.evm.tokenMessenger.toLowerCase() && (tx.value ?? 0n) === 0n && tx.data);
-  checkBurnCall(a, { to: tx.to!, data: tx.data!, description: "retained historical burn" }, { recipient: owner, amount, maxFee: fee, speed: "fast" });
-  const decoded = decodeFunctionData({ abi: tokenMessengerV2Abi, data: tx.data! });
-  check(encodeFunctionData({ abi: tokenMessengerV2Abi, functionName: "depositForBurnWithHook", args: decoded.args }) === tx.data);
-  const r = await receipt(reads, 8453, sourceHash); check(address(r.value.from) === owner && address(r.value.to) === tx.to!.toLowerCase());
-  const e = one(events(r, a.evm.tokenMessenger, tokenMessengerV2Abi, "DepositForBurn")).args;
-  check(e.burnToken.toLowerCase() === a.evm.usdc.toLowerCase() && e.amount === amount && e.depositor.toLowerCase() === owner &&
-    e.mintRecipient === addressToBytes32(a.hyperEvm.cctpForwarder) && e.destinationDomain === 19 && e.destinationTokenMessenger === addressToBytes32(a.hyperEvm.tokenMessenger) &&
-    e.destinationCaller === addressToBytes32(a.hyperEvm.cctpForwarder) && e.maxFee === fee && e.minFinalityThreshold === FINALITY.fast && e.hookData === decoded.args[7]);
-  return { block: r.block, readIds: [r.receiptReadId, r.block.readId], signedKeyRefs: key.refs };
+  try {
+    const key = one(history.evmKeys.filter(k => k.hash.toLowerCase() === sourceHash && k.refs.some(r => r.file === bridge.file && r.actionId === bridge.id)));
+    const slots = bridge.rows.flatMap(row => [row.data.tx, row.data.txLaneKey]).filter((x: any) => x && x.hash?.toLowerCase() === sourceHash) as { raw: TransactionSerialized }[];
+    check(slots.length > 0 && slots.every(x => x.raw === slots[0]!.raw));
+    const tx = parseTransaction(slots[0]!.raw);
+    check(tx.chainId === 8453 && tx.nonce === key.nonce && tx.to?.toLowerCase() === a.evm.tokenMessenger.toLowerCase() && (tx.value ?? 0n) === 0n && tx.data);
+    checkBurnCall(a, { to: tx.to!, data: tx.data!, description: "retained historical burn" }, { recipient: owner, amount, maxFee: fee, speed: "fast" });
+    const decoded = decodeFunctionData({ abi: tokenMessengerV2Abi, data: tx.data! });
+    check(encodeFunctionData({ abi: tokenMessengerV2Abi, functionName: "depositForBurnWithHook", args: decoded.args }) === tx.data);
+    const r = await receipt(reads, 8453, sourceHash); check(address(r.value.from) === owner && address(r.value.to) === tx.to!.toLowerCase());
+    const e = one(events(r, a.evm.tokenMessenger, tokenMessengerV2Abi, "DepositForBurn")).args;
+    check(e.burnToken.toLowerCase() === a.evm.usdc.toLowerCase() && e.amount === amount && e.depositor.toLowerCase() === owner &&
+      e.mintRecipient === addressToBytes32(a.hyperEvm.cctpForwarder) && e.destinationDomain === 19 && e.destinationTokenMessenger === addressToBytes32(a.hyperEvm.tokenMessenger) &&
+      e.destinationCaller === addressToBytes32(a.hyperEvm.cctpForwarder) && e.maxFee === fee && e.minFinalityThreshold === FINALITY.fast && e.hookData === decoded.args[7]);
+    return { block: r.block, readIds: [r.receiptReadId, r.block.readId], signedKeyRefs: key.refs };
+  } catch { reads.fail(); throw Error("finite-legacy-retirement: route-unproved"); }
 }
 function messageChecks(m: CctpMessage, d: Record<string, any>, owner: Address, deposit: boolean, amount: bigint, fee: bigint) {
   check(m.version === 1 && m.body.version === 1 && m.nonce !== `0x${"00".repeat(32)}` && m.body.feeExecuted <= m.body.maxFee && m.body.maxFee < amount &&
@@ -146,56 +156,74 @@ function messageChecks(m: CctpMessage, d: Record<string, any>, owner: Address, d
   if (d.feeExecuted !== undefined) check(uint(d.feeExecuted) === m.body.feeExecuted);
   if (d.burnAmount !== undefined) check(uint(d.burnAmount) === amount);
 }
+/** A slot covers one entire sequential route, including every semantic validation. Phases never overlap. */
+async function orderedRoutes<T, R>(reads: RetirementReads, values: readonly T[], work: (v: T) => Promise<R>): Promise<R[]> {
+  let next = 0; const results: R[] = new Array(values.length);
+  const worker = async () => {
+    try {
+      for (;;) { reads.current(); const index = next++; if (index >= values.length) return;
+        const result = await work(values[index]!); reads.current(); results[index] = result; }
+    } catch { reads.fail(); throw Error("finite-legacy-retirement: route-unproved"); }
+  };
+  const settled = await Promise.allSettled(Array.from({ length: Math.min(4, values.length) }, worker));
+  reads.current(); check(settled.every(r => r.status === "fulfilled")); return results;
+}
 export async function collectRetirementRoutes(reads: RetirementReads, history: LegacyHistorySnapshot) {
-  const actionable = history.bridges.filter(b => b.hasActionableMaterial); check(actionable.length <= 64);
-  for (const chain of [8453, 999] as const) check(quantity((await reads.rpc(chain, "eth_chainId", [])).value) === BigInt(chain));
-  const owner = history.identity.evmAccount, routes: RetirementRoute[] = [], sourceHashes = new Set<string>(), messageIds = new Set<string>();
-  for (const b of actionable) {
-    const d = fields(b), deposit = d.direction === "toHyperCore", amount = uint(d.amount), fee = uint(d.fee), sourceHash = hash(d.sourceTx);
-    check(amount > 0n && fee < amount && !sourceHashes.has(`${deposit}:${sourceHash}`)); sourceHashes.add(`${deposit}:${sourceHash}`);
-    const source = deposit ? await baseSource(reads, b, d, history, owner, sourceHash, amount, fee) : await systemSource(reads, d, owner, sourceHash, amount);
-    const iris = await reads.iris(deposit ? 6 : 19, sourceHash); check(Array.isArray(iris.value.messages)); const record = object(one(iris.value.messages));
-    const message = hex(record.message), attestation = hex(record.attestation); check(record.status === "complete" && attestation !== "0x");
-    const m = decodeMessage(message); messageChecks(m, d, owner, deposit, amount, fee);
-    if (record.eventNonce !== undefined && record.eventNonce !== null) check(hash(record.eventNonce) === m.nonce);
-    if (d.message !== undefined) check(hex(d.message) === message);
-    if (d.attestation !== undefined) check(hex(d.attestation) === attestation);
-    const messageId = `${m.destinationDomain}:${m.nonce}`; check(!messageIds.has(messageId)); messageIds.add(messageId);
-    const destinationHash = hash(record.forwardTxHash); check(d.destinationTx === undefined || hash(d.destinationTx) === destinationHash);
-    const destination = await receipt(reads, deposit ? 999 : 8453, destinationHash);
-    check(BigInt(destination.block.timestampSeconds) >= BigInt(source.block.timestampSeconds));
-    const received = one(events(destination, deposit ? a.hyperEvm.messageTransmitter : a.evm.messageTransmitter, messageTransmitterV2Abi, "MessageReceived")
-      .filter(e => e.args.nonce.toLowerCase() === m.nonce));
-    check(received.args.sourceDomain === m.sourceDomain && received.args.sender === m.sender && received.args.finalityThresholdExecuted === m.finalityThresholdExecuted && received.args.messageBody === slice(message, 148));
-    const action = deposit ? depositAction(destination, owner, amount - m.body.feeExecuted) : undefined;
-    if (action) check(received.args.caller.toLowerCase() === a.hyperEvm.cctpForwarder.toLowerCase() && BigInt(received.index) < BigInt(action.transferLogIndices[0]));
-    routes.push({ file: b.file, id: b.id, rowRange: [b.rows[0]!.seq, b.rows.at(-1)!.seq], originalRowsSha256: byteHash(JSON.stringify(b.rows)),
-      direction: deposit ? "toHyperCore" : "fromHyperCore", sourceHash, destinationHash, messageNonce: m.nonce, amountUnits: String(amount), maxFeeUnits: String(m.body.maxFee), feeExecutedUnits: String(m.body.feeExecuted),
-      source, iris: { readId: iris.readId, messageSha256: byteHash(message), attestationSha256: byteHash(attestation) },
-      destination: { block: destination.block, receiptReadId: destination.receiptReadId, messageReceivedLogIndex: received.index },
-      consumed: { checkpointChainId: deposit ? 999 : 8453, readId: 0, value: 1 }, ...(action && { depositAction: action }),
-      historicalStatus: "message-consumed-supported-route" });
-  }
-  // Select both checkpoints before the final canonical pass. No later head can retroactively authorize that pass.
-  const base = (await retirementHeader(reads, 8453, "latest")).block, hyperEvm = (await retirementHeader(reads, 999, "latest")).block;
-  for (const route of routes) {
-    for (const block of [route.source.block, route.destination.block]) check(BigInt(block.number) <= BigInt((block.chainId === 8453 ? base : hyperEvm).number));
-    const cp = route.destination.block.chainId === 8453 ? base : hyperEvm;
-    const used = await reads.rpc(cp.chainId, "eth_call", [{ to: cp.chainId === 8453 ? a.evm.messageTransmitter : a.hyperEvm.messageTransmitter,
-      data: encodeFunctionData({ abi: messageTransmitterV2Abi, functionName: "usedNonces", args: [route.messageNonce] }) }, { blockHash: cp.hash, requireCanonical: true }]);
-    check(hex(used.value, 66) === toHex(1n, { size: 32 })); route.consumed.readId = used.readId;
-    await canonical(reads, route.source.block, route.direction === "toHyperCore" ? route.sourceHash : undefined);
-    if (route.source.exactSystemCall) {
-      const s = await reads.rpc(999, "eth_getSystemTxsByBlockHash", [route.source.block.hash]);
-      const original = route.source.exactSystemCall;
-      const nonce = decodeFunctionData({ abi: coreDepositWalletAbi, data: original.input }).args[4];
-      const tx = one(systemMatches(s.value, route.source.block, route.sourceHash, owner, BigInt(route.amountUnits), nonce));
-      check(same(tx, original));
-    }
-    await canonical(reads, route.destination.block, route.destinationHash);
-  }
-  const baseClose = await canonical(reads, base), hyperClose = await canonical(reads, hyperEvm);
-  for (const chain of [8453, 999] as const) check(quantity((await reads.rpc(chain, "eth_chainId", [])).value) === BigInt(chain));
-  return { routes, checkpoints: { base: { ...base, closingReadId: baseClose } as RetirementCheckpoint, hyperEvm: { ...hyperEvm, closingReadId: hyperClose } as RetirementCheckpoint },
-    inertBridges: history.bridges.filter(b => !b.hasActionableMaterial).map(b => ({ file: b.file, id: b.id, rowRange: [b.rows[0]!.seq, b.rows.at(-1)!.seq], originalRowsSha256: byteHash(JSON.stringify(b.rows)) })) };
+  try {
+    const actionable = history.bridges.filter(b => b.hasActionableMaterial); check(actionable.length <= 64);
+    for (const chain of [8453, 999] as const) check(quantity((await reads.rpc(chain, "eth_chainId", [])).value) === BigInt(chain));
+    const owner = history.identity.evmAccount, sourceHashes = new Set<string>(), messageIds = new Set<string>();
+    const routes = await orderedRoutes(reads, actionable, async (b): Promise<RetirementRoute> => {
+      try {
+      const d = fields(b), deposit = d.direction === "toHyperCore", amount = uint(d.amount), fee = uint(d.fee), sourceHash = hash(d.sourceTx);
+      check(amount > 0n && fee < amount && !sourceHashes.has(`${deposit}:${sourceHash}`)); sourceHashes.add(`${deposit}:${sourceHash}`);
+      const source = deposit ? await baseSource(reads, b, d, history, owner, sourceHash, amount, fee) : await systemSource(reads, d, owner, sourceHash, amount);
+      const iris = await reads.iris(deposit ? 6 : 19, sourceHash); check(Array.isArray(iris.value.messages)); const record = object(one(iris.value.messages));
+      const message = hex(record.message), attestation = hex(record.attestation); check(record.status === "complete" && attestation !== "0x");
+      const m = decodeMessage(message); messageChecks(m, d, owner, deposit, amount, fee);
+      if (record.eventNonce !== undefined && record.eventNonce !== null) check(hash(record.eventNonce) === m.nonce);
+      if (d.message !== undefined) check(hex(d.message) === message);
+      if (d.attestation !== undefined) check(hex(d.attestation) === attestation);
+      const messageId = `${m.destinationDomain}:${m.nonce}`; check(!messageIds.has(messageId)); messageIds.add(messageId);
+      const destinationHash = hash(record.forwardTxHash); check(d.destinationTx === undefined || hash(d.destinationTx) === destinationHash);
+      const destination = await receipt(reads, deposit ? 999 : 8453, destinationHash);
+      check(BigInt(destination.block.timestampSeconds) >= BigInt(source.block.timestampSeconds));
+      const received = one(events(destination, deposit ? a.hyperEvm.messageTransmitter : a.evm.messageTransmitter, messageTransmitterV2Abi, "MessageReceived")
+        .filter(e => e.args.nonce.toLowerCase() === m.nonce));
+      check(received.args.sourceDomain === m.sourceDomain && received.args.sender === m.sender && received.args.finalityThresholdExecuted === m.finalityThresholdExecuted && received.args.messageBody === slice(message, 148));
+      const action = deposit ? depositAction(destination, owner, amount - m.body.feeExecuted) : undefined;
+      if (action) check(received.args.caller.toLowerCase() === a.hyperEvm.cctpForwarder.toLowerCase() && BigInt(received.index) < BigInt(action.transferLogIndices[0]));
+      return { file: b.file, id: b.id, rowRange: [b.rows[0]!.seq, b.rows.at(-1)!.seq], originalRowsSha256: byteHash(JSON.stringify(b.rows)),
+        direction: deposit ? "toHyperCore" : "fromHyperCore", sourceHash, destinationHash, messageNonce: m.nonce, amountUnits: String(amount), maxFeeUnits: String(m.body.maxFee), feeExecutedUnits: String(m.body.feeExecuted),
+        source, iris: { readId: iris.readId, messageSha256: byteHash(message), attestationSha256: byteHash(attestation) },
+        destination: { block: destination.block, receiptReadId: destination.receiptReadId, messageReceivedLogIndex: received.index },
+        consumed: { checkpointChainId: deposit ? 999 : 8453, readId: 0, value: 1 }, ...(action && { depositAction: action }),
+        historicalStatus: "message-consumed-supported-route" };
+      } catch { reads.fail(); throw Error("finite-legacy-retirement: route-unproved"); }
+    });
+    // Select both checkpoints before the final canonical pass. No later head can retroactively authorize that pass.
+    const base = (await retirementHeader(reads, 8453, "latest")).block, hyperEvm = (await retirementHeader(reads, 999, "latest")).block;
+    await orderedRoutes(reads, routes, async route => {
+      try {
+      for (const block of [route.source.block, route.destination.block]) check(BigInt(block.number) <= BigInt((block.chainId === 8453 ? base : hyperEvm).number));
+      const cp = route.destination.block.chainId === 8453 ? base : hyperEvm;
+      const used = await reads.rpc(cp.chainId, "eth_call", [{ to: cp.chainId === 8453 ? a.evm.messageTransmitter : a.hyperEvm.messageTransmitter,
+        data: encodeFunctionData({ abi: messageTransmitterV2Abi, functionName: "usedNonces", args: [route.messageNonce] }) }, { blockHash: cp.hash, requireCanonical: true }]);
+      check(hex(used.value, 66) === toHex(1n, { size: 32 })); route.consumed.readId = used.readId;
+      await canonical(reads, route.source.block, route.direction === "toHyperCore" ? route.sourceHash : undefined);
+      if (route.source.exactSystemCall) {
+        const s = await reads.rpc(999, "eth_getSystemTxsByBlockHash", [route.source.block.hash]);
+        const original = route.source.exactSystemCall;
+        const nonce = decodeFunctionData({ abi: coreDepositWalletAbi, data: original.input }).args[4];
+        const tx = one(systemMatches(s.value, route.source.block, route.sourceHash, owner, BigInt(route.amountUnits), nonce));
+        check(same(tx, original));
+      }
+      await canonical(reads, route.destination.block, route.destinationHash);
+      } catch { reads.fail(); throw Error("finite-legacy-retirement: route-unproved"); }
+    });
+    const baseClose = await canonical(reads, base), hyperClose = await canonical(reads, hyperEvm);
+    for (const chain of [8453, 999] as const) check(quantity((await reads.rpc(chain, "eth_chainId", [])).value) === BigInt(chain));
+    return { routes, checkpoints: { base: { ...base, closingReadId: baseClose } as RetirementCheckpoint, hyperEvm: { ...hyperEvm, closingReadId: hyperClose } as RetirementCheckpoint },
+      inertBridges: history.bridges.filter(b => !b.hasActionableMaterial).map(b => ({ file: b.file, id: b.id, rowRange: [b.rows[0]!.seq, b.rows.at(-1)!.seq], originalRowsSha256: byteHash(JSON.stringify(b.rows)) })) };
+  } catch { reads.fail(); throw Error("finite-legacy-retirement: route-unproved"); }
 }

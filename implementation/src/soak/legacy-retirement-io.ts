@@ -19,53 +19,63 @@ export class RetirementReads {
   readonly #base: NativeCostRpc; readonly #hyper: NativeCostRpc; readonly #iris: typeof fetch; readonly #seal: () => void;
   readonly #controller = new AbortController(); readonly #abort: () => void; readonly #signal?: AbortSignal;
   readonly #start = Date.now(); readonly #hr = process.hrtime.bigint(); #lastUtc = this.#start; #lastHr = this.#hr;
-  readonly #timer: ReturnType<typeof setTimeout>; #closed = false; #requests = 0; #bytes = 0;
+  readonly #timer: ReturnType<typeof setTimeout>; #closed = false; #failed = false; #requests = 0; #bytes = 0;
   readonly #records: RetirementRead[] = [];
   constructor(base: NativeCostRpc, hyper: NativeCostRpc, iris: typeof fetch, seal: () => void, signal?: AbortSignal) {
     const capture = (rpc: NativeCostRpc) => { const u = new URL(rpc.url); check(["http:", "https:"].includes(u.protocol) && !u.hash);
       return Object.freeze({ url: u.href, dispatch: (rpc.dispatch ?? fetch).bind(undefined) }); };
     this.#base = capture(base); this.#hyper = capture(hyper); this.#iris = iris.bind(undefined); this.#seal = seal;
     check(!signal || signal instanceof AbortSignal); this.#signal = signal;
-    this.#abort = () => this.#controller.abort(); signal?.addEventListener("abort", this.#abort, { once: true });
+    this.#abort = () => this.fail(); signal?.addEventListener("abort", this.#abort, { once: true });
     this.#timer = setTimeout(this.#abort, LIMITS.totalMs);
     try { this.current(); } catch (error) { this.close(); throw error; }
   }
   current(): void {
-    const time = () => { check(!this.#closed && !this.#signal?.aborted && !this.#controller.signal.aborted);
+    try {
+    const time = () => { check(!this.#closed && !this.#failed && !this.#signal?.aborted && !this.#controller.signal.aborted);
       const now = Date.now(), hr = process.hrtime.bigint();
       check(Number.isSafeInteger(now) && now >= this.#lastUtc && now < this.#start + LIMITS.totalMs && hr >= this.#lastHr && hr - this.#hr < BigInt(LIMITS.totalMs) * 1000000n);
       this.#lastUtc = now; this.#lastHr = hr; };
     time(); this.#seal(); time();
+    } catch { this.fail(); throw Error("finite-legacy-retirement: source-unavailable"); }
   }
+  /** Internal permanent failure latch; never permits retry or historical adoption. */
+  fail(): void { if (this.#failed) return; this.#failed = true; this.#controller.abort(); }
   snapshot() { this.current(); return { startedAtUtcMs: this.#start, startedAtMonotonicNs: String(this.#hr),
     deadlineUtcMs: this.#start + LIMITS.totalMs, deadlineMonotonicNs: String(this.#hr + BigInt(LIMITS.totalMs) * 1000000n),
     requestCount: this.#requests, responseBytes: this.#bytes, reads: structuredClone(this.#records) }; }
   async rpc(chainId: 8453 | 999, method: string, params: unknown[]): Promise<{ value: any; readId: number }> {
+    try {
     check(methods.has(method) && (chainId === 8453 || chainId === 999) && (method !== "eth_getSystemTxsByBlockHash" || chainId === 999));
     const rpc = chainId === 8453 ? this.#base : this.#hyper;
-    return this.#request(chainId === 8453 ? "base" : "hyperEvm", rpc.url, method, rpc.dispatch!, id => ({ method: "POST", headers: { "content-type": "application/json" },
+    return await this.#request(chainId === 8453 ? "base" : "hyperEvm", rpc.url, method, rpc.dispatch!, id => ({ method: "POST", headers: { "content-type": "application/json" },
       body: JSON.stringify({ jsonrpc: "2.0", id, method, params }) }));
+    } catch { this.fail(); throw Error("finite-legacy-retirement: source-unavailable"); }
   }
   async iris(domain: 6 | 19, hash: string): Promise<{ value: any; readId: number }> {
+    try {
     check((domain === 6 || domain === 19) && /^0x[a-f0-9]{64}$/.test(hash));
     const path = `/v2/messages/${domain}?transactionHash=${hash}`;
-    return this.#request("iris", bridgeAddresses("mainnet", "base").iris + path, path, this.#iris, () => ({ method: "GET" }));
+    return await this.#request("iris", bridgeAddresses("mainnet", "base").iris + path, path, this.#iris, () => ({ method: "GET" }));
+    } catch { this.fail(); throw Error("finite-legacy-retirement: source-unavailable"); }
   }
   async #request(source: RetirementRead["source"], url: string, methodOrPath: string, dispatch: typeof fetch,
     request: (id: number) => RequestInit): Promise<{ value: any; readId: number }> {
+    try {
     this.current(); check(++this.#requests <= LIMITS.requests);
     const id = this.#requests, start = Date.now(), hr = process.hrtime.bigint(), init = request(id);
     const remaining = Math.min(LIMITS.requestMs, this.#start + LIMITS.totalMs - start,
       LIMITS.totalMs - Number(hr - this.#hr) / 1000000); check(remaining >= 1);
     const controller = new AbortController(); const cancel = () => controller.abort();
     this.#controller.signal.addEventListener("abort", cancel, { once: true });
-    const timer = setTimeout(cancel, Math.floor(remaining)); let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
+    const timer = setTimeout(() => this.fail(), Math.floor(remaining)); let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
     const aborted = new Promise<never>((_, reject) => controller.signal.addEventListener("abort", () => {
       if (reader) void reader.cancel().catch(() => {}); reject(Error("finite-legacy-retirement: source-unavailable"));
     }, { once: true })); void aborted.catch(() => {});
     const active = () => { this.current(); check(!controller.signal.aborted && Date.now() >= start && Date.now() - start < remaining &&
       process.hrtime.bigint() >= hr && process.hrtime.bigint() - hr < BigInt(Math.floor(remaining * 1000000))); };
     const task = (async () => {
+      try {
       const response = await dispatch(url, { ...init, signal: controller.signal, redirect: "error" });
       const responseBody = response.body;
       try { active();
@@ -81,12 +91,15 @@ export class RetirementReads {
         responseText, responseSha256: byteHash(responseText), responseBytes: bytes, startedAtUtcMs: start, completedAtUtcMs: Date.now(),
         startedAtMonotonicNs: String(hr), completedAtMonotonicNs: String(process.hrtime.bigint()) };
       active(); this.#records.push(record); return { value: source === "iris" ? body : body.result, readId: id };
-      } finally { if (reader) void reader.cancel().catch(() => {}); else if (responseBody) void responseBody.cancel().catch(() => {}); }
+      } catch { this.fail(); throw Error("finite-legacy-retirement: source-unavailable"); }
+      finally { if (reader) void reader.cancel().catch(() => {}); else if (responseBody) void responseBody.cancel().catch(() => {}); }
+      } catch { this.fail(); throw Error("finite-legacy-retirement: source-unavailable"); }
     })(); void task.catch(() => {});
     try { const result = await Promise.race([task, aborted]); active(); return result; }
-    catch { throw Error("finite-legacy-retirement: source-unavailable"); }
+    catch { this.fail(); throw Error("finite-legacy-retirement: source-unavailable"); }
     finally { clearTimeout(timer); controller.abort(); this.#controller.signal.removeEventListener("abort", cancel);
       if (reader) { void reader.cancel().catch(() => {}); try { reader.releaseLock(); } catch {} } }
+    } catch { this.fail(); throw Error("finite-legacy-retirement: source-unavailable"); }
   }
   close(): void { if (this.#closed) return; this.#closed = true; clearTimeout(this.#timer); this.#controller.abort(); this.#signal?.removeEventListener("abort", this.#abort); }
 }
