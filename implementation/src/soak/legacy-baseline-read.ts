@@ -149,9 +149,14 @@ export class LegacyBaselineReads {
   }
   async #chain(chain: 8453 | 999): Promise<number> { const r = await this.#request(chain === 8453 ? "base" : "hyperEvm", "eth_chainId", [], v => { check(quantity(v) === BigInt(chain)); }); return r.readId; }
   async #header(chain: 8453 | 999, selector: string, validate: (b: RetirementBlock) => void = () => {}): Promise<RetirementBlock> {
+    let heightReadId: number | undefined;
+    if (chain === 999 && selector === "latest") {
+      const height = await this.#request("hyperEvm", "eth_blockNumber", [], v => toHex(quantity(v)));
+      selector = height.value; heightReadId = height.readId;
+    }
     const r = await this.#request(chain === 8453 ? "base" : "hyperEvm", "eth_getBlockByNumber", [selector, false], (value, readId) => {
       const h = object(value), number = quantity(h.number), timestamp = quantity(h.timestamp); check(selector === "latest" || number === quantity(selector));
-      const b = { ...block({ number: String(number), timestampSeconds: String(timestamp), hash: hash(h.hash) }), chainId: chain, readId }; validate(b); return b;
+      const b = { ...block({ number: String(number), timestampSeconds: String(timestamp), hash: hash(h.hash) }), chainId: chain, readId, ...(heightReadId !== undefined && { heightReadId }) }; validate(b); return b;
     }); return r.value;
   }
   async #canonical(chain: 8453 | 999, selected: BaseInclusionFloor): Promise<number> {
@@ -187,6 +192,7 @@ export class LegacyBaselineReads {
           processing.every(d => BigInt(b.number) > BigInt(d.number) && BigInt(b.timestampSeconds) >= BigInt(d.timestampSeconds)) && at <= Date.now() && Date.now() - at < this.#basePolicy.maxBlockAgeMs);
         this.#retain(start, Math.min(start.utc + this.#basePolicy.maxAcquisitionMs, at + this.#basePolicy.maxBlockAgeMs));
       });
+      if (current.heightReadId !== undefined) readIds.push(current.heightReadId);
       readIds.push(current.readId, await this.#canonical(999, current), await this.#canonical(999, checkpoint), await this.#chain(999));
       const result: HyperFrontierObservation = { kind: "legacy-baseline-hyper-frontier.v1", authority: false, chainId: 999, checkpoint,
         currentBlock: current, processingBlocks: processing, readIds, acquisition: this.#acquisition(start) }; this.current(); return copy(result);
