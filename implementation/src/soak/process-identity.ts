@@ -1,4 +1,4 @@
-/** Current Linux process identity only. Not a lock, a stale-owner reclaimer or a submission permit. */
+/** Linux process observations. Not a lock, a stale-owner reclaimer, supervisor grant or submission permit. */
 import { randomUUID } from "node:crypto";
 import { closeSync, constants, openSync, readlinkSync, readSync } from "node:fs";
 import { boundedCanonicalJson } from "./contracts.ts";
@@ -52,4 +52,32 @@ export function assertCurrentProcessIdentity(expected: ProcessIdentity): void {
   let detached: string;
   try { detached = boundedCanonicalJson(expected); } catch { return fail(); }
   if (detached !== boundedCanonicalJson(currentProcessIdentity())) fail();
+}
+
+/** Kernel-readable fields only. An application processRunId still requires an authenticated launch channel. */
+export type KernelProcessIdentity = Readonly<Pick<ProcessIdentity, "pid" | "startIdentity" | "bootId">>;
+
+/** Read a live local process twice to detect disappearance/PID reuse during acquisition.
+ * This grants no lock, supervisor identity, lease, handoff or send authority. */
+export function kernelProcessIdentity(pid: number): KernelProcessIdentity {
+  const unavailable = (): never => { throw Error("soak ownership: kernel-process-identity-unverified"); };
+  try {
+    if (process.platform !== "linux" || !Number.isSafeInteger(pid) || pid <= 0 || Object.is(pid, -0) ||
+      readlinkSync("/proc/self") !== String(process.pid)) return unavailable();
+    const boot = () => { const value = smallKernelFile("/proc/sys/kernel/random/boot_id").trim();
+      if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(value)) return unavailable(); return value; };
+    const read = () => { const stat = smallKernelFile(`/proc/${pid}/stat`), state = stat.slice(stat.lastIndexOf(")") + 1).trim().split(/\s+/)[0];
+      if (!state || ["Z", "X", "x"].includes(state)) return unavailable(); return startOf(stat, pid); };
+    const bootId = boot(), startIdentity = read();
+    if (read() !== startIdentity || boot() !== bootId) return unavailable();
+    return Object.freeze({ pid, startIdentity, bootId });
+  } catch { return unavailable(); }
+}
+
+/** Match kernel fields exactly; never treat a caller's processRunId as a kernel-authenticated token. */
+export function assertKernelProcessIdentity(expected: KernelProcessIdentity): void {
+  try {
+    if (boundedCanonicalJson(expected) === boundedCanonicalJson(kernelProcessIdentity(expected.pid))) return;
+  } catch { /* Fixed diagnostic: no arbitrary input or proc content escapes. */ }
+  throw Error("soak ownership: kernel-process-identity-unverified");
 }
