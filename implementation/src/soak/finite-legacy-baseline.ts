@@ -54,6 +54,18 @@ const bindings = (o: LegacyBaselineOptions) => boundedCanonicalJson({ history: o
   baseUrl: o.base.url, hyperUrl: o.hyperEvm.url, basePolicy: o.basePolicy, hlPolicy: o.hlPolicy, maxAcquisitionMs: o.maxAcquisitionMs });
 const owners = new WeakMap<FiniteLegacyBaselineSource, { current(): void; pins: string; retirement: FiniteLegacyRetirementSource; ref: Artifact }>();
 
+/** Pure version/scope compatibility only. Does not authenticate a source, artifact or current fact. */
+export function validateLegacyBaselineRetirementProfile(history: LegacyRetirementObservation, ref: Artifact): void {
+  check(ref.kind === "finite-legacy-retirement-artifact.v2" && history.kind === "finite-legacy-retirement.v2" && history.protocolProfile === "base-hypercore-cctp-v2-simple-forward.v2");
+  for (const route of history.routes) {
+    const n = route.nonceObservation; check(n && n.value === 1 && Number.isSafeInteger(n.readId) && n.readId > 0 && route.historicalStatus === "canonical-message-received-supported-route");
+    if (route.direction === "toHyperCore") check(n.kind === "latest-state-cross-check.v1" && n.chainId === 999 && n.requestedBlockTag === "latest" &&
+      Object.keys(n).sort().join(",") === "chainId,kind,readId,requestedBlockTag,value");
+    else check(route.direction === "fromHyperCore" && n.kind === "canonical-block-state.v1" && n.chainId === 8453 && n.requestedBlockHash === history.checkpoints.base.hash && n.requireCanonical === true &&
+      Object.keys(n).sort().join(",") === "chainId,kind,readId,requestedBlockHash,requireCanonical,value");
+  }
+}
+
 function retire(history: LegacyRetirementObservation, base: BaseCashNonceObservation, hyper: HyperFrontierObservation, core: CoreFrontierObservation): RetiredActions {
   const snapshot = history.history.snapshot, nonce = BigInt(base.nonceUnits), coreTime = core.block.blockTimeMs;
   const baseKeys = snapshot.evmKeys.map(k => { check(nonce > BigInt(k.nonce)); return { hash: k.hash, nonce: k.nonce, observedNonce: base.nonceUnits, reason: "canonical-account-nonce-advanced" as const }; });
@@ -62,7 +74,12 @@ function retire(history: LegacyRetirementObservation, base: BaseCashNonceObserva
   const actionable = snapshot.bridges.filter(b => b.hasActionableMaterial); check(actionable.length === history.routes.length);
   const bridges = actionable.map(b => {
     const matches = history.routes.filter(r => r.file === b.file && r.id === b.id); check(matches.length === 1); const route = matches[0]!;
-    check(route.consumed.value === 1 && route.historicalStatus === "message-consumed-supported-route");
+    check(route.nonceObservation.value === 1 && route.historicalStatus === "canonical-message-received-supported-route");
+    const observed = route.nonceObservation;
+    if (route.direction === "toHyperCore") check(observed.kind === "latest-state-cross-check.v1" && observed.chainId === 999 && observed.requestedBlockTag === "latest" &&
+      Object.keys(observed).sort().join(",") === "chainId,kind,readId,requestedBlockTag,value");
+    else check(observed.kind === "canonical-block-state.v1" && observed.chainId === 8453 && observed.requestedBlockHash === history.checkpoints.base.hash && observed.requireCanonical === true &&
+      Object.keys(observed).sort().join(",") === "chainId,kind,readId,requestedBlockHash,requireCanonical,value");
     if (route.direction === "toHyperCore") { check(route.depositAction && BigInt(hyper.currentBlock.number) > BigInt(route.depositAction.processingBlock.number));
       return { file: b.file, id: b.id, direction: route.direction, reason: "later-evm-processing-height" as const,
         messageNonce: route.messageNonce, originalProcessingHeight: route.depositAction!.processingBlock.number };
@@ -100,6 +117,7 @@ export class FiniteLegacyBaselineSource {
       this.#o = o; this.#pins = bindings(o); this.#context = copy(o.context); this.#input = copy(o.history);
       this.#retirement = o.retirement; this.#retirementRef = o.retirementRef;
       assertFiniteLegacyRetirementSource(this.#retirement, this.#context, this.#input); this.#history = this.#retirement.resolve(this.#retirementRef);
+      validateLegacyBaselineRetirementProfile(this.#history, this.#retirementRef);
       this.#bp = checkedBaseFundingPolicy(o.basePolicy); this.#hp = validateHlAccountPolicy(o.hlPolicy);
       const account = this.#input.identity.evmAccount.toLowerCase();
       check(this.#bp.owner.toLowerCase() === account && this.#hp.account.toLowerCase() === account && this.#hp.network === "mainnet" &&

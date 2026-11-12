@@ -17,8 +17,8 @@ export interface LegacyRetirementOptions {
   base: NativeCostRpc; hyperEvm: NativeCostRpc; irisDispatch?: typeof fetch;
 }
 export interface LegacyRetirementObservation {
-  kind: "finite-legacy-retirement.v1"; authority: false; context: Readonly<LegacyRetirementContext>; contextSha256: string;
-  protocolProfile: "base-hypercore-cctp-v2-simple-forward.v1";
+  kind: "finite-legacy-retirement.v2"; authority: false; context: Readonly<LegacyRetirementContext>; contextSha256: string;
+  protocolProfile: "base-hypercore-cctp-v2-simple-forward.v2";
   history: { snapshot: LegacyHistorySnapshot; snapshotSha256: string };
   acquisition: { processIdentity: ProcessIdentity; startedAtUtcMs: number; completedAtUtcMs: number; startedAtMonotonicNs: string;
     completedAtMonotonicNs: string; deadlineUtcMs: number; deadlineMonotonicNs: string; requestCount: number; responseBytes: number };
@@ -134,17 +134,17 @@ export class FiniteLegacyRetirementSource {
       const routes = await collectRetirementRoutes(reads, history); reads.current(); const acquisition = reads.snapshot();
       const { reads: rawReads, ...timing } = acquisition;
       const historyJson = legacyEvidenceJson(history);
-      const value: LegacyRetirementObservation = { kind: "finite-legacy-retirement.v1", authority: false, context: this.#context,
-        contextSha256: byteHash(this.#contextJson), protocolProfile: "base-hypercore-cctp-v2-simple-forward.v1", history: { snapshot: history, snapshotSha256: byteHash(historyJson) },
+      const value: LegacyRetirementObservation = { kind: "finite-legacy-retirement.v2", authority: false, context: this.#context,
+        contextSha256: byteHash(this.#contextJson), protocolProfile: "base-hypercore-cctp-v2-simple-forward.v2", history: { snapshot: history, snapshotSha256: byteHash(historyJson) },
         acquisition: { ...timing, processIdentity: this.#process, completedAtUtcMs: Date.now(), completedAtMonotonicNs: String(process.hrtime.bigint()) },
         ...routes, reads: rawReads, attribution: { historicExecutionCosts: "not-reconstructed", historicalCreditSuccess: "not-proved",
           pendingCoreProcessing: "requires-fresh-S2b-boundary", currentReplayFlatnessAndEquity: "not-proved", importedFloor: "unchanged" } };
-      const valueJson = legacyEvidenceJson(value), outer = legacyEvidenceJson({ kind: "finite-legacy-retirement-artifact.v1", valueJson }, LEGACY_ARTIFACT_BYTES - 1);
+      const valueJson = legacyEvidenceJson(value), outer = legacyEvidenceJson({ kind: "finite-legacy-retirement-artifact.v2", valueJson }, LEGACY_ARTIFACT_BYTES - 1);
       reads.current(); const result = publishRetirementBytes(this.#directory, Buffer.from(outer + "\n"), () => reads!.current());
       reads.current(); const before = lstatSync(result.path, { bigint: true }), disk = readExactFileWithIdentity(result.path, LEGACY_ARTIFACT_BYTES);
       const named = lstatSync(result.path, { bigint: true });
       check(byteHash(disk.bytes) === result.sha256 && statToken(before) === statToken(named) && same(physical(named), disk.identity) && same(disk.identity, result.identity) && Number(named.size) === disk.bytes.length); reads.current();
-      const ref = Object.freeze({ path: result.path, sha256: result.sha256, kind: "finite-legacy-retirement-artifact.v1" });
+      const ref = Object.freeze({ path: result.path, sha256: result.sha256, kind: "finite-legacy-retirement-artifact.v2" });
       this.#artifactToken = statToken(named); this.#artifactIdentity = disk.identity; this.#artifactBytes = disk.bytes.length; this.#value = freeze(value); this.#ref = ref;
       // No await between the final original-window seal and making the exact ref observable.
       reads.current(); this.#namedArtifact(); return ref;

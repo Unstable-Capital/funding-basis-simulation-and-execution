@@ -23,7 +23,7 @@ const walletAbi = parseAbi(["event Transfer(address indexed from, address indexe
   "event NewCoreAccountFeeApplied(address indexed coreRecipient, uint64 newCoreAccountFee, uint256 evmDepositAmount, uint64 coreSentAmount)"]);
 const writerAbi = parseAbi(["event RawAction(address indexed user, bytes data)"]);
 const actionTypes = [{ type: "address" }, { type: "address" }, { type: "uint32" }, { type: "uint32" }, { type: "uint64" }, { type: "uint64" }] as const;
-export interface RetirementBlock { chainId: 8453 | 999; number: string; hash: Hex; timestampSeconds: string; readId: number }
+export interface RetirementBlock { chainId: 8453 | 999; number: string; hash: Hex; timestampSeconds: string; readId: number; heightReadId?: number }
 export interface RetirementCheckpoint extends RetirementBlock { closingReadId: number }
 type Bridge = LegacyHistorySnapshot["bridges"][number];
 interface Receipt { block: RetirementBlock; receiptReadId: number; value: Record<string, any>; logs: Record<string, any>[] }
@@ -34,22 +34,27 @@ export interface RetirementRoute {
   source: { block: RetirementBlock; readIds: number[]; signedKeyRefs?: LegacyHistorySnapshot["evmKeys"][number]["refs"]; exactSystemCall?: SystemTx };
   iris: { readId: number; messageSha256: string; attestationSha256: string };
   destination: { block: RetirementBlock; receiptReadId: number; messageReceivedLogIndex: string };
-  consumed: { checkpointChainId: 8453 | 999; readId: number; value: 1 };
+  nonceObservation: { kind: "canonical-block-state.v1"; chainId: 8453; readId: number; requestedBlockHash: Hex; requireCanonical: true; value: 1 } |
+    { kind: "latest-state-cross-check.v1"; chainId: 999; readId: number; requestedBlockTag: "latest"; value: 1 };
   depositAction?: { transferLogIndices: [string, string]; rawActionLogIndex: string; sendAssetLogIndex: string;
     recipient: Address; subAccount: Address; sourceDex: 4294967295; destinationDex: 0; token: "0"; amountUnits: string; processingBlock: RetirementBlock };
-  historicalStatus: "message-consumed-supported-route";
+  historicalStatus: "canonical-message-received-supported-route";
 }
 export async function retirementHeader(reads: RetirementReads, chainId: 8453 | 999, selector: string, byHash = false) {
   try {
+    let heightReadId: number | undefined;
+    if (chainId === 999 && selector === "latest" && !byHash) {
+      const height = await reads.rpc(999, "eth_blockNumber", []); selector = toHex(quantity(height.value)); heightReadId = height.readId;
+    }
     const r = await reads.rpc(chainId, byHash ? "eth_getBlockByHash" : "eth_getBlockByNumber", [selector, false]), h = object(r.value);
     const number = quantity(h.number), timestamp = quantity(h.timestamp), bh = hash(h.hash);
     check(timestamp * 1000n <= BigInt(Date.now()) && timestamp > 0n && Array.isArray(h.transactions) && h.transactions.length <= 100000);
     const transactions: Hex[] = h.transactions.map(hash); check(new Set(transactions).size === transactions.length);
     if (byHash) check(bh === hash(selector)); else if (selector !== "latest") check(number === quantity(selector));
-    return { block: { chainId, number: String(number), hash: bh, timestampSeconds: String(timestamp), readId: r.readId } as RetirementBlock, transactions };
+    return { block: { chainId, number: String(number), hash: bh, timestampSeconds: String(timestamp), readId: r.readId, ...(heightReadId !== undefined && { heightReadId }) } as RetirementBlock, transactions };
   } catch { reads.fail(); throw Error("finite-legacy-retirement: route-unproved"); }
 }
-const equivalent = (a: RetirementBlock, b: RetirementBlock) => same({ ...a, readId: 0 }, { ...b, readId: 0 });
+const equivalent = (a: RetirementBlock, b: RetirementBlock) => a.chainId === b.chainId && a.number === b.number && a.hash === b.hash && a.timestampSeconds === b.timestampSeconds;
 async function canonical(reads: RetirementReads, block: RetirementBlock, txHash?: Hex) {
   try {
     const h = await retirementHeader(reads, block.chainId, toHex(BigInt(block.number)));
@@ -173,7 +178,7 @@ export async function collectRetirementRoutes(reads: RetirementReads, history: L
     const actionable = history.bridges.filter(b => b.hasActionableMaterial); check(actionable.length <= 64);
     for (const chain of [8453, 999] as const) check(quantity((await reads.rpc(chain, "eth_chainId", [])).value) === BigInt(chain));
     const owner = history.identity.evmAccount, sourceHashes = new Set<string>(), messageIds = new Set<string>();
-    const routes = await orderedRoutes(reads, actionable, async (b): Promise<RetirementRoute> => {
+    const drafts = await orderedRoutes(reads, actionable, async (b): Promise<Omit<RetirementRoute, "nonceObservation">> => {
       try {
       const d = fields(b), deposit = d.direction === "toHyperCore", amount = uint(d.amount), fee = uint(d.fee), sourceHash = hash(d.sourceTx);
       check(amount > 0n && fee < amount && !sourceHashes.has(`${deposit}:${sourceHash}`)); sourceHashes.add(`${deposit}:${sourceHash}`);
@@ -197,19 +202,22 @@ export async function collectRetirementRoutes(reads: RetirementReads, history: L
         direction: deposit ? "toHyperCore" : "fromHyperCore", sourceHash, destinationHash, messageNonce: m.nonce, amountUnits: String(amount), maxFeeUnits: String(m.body.maxFee), feeExecutedUnits: String(m.body.feeExecuted),
         source, iris: { readId: iris.readId, messageSha256: byteHash(message), attestationSha256: byteHash(attestation) },
         destination: { block: destination.block, receiptReadId: destination.receiptReadId, messageReceivedLogIndex: received.index },
-        consumed: { checkpointChainId: deposit ? 999 : 8453, readId: 0, value: 1 }, ...(action && { depositAction: action }),
-        historicalStatus: "message-consumed-supported-route" };
+        ...(action && { depositAction: action }),
+        historicalStatus: "canonical-message-received-supported-route" };
       } catch { reads.fail(); throw Error("finite-legacy-retirement: route-unproved"); }
     });
     // Select both checkpoints before the final canonical pass. No later head can retroactively authorize that pass.
     const base = (await retirementHeader(reads, 8453, "latest")).block, hyperEvm = (await retirementHeader(reads, 999, "latest")).block;
-    await orderedRoutes(reads, routes, async route => {
+    const routes = await orderedRoutes(reads, drafts, async (route): Promise<RetirementRoute> => {
       try {
       for (const block of [route.source.block, route.destination.block]) check(BigInt(block.number) <= BigInt((block.chainId === 8453 ? base : hyperEvm).number));
       const cp = route.destination.block.chainId === 8453 ? base : hyperEvm;
       const used = await reads.rpc(cp.chainId, "eth_call", [{ to: cp.chainId === 8453 ? a.evm.messageTransmitter : a.hyperEvm.messageTransmitter,
-        data: encodeFunctionData({ abi: messageTransmitterV2Abi, functionName: "usedNonces", args: [route.messageNonce] }) }, { blockHash: cp.hash, requireCanonical: true }]);
-      check(hex(used.value, 66) === toHex(1n, { size: 32 })); route.consumed.readId = used.readId;
+        data: encodeFunctionData({ abi: messageTransmitterV2Abi, functionName: "usedNonces", args: [route.messageNonce] }) }, cp.chainId === 8453 ? { blockHash: cp.hash, requireCanonical: true } : "latest"]);
+      check(hex(used.value, 66) === toHex(1n, { size: 32 }));
+      const nonceObservation: RetirementRoute["nonceObservation"] = cp.chainId === 8453 ?
+        { kind: "canonical-block-state.v1", chainId: 8453, readId: used.readId, requestedBlockHash: cp.hash, requireCanonical: true, value: 1 } :
+        { kind: "latest-state-cross-check.v1", chainId: 999, readId: used.readId, requestedBlockTag: "latest", value: 1 };
       await canonical(reads, route.source.block, route.direction === "toHyperCore" ? route.sourceHash : undefined);
       if (route.source.exactSystemCall) {
         const s = await reads.rpc(999, "eth_getSystemTxsByBlockHash", [route.source.block.hash]);
@@ -219,6 +227,7 @@ export async function collectRetirementRoutes(reads: RetirementReads, history: L
         check(same(tx, original));
       }
       await canonical(reads, route.destination.block, route.destinationHash);
+      return { ...route, nonceObservation };
       } catch { reads.fail(); throw Error("finite-legacy-retirement: route-unproved"); }
     });
     const baseClose = await canonical(reads, base), hyperClose = await canonical(reads, hyperEvm);

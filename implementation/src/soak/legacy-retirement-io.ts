@@ -9,7 +9,7 @@ import { byteHash, directoryFd, physical, readExactFileWithIdentity, writeComple
 
 export const LEGACY_ARTIFACT_BYTES = 128 << 20;
 const check = (ok: unknown): void => { if (!ok) throw Error("finite-legacy-retirement: source-unavailable"); };
-const methods = new Set(["eth_chainId", "eth_getBlockByNumber", "eth_getBlockByHash", "eth_getTransactionReceipt", "eth_getSystemTxsByBlockHash", "eth_call"]);
+const methods = new Set(["eth_chainId", "eth_blockNumber", "eth_getBlockByNumber", "eth_getBlockByHash", "eth_getTransactionReceipt", "eth_getSystemTxsByBlockHash", "eth_call"]);
 export interface RetirementRead {
   id: number; source: "base" | "hyperEvm" | "iris"; methodOrPath: string; requestJson: string;
   responseText: string; responseSha256: string; responseBytes: number;
@@ -46,7 +46,7 @@ export class RetirementReads {
     requestCount: this.#requests, responseBytes: this.#bytes, reads: structuredClone(this.#records) }; }
   async rpc(chainId: 8453 | 999, method: string, params: unknown[]): Promise<{ value: any; readId: number }> {
     try {
-    check(methods.has(method) && (chainId === 8453 || chainId === 999) && (method !== "eth_getSystemTxsByBlockHash" || chainId === 999));
+    check(methods.has(method) && (chainId === 8453 || chainId === 999) && (!["eth_getSystemTxsByBlockHash", "eth_blockNumber"].includes(method) || chainId === 999));
     const rpc = chainId === 8453 ? this.#base : this.#hyper;
     return await this.#request(chainId === 8453 ? "base" : "hyperEvm", rpc.url, method, rpc.dispatch!, id => ({ method: "POST", headers: { "content-type": "application/json" },
       body: JSON.stringify({ jsonrpc: "2.0", id, method, params }) }));
