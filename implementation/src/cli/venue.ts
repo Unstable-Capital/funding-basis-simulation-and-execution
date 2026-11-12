@@ -2,10 +2,16 @@ import { generatePrivateKey as generateDisposableKey, privateKeyToAccount as dis
 import { engineVenue, type EngineVenue } from "./engine-venue.ts";
 import { assertFinitePlanReservationsOwnership, type FinitePlanReservationOptions, type FinitePlanReservations } from "../soak/finite-stage-groups.ts";
 import { assertFiniteEvmRegistrarOwnership, type FiniteEvmRegistrar } from "../soak/finite-evm-registrar.ts";
-import { assertFiniteHlRegistrarOwnership, type FiniteHlRegistrar } from "../soak/finite-hl-registrar.ts";
+import { assertFiniteHlRegistrarOwnership, FiniteHlRegistrar } from "../soak/finite-hl-registrar.ts";
 import { finiteEngineEvmAdmission } from "../soak/engine-evm-admission.ts";
 import { assertFiniteSession } from "../soak/finite-storage.ts";
-import { byteHash, readExactFile } from "../soak/finite-storage-io.ts";
+import { byteHash, readExactFile, equal, fileFloor } from "../soak/finite-storage-io.ts";
+import { LifecycleController } from "../soak/lifecycle.ts";
+import { parseUtc } from "../soak/primitives.ts";
+import { chainScope, journaledBlock, type BaseReadCapture, type BaseReading, type HlReading } from "../exec/snapshot.ts";
+import { NO_STAGED } from "../engine/episode.ts";
+import type { EngineSnapshot, ReadFresh } from "../engine/types.ts";
+import type { HlAccountObservation } from "../soak/hl-account-source.ts";
 import { preparedBasePolicySchema, type PreparedBasePolicy } from "../soak/prepared-base-checks.ts";
 import { checkedBaseFundingPolicy } from "../soak/base-funding-state.ts";
 import { configHash, NO_FAULTS, episodeEntrySchema } from "../engine/types.ts";
@@ -422,13 +428,48 @@ export interface FiniteEngineOptions {
   registration: FinitePlanReservationOptions; groups: FinitePlanReservations; base: FiniteEvmRegistrar; hl: FiniteHlRegistrar;
   signer: PrivateKeyAccount; executor: Address; executorBlock?: bigint; alerter?: Alerter;
 }
+type FiniteReaderOwners = Pick<FiniteEngineOptions, "registration" | "groups" | "base" | "hl">;
+/** Finite callers get operations and diagnostics, never the mutable transport/source dependency graph. */
+export type FiniteEngineVenue = Pick<EngineVenue, "engine" | "mode" | "config" | "configHash" | "market" | "targets" | "journal" | "readRaw" | "readFresh" | "hooks">;
+export interface FiniteSafetyReadReceipt {
+  kind: "finite-engine-safety-read.v1";
+  /** Past acquired observations only: never enrollment, accounting, flat-proof or dispatch authority. */
+  snapshot: EngineSnapshot; base: BaseReadCapture; hl: Readonly<HlAccountObservation>;
+  startedAtUtcMs: number; completedAtUtcMs: number; notAfterUtcMs: number;
+  startedAtMonotonicNs: string; completedAtMonotonicNs: string; notAfterMonotonicNs: string;
+  bootId: string; freshTwoVenueReadAt: string;
+}
+export interface FiniteSafetyReader {
+  read(input: { notAfterUtcMs: number; signal?: AbortSignal }): Promise<Readonly<FiniteSafetyReadReceipt>>;
+  assertCurrent(receipt: Readonly<FiniteSafetyReadReceipt>): void;
+}
+const finiteReaders = new WeakMap<FiniteEngineVenue, { owners: FiniteReaderOwners; assertOwned(): void; reader: FiniteSafetyReader }>();
+const safetyReaders = new WeakMap<FiniteSafetyReader, () => void>();
+/** Only the actual finite builder can mint this source; structural venue/reader objects are not accepted. */
+export function captureFiniteSafetyReader(engine: FiniteEngineVenue, owners: FiniteReaderOwners): FiniteSafetyReader {
+  const entry = finiteReaders.get(engine);
+  if (!entry || entry.owners.registration !== owners.registration || entry.owners.groups !== owners.groups ||
+    entry.owners.base !== owners.base || entry.owners.hl !== owners.hl) throw new SubmissionDeniedError("verification-failed");
+  entry.assertOwned(); return entry.reader;
+}
+export function assertFiniteSafetyReader(reader: FiniteSafetyReader): void {
+  const owned = safetyReaders.get(reader); if (!owned) throw new SubmissionDeniedError("verification-failed"); owned();
+}
 
 /** Explicit first-profile composition: one finite owner for both legs, no bridge or convenience-send path.
  * Enrollment, supervision, source reports and completion are the caller's separate required lifecycle. */
-export async function buildFiniteEngine(ctx: Context, input: FiniteEngineOptions): Promise<EngineVenue> {
+export async function buildFiniteEngine(ctx: Context, input: FiniteEngineOptions): Promise<FiniteEngineVenue> {
   const check = (ok: unknown): void => { if (!ok) throw new SubmissionDeniedError("verification-failed"); };
   const original = input.registration, registration = { ...original, rpc: { ...original.rpc }, nativePolicy: structuredClone(original.nativePolicy) };
   const { session, lifecycle } = registration, { groups, base, hl, signer, executor, executorBlock, alerter } = input;
+  let occupied = false;
+  const enterOperation = () => { check(!occupied); occupied = true; let released = false;
+    return () => { check(!released); released = true; occupied = false; }; };
+  let capture: { bases: Map<BaseReading, BaseReadCapture>; snapshot?: EngineSnapshot; base?: BaseReading; hl?: HlReading } | undefined;
+  const observeBase = (value: BaseReadCapture) => { capture?.bases.set(value.reading, freeze(structuredClone(value))); };
+  const observeSnapshot = (snapshot: EngineSnapshot, base: BaseReading, hl: HlReading) => {
+    if (capture) { check(!capture.snapshot); Object.assign(capture, { snapshot, base, hl }); }
+  };
   assertFiniteSession(session);
   const config = structuredClone(ctx.config), selected = selectMarket(config), env = { ...ctx.env }, endpoints = ctx.chain.healthy.map(e => e.url);
   const owned = () => {
@@ -474,10 +515,120 @@ export async function buildFiniteEngine(ctx: Context, input: FiniteEngineOptions
     chain: { wallet: liveWallet(captured, signer), sendRaw, reader: createPinnedReader(endpoints, 8453, { floor: captured.chain.floor }),
       floor: captured.chain.floor, route: { chain: "base", network: "mainnet" } } };
   const result = await engineVenue(captured, venue, { journal: session.journal, config, groupAdmission: groups.groupAdmission, prepareEvm: base.prepareEvm,
-    faults: NO_FAULTS, alerter: alerter ?? createAlerter(ctx.log) });
+    faults: NO_FAULTS, alerter: alerter ?? createAlerter(ctx.log), enterOperation, observeBase, observeSnapshot });
   owned(); assertFiniteHlRegistrarOwnership(hl, session, lifecycle, groups, base, result.targets); noBridge();
   check(configHash(result.config) === manifest.build.configSha256 && byteHash(readExactFile(policyRef!.path, 64 << 10)) === policyRef!.sha256);
-  return result;
+  const actualEngine = result.engine;
+  result.engine = Object.freeze({ tick: actualEngine.tick.bind(actualEngine), reconcile: actualEngine.reconcile.bind(actualEngine),
+    prepareFlat: actualEngine.prepareFlat.bind(actualEngine) });
+  const originalRaw = result.readRaw, originalFresh = result.readFresh, originalEngine = result.engine;
+  const engineMethods = { tick: originalEngine.tick, reconcile: originalEngine.reconcile, prepareFlat: originalEngine.prepareFlat };
+  const baseReadMethod = result.reads.read, hlReadMethod = result.hl.readForPreparation;
+  const guarded = (fn: ReadFresh): ReadFresh => async options => { const release = enterOperation(); try { return await fn(options); } finally { release(); } };
+  result.readRaw = guarded(originalRaw); result.readFresh = guarded(originalFresh);
+  const raw = result.readRaw, fresh = result.readFresh;
+  Object.freeze(result);
+  const facade: FiniteEngineVenue = Object.freeze({ engine: result.engine, mode: result.mode, configHash: result.configHash,
+    config: freeze(structuredClone(result.config)), market: freeze(structuredClone(result.market)), targets: freeze(structuredClone(result.targets)),
+    journal: result.journal, readRaw: raw, readFresh: fresh, hooks: result.hooks });
+  const evidenceClock = LifecycleController.prototype.evidenceClock.bind(lifecycle);
+  const resolveHl = FiniteHlRegistrar.prototype.resolveAccountReading.bind(hl);
+  const hlReadPolicy = FiniteHlRegistrar.prototype.accountReadPolicy.call(hl);
+  const revoke = groups.revoke.bind(groups);
+  const sealDependencies = () => {
+    owned(); check(result.engine === originalEngine && result.readRaw === raw && result.readFresh === fresh &&
+      result.reads.read === baseReadMethod && result.hl.readForPreparation === hlReadMethod &&
+      originalEngine.tick === engineMethods.tick && originalEngine.reconcile === engineMethods.reconcile && originalEngine.prepareFlat === engineMethods.prepareFlat &&
+      configHash(result.config) === manifest.build.configSha256 && byteHash(readExactFile(policyRef!.path, 64 << 10)) === policyRef!.sha256);
+  };
+  const assertOwned = () => { owned(); noBridge(); sealDependencies(); };
+  const heads = () => ({ journal: session.journal.finiteSnapshot(session), ledger: session.ledger.verifiedProjection().head,
+    lifecycle: lifecycle.snapshot(), store: session.store.finiteSnapshot(session) });
+  type Seal = { heads: ReturnType<typeof heads>; hl: HlReading; bootUntil: bigint; lastUtc: number; lastBoot: bigint };
+  const receipts = new WeakMap<object, Seal>();
+  const current = (receipt: Readonly<FiniteSafetyReadReceipt>) => {
+    const seal = receipts.get(receipt); check(seal); if (!seal) return;
+    assertOwned(); resolveHl(seal.hl);
+    const timeCurrent = () => {
+      const clock = evidenceClock(), utc = Date.now(), hr = process.hrtime.bigint(), boot = BigInt(clock.monotonicNs);
+      check(Number.isSafeInteger(utc) && utc >= seal.lastUtc && utc < receipt.notAfterUtcMs && clock.bootId === receipt.bootId &&
+        parseUtc(clock.utc) >= receipt.completedAtUtcMs && parseUtc(clock.utc) < receipt.notAfterUtcMs && boot >= seal.lastBoot && boot < seal.bootUntil &&
+        hr >= BigInt(receipt.completedAtMonotonicNs) && hr < BigInt(receipt.notAfterMonotonicNs));
+      seal.lastUtc = utc; seal.lastBoot = boot;
+    };
+    timeCurrent();
+    const now = heads();
+    check(now.ledger.eventSeq >= seal.heads.ledger.eventSeq && now.lifecycle.state.stageId === manifest.stageId);
+    fileFloor(session.paths().journal, 64 << 20, seal.heads.journal.floor);
+    fileFloor(`${session.paths().lifecycle}/events.ndjson`, 2 * 1024 ** 3, seal.heads.store.floor);
+    const prior = session.ledger.verifiedProjection().projection.events[seal.heads.ledger.eventSeq - 1];
+    check(seal.heads.ledger.eventSeq === 0 || prior?.eventSha256 === seal.heads.ledger.eventSha256);
+    resolveHl(seal.hl); timeCurrent(); sealDependencies();
+    session.ledger.assertCurrentHead(session, now.ledger); session.store.assertCurrent(session, now.lifecycle);
+    check(equal(now.journal, session.journal.finiteSnapshot(session)) && process.hrtime.bigint() < BigInt(receipt.notAfterMonotonicNs));
+  };
+  const reader: FiniteSafetyReader = Object.freeze({
+    assertCurrent: current,
+    async read(input: { notAfterUtcMs: number; signal?: AbortSignal }): Promise<Readonly<FiniteSafetyReadReceipt>> {
+      const requested = input.notAfterUtcMs, signal = input.signal;
+      assertOwned(); const release = enterOperation();
+      let failed = false, timer: ReturnType<typeof setTimeout> | undefined, rejectAbort!: (error: Error) => void;
+      const abort = () => { failed = true; revoke(); rejectAbort?.(new SubmissionDeniedError("verification-failed")); };
+      const aborted = new Promise<never>((_, reject) => { rejectAbort = reject; }); void aborted.catch(() => {});
+      const token = { bases: new Map<BaseReading, BaseReadCapture>() } as NonNullable<typeof capture>; capture = token;
+      const work = (async () => {
+        const start = Date.now(), hr = process.hrtime.bigint(), clock = evidenceClock(), before = heads();
+        const until = Math.min(requested, start + Math.min(manifest.maxAccountingAgeSeconds * 1000,
+          registration.nativePolicy.maxAcquisitionMs, registration.nativePolicy.validityMs, groups.groupAdmission.maxSnapshotAgeMs,
+          hlReadPolicy.maxAcquisitionMs, hlReadPolicy.maxObservationAgeMs));
+        check(Number.isSafeInteger(requested) && Number.isSafeInteger(start) && Number.isSafeInteger(until) && until > start &&
+          (!signal || signal instanceof AbortSignal) && !signal?.aborted && parseUtc(clock.utc) >= start && parseUtc(clock.utc) <= Date.now());
+        const clockNow = evidenceClock(), remaining = Math.min(until - Date.now(),
+          Number(hr + BigInt(until - start) * 1000000n - process.hrtime.bigint()) / 1000000,
+          Number(BigInt(clock.monotonicNs) + BigInt(until - parseUtc(clock.utc)) * 1000000n - BigInt(clockNow.monotonicNs)) / 1000000);
+        check(clockNow.bootId === clock.bootId && parseUtc(clockNow.utc) >= parseUtc(clock.utc) && remaining >= 1);
+        timer = setTimeout(abort, Math.floor(remaining)); signal?.addEventListener("abort", abort, { once: true });
+        const floor = Math.max(journaledBlock(session.journal, chainScope(config)) ?? 0, Number(captured.chain.floor.block));
+        check(Number.isSafeInteger(floor) && floor >= 0);
+        const snapshot = await originalRaw({ staged: { ...NO_STAGED }, ...(floor > 0 && { minBlock: floor }) });
+        check(!failed && token.snapshot === snapshot && token.base && token.hl && Object.keys(snapshot.down).length === 0 &&
+          snapshot.inFlight.length === 0 && !snapshot.policy.inFlight && snapshot.staged.chainUsd === 0 && snapshot.staged.hlUsd === 0);
+        const baseRead = token.bases.get(token.base!); check(baseRead && configHash(baseRead.reading) === configHash(token.base) && baseRead.reading.block >= floor &&
+          baseRead.header.number === BigInt(baseRead.reading.block) && /^0x[0-9a-fA-F]{64}$/.test(baseRead.header.hash ?? ""));
+        const account = resolveHl(token.hl!), end = Date.now(), endHr = process.hrtime.bigint(), endClock = evidenceClock();
+        const sourceStart = Math.min(baseRead!.startedAtUtcMs, account.startedAtUtcMs), finalUntil = Math.min(until, account.notAfterUtcMs,
+          Number(baseRead!.header.timestamp) * 1000 + Math.min(selected.chain.maxHeadAgeSeconds * 1000, registration.nativePolicy.maxHeadAgeMs));
+        const finalHr = [hr + BigInt(finalUntil - start) * 1000000n, BigInt(account.notAfterMonotonicNs)].reduce((a, b) => a < b ? a : b);
+        check(!failed && sourceStart >= start && baseRead!.completedAtUtcMs >= baseRead!.startedAtUtcMs && baseRead!.completedAtUtcMs <= end &&
+          BigInt(baseRead!.startedAtMonotonicNs) >= hr && BigInt(baseRead!.completedAtMonotonicNs) >= BigInt(baseRead!.startedAtMonotonicNs) &&
+          BigInt(baseRead!.completedAtMonotonicNs) <= endHr && account.completedAtUtcMs <= end && end >= start && end < finalUntil &&
+          endHr >= hr && endHr < finalHr && endClock.bootId === clock.bootId && BigInt(endClock.monotonicNs) >= BigInt(clock.monotonicNs) &&
+          parseUtc(endClock.utc) >= parseUtc(clock.utc) && parseUtc(endClock.utc) < finalUntil && Number(baseRead!.header.timestamp) * 1000 <= end);
+        assertOwned(); check(equal(before, heads()));
+        const receipt = freeze(structuredClone({ kind: "finite-engine-safety-read.v1" as const, snapshot, base: baseRead!, hl: account,
+          startedAtUtcMs: start, completedAtUtcMs: end, notAfterUtcMs: finalUntil, startedAtMonotonicNs: String(hr),
+          completedAtMonotonicNs: String(endHr), notAfterMonotonicNs: String(finalHr), bootId: clock.bootId,
+          freshTwoVenueReadAt: new Date(sourceStart).toISOString() }));
+        const bootUntil = [BigInt(clock.monotonicNs) + BigInt(finalUntil - parseUtc(clock.utc)) * 1000000n,
+          BigInt(clock.monotonicNs) + finalHr - hr].reduce((a, b) => a < b ? a : b);
+        receipts.set(receipt, { heads: before, hl: token.hl!, bootUntil,
+          lastUtc: end, lastBoot: BigInt(endClock.monotonicNs) }); current(receipt); return receipt;
+      })().finally(() => { if (capture === token) capture = undefined; release(); });
+      void work.catch(() => {});
+      try {
+        const receipt = await Promise.race([work, aborted]); check(!failed); current(receipt);
+        const before = receipts.get(receipt)!.heads;
+        // The first publication permits no extension, including across the completed Promise boundary.
+        session.ledger.assertCurrentHead(session, before.ledger); session.store.assertCurrent(session, before.lifecycle);
+        check(equal(before.journal, session.journal.finiteSnapshot(session)) && process.hrtime.bigint() < BigInt(receipt.notAfterMonotonicNs));
+        return receipt;
+      } catch { failed = true; revoke(); throw new SubmissionDeniedError("verification-failed"); }
+      finally { clearTimeout(timer); signal?.removeEventListener("abort", abort); }
+    },
+  });
+  const owners = Object.freeze({ registration: original, groups, base, hl });
+  finiteReaders.set(facade, { owners, assertOwned, reader }); safetyReaders.set(reader, assertOwned);
+  return facade;
 }
 
 /** One admission callback for every physical write in a live engine venue, including bridge continuation. */

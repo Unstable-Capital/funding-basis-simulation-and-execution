@@ -128,6 +128,11 @@ export class FiniteHlRegistrar {
     check(session === this.#o.session && lifecycle === this.#o.lifecycle && groups === this.#groups && base === this.#base && (!targets || same(targets, this.#targets)));
     this.#owned();
   }
+  /** Authenticate an actual reading against this registrar's private original source and expiry. */
+  resolveAccountReading(reading: HlReading): Readonly<HlAccountObservation> {
+    this.#owned(); const observation = this.#source.resolve(reading); this.#owned(); return observation;
+  }
+  accountReadPolicy(): Readonly<HlAccountPolicy> { this.#owned(); return this.#source.policy; }
   #now() { return parseUtc(this.#o.lifecycle.dispatchClock().utc); }
   #stage() { const stage = this.#o.session.ledger.verifiedProjection().projection.stages.find(x => x.stageId === this.#o.session.binding().stageId); check(stage); return stage!; }
   #owned() {

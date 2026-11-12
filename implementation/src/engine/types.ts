@@ -855,6 +855,8 @@ export interface EngineDeps {
   sleep(ms: number): Promise<void>;
   /** Optional finite-run reservation gate, awaited before every new action attempt. Never bypasses transport admission. */
   groupAdmission?: GroupAdmission;
+  /** Optional shared owner exclusion. Release only when the underlying Engine operation settles. */
+  enterOperation?: () => () => void;
 }
 
 export interface TickResult {

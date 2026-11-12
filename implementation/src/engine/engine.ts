@@ -272,8 +272,10 @@ class EpisodeEngine implements Engine {
   private groupReadWindow: GroupAdmissionRequest["readWindow"] = null;
   private stale?: string;
   private level?: RecoveryLevel;
+  readonly #enterOperation?: () => () => void;
 
   constructor(private readonly d: EngineDeps, profile?: EngineProfileOptions) {
+    this.#enterOperation = d.enterOperation?.bind(d);
     if (configHash(d.config) !== d.configHash) throw new Error("EngineDeps.configHash is not the hash of EngineDeps.config");
     this.log = new EpisodeLog(d.journal);
     this.market = d.config.markets[d.config.strategy.market]!;
@@ -286,19 +288,20 @@ class EpisodeEngine implements Engine {
     if (profilingEnabled(profile)) this.profile = engineProfiler(profile);
   }
 
-  private async exclusive<T>(operation: () => Promise<T>): Promise<T> {
+  async #exclusive<T>(operation: () => Promise<T>): Promise<T> {
     if (this.operating) throw new Error("engine_operation_in_progress");
+    const release = this.#enterOperation?.();
     this.operating = true;
-    try { return await operation(); } finally { this.operating = false; }
+    try { return await operation(); } finally { this.operating = false; release?.(); }
   }
 
   tick(input: Goal, settlementMode: SettlementMode = "active"): Promise<TickResult> {
     checkSettlementMode(settlementMode);
-    return this.exclusive(() => withTelemetry({ log: this.d.log }, () => this.profile ? this.profile("tick", "tick", "execution", () => this.tickOnce(input, settlementMode)) : this.tickOnce(input, settlementMode)));
+    return this.#exclusive(() => withTelemetry({ log: this.d.log }, () => this.profile ? this.profile("tick", "tick", "execution", () => this.tickOnce(input, settlementMode)) : this.tickOnce(input, settlementMode)));
   }
 
   prepareFlat(): Promise<import("./types.ts").FlatPreparation> {
-    return this.exclusive(async () => {
+    return this.#exclusive(async () => {
       // Inspect the complete inventory before any append. No active settlement, venue callback or budget
       // mutation belongs here: the finite controller stops authority and calls reconcile() separately.
       const episodes = this.log.openIds().map(id => this.log.load(id));
@@ -341,7 +344,7 @@ class EpisodeEngine implements Engine {
       throw new Error("invalid_reconciliation_options");
     const evm = options === undefined ? "observe" : options.evm;
     checkSettlementMode(evm);
-    return this.exclusive(() => withTelemetry({ log: this.d.log }, async () => {
+    return this.#exclusive(() => withTelemetry({ log: this.d.log }, async () => {
       const keys: ReconciliationResult["keys"] = [];
       for (const id of this.log.openIds()) {
         const ep = this.log.load(id);

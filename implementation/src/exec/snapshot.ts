@@ -61,18 +61,28 @@ export interface BaseReading {
 export interface BaseReads {
   read(o?: { minBlock?: number }): Promise<BaseReading>;
 }
+/** Acquisition metadata from the actual number-pinned reader; not a canonical final-flat proof. */
+export interface BaseReadCapture {
+  reading: BaseReading;
+  header: { number: bigint; hash: Hex | null; timestamp: bigint };
+  endpoint: string;
+  startedAtUtcMs: number; completedAtUtcMs: number;
+  startedAtMonotonicNs: string; completedAtMonotonicNs: string;
+}
 
 /**
  * BaseReads over a PinnedReader: Morpho's market, the user's position, the oracle and the IRM rate at one block (the
  * debt accrued to that block's time, as MorphoBlueMarket reads it), the wallet's stablecoins, collateral and ETH, the
  * base fee.
  */
-export function pinnedBaseReads(p: { reader: PinnedReader; market: MarketConfig; user: Address }): BaseReads {
+export function pinnedBaseReads(p: { reader: PinnedReader; market: MarketConfig; user: Address; observe?: (capture: BaseReadCapture) => void }): BaseReads {
   const { market, user } = p;
+  const observe = p.observe;
   const id = market.marketId as Hex;
   return {
     async read({ minBlock } = {}) {
-      const { value } = await p.reader.read(
+      const startedAtUtcMs = Date.now(), startedAtMonotonicNs = String(process.hrtime.bigint());
+      const { value, endpoint } = await p.reader.read(
         async ({ client, blockNumber }) => {
           const at = { blockNumber };
           // A market's parameters never change: they need no pinning.
@@ -87,7 +97,7 @@ export function pinnedBaseReads(p: { reader: PinnedReader; market: MarketConfig;
             hedgeRatio(client, market),
           ]);
           const whole = (x: bigint, decimals: number) => Number(formatUnits(x, decimals));
-          return {
+          const reading = {
             block: Number(blockNumber),
             baseFeeGwei: Number(block.baseFeePerGas ?? 0n) / 1e9,
             position: positionOf(morpho.position!, morpho.totals, morpho.price, params.lltv),
@@ -101,10 +111,13 @@ export function pinnedBaseReads(p: { reader: PinnedReader; market: MarketConfig;
             walletCollateral: collateral,
             walletEth: whole(eth, 18),
           } satisfies BaseReading;
+          return { reading, header: { number: block.number!, hash: block.hash, timestamp: block.timestamp } };
         },
         { minBlock },
       );
-      return value;
+      observe?.({ ...value, endpoint, startedAtUtcMs, startedAtMonotonicNs,
+        completedAtUtcMs: Date.now(), completedAtMonotonicNs: String(process.hrtime.bigint()) });
+      return value.reading;
     },
   };
 }
@@ -442,10 +455,13 @@ export interface ReadFreshDeps {
   sleep?: (ms: number) => Promise<void>;
   /** Pause between Hyperliquid polls; default 1 s. */
   pollMs?: number;
+  /** Internal observation only; the finite builder owns any source authority. */
+  observe?: (snapshot: EngineSnapshot, base: BaseReading, hl: HlReading) => void;
 }
 
 /** readFresh (engine/types.ts ReadFresh) over both venues and the bridge journal; it keeps each venue's last good reading. */
 export function createReadFresh(d: ReadFreshDeps): ReadFresh {
+  const observe = d.observe;
   const poll: PollDeps = { now: d.now ?? Date.now, sleep: d.sleep ?? sleep, pollMs: d.pollMs };
   const coin = d.market.hedge.coin;
   let lastBase: BaseReading | undefined;
@@ -532,7 +548,7 @@ export function createReadFresh(d: ReadFreshDeps): ReadFresh {
     const cross = p !== null && hl.state.leverage.type === "cross";
     const inFlight = d.bridge.inFlight();
     const lot = lotOf(hl.market.szDecimals);
-    return {
+    const snapshot: EngineSnapshot = {
       rates: { ...(!down.base && { borrowAprContinuous: base.borrowApr }), ...(!down.hl && { fundingRateHourly: hl.market.fundingRateHourly }) },
       policy: {
         collateral: b.collateral!,
@@ -569,6 +585,8 @@ export function createReadFresh(d: ReadFreshDeps): ReadFresh {
       inFlight,
       down,
     };
+    observe?.(snapshot, base, hl);
+    return snapshot;
   };
 }
 

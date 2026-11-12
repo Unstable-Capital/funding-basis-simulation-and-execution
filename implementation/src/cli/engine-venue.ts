@@ -94,7 +94,7 @@ import {
 import { BRIDGE_FOLLOW_MS, createActions } from "../exec/actions.ts";
 import { assertHlIdentity, ensureHlIdentity } from "../state/hl-identity.ts";
 import { loadFaults } from "../exec/faults.ts";
-import { arrivedAt, createReadFresh, creditShows, creditSide, pinnedBaseReads, type BaseReads } from "../exec/snapshot.ts";
+import { arrivedAt, createReadFresh, creditShows, creditSide, pinnedBaseReads, type BaseReads, type BaseReadCapture, type ReadFreshDeps } from "../exec/snapshot.ts";
 import { longResizer } from "../executor/executor.ts";
 import type { Logger } from "../log/logger.ts";
 import { telemetry } from "../log/telemetry.ts";
@@ -127,6 +127,10 @@ export const realSleep = sleep;
 export const driveDefaults = (live: boolean) => ({ pollMs: live ? 5_000 : 1_000, timeoutMs: (live ? 45 : 10) * 60_000 });
 
 export interface EngineVenueOptions {
+  /** Internal finite owner instrumentation; not proof or submission authority. */
+  observeBase?: (capture: BaseReadCapture) => void;
+  observeSnapshot?: ReadFreshDeps["observe"];
+  enterOperation?: () => () => void;
   groupAdmission?: GroupAdmission;
   prepareEvm?: EvmPreparation;
   /**
@@ -241,6 +245,7 @@ export function episodeEntries(journal: Journal): EpisodeEntry[] {
 
 /** What composeEngine puts together: the venue's parts (or sim-world's, in a test) and the engine's own. */
 export interface ComposeEngineDeps {
+  enterOperation?: () => () => void;
   groupAdmission?: GroupAdmission;
   config: Config;
   targets: Targets;
@@ -271,7 +276,7 @@ export function composeEngine(d: ComposeEngineDeps): { engine: Engine; readFresh
   const readFresh = startReads(d.readFresh, { config, targets, bridge: d.bridge, journal, now, sleep, log, hooks, ...(d.creditWaitMs !== undefined && { creditWaitMs: d.creditWaitMs }) });
   const hash = configHash(config);
   const engine = createEngine({ config, configHash: hash, engine: config.engine, targets, policy, journal, readFresh, actions: d.actions, alerter: d.alerter, log, faults: d.faults, now, sleep,
-    ...(d.groupAdmission && { groupAdmission: d.groupAdmission }) });
+    ...(d.groupAdmission && { groupAdmission: d.groupAdmission }), ...(d.enterOperation && { enterOperation: d.enterOperation }) });
   return { engine, readFresh, hooks, policy, configHash: hash };
 }
 
@@ -310,7 +315,7 @@ export async function engineVenue(ctx: Context, v: Venue, o: EngineVenueOptions)
   // A stand-in that credits by time (a rehearsal's fake bridge) lands what is due before each balance read, so its
   // credit shows mid-group before it reports the arrival, as live CCTP fast does; any other bridge reads as it is.
   const hl = readsLandCredits(perp, bridge, ["readState", "readAccount"]);
-  const reads = readsLandCredits(pinnedBaseReads({ reader: v.chain.reader, market, user: v.user }), bridge, ["read"]);
+  const reads = readsLandCredits(pinnedBaseReads({ reader: v.chain.reader, market, user: v.user, ...(o.observeBase && { observe: o.observeBase }) }), bridge, ["read"]);
   if (identity) await ensureHlIdentity(journal, identity, async () => {
     await hl.checkSigner();
     const [base, account] = await Promise.all([reads.read(), hl.readAccount(identity.account)]);
@@ -336,11 +341,11 @@ export async function engineVenue(ctx: Context, v: Venue, o: EngineVenueOptions)
     log,
   });
   const targets = deriveTargets(market.rebalance, market.lltv, (await hl.readMarket(market.hedge.coin)).maxLeverage);
-  const readRaw = createReadFresh({ market, base: reads, hl, bridge, now, sleep });
+  const readRaw = createReadFresh({ market, base: reads, hl, bridge, now, sleep, ...(o.observeSnapshot && { observe: o.observeSnapshot }) });
   const faults = o.faults ?? loadFaults(process.env, process.argv, episodeEntries(journal));
   const alerter = o.alerter ?? createAlerter(ctx.log, v.live ? telegramFromEnv(ctx.env) : undefined);
   const c = composeEngine({ config, targets, journal, readFresh: readRaw, actions, bridge, alerter, log, faults, now, sleep,
-    ...(o.groupAdmission && { groupAdmission: o.groupAdmission }) });
+    ...(o.groupAdmission && { groupAdmission: o.groupAdmission }), ...(o.enterOperation && { enterOperation: o.enterOperation }) });
   const mode = v.live ? "live" : v.chain.route.network === "testnet-float" ? "testnet" : "fork";
   return { venue: v, mode, config, configHash: c.configHash, market, targets, policy: c.policy, journal, nonces, lane, hl, bridge, reads, actions, readRaw, readFresh: c.readFresh, faults, engine: c.engine, hooks: c.hooks };
 }
