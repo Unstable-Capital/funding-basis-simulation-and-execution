@@ -8,7 +8,7 @@ import { KernelWriterFence, type WriterFenceWitness } from "./writer-fence.ts";
 import type { ProcessIdentity } from "./types.ts";
 import type { HandoffEvidence } from "./lifecycle.ts";
 import type { LedgerHead } from "./ledger-types.ts";
-import { byteHash, canonicalDirectory, checkedFile, directoryFd, equal, fileFloor, finiteCheck as check, finiteError, jsonLine, lastRecord, makePrivateDirectory, physical, publishJson, readExactFile, writeComplete, type FileFloor } from "./finite-storage-io.ts";
+import { byteHash, canonicalDirectory, checkedFile, directoryFd, equal, fileFloor, finiteCheck as check, finiteError, jsonLine, lastRecord, makePrivateDirectory, physical, publishJson, readExactFile, readExactFileWithIdentity, writeComplete, type FileFloor } from "./finite-storage-io.ts";
 
 type Resource = "journal" | "ledger" | "lifecycle";
 export interface FiniteStoragePaths { journal: string; ledger: string; lifecycle: string }
@@ -185,10 +185,10 @@ export class FiniteStorageSession {
     const p = this.#options.paths; return [["journal", p.journal, HISTORY_BYTES], ["ledger", p.ledger, HISTORY_BYTES], ["lifecycle", join(p.lifecycle, "events.ndjson"), STORE_BYTES]];
   }
   #pin(path: string, maximum: number, privateMode = true): Pin {
-    const { fd, stat } = checkedFile(path, maximum, privateMode); closeSync(fd);
-    const bytes = readExactFile(path, maximum, privateMode);
-    check(equal(physical(lstatSync(path, { bigint: true })), physical(stat)), "metadata-replaced");
-    return { path, bytes, ...physical(stat), privateMode };
+    const { bytes, identity } = readExactFileWithIdentity(path, maximum, privateMode);
+    const named = lstatSync(path, { bigint: true });
+    check(String(named.dev) === identity.dev && String(named.ino) === identity.ino, "metadata-replaced");
+    return { path, bytes, ...identity, privateMode };
   }
   #verifyPin(pin: Pin) {
     const actual = this.#pin(pin.path, pin.bytes.length, pin.privateMode);
@@ -200,7 +200,7 @@ export class FiniteStorageSession {
       this.#fence.assertCurrent();
       for (const [path, id] of this.#dirs) {
         canonicalDirectory(path); const s = lstatSync(path, { bigint: true });
-        check(equal(physical(s), id), "directory-replaced");
+        check(String(s.dev) === id.dev && String(s.ino) === id.ino, "directory-replaced");
         if ([this.#options.paths.lifecycle, this.#options.paths.ledger + ".lock", join(this.#options.paths.lifecycle, "owner.json")].includes(path)) check(s.uid === BigInt(process.getuid!()) && (s.mode & 0o7777n) === 0o700n, "directory-mode-changed");
       }
       for (const pin of this.#pins) this.#verifyPin(pin);
@@ -209,7 +209,7 @@ export class FiniteStorageSession {
       for (const [kind, path, limit] of this.#historyPaths()) {
         const expected = this.#files.get(kind); if (!expected) continue;
         const { fd, stat } = checkedFile(path, limit); closeSync(fd);
-        check(equal(physical(stat), { dev: expected.dev, ino: expected.ino }), "history-replaced");
+        check(String(stat.dev) === expected.dev && String(stat.ino) === expected.ino, "history-replaced");
       }
     } catch (e) { this.#poisoned = true; throw finiteError(e); }
   }

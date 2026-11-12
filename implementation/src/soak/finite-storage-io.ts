@@ -24,7 +24,7 @@ export function directoryFd(path: string): number {
       closeSync(fd); fd = next;
     }
     const named = lstatSync(path, { bigint: true }), held = fstatSync(fd, { bigint: true });
-    finiteCheck(named.isDirectory() && equal(physical(named), physical(held)), "directory-changed");
+    finiteCheck(named.isDirectory() && named.dev === held.dev && named.ino === held.ino, "directory-changed");
     return fd;
   } catch (e) { closeSync(fd); throw e; }
 }
@@ -47,23 +47,28 @@ export function checkedFile(path: string, maximum: number, privateMode = true): 
   finiteCheck(isAbsolute(path) && resolve(path) === path, "canonical-path-required");
   const parent = directoryFd(dirname(path)); let fd = -1;
   try {
-    const parentIdentity = physical(fstatSync(parent, { bigint: true }));
+    const parentIdentity = fstatSync(parent, { bigint: true });
     fd = openSync(`/proc/self/fd/${parent}/${basename(path)}`, C.O_RDONLY | C.O_NOFOLLOW | C.O_NONBLOCK);
-    canonicalDirectory(dirname(path)); finiteCheck(equal(physical(lstatSync(dirname(path), { bigint: true })), parentIdentity), "file-parent-changed");
+    canonicalDirectory(dirname(path)); const namedParent = lstatSync(dirname(path), { bigint: true });
+    finiteCheck(namedParent.dev === parentIdentity.dev && namedParent.ino === parentIdentity.ino, "file-parent-changed");
     const stat = fstatSync(fd, { bigint: true }), named = lstatSync(path, { bigint: true });
-    finiteCheck(stat.isFile() && named.isFile() && equal(physical(stat), physical(named)) && stat.nlink === 1n && stat.uid === BigInt(process.getuid!()) &&
+    finiteCheck(stat.isFile() && named.isFile() && stat.dev === named.dev && stat.ino === named.ino && stat.nlink === 1n && stat.uid === BigInt(process.getuid!()) &&
       (privateMode ? (stat.mode & 0o7777n) === 0o600n : (stat.mode & 0o7022n) === 0n) && stat.size <= BigInt(maximum), "private-file-or-size");
     return { fd, stat };
   } catch (e) { if (fd >= 0) closeSync(fd); throw e; }
   finally { closeSync(parent); }
 }
 export function readExactFile(path: string, maximum: number, privateMode = true): Buffer {
+  return readExactFileWithIdentity(path, maximum, privateMode).bytes;
+}
+/** Bytes and retained physical identity from the same checked descriptor; no cache or skipped final seals. */
+export function readExactFileWithIdentity(path: string, maximum: number, privateMode = true): { bytes: Buffer; identity: { dev: string; ino: string } } {
   const { fd, stat } = checkedFile(path, maximum, privateMode);
   try {
     const bytes = Buffer.alloc(Number(stat.size)); let offset = 0;
     while (offset < bytes.length) { const n = readSync(fd, bytes, offset, bytes.length - offset, offset); finiteCheck(n > 0, "short-read"); offset += n; }
     finiteCheck(token(fstatSync(fd, { bigint: true })) === token(stat) && token(lstatSync(path, { bigint: true })) === token(stat), "file-changed");
-    return bytes;
+    return { bytes, identity: physical(stat) };
   } finally { closeSync(fd); }
 }
 /** Streaming prefix verification, bounded before allocation; complete validated suffixes are retained. */
