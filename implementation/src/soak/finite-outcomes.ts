@@ -23,7 +23,10 @@ import { checkPreparedCleanupPlan } from "./prepared-plan-checks.ts";
 import { checkBaseCleanupRequest } from "./prepared-base-cleanup.ts";
 import { preparedBasePolicySchema, type PreparedBasePolicy } from "./prepared-base-checks.ts";
 import { LifecycleController } from "./lifecycle.ts";
-import { checkPreparedHlRequest, preparedHlPolicySchema } from "./prepared-hl-checks.ts";
+import { checkPreparedHlCleanup } from "./prepared-hl-plan-checks.ts";
+import { deriveTargets } from "../strategy/targets.ts";
+import type { HlAccountObservation } from "./hl-account-source.ts";
+import { checkPreparedHlRequest, preparedHlPolicySchema, nominalHlCost } from "./prepared-hl-checks.ts";
 import { assertFiniteSession, type FiniteStorageSession } from "./finite-storage.ts";
 import { byteHash, canonicalDirectory, equal, fileFloor, jsonLine, physical, publishJson, readExactFile, type FileFloor } from "./finite-storage-io.ts";
 import type { NativeCostRpc } from "./native-cost-rpc.ts";
@@ -171,8 +174,6 @@ export class FiniteOutcomeCollector {
       equal(row.data.artifact, ref) && ref.path === join(this.#o.evidenceDirectory, id + ".json"));
     let v = JSON.parse(this.#artifact(ref).toString("utf8"));
     if (hl) { check(v.schemaVersion === 1 && v.kind === ref.kind && equal(v.policy, this.#groupPolicy.preparedHlPolicyArtifact) && typeof v.valueJson === "string"); v = decodeExecutionJson<any>(v.valueJson); }
-    // Only the reviewed Base full-share close producer is enrolled. HL cleanup remains a separate integration.
-    if (v.cleanup !== undefined) check(base);
     check(equal(v.policy, base ? this.#groupPolicy.preparedEvmPolicyArtifact : this.#groupPolicy.preparedHlPolicyArtifact));
     const r = v.request as PreparedEvmRequest | PreparedHlRequest, { requestSha256, ...body } = r; check(configHash(body) === requestSha256);
     const intents = this.#rows.filter(e => e.id === r.origin.episode).map(e => episodeEntrySchema.parse(e)).filter(e =>
@@ -200,16 +201,18 @@ export class FiniteOutcomeCollector {
     const meta = v.cleanup; check(meta && typeof meta === "object" && !Array.isArray(meta) && Object.keys(meta).sort().join(",") === "admissionEvidence,programEvidence");
     const programRef = meta.programEvidence as Artifact, admissionRef = meta.admissionEvidence as Artifact;
     for (const ref of [programRef, admissionRef]) check(ref && typeof ref === "object" && Object.keys(ref).sort().join(",") === "kind,path,sha256");
-    const r = v.request as PreparedEvmRequest, origin = { episode: r.origin.episode, step: r.origin.step, attempt: r.origin.attempt };
+    const r = v.request as PreparedEvmRequest | PreparedHlRequest, base = r.kind === "prepared-evm-request.v1", allocation = base ? "base-flat" : "hl-flat", origin = { episode: r.origin.episode, step: r.origin.step, attempt: r.origin.attempt };
     const groupId = `cleanup-${configHash({ campaign: this.#manifest.campaignId, stage: this.#manifest.stageId,
       manifest: this.#o.manifest.sha256, policy: this.#manifest.budget.ordinaryAdmissionPolicyArtifact.sha256 })}`;
-    check(r.kind === "prepared-evm-request.v1" && key.kind === "baseTx" && v.groupId === groupId && v.allocationId === "base-flat" && this.#basePolicy);
+    check(v.groupId === groupId && v.allocationId === allocation && this.#basePolicy &&
+      (base ? key.kind === "baseTx" : r.kind === "prepared-hl-request.v1" && key.kind === "hlOrder" && this.#hlPolicy));
     check(programRef.kind === "finite-cleanup-program.v1" && programRef.path === join(this.#o.evidenceDirectory, `${groupId}.json`) && equal(v.planEvidence, programRef));
     check(admissionRef.kind === "finite-cleanup-admission.v1" && admissionRef.path === join(this.#o.evidenceDirectory, `cleanup-admission-${configHash({ groupId, ...origin })}.json`));
     const program = JSON.parse(this.#artifact(programRef).toString("utf8")), saved = JSON.parse(this.#artifact(admissionRef).toString("utf8"));
     check(program.schemaVersion === 1 && program.kind === programRef.kind && program.groupId === groupId && program.manifestSha256 === this.#o.manifest.sha256 &&
       program.policySha256 === this.#manifest.budget.ordinaryAdmissionPolicyArtifact.sha256 && saved.schemaVersion === 1 && saved.kind === admissionRef.kind &&
-      saved.allocationId === "base-flat" && equal(saved.programEvidence, programRef) && typeof saved.engineRequestJson === "string" && saved.engineRequestJson === v.admissionJson);
+      saved.allocationId === allocation && equal(saved.programEvidence, programRef) && typeof saved.engineRequestJson === "string" &&
+      (base ? saved.engineRequestJson === v.admissionJson : same(decodeExecutionJson(saved.engineRequestJson), v.admission)));
     const a = decodeExecutionJson<GroupAdmissionRequest>(saved.engineRequestJson), { requestSha256, ...body } = a;
     const entries = this.#rows.filter(e => e.id === origin.episode && e.seq <= intentSeq).map(e => episodeEntrySchema.parse(e));
     check(requestSha256 === configHash(body) && a.kind === "engine-group-admission.v1" && a.schemaVersion === 1 &&
@@ -218,16 +221,49 @@ export class FiniteOutcomeCollector {
     check(a.episode.goal.kind === "flat" && a.episode.planGoal.kind === "flat" && !a.episode.goal.consolidate && !a.episode.planGoal.consolidate &&
       a.episode.plan.kind === "flat" && a.episode.plan.steps.every(s => s.kind === "resizeLong" ? s.collateral === 0 && !s.keep : s.kind === "resizeShort" && s.size === 0) &&
       a.episode.staged.chainUsd === 0 && a.episode.staged.hlUsd === 0 && a.snapshot.staged.chainUsd === 0 && a.snapshot.staged.hlUsd === 0 &&
-      a.snapshot.inFlight.length === 0 && !a.snapshot.policy.inFlight && !a.snapshot.policy.cross && a.next.step.kind === "resizeLong" && a.next.step.collateral === 0);
-    if (key.kind !== "baseTx" || !this.#basePolicy) return fail();
-    checkPreparedCleanupPlan(r, a, entries, key); checkBaseCleanupRequest(r, this.#basePolicy, (a.episode.config as Config).execution);
-    check(Number.isSafeInteger(v.notAfterUtcMs) && v.notAfterUtcMs <= Math.min(r.deadline, parseUtc(program.cleanupDeadlineAt), program.nativeEnvelope.notAfterUtcMs) &&
+      a.snapshot.inFlight.length === 0 && !a.snapshot.policy.inFlight && !a.snapshot.policy.cross);
+    if (base) {
+      check(a.next.step.kind === "resizeLong" && a.next.step.collateral === 0);
+      if (key.kind !== "baseTx" || !this.#basePolicy) return fail();
+      checkPreparedCleanupPlan(r, a, entries, key); checkBaseCleanupRequest(r, this.#basePolicy, (a.episode.config as Config).execution);
+    } else {
+      if (key.kind !== "hlOrder" || !this.#hlPolicy) return fail();
+      const cfg = a.episode.config as Config, market = cfg.markets[cfg.strategy.market]!;
+      checkPreparedHlCleanup(r, a, entries, { engineTargets: deriveTargets(market.rebalance, market.lltv, this.#hlPolicy.engineMaxLeverage),
+        engineMaxLeverage: this.#hlPolicy.engineMaxLeverage, groupId, allocationId: allocation, baseAccount: this.#manifest.identity.evmAccount,
+        baseExposure: v.base, key });
+      const b = v.base;
+      check(b && equal(b.policy, this.#groupPolicy.preparedEvmPolicyArtifact) && b.cleanup &&
+        Object.keys(b.cleanup).sort().join(",") === "admissionEvidence,debtUnits,programEvidence" && b.cleanup.debtUnits === "0" &&
+        equal(b.cleanup.programEvidence, programRef) && equal(b.cleanup.admissionEvidence, admissionRef) &&
+        b.journalAnchor.seq >= a.journalSequence && b.journalAnchor.seq < preparationSeq && v.notAfterUtcMs <= b.notAfterUtcMs &&
+        [b.startedAtUtcMs, b.completedAtUtcMs, b.notAfterUtcMs].every(n => Number.isSafeInteger(n) && n >= 0) &&
+        b.startedAtUtcMs <= b.completedAtUtcMs && b.completedAtUtcMs < b.notAfterUtcMs);
+      this.#prefix(b.journalAnchor);
+      check(Array.isArray(v.sources) && v.sources.length === 1); const ref = v.sources[0] as Artifact;
+      check(ref && Object.keys(ref).sort().join(",") === "kind,path,sha256" && ref.kind === "finite-hl-account.v1" &&
+        ref.path === join(this.#o.evidenceDirectory, `finite-hl-${ref.sha256}.json`));
+      const rows = this.#rows.filter(row => row.id === `finite-hl-${ref.sha256}`);
+      check(rows.length === 1 && rows[0]!.kind === ref.kind && rows[0]!.step === "indexed" && rows[0]!.seq < preparationSeq && equal(rows[0]!.data.artifact, ref));
+      const outer = JSON.parse(this.#artifact(ref).toString("utf8"));
+      check(outer.schemaVersion === 1 && outer.kind === ref.kind && equal(outer.policy, this.#groupPolicy.preparedHlPolicyArtifact) && typeof outer.valueJson === "string");
+      const o = decodeExecutionJson<HlAccountObservation>(outer.valueJson), { sha256, ...body } = o;
+      check(sha256 === configHash(body) && o.schemaVersion === 1 && o.kind === "hl-account-observation.v1" &&
+        o.policySha256 === this.#hlPolicy.accountPolicySha256 && o.network === r.network && o.account.toLowerCase() === r.account.toLowerCase() &&
+        o.coin === this.#hlPolicy.coin && o.asset === this.#hlPolicy.asset && o.dex === "" &&
+        [o.startedAtUtcMs, o.completedAtUtcMs, o.notAfterUtcMs].every(n => Number.isSafeInteger(n) && n >= 0) &&
+        o.startedAtUtcMs <= o.completedAtUtcMs && o.completedAtUtcMs < o.notAfterUtcMs && v.notAfterUtcMs <= o.notAfterUtcMs);
+      const reading = { ...o.reading, source: { kind: "hl-account-source.v1", sourceId: o.sourceId, policySha256: o.policySha256, observationSha256: o.sha256 } };
+      check(same(reading, r.sizing!.initial) && r.sizing!.decisions.length === 1 && same(reading, r.sizing!.decisions[0]!.reading) &&
+        same(v.cost, nominalHlCost(r, o, this.#hlPolicy, this.#groupPolicy.maxNotionalUsd)));
+    }
+    check(Number.isSafeInteger(v.notAfterUtcMs) && v.notAfterUtcMs <= Math.min(base ? r.deadline : r.expiresAfter, parseUtc(program.cleanupDeadlineAt), program.nativeEnvelope.notAfterUtcMs) &&
       parseUtc(program.cleanupStartedAt) <= v.notAfterUtcMs);
     return frozen({ programEvidence: programRef, admissionEvidence: admissionRef });
   }
   #enrollment(p: Prepared, reservation: CostVerificationContext["reservation"], permit: CostVerificationContext["permitEvent"]) {
     check(permit && permit.payload.purpose === (p.cleanup ? "cleanup" : "ordinary") && reservation.groupId === p.groupId && reservation.allocationId === p.allocationId);
-    if (p.cleanup) check(p.request.kind === "prepared-evm-request.v1" && p.allocationId === "base-flat" &&
+    if (p.cleanup) check((p.request.kind === "prepared-evm-request.v1" ? p.allocationId === "base-flat" : p.allocationId === "hl-flat" && p.key.kind === "hlOrder") &&
       reservation.evidence.some(ref => equal(ref, p.cleanup!.programEvidence)) &&
       reservation.evidence.some(ref => equal(ref, this.#manifest.budget.ordinaryAdmissionPolicyArtifact)));
   }
@@ -474,7 +510,7 @@ export class FiniteOutcomeCollector {
           newCostIds: [], gaps: [], actionOutcome: "unknown", outcomeProofEventSeq: null };
         report.entries.push(entry);
         if (!active()) { entry.gaps.push("collection-deadline-or-abort"); continue; }
-        if (groups.get(b.groupId) === "cleanup" && b.signedKey.kind !== "evm") { entry.gaps.push("cleanup-outcome-unsupported"); continue; }
+        if (groups.get(b.groupId) === "cleanup" && b.signedKey.kind !== "evm" && b.signedKey.kind !== "hl-order") { entry.gaps.push("cleanup-outcome-unsupported"); continue; }
         if (b.signedKey.kind !== "evm" && b.signedKey.kind !== "hl-order") { entry.gaps.push("setup-or-key-outcome-unsupported"); continue; }
         const permit = original.projection.events.find(e => e.payload.type === "submission-permitted" && e.payload.reservationId === b.reservationId);
         if (!permit) { entry.gaps.push("submission-permit-missing"); continue; }
