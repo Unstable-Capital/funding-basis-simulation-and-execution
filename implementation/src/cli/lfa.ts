@@ -87,6 +87,10 @@ function refuseHeldJournal(command: string, args: readonly string[]): void {
 }
 
 function main() {
+  if (process.argv[2] === "_finite-supervisor-worker") {
+    void import("./finite-supervisor-worker.ts").catch(() => { process.exitCode = 2; });
+    return;
+  }
   takeDataDirFlag();
   const command = process.argv[2];
   if (command === undefined || command === "help" || command === "--help" || command === "-h") return void console.log(usage());
