@@ -81,6 +81,12 @@ export interface LifecycleDeps {
   verifyHandoff?(evidence: HandoffEvidence): Promise<void>;
   /** Full flat/protection, identity, inclusion-floor and accounting gate belongs to the root adapter. */
   verifyProof(proof: Proof, context: { purpose: "flat" | "protected-hold"; manifestSha256: string; now: string; minimumAnchor: Anchor }): Promise<ProofReceipt>;
+  /** Mandatory synchronous owned seal: exact captured journal/ledger heads, immutable receipt, source and
+   * boot/monotonic validity including original flat-cleanup cutoff or protected-hold lease, and receipt expiry. No reads from a venue, writes or awaits.
+   * Called after verification/ownership await and after expected lifecycle persistence. A proof digest must
+   * never be rebound to a different head; a changed head needs new source evidence and a new proof.
+   */
+  assertProofCurrent(proof: Proof, receipt: ProofReceipt): void;
 }
 export interface LifecycleDecision {
   allowed: boolean;
@@ -135,7 +141,8 @@ export class LifecycleController {
   private readonly d: LifecycleDeps;
 
   constructor(deps: LifecycleDeps) {
-    this.d = { ...deps, policy: copy(deps.policy), writer: copy(deps.writer) };
+    if (typeof deps.assertProofCurrent !== "function") throw new Error("owned current proof seal required");
+    this.d = { ...deps, assertProofCurrent: deps.assertProofCurrent.bind(deps), policy: copy(deps.policy), writer: copy(deps.writer) };
     const p = this.d.policy;
     identity(this.d.writer); hash(p.manifestSha256); hash(p.manifestIntentSha256); anchor(p.preflightAnchor);
     parseUtc(p.plannedStartAt);
@@ -377,12 +384,12 @@ export class LifecycleController {
         state.window.cleanupEndAnchor = copy(facts.anchor);
       }
       await this.persist("cleanup", state, c, proofReceipt?.proofSha256);
-      // Do not return complete/protected from a pre-fsync proof whose validity expired while committing. The
+      // Do not return complete/protected when a captured proof expires or its owned heads change during commit. The
       // controller's returned decision, not an intermediate projection, is the adapter's publication boundary.
       if ((state.phase === "complete" || state.phase === "protected-hold") && !this.proofCurrent(state, this.now(), facts.proof!, proofReceipt!, state.phase === "complete" ? "flat" : "protected-hold")) {
         const late = this.now();
         state.phase = "blocked";
-        state.stopReasons = unique([...state.stopReasons, "cleanup-evidence-expired-during-persistence"]);
+        state.stopReasons = unique([...state.stopReasons, "cleanup-evidence-no-longer-current"]);
         await this.persist("cleanup", state, late);
       }
       return this.decision(false);
@@ -491,8 +498,14 @@ export class LifecycleController {
     try {
       const now = this.effectiveUtc(c, state);
       if (this.clockReasons(state, c).length || !receipt.accountingReconciled || receipt.proofSha256 !== digest(p) || parseUtc(now) >= parseUtc(receipt.validUntil) || !fresh(p.observedAt, now, this.d.policy.proofMaxAgeSeconds)) return false;
-      if (purpose === "flat") return !this.elapsed(state.window.cleanupDeadlineAt!, c, state) && fresh(p.base.observedAt, now, this.d.policy.proofMaxAgeSeconds) && fresh(p.hl.observedAt, now, this.d.policy.proofMaxAgeSeconds);
-      return !!p.protection && fresh(p.protection.lastSuccessfulHeartbeatAt, now, this.d.policy.maxSuccessfulHeartbeatAgeSeconds) && parseUtc(p.protection.lease.expiresAt) > parseUtc(now);
+      if (purpose === "flat") {
+        if (this.elapsed(state.window.cleanupDeadlineAt!, c, state) || !fresh(p.base.observedAt, now, this.d.policy.proofMaxAgeSeconds) || !fresh(p.hl.observedAt, now, this.d.policy.proofMaxAgeSeconds)) return false;
+      } else if (!p.protection || !fresh(p.protection.lastSuccessfulHeartbeatAt, now, this.d.policy.maxSuccessfulHeartbeatAgeSeconds) || parseUtc(p.protection.lease.expiresAt) <= parseUtc(now)) return false;
+      // The owned seal is deliberately last. It checks its own live clocks and immutable captured heads;
+      // no caller callback or await follows a successful final seal before returning the decision.
+      const sealed: unknown = this.d.assertProofCurrent(copy(p), copy(receipt));
+      if (sealed !== undefined) { if (sealed instanceof Promise) void sealed.catch(() => {}); return false; }
+      return true;
     } catch { return false; }
   }
 

@@ -84,7 +84,7 @@ function validateTransition(e: LifecycleEvent, s: WriterState, m: RunManifest, b
   }
   check(allowed || terminalResume || lateProof, "invalid-phase-transition");
   if (terminalResume) check(s.stopReasons.includes("terminal-resume-revalidation-required") && w.cleanupEndAnchor === null, "terminal-resume-boundary");
-  if (lateProof) check(s.stopReasons.includes("cleanup-evidence-expired-during-persistence") && same(w.cleanupEndAnchor, before.window.cleanupEndAnchor), "late-proof-boundary");
+  if (lateProof) check(["cleanup-evidence-expired-during-persistence", "cleanup-evidence-no-longer-current"].some(reason => s.stopReasons.includes(reason)) && same(w.cleanupEndAnchor, before.window.cleanupEndAnchor), "late-proof-boundary");
   for (const k of STARTUP) check(same(w[k], before.window[k]), "changed-startup-origin");
   if (before.window.readyAt !== null) for (const k of READY) check(same(w[k], before.window[k]), "changed-ready-origin");
   else if (w.readyAt !== null) check(e.operation === "ready" && before.phase === "preflight" && s.phase === "observe" && w.readyAt === e.clock.utc && same(w.normalClockOrigin, e.clock), "unobserved-readiness");
