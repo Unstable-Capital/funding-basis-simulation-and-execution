@@ -20,6 +20,9 @@ export interface BaseReceiptCostObservation {
     fxCeilingUsdPerEth: string | null; totalUsd: string | null; usdPricingStatus: "conservative-bounded" | null };
   source: null | { oracle: typeof BASE_GAS_ORACLE; version: string | null; isJovian: boolean | null; operatorFeeScalar: string | null; operatorFeeConstant: string | null;
     daFootprintGasUnits: string | null; ethUsdFeed: string; decimals: number | null; priceRound: string[] | null; sequencerFeed: string; sequencerRound: string[] | null };
+  /** Present on newly verified observations; absence remains historical partial evidence, never fabricated. */
+  verification?: { blockBaseFeeWei: string; checkedAtUtcMs: number; headNumber: string; headTimestampSeconds: string; ethUsdDescription: string;
+    receiptTerms: Record<"operatorFeeScalar" | "operatorFeeConstant" | "blobGasUsed" | "blobGasPrice" | "daFootprintGasScalar" | "opGasRefund", string | null> };
   sha256: string;
 }
 const check = (ok: unknown): void => { if (!ok) throw new Error("native-receipt:source-unavailable"); };
@@ -32,6 +35,55 @@ const obj = (x: unknown): Record<string, unknown> => { check(x !== null && typeo
 const ceil = (n: bigint, d: bigint) => (n + d - 1n) / d;
 function freeze<T>(x: T): T { if (x && typeof x === "object") { for (const v of Object.values(x)) freeze(v); Object.freeze(x); } return x; }
 function value<T>(result: PromiseSettledResult<T>): T | null { return result.status === "fulfilled" ? result.value : null; }
+
+/** Pure complete-receipt consistency. The caller still owns canonical source provenance and signed-request authentication. */
+export function validateRetainedBaseReceiptCost(request: PreparedEvmRequest, key: BaseTxKey, observation: BaseReceiptCostObservation, policy: BaseNativeCostPolicy, minimumConfirmations: number): void {
+  try {
+    const r = structuredClone(request), k = structuredClone(key), o = structuredClone(observation);
+    const p = new BaseNativeCostSource({ url: "http://127.0.0.1:1" }, policy).policy;
+    const { sha256, ...body } = o, b = o.block!, paid = o.receipt!, source = o.source!, v = o.verification!;
+    const n = (s: string): bigint => { check(typeof s === "string" && /^(0|[1-9][0-9]{0,77})$/.test(s)); const x = BigInt(s); check(uint(x)); return x; };
+    const encoding = preparedEvmEncoding(r), tx = parseTransaction(k.raw as TransactionSerialized), { r: _r, s: _s, v: _v, yParity: _y, ...unsigned } = tx;
+    check(sha256 === digest(body) && o.schemaVersion === 1 && o.kind === "base-receipt-cost.v1" && o.chainId === 8453 &&
+      o.policySha256 === digest(p) && o.requestSha256 === r.requestSha256 && o.account.toLowerCase() === r.account.toLowerCase() &&
+      k.kind === "baseTx" && k.hash.toLowerCase() === keccak256(k.raw) && o.transactionHash.toLowerCase() === k.hash.toLowerCase() &&
+      k.nonce === r.nonce && k.deadline === r.deadline && (k.cancelOf ?? null) === r.cancelOf && serializeTransaction(unsigned) === encoding.unsigned);
+    check(o.status === "verified" && o.reasonCodes.length === 0 && b && paid && source && v &&
+      time(o.startedAtUtcMs) && time(o.completedAtUtcMs) && time(v.checkedAtUtcMs) && o.startedAtUtcMs <= v.checkedAtUtcMs &&
+      v.checkedAtUtcMs <= o.completedAtUtcMs && o.completedAtUtcMs - o.startedAtUtcMs < p.maxAcquisitionMs);
+    const at = n(b.timestampSeconds), headAt = Number(n(v.headTimestampSeconds) * 1000n), blockAt = Number(at * 1000n);
+    check(time(blockAt) && time(headAt) && blockAt <= headAt && headAt <= v.checkedAtUtcMs && v.checkedAtUtcMs - headAt < p.maxHeadAgeMs &&
+      n(v.headNumber) >= n(b.number) && Number.isSafeInteger(b.confirmations) && b.confirmations === Number(n(v.headNumber) - n(b.number) + 1n) &&
+      Number.isSafeInteger(minimumConfirmations) && minimumConfirmations >= 1 && minimumConfirmations <= 100 && b.confirmations >= minimumConfirmations &&
+      Number.isSafeInteger(b.transactionIndex) && b.transactionIndex >= 0 && hash(b.hash) === b.hash.toLowerCase());
+    const used = n(paid.gasUsed), price = n(paid.effectiveGasPriceWei), baseFee = n(v.blockBaseFeeWei), cap = n(r.maxFeePerGas), wanted = baseFee + n(r.maxPriorityFeePerGas);
+    check(["success", "reverted"].includes(paid.outcome) && used > 0n && used <= n(r.gas) && price > 0n && price <= cap && baseFee <= cap &&
+      price === (wanted < cap ? wanted : cap) && n(paid.executionWei) === used * price);
+    check(source.oracle.toLowerCase() === BASE_GAS_ORACLE.toLowerCase() && source.version === p.oracleVersion &&
+      source.ethUsdFeed.toLowerCase() === p.ethUsdFeed.toLowerCase() && source.sequencerFeed.toLowerCase() === p.sequencerFeed.toLowerCase() && v.ethUsdDescription === "ETH / USD" &&
+      source.decimals !== null && Number.isSafeInteger(source.decimals) && source.decimals >= 0 && source.decimals <= 18 &&
+      Array.isArray(source.priceRound) && source.priceRound.length === 5 && Array.isArray(source.sequencerRound) && source.sequencerRound.length === 5);
+    const fx = source.priceRound!.map(n), seq = source.sequencerRound!.map(n);
+    check(fx[0]! > 0n && fx[1]! > 0n && fx[2]! > 0n && fx[2]! <= fx[3]! && fx[3]! <= at && fx[4]! >= fx[0]! && at - fx[3]! < BigInt(p.maxPriceAgeSeconds) &&
+      seq[0]! > 0n && seq[1] === 0n && seq[2]! > 0n && seq[2]! <= seq[3]! && seq[3]! <= at && seq[4]! >= seq[0]! && at - seq[2]! > BigInt(p.sequencerGraceSeconds));
+    const fxCeiling = ceil(fx[1]! * 10n ** 18n * BigInt(10000 + p.fxUpliftBps), 10n ** BigInt(source.decimals!) * 10000n);
+    check(paid.fxCeilingUsdPerEth === usdString(fxCeiling));
+    const op = n(paid.operatorWei!), l1 = n(paid.l1DataWei!), terms = v.receiptTerms;
+    check(Object.keys(terms).sort().join(",") === "blobGasPrice,blobGasUsed,daFootprintGasScalar,opGasRefund,operatorFeeConstant,operatorFeeScalar");
+    for (const name of ["operatorFeeScalar", "operatorFeeConstant"] as const) if (terms[name] !== null) check(source[name] !== null && quantity(terms[name]) === n(source[name]!));
+    if (source.isJovian === true && source.operatorFeeScalar !== null && source.operatorFeeConstant !== null) check(op === used * n(source.operatorFeeScalar) * 100n + n(source.operatorFeeConstant));
+    check(source.isJovian === null || typeof source.isJovian === "boolean");
+    if (source.operatorFeeScalar !== null) check(n(source.operatorFeeScalar) < 2n ** 32n);
+    if (source.operatorFeeConstant !== null) check(n(source.operatorFeeConstant) < 2n ** 64n);
+    if (terms.blobGasUsed !== null) { const footprint = quantity(terms.blobGasUsed); check(footprint === 0n || source.isJovian === true); check(source.daFootprintGasUnits === String(footprint)); }
+    else check(source.daFootprintGasUnits === null);
+    if (terms.blobGasPrice !== null) check(quantity(terms.blobGasPrice) === 0n);
+    if (terms.daFootprintGasScalar !== null) { quantity(terms.daFootprintGasScalar); check(source.isJovian === true); }
+    if (terms.opGasRefund !== null) check(quantity(terms.opGasRefund) === 0n);
+    const total = n(paid.executionWei) + l1 + op;
+    check(n(paid.totalWei!) === total && paid.totalUsd === usdString(ceil(total * fxCeiling, 10n ** 18n)) && paid.usdPricingStatus === "conservative-bounded");
+  } catch { throw Error("native-receipt:invalid-retained-complete-evidence"); }
+}
 
 export class BaseReceiptCostSource {
   readonly policy: Readonly<BaseNativeCostPolicy>;
@@ -73,10 +125,12 @@ export class BaseReceiptCostSource {
       check(!signal?.aborted); signal?.addEventListener("abort", cancel, { once: true });
       const aborted = new Promise<never>((_, reject) => { controller.signal.addEventListener("abort", () => reject(new Error("native-receipt:source-unavailable")), { once: true }); timer = setTimeout(cancel, end - started); });
       const result = await Promise.race([this.read(nativeCostClient(this.rpc, controller.signal), r, k, minimum, body, current), aborted]);
-      current(); body.completedAtUtcMs = this.now(); return freeze({ ...result, completedAtUtcMs: body.completedAtUtcMs, sha256: digest({ ...result, completedAtUtcMs: body.completedAtUtcMs }) });
+      current(); body.completedAtUtcMs = this.now(); const observed = freeze({ ...result, completedAtUtcMs: body.completedAtUtcMs, sha256: digest({ ...result, completedAtUtcMs: body.completedAtUtcMs }) });
+      if (observed.status === "verified") validateRetainedBaseReceiptCost(r, k, observed, this.policy, minimum);
+      current(); return observed;
     } catch {
       // Source read failure cannot make provisional receipt fields authoritative.
-      body.status = "unavailable"; body.reasonCodes = ["source-unavailable"]; body.block = body.receipt = body.source = null;
+      body.status = "unavailable"; body.reasonCodes = ["source-unavailable"]; body.block = body.receipt = body.source = null; delete body.verification;
       const now = this.now(); body.completedAtUtcMs = time(now) && now >= started ? now : started;
       return freeze({ ...body, sha256: digest(body) });
     } finally { finished = true; cancel(); signal?.removeEventListener("abort", cancel); if (timer) clearTimeout(timer); }
@@ -150,6 +204,9 @@ export class BaseReceiptCostSource {
       usdPricingStatus: total === null || fxCeiling === null ? null : "conservative-bounded" };
     result.source = { oracle: BASE_GAS_ORACLE, version: version === p.oracleVersion ? p.oracleVersion : null, isJovian: jovian, operatorFeeScalar: scalar === null ? null : String(scalar), operatorFeeConstant: constant === null ? null : String(constant),
       daFootprintGasUnits: footprint === null ? null : String(footprint), ethUsdFeed: p.ethUsdFeed, decimals, priceRound: fx?.map(String) ?? null, sequencerFeed: p.sequencerFeed, sequencerRound: seq?.map(String) ?? null };
+    if (result.status === "verified") result.verification = { blockBaseFeeWei: String(block.baseFeePerGas), checkedAtUtcMs: now,
+      headNumber: String(head.number), headTimestampSeconds: String(head.timestamp), ethUsdDescription: description!,
+      receiptTerms: Object.fromEntries(["operatorFeeScalar", "operatorFeeConstant", "blobGasUsed", "blobGasPrice", "daFootprintGasScalar", "opGasRefund"].map(name => [name, receipt[name] == null ? null : String(receipt[name])])) as NonNullable<BaseReceiptCostObservation["verification"]>["receiptTerms"] };
     return result;
   }
 }

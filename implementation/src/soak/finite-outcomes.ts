@@ -15,14 +15,16 @@ import type { HlExchangeObservation } from "../perp/hl-exchange-observation.ts";
 import { hlSetupEffectMatches } from "./hl-setup-effects.ts";
 import { ownerSigned } from "../state/hl-identity.ts";
 import type { JournalEntry } from "../state/journal.ts";
-import { BaseReceiptCostSource, type BaseReceiptCostObservation } from "./base-receipt-costs.ts";
+import { BaseReceiptCostSource, validateRetainedBaseReceiptCost, type BaseReceiptCostObservation } from "./base-receipt-costs.ts";
 import { preparedEvmEncoding, type BaseNativeCostPolicy } from "./base-native-costs.ts";
 import { HlOrderSource, type HlOrderObservation, type HlOrderPolicy } from "./hl-order-source.ts";
 import { exact } from "./hl-account-decode.ts";
 import { baseReceiptCosts, hlOrderCosts, type ExecutionCostCalculation } from "./execution-costs.ts";
 import { parseContractBytes } from "./contracts.ts";
 import { finiteGroupPolicySchema, FinitePlanReservations } from "./finite-stage-groups.ts";
-import { checkPreparedCleanupPlan } from "./prepared-plan-checks.ts";
+import { checkPreparedPlan, checkPreparedCleanupPlan } from "./prepared-plan-checks.ts";
+import { checkPreparedBaseEnvelope } from "./prepared-base-envelope.ts";
+import { MORPHO_BLUE } from "../markets/morpho/adapter.ts";
 import { checkBaseCleanupRequest } from "./prepared-base-cleanup.ts";
 import { preparedBasePolicySchema, type PreparedBasePolicy } from "./prepared-base-checks.ts";
 import { LifecycleController } from "./lifecycle.ts";
@@ -40,6 +42,7 @@ import { digest, parseUtc, usd, usdString } from "./primitives.ts";
 
 const KIND = "finite-execution-outcome.v1", PREFIX = "finite-outcome-", MAX_HISTORY = 64 << 20, MAX_ARTIFACT = 1 << 20;
 const FINAL_KIND = "finite-final-flat-sources.v1", ACCOUNTING_KIND = "finite-final-accounting.v1";
+const genuineEvidenceClock = LifecycleController.prototype.evidenceClock;
 const collectors = new WeakSet<FiniteStorageSession>();
 const check = (ok: unknown): void => { if (!ok) throw Error("finite-outcomes:verification-failed"); };
 const fail = (): never => { throw Error("finite-outcomes:verification-failed"); };
@@ -48,7 +51,7 @@ const frozen = <T>(v: T): T => { if (v && typeof v === "object") { Object.values
 type Binding = BudgetLedgerEvent & { payload: Extract<BudgetLedgerEvent["payload"], { type: "allocation-bound" }> };
 interface IndexedHlSource { ref: Artifact; seq: number; value: HlAccountObservation }
 interface Prepared {
-  ref: Artifact; seq: number; request: PreparedEvmRequest | PreparedHlRequest; key: EngineKey; intentSeq: number;
+  value: any; ref: Artifact; seq: number; request: PreparedEvmRequest | PreparedHlRequest; key: EngineKey; intentSeq: number;
   groupId: string; allocationId: string; referencePrice: string | null; notAfterUtcMs: number;
   cleanup?: { programEvidence: Artifact; admissionEvidence: Artifact };
   setup?: { value: any; sources: IndexedHlSource[] };
@@ -96,6 +99,11 @@ interface LiveFinalSource extends FinalSourceIndex {
 export interface FiniteFinalAccountingReport {
   schemaVersion: 1; kind: "finite-final-accounting-report.v1"; source: Artifact; journal: JournalHead; ledger: LedgerHead;
   closedGroupIds: string[]; releasedParentIds: string[]; retainedReservations: Reservation[];
+}
+export interface FiniteFinalAccountingClassification {
+  schemaVersion: 1; kind: "finite-final-accounting-classification.v1"; source: Artifact; journal: Anchor; ledger: LedgerHead;
+  executionCostsReconciled: boolean; gaps: string[]; knownCostIds: string[]; boundedCostOnlyReservationIds: string[];
+  entries: { reservationId: string; gaps: string[]; knownCostIds: string[] }[];
 }
 export interface FiniteOutcomeOptions {
   journalPath: string; evidenceDirectory: string; manifest: Artifact;
@@ -439,6 +447,126 @@ export class FiniteOutcomeCollector {
     } catch { return fail(); }
     finally { this.#work = undefined; this.#busy = false; }
   }
+  /** Read-only accounting diagnosis under the original source window. This report is never completion authority. */
+  classifyFinalAccounting(source: Artifact): FiniteFinalAccountingClassification {
+    check(!this.#busy); this.#busy = true;
+    try {
+      this.#owned(); const c = this.#finalSources.get(source.sha256); check(c && equal(c.ref, source));
+      const current = this.#classificationCurrent(c!); current();
+      const report = frozen(this.#classify(c!, current)); current(); return report;
+    } catch { return fail(); }
+    finally { this.#work = undefined; this.#busy = false; }
+  }
+  #classificationCurrent(c: LiveFinalSource): () => void {
+    const session = this.#session!, lifecycle = this.#finalLifecycle!, v = c.value;
+    check(lifecycle && ["close-recover", "fresh-proof"].includes(v.lifecycle.state.phase));
+    const latest = Math.max(v.completedAtUtcMs, ...c.steps.map(s => parseUtc(s.event.at)));
+    const until = Math.min(v.notAfterUtcMs, v.base.notAfterUtcMs, v.hl.notAfterUtcMs);
+    let hrUntil = [v.notAfterMonotonicNs, v.base.notAfterMonotonicNs, v.hl.notAfterMonotonicNs].map(BigInt).reduce((a, b) => a < b ? a : b), lastUtc = latest;
+    this.#work = () => check(process.hrtime.bigint() < hrUntil);
+    return () => {
+      const hr = process.hrtime.bigint(), utc = this.#now(), boot = genuineEvidenceClock.call(lifecycle);
+      check(Number.isSafeInteger(utc) && utc >= lastUtc && utc < until && hr >= BigInt(v.completedAtMonotonicNs) &&
+        boot.bootId === v.acquisitionClock.bootId && BigInt(boot.monotonicNs) >= BigInt(v.acquisitionClock.monotonicNs) &&
+        BigInt(boot.monotonicNs) < BigInt(v.notAfterBootMonotonicNs) && parseUtc(boot.utc) >= latest && parseUtc(boot.utc) < until);
+      lastUtc = utc;
+      for (const bound of [hr + BigInt(v.notAfterBootMonotonicNs) - BigInt(boot.monotonicNs), hr + BigInt(until - utc) * 1000000n]) if (bound < hrUntil) hrUntil = bound;
+      // All caller clocks ran before these exact owned file/head/store checks. End without another callback.
+      this.#owned(); check(equal(v.writer, session.writer()) && equal(v.lifecycle, lifecycle.snapshot()) &&
+        equal(c.ledger, session.ledger.verifiedProjection().head) && equal(c.journal, session.journal.finiteSnapshot(session)));
+      session.store.assertCurrent(session, v.lifecycle); check(process.hrtime.bigint() < hrUntil);
+    };
+  }
+  #classify(c: LiveFinalSource, current: () => void): FiniteFinalAccountingClassification {
+    const p = this.#session!.ledger.verifiedProjection().projection, record = p.record!, snapshot = record.snapshot, events = p.events;
+    const gaps = new Set<string>(), entries: FiniteFinalAccountingClassification["entries"] = [], known = new Set<string>(), bounded: string[] = [];
+    const gap = (reason: string) => gaps.add(reason);
+    check(p.stages.length === 1 && p.stages[0]!.stopped && !p.stages[0]!.closed && p.stages[0]!.stageId === this.#manifest.stageId &&
+      record.campaignId === this.#manifest.campaignId && equal(record.identity, this.#manifest.identity) &&
+      record.totalCapUsd === this.#manifest.budget.totalCapUsd && record.campaignCapUsd === this.#manifest.budget.campaignCapUsd && record.historicalFloorUsd === this.#manifest.budget.historicalFloorUsd);
+    if (snapshot.sourceJournal.seq !== c.journal.seq || snapshot.sourceJournal.prefixSha256 !== c.journal.floor.sha256) gap("accounting-boundary-unrecorded");
+    if (p.violations.length || usd(snapshot.totalCommittedUsd) > usd(record.totalCapUsd) || usd(snapshot.campaignCommittedUsd) > usd(record.campaignCapUsd)) gap("accounting-budget-violation");
+    if (!["complete", "estimated-conservative"].includes(snapshot.accountingStatus) || snapshot.unboundedReservationIds.length) gap("accounting-incomplete");
+    // A valid equity loss cross-check needs a separate source owner; unavailable remains honestly conservative.
+    if (snapshot.lossCrossCheckStatus !== "unavailable") gap("loss-cross-check-source-unproved");
+    const groups = events.flatMap(e => e.payload.type === "group-reserved" || e.payload.type === "cleanup-reserve-converted" ? [e.payload.group] : []);
+    for (const group of groups) {
+      current(); if (!events.some(e => e.payload.type === "group-closed" && e.payload.groupId === group.groupId)) gap("group-still-open");
+    }
+    for (const r of record.reservations) {
+      current();
+      if (r.signedKey === null && r.releaseProof === null) {
+        this.#parentFacts(r);
+        if (r.outstandingUsd !== "0" || r.nativeLiabilities.some(n => n.ceilingUnits !== "0")) gap("unused-parent-still-reserved");
+      } else if (r.signedKey && !["applied", "not-applied"].includes(r.actionOutcome)) gap("child-effect-unresolved");
+    }
+    const bindings = events.filter((e): e is Binding => e.payload.type === "allocation-bound");
+    check(bindings.length === c.value.inventory.entries.length);
+    for (const binding of bindings) {
+      current(); const b = binding.payload, observations = [...this.#captured.values()].filter(x => x.value.bindingEventSeq === binding.eventSeq);
+      const item = c.value.inventory.entries.find(i => observations.some(o => equal(o.ref, i.outcome)));
+      check(item); const final = this.#captured.get(item!.outcome.sha256)!;
+      check(final && final.prepared.intentSeq === item!.intentSeq && this.#terminal(final));
+      const childGaps = new Set<string>(), costs = new Map<string, Omit<VerifiedCost, "externalCostId">>();
+      for (const o of observations) {
+        this.#work?.(); const risk = this.#risk(binding, o.calculation, o.value.observation, events); if (risk) childGaps.add(risk);
+        for (const cost of o.calculation.components) {
+          const id = this.#costId(cost), { externalCostId: _external, ...facts } = cost, previous = costs.get(id);
+          if (previous && !same(previous, facts)) childGaps.add("execution-cost-conflict"); else costs.set(id, facts);
+        }
+      }
+      const booked = events.flatMap(e => e.payload.type === "cost-recognized" && e.payload.reservationId === b.reservationId ? [e.payload.cost] : []);
+      for (const [id, facts] of costs) {
+        known.add(id); const matching = booked.filter(x => x.costId === id);
+        if (!matching.length) childGaps.add("known-execution-cost-unbooked");
+        for (const cost of matching) {
+          const { costId: _id, reservationId, groupId, allocationId, evidence: _evidence, ...actual } = cost;
+          if (reservationId !== b.reservationId || groupId !== b.groupId || allocationId !== b.allocationId || !same(actual, facts)) childGaps.add("execution-cost-conflict");
+        }
+      }
+      if (booked.some(x => !costs.has(x.costId))) childGaps.add("booked-cost-source-unproved");
+      // Older partial observations may be superseded only by a consistent complete actual-cost source.
+      const complete = observations.filter(o => o.calculation.coverage === "complete");
+      if (!complete.length) childGaps.add(final.value.observation.kind === "hl-setup-observation.v1" ? "setup-cost-coverage-unproved" : "actual-execution-cost-coverage-incomplete");
+      const prepared = final.prepared, v = prepared.value, group = groups.find(g => g.groupId === b.groupId), allocation = group?.allocations.find(a => a.allocationId === b.allocationId);
+      check(group && allocation && prepared.groupId === b.groupId && prepared.allocationId === b.allocationId && same(this.#budgetKey(prepared), b.signedKey));
+      let economic = 0n;
+      if (prepared.request.kind === "prepared-evm-request.v1") {
+        check(this.#basePolicy && prepared.key.kind === "baseTx");
+        const admission = decodeExecutionJson<GroupAdmissionRequest>(v.admissionJson), rows = this.#rows.filter(e => e.id === prepared.request.origin.episode && e.seq <= prepared.intentSeq).map(e => episodeEntrySchema.parse(e));
+        check(admission.episode.configHash === this.#manifest.build.configSha256 && admission.episode.configHash === configHash(admission.episode.config));
+        if (!prepared.cleanup) checkPreparedPlan(prepared.request, admission, rows, prepared.key as Extract<EngineKey, { kind: "baseTx" }>);
+        const cfg = admission.episode.config as Config;
+        checkPreparedBaseEnvelope(v, { policy: this.#basePolicy!, nativePolicy: this.#o.nativePolicy, caps: this.#groupPolicy, allocation: allocation!, groupExpiresAt: group!.expiresAt,
+          ...(prepared.cleanup && { cleanup: cfg.execution }) });
+        check(v.ceilingUsd === b.ceilingUsd && same(v.nativeLiabilities, b.nativeLiabilities) && v.executor.blockHash === v.funding.block.hash &&
+          v.executor.codeHash === this.#basePolicy!.executorCodeHash && v.executor.owner.toLowerCase() === this.#basePolicy!.funding.owner.toLowerCase() &&
+          v.executor.morpho.toLowerCase() === MORPHO_BLUE.toLowerCase() && same(v.executor.routers, this.#basePolicy!.routers));
+        economic = this.#terminal(final) === "not-applied" ? 0n : usd(v.economicUsd);
+        let strictComplete = false;
+        for (const o of complete) if (o.value.observation.kind === "base-receipt-cost.v1") {
+          if (Object.hasOwn(o.value.observation, "verification")) {
+            try { validateRetainedBaseReceiptCost(prepared.request, prepared.key as Extract<EngineKey, { kind: "baseTx" }>, o.value.observation, this.#o.nativePolicy, 1); strictComplete = true; }
+            catch { childGaps.add("actual-base-receipt-consistency-unproved"); }
+          }
+          const receipt = o.value.observation.receipt!;
+          if (BigInt(receipt.totalWei!) > BigInt(b.nativeLiabilities[0]!.ceilingUnits)) childGaps.add("execution-native-ceiling-overrun");
+        }
+        if (complete.length && !strictComplete) childGaps.add("actual-base-receipt-verification-unavailable");
+      } else {
+        this.#hlPreparedSources(v, prepared.seq);
+        check(b.nativeLiabilities.length === 0 && b.ceilingUsd === v.cost.ceilingUsd && v.notAfterUtcMs <= prepared.request.expiresAfter);
+      }
+      const charged = [...costs.values()].reduce((sum, cost) => sum + usd(cost.chargedUsd), 0n);
+      if (charged + economic > usd(b.ceilingUsd)) childGaps.add("execution-cost-and-economic-bound-overrun");
+      const r = record.reservations.find(r => r.reservationId === b.reservationId);
+      if (r && r.releaseProof === null && !childGaps.size) bounded.push(r.reservationId);
+      childGaps.forEach(reason => gap(reason)); entries.push({ reservationId: b.reservationId, gaps: [...childGaps].sort(), knownCostIds: [...costs.keys()].sort() });
+    }
+    if (events.some(e => e.payload.type === "cost-recognized" && !known.has(e.payload.cost.costId))) gap("booked-cost-source-unproved");
+    current(); return { schemaVersion: 1, kind: "finite-final-accounting-classification.v1", source: c.ref, journal: snapshot.sourceJournal, ledger: c.ledger,
+      executionCostsReconciled: gaps.size === 0, gaps: [...gaps].sort(), knownCostIds: [...known].sort(), boundedCostOnlyReservationIds: bounded.sort(), entries };
+  }
   #parentFacts(parent: Reservation): ReservationProof {
     const id = `allocation-${digest([parent.groupId, parent.allocationId])}`;
     check(parent.reservationId === id && parent.economicCostIdentity === id && parent.stageId === this.#manifest.stageId &&
@@ -508,7 +636,7 @@ export class FiniteOutcomeCollector {
     const cleanup = v.cleanup === undefined ? undefined : this.#cleanupPrepared(v, row.seq, intent.seq, key);
     const setup = key.kind === "hlMargin" || key.kind === "hlLeverage" ? this.#setupPrepared(v, row.seq, intent.seq, key) : undefined;
     check(Number.isSafeInteger(v.notAfterUtcMs) && v.notAfterUtcMs >= 0);
-    this.#work?.(); const result = frozen({ ref: structuredClone(ref), seq: row.seq, request: r, key, intentSeq: intent.seq, groupId: v.groupId, allocationId: v.allocationId,
+    this.#work?.(); const result = frozen({ value: v, ref: structuredClone(ref), seq: row.seq, request: r, key, intentSeq: intent.seq, groupId: v.groupId, allocationId: v.allocationId,
       referencePrice: base ? null : v.cost.referencePrice, notAfterUtcMs: v.notAfterUtcMs, ...(cleanup && { cleanup }), ...(setup && { setup }) });
     this.#preparedCache.set(ref.sha256, result); return result;
   }
