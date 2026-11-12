@@ -12,6 +12,11 @@ const schema = z.strictObject({ schemaVersion: z.literal(1), network: z.enum(["m
   maxAcquisitionMs: count.min(1).max(30000), perReadTimeoutMs: count.min(1).max(30000), maxObservationAgeMs: count.min(1).max(60000),
   maxServerSkewMs: count.max(5000), maxObservations: count.min(1).max(4096), maxRetainedBytes: count.min(1).max(32 * 1024 * 1024) });
 export type HlAccountPolicy = z.infer<typeof schema>;
+/** Shared validation for sources using this exact supported account profile. */
+export function validateHlAccountPolicy(value: unknown): Readonly<HlAccountPolicy> {
+  const policy = freeze(schema.parse(structuredClone(value)));
+  check(policy.perReadTimeoutMs <= policy.maxAcquisitionMs); return policy;
+}
 export interface HlAccountObservation {
   schemaVersion: 1; kind: "hl-account-observation.v1"; sourceId: string; policySha256: string;
   network: "mainnet" | "testnet"; account: string; coin: string; asset: number; dex: "";
@@ -74,8 +79,7 @@ export class HlAccountSource {
   #retainedBytes = 0;
   #busy = false;
   constructor(policy: HlAccountPolicy, options: { dispatch?: typeof fetch; now?: () => number } = {}) {
-    try { this.policy = freeze(schema.parse(structuredClone(policy)));
-      check(this.policy.perReadTimeoutMs <= this.policy.maxAcquisitionMs);
+    try { this.policy = validateHlAccountPolicy(policy);
       this.#dispatch = (options.dispatch ?? globalThis.fetch).bind(undefined); this.#now = options.now?.bind(options) ?? Date.now;
       branded.add(this); Object.freeze(this);
     } catch { throw Error("hl-source:invalid-policy"); }
