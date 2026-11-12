@@ -53,7 +53,7 @@ function boundedReader(o: ReadOptions, maxReads: number, retainRaw = false) {
           bytes += chunk.value.byteLength; totalBytes += chunk.value.byteLength;
           if (bytes > 2 * 1024 * 1024 || totalBytes > 4 * 1024 * 1024) throw Error(); parts.push(chunk.value);
         }
-        const raw = Buffer.concat(parts), responseText = new TextDecoder("utf-8", { fatal: true }).decode(raw), value: unknown = JSON.parse(responseText); current();
+        const raw = Buffer.concat(parts), responseText = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(raw), value: unknown = JSON.parse(responseText); current();
         const record = { ordinal, method, requestSha256: configHash(request), responseSha256: createHash("sha256").update(raw).digest("hex"), responseBytes: bytes,
           startedAtUtcMs, completedAtUtcMs: o.now(), startedAtMonotonicNs, completedAtMonotonicNs: String(process.hrtime.bigint()) };
         records.push(record); if (retainRaw) rawRecords.push({ ...record, requestJson: JSON.stringify(request), responseText });

@@ -74,7 +74,7 @@ export class RetirementReads {
       for (;;) { const chunk = await reader.read(); active(); if (chunk.done) break;
         bytes += chunk.value.byteLength; this.#bytes += chunk.value.byteLength;
         check(bytes <= LIMITS.responseBytes && this.#bytes <= LIMITS.responseBudgetBytes); parts.push(chunk.value); }
-      const responseText = new TextDecoder("utf-8", { fatal: true }).decode(Buffer.concat(parts)), body = JSON.parse(responseText);
+      const responseText = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(Buffer.concat(parts)), body = JSON.parse(responseText);
       check(body && typeof body === "object" && !Array.isArray(body));
       if (source !== "iris") check(body.jsonrpc === "2.0" && body.id === id && !Object.hasOwn(body, "error") && Object.hasOwn(body, "result"));
       active(); const record: RetirementRead = { id, source, methodOrPath, requestJson: typeof init.body === "string" ? init.body : JSON.stringify({ method: "GET", path: methodOrPath }),
