@@ -4,7 +4,7 @@ import { configHash } from "../engine/types.ts";
 
 export type HlInfoMethod = "userRole" | "userAbstraction" | "clearinghouseState" | "spotClearinghouseState" |
   "activeAssetData" | "metaAndAssetCtxs" | "userFees" | "frontendOpenOrders";
-type ReadMethod = HlInfoMethod | "orderStatus" | "userFillsByTime";
+type ReadMethod = HlInfoMethod | "orderStatus" | "userFillsByTime" | "userNonFundingLedgerUpdates";
 export interface HlInfoReadRecord {
   ordinal: number; method: ReadMethod; requestSha256: string; responseSha256: string; responseBytes: number;
   startedAtUtcMs: number; completedAtUtcMs: number; startedAtMonotonicNs: string; completedAtMonotonicNs: string;
@@ -12,11 +12,12 @@ export interface HlInfoReadRecord {
 interface ReadOptions { network: "mainnet" | "testnet"; user: string; signal: AbortSignal;
   now(): number; current(): void; perReadTimeoutMs: number; dispatch: typeof fetch }
 /** Module-private HTTP machinery; public factories construct only the supported read requests. */
-function boundedReader(o: ReadOptions, maxReads: number) {
+function boundedReader(o: ReadOptions, maxReads: number, retainRaw = false) {
   const url = o.network === "mainnet" ? "https://api.hyperliquid.xyz/info" : "https://api.hyperliquid-testnet.xyz/info";
   let count = 0, totalBytes = 0;
   const records: HlInfoReadRecord[] = [];
-  return { records, read: async (request: { type: ReadMethod; [key: string]: unknown }): Promise<unknown> => {
+  const rawRecords: (HlInfoReadRecord & { requestJson: string; responseText: string })[] = [];
+  return { records, rawRecords, read: async (request: { type: ReadMethod; [key: string]: unknown }): Promise<unknown> => {
     o.current();
     const ordinal = count++;
     if (count > maxReads) throw Error("hl-source:request-limit");
@@ -52,9 +53,10 @@ function boundedReader(o: ReadOptions, maxReads: number) {
           bytes += chunk.value.byteLength; totalBytes += chunk.value.byteLength;
           if (bytes > 2 * 1024 * 1024 || totalBytes > 4 * 1024 * 1024) throw Error(); parts.push(chunk.value);
         }
-        const raw = Buffer.concat(parts), value: unknown = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(raw)); current();
-        records.push({ ordinal, method, requestSha256: configHash(request), responseSha256: createHash("sha256").update(raw).digest("hex"), responseBytes: bytes,
-          startedAtUtcMs, completedAtUtcMs: o.now(), startedAtMonotonicNs, completedAtMonotonicNs: String(process.hrtime.bigint()) });
+        const raw = Buffer.concat(parts), responseText = new TextDecoder("utf-8", { fatal: true }).decode(raw), value: unknown = JSON.parse(responseText); current();
+        const record = { ordinal, method, requestSha256: configHash(request), responseSha256: createHash("sha256").update(raw).digest("hex"), responseBytes: bytes,
+          startedAtUtcMs, completedAtUtcMs: o.now(), startedAtMonotonicNs, completedAtMonotonicNs: String(process.hrtime.bigint()) };
+        records.push(record); if (retainRaw) rawRecords.push({ ...record, requestJson: JSON.stringify(request), responseText });
         current();
         return value;
       })(), aborted]);
@@ -88,4 +90,14 @@ export function hlOrderInfoReader(o: ReadOptions & { cloid: string; maxPages: nu
       return source.read({ type: "userFillsByTime", user: o.user, startTime, endTime, aggregateByTime: false, reversed: false });
     },
   };
+}
+
+/** Account-wide recent flows THROUGH CURRENT, never a caller-supplied historical end time or filtered page. */
+export function hlSetupFlowInfoReader(o: ReadOptions & { since: number }) {
+  if (!Number.isSafeInteger(o.since) || o.since < 0) throw Error("hl-source:unsupported-read");
+  const source = boundedReader(o, 2, true);
+  return { records: source.rawRecords, read: () => Promise.all([
+    source.read({ type: "userNonFundingLedgerUpdates", user: o.user, startTime: o.since }),
+    source.read({ type: "userFillsByTime", user: o.user, startTime: o.since, aggregateByTime: false }),
+  ]) };
 }
