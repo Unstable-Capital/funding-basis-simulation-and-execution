@@ -1,3 +1,4 @@
+import type { LifecycleController } from "./lifecycle.ts";
 /** Finite HL owner with separate ordinary and protected-flat authority. Exact preparation, durable permit, physical send and private reply evidence. */
 import { encodeExecutionJson, decodeExecutionJson } from "./finite-execution-json.ts";
 import { AsyncLocalStorage } from "node:async_hooks";
@@ -58,6 +59,13 @@ const PREP = "finite-hl-prepared.v1", SOURCE = "finite-hl-account.v1", REPLY = "
 const MAX_ARTIFACT = 160 << 10, REPLY_ROOM = 160 << 10;
 // Pending HTTP evidence reservations must have one owner across all facades for a live session.
 const owners = new WeakSet<FiniteStorageSession>();
+const branded = new WeakSet<FiniteHlRegistrar>();
+/** Nominal same-owner composition only; this never grants dispatch or renews an action window. */
+export function assertFiniteHlRegistrarOwnership(value: FiniteHlRegistrar, session: FiniteStorageSession, lifecycle: LifecycleController,
+  groups: FinitePlanReservations, base: FiniteEvmRegistrar, targets?: Targets): void {
+  check(branded.has(value) && Object.getPrototypeOf(value) === FiniteHlRegistrar.prototype);
+  value.assertOwnershipBinding(session, lifecycle, groups, base, targets);
+}
 
 export class FiniteHlRegistrar {
   readonly groupAdmission!: GroupAdmission;
@@ -113,8 +121,12 @@ export class FiniteHlRegistrar {
           try { return await this.#frames.run(frame, () => transport.request<T>(endpoint, JSON.parse(r.signedPayload), signal)); }
           finally { frame.closed = true; if (frame.reserved) { frame.reserved = false; this.#activeReplies--; } }
         } });
-      Object.freeze(this);
+      branded.add(this); Object.freeze(this);
     } catch { if (claimed) owners.delete(claimed); return fail(); }
+  }
+  assertOwnershipBinding(session: FiniteStorageSession, lifecycle: LifecycleController, groups: FinitePlanReservations, base: FiniteEvmRegistrar, targets?: Targets): void {
+    check(session === this.#o.session && lifecycle === this.#o.lifecycle && groups === this.#groups && base === this.#base && (!targets || same(targets, this.#targets)));
+    this.#owned();
   }
   #now() { return parseUtc(this.#o.lifecycle.dispatchClock().utc); }
   #stage() { const stage = this.#o.session.ledger.verifiedProjection().projection.stages.find(x => x.stageId === this.#o.session.binding().stageId); check(stage); return stage!; }
