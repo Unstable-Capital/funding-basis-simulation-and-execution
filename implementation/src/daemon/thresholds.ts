@@ -34,7 +34,7 @@ export function applyThresholdProfile(base: Config, input: unknown): Config {
 }
 
 /** Read one bounded regular file; never accept price, balance, emergency, fee or execution overrides. */
-export function readThresholdProfile(path: string, base: Config, expectedSha256?: string): { config: Config; profile: ThresholdProfile; sha256: string } {
+export function readThresholdBytes(path: string): Buffer {
   const fd = openSync(path, constants.O_RDONLY | constants.O_NONBLOCK);
   try {
     const st = fstatSync(fd);
@@ -48,6 +48,12 @@ export function readThresholdProfile(path: string, base: Config, expectedSha256?
     }
     const bytes = buffer.subarray(0, length);
     if (bytes.byteLength > 4096) throw new Error("threshold profile exceeds 4096 bytes");
+    return bytes;
+  } finally { closeSync(fd); }
+}
+
+export function readThresholdProfile(path: string, base: Config, expectedSha256?: string): { config: Config; profile: ThresholdProfile; sha256: string } {
+    const bytes = readThresholdBytes(path);
     const sha256 = createHash("sha256").update(bytes).digest("hex");
     if (expectedSha256 !== undefined && sha256 !== expectedSha256) throw new Error("threshold profile SHA-256 differs from the pinned profile");
     let input: unknown;
@@ -56,7 +62,6 @@ export function readThresholdProfile(path: string, base: Config, expectedSha256?
     const parsed = thresholdProfileSchema.safeParse(input);
     if (!parsed.success) throw new Error("invalid threshold profile: expected version, market and optional lending/perp {trigger, gap}");
     return { config: applyThresholdProfile(base, parsed.data), profile: parsed.data, sha256 };
-  } finally { closeSync(fd); }
 }
 
 export function thresholdDelay(value: string | undefined, hasProfile: boolean): number {

@@ -40,6 +40,7 @@ import { journalHolder } from "../daemon/lock.ts";
 import { EX_CONFIG, EX_TEMPFAIL, Refusal, refuseDaemonInputs } from "../daemon/refuse.ts";
 import { routeSignals } from "../daemon/signals.ts";
 import { readThresholdProfile, thresholdDelay, ThresholdActivation } from "../daemon/thresholds.ts";
+import { readThresholdSequence, ThresholdSequenceController, advanceThresholdSequence, type SequenceDocument } from "../daemon/threshold-sequence.ts";
 import { capAlertText, capExcessUsd, exitCodeOf, failureKey, isAcceptanceWatcher, preflight, RestartAlerts, restartAlertsFile, restartNote } from "../daemon/startup.ts";
 import { EpisodeLog, NO_STAGED } from "../engine/episode.ts";
 import { configHash, NO_FAULTS, type Goal, type TickResult } from "../engine/types.ts";
@@ -81,12 +82,16 @@ async function main(): Promise<void> {
   let thresholdSha256: string | undefined;
   let delaySeconds = 0;
   let checkThresholds = false;
+  let sequencePath: string | undefined, sequenceSha256: string | undefined;
+  let checkSequence = false;
   try {
     const { values } = parseArgs({ options: {
       "emergency-only": { type: "boolean", default: false },
       thresholds: { type: "string" }, "threshold-after": { type: "string" },
       "threshold-sha256": { type: "string" },
       "check-thresholds": { type: "boolean", default: false },
+      "threshold-sequence": { type: "string" }, "sequence-sha256": { type: "string" },
+      "check-sequence": { type: "boolean", default: false },
     }, strict: true, allowPositionals: false });
     goal = values["emergency-only"] ? { kind: "emergency-only" } : { kind: "run" };
     thresholds = values.thresholds === undefined ? undefined : resolve(values.thresholds);
@@ -97,6 +102,13 @@ async function main(): Promise<void> {
     checkThresholds = values["check-thresholds"];
     if (checkThresholds && !thresholds) throw new Error("--check-thresholds requires --thresholds");
     if (thresholds && goal.kind === "emergency-only") throw new Error("--thresholds cannot be combined with --emergency-only");
+    sequencePath = values["threshold-sequence"] === undefined ? undefined : resolve(values["threshold-sequence"]);
+    sequenceSha256 = values["sequence-sha256"];
+    checkSequence = values["check-sequence"];
+    if (sequencePath && (thresholds || values["threshold-after"] !== undefined || checkThresholds || goal.kind === "emergency-only"))
+      throw new Error("--threshold-sequence cannot be combined with a single profile or --emergency-only");
+    if (sequenceSha256 !== undefined && (!sequencePath || !/^[a-f0-9]{64}$/.test(sequenceSha256))) throw new Error("--sequence-sha256 requires a sequence and a lowercase SHA-256 hash");
+    if (checkSequence && !sequencePath) throw new Error("--check-sequence requires --threshold-sequence");
   } catch (err) {
     throw new Refusal(`lfa run: ${errorLine(err)}`);
   }
@@ -104,8 +116,16 @@ async function main(): Promise<void> {
   const profileRecords = new Map<string, { sha256: string; active: boolean; profile: unknown; baselineHash: string; profileHash: string }>();
   let initialBase: Config | undefined;
   let initialProfile: ReturnType<typeof readThresholdProfile> | undefined;
+  let sequenceDocument: SequenceDocument | undefined;
+  let sequence: ThresholdSequenceController | undefined;
   const readConfig = () => {
     const loaded = loadConfig(dir);
+    if (sequencePath) {
+      const doc = readThresholdSequence(sequencePath, loaded.config, sequenceDocument?.sha256 ?? sequenceSha256);
+      if (sequenceDocument && doc.baseHash !== sequenceDocument.baseHash) throw new Error("threshold sequence baseline changed during the run");
+      sequenceDocument ??= doc;
+      return { ...loaded, config: sequence?.reloadConfig ?? loaded.config };
+    }
     if (!thresholds) return loaded;
     const p = readThresholdProfile(thresholds, loaded.config, thresholdSha256);
     initialBase ??= loaded.config;
@@ -123,6 +143,13 @@ async function main(): Promise<void> {
     throw new Refusal(`lfa run: the config or the .env does not load: ${errorLine(err)}`);
   }
   known.config = loaded.config;
+  if (checkSequence) {
+    console.log(JSON.stringify({ kind: "lfa-threshold-sequence-check.v1", sendsTransactions: false,
+      sequenceSha256: sequenceDocument!.sha256, sequence: sequenceDocument!.sequence,
+      effective: sequenceDocument!.configs.map(c => c.rebalance),
+      note: "Configuration validation only; stages require actual outcomes, healthy settlement and full gaps. No duration guarantee." }));
+    return;
+  }
   if (checkThresholds) {
     const base = loadConfig(dir).config;
     const p = readThresholdProfile(thresholds!, base, thresholdSha256);
@@ -147,6 +174,15 @@ async function main(): Promise<void> {
     throw new Refusal(`lfa run: ${errorLine(err)}`, journalHolder(journalPath) !== undefined ? EX_TEMPFAIL : EX_CONFIG);
   }
   try {
+    if (sequencePath) {
+      sequence = new ThresholdSequenceController(journal, sequencePath, loaded.config, sequenceDocument!, (event, data) => {
+        ctx.log.info(`threshold_sequence.${event}`, data);
+        console.log(JSON.stringify(data));
+      });
+      ctx.config = sequence.config;
+      ctx.market = ctx.config.markets[ctx.config.strategy.market]!;
+      known.config = ctx.config;
+    }
     const thresholdState = thresholds ? new ThresholdActivation(journal, thresholds, configHash(initialBase!), configHash(initialProfile!.config)) : undefined;
     if (thresholdState?.active && !profileActive) {
       profileActive = true;
@@ -197,6 +233,8 @@ async function main(): Promise<void> {
     };
     let activation: ReturnType<typeof setTimeout> | undefined;
     const onStart = async (ev: EngineVenue) => {
+      sequence?.start();
+      if (sequence?.requested) daemon.requestReload();
       known.started = true;
       const text =
         `lfa run started (pid ${process.pid}): goal ${goal.kind}, wallet ${signer.address}, config ${ev.configHash.slice(0, 12)}, data directory ${ctx.dataDir}, alerts ${telegram ? "to Telegram" : "to the log and stdout only"}${watcher ? " (the acceptance run's watcher: its start and stop to the log only)" : ""}` +
@@ -215,17 +253,31 @@ async function main(): Promise<void> {
       }
     };
     const beforeTick = (ev: EngineVenue) => {
+      if (sequence) {
+        try { readConfig(); } catch { sequence.fail("sequence-file-or-baseline-changed"); }
+        sequence.beforeTick(ev.configHash);
+      }
       if (!thresholdState) return;
       const record = profileRecords.get(ev.configHash);
       if (!record) throw new Error("threshold profile has no validated configuration record");
       thresholdState.applied(record.active, record.baselineHash, record.profileHash);
     };
-    const daemon = new Daemon({ goal, build, config: ctx.config, reload: () => readConfig().config, alerter, log: ctx.log, onTick, onStart, beforeTick });
+    const daemon = new Daemon({ goal, build, config: ctx.config, reload: () => readConfig().config, alerter, log: ctx.log, onTick, onStart, beforeTick,
+      tickFinished: async (outcome, ev) => { if (sequence && await advanceThresholdSequence(sequence, outcome, ev)) daemon.requestReload(); },
+    });
     signals.attach(daemon);
 
     let r;
     try { r = await daemon.run(); }
-    finally { if (activation) clearTimeout(activation); }
+    finally {
+      if (activation) clearTimeout(activation);
+      if (sequence) {
+        const summary = sequence.finish();
+        ctx.log.info("threshold_sequence.summary", summary);
+        console.log(JSON.stringify(summary));
+      }
+    }
+    if (sequence && !sequence.complete) throw new Error("threshold sequence incomplete; inspect its stage summary before another run");
     const stopped = `lfa run stopped (${daemon.stopped ?? r.stopped}) after ${r.ticks} tick(s)${r.reloads > 0 ? `, ${r.reloads} config reload(s)` : ""}`;
     await notice(stopped, () => alerter.send("info", stopped));
     restartAlerts()?.forget("started");

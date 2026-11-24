@@ -19,7 +19,7 @@ export interface Arrival {
 }
 
 /** The bridge intent that started each journaled transfer of ours (by the transferId its settlement names), with that intent's journal seq. */
-export function ourTransfers(journal: Journal): Map<string, OpenAction & { seq: number }> {
+export function ourTransfers(journal: Pick<Journal, "actions">): Map<string, OpenAction & { seq: number }> {
   return transfersIn(journal.actions(EPISODE_KIND));
 }
 
@@ -49,7 +49,7 @@ const arrivalOf = (a: JournalAction): Arrival => {
 };
 
 /** Our transfers that arrived, oldest first, each with the bridge intent that sent it. */
-export function ourArrivals(journal: Journal, ours = ourTransfers(journal)): { arrival: Arrival; action: JournalAction; sent: OpenAction & { seq: number } }[] {
+export function ourArrivals(journal: Pick<Journal, "actions">, ours = ourTransfers(journal)): { arrival: Arrival; action: JournalAction; sent: OpenAction & { seq: number } }[] {
   return journal
     .actions(BRIDGE_KIND)
     .filter((a) => a.step === "arrived" && ours.has(a.id))
@@ -76,7 +76,7 @@ export function creditInFlight(journal: Journal): InFlightCredit {
 }
 
 /** The latest transfer of ours that arrived after the last episode was planned: what goal run plans next (planArrival). */
-export function pendingArrival(journal: Journal): Arrival | undefined {
+export function pendingArrival(journal: Pick<Journal, "actions">): Arrival | undefined {
   const planned = Math.max(0, ...journal.actions(EPISODE_KIND).map((a) => a.steps[0]!.seq));
   let found: { seq: number; action: JournalAction } | undefined;
   for (const { action } of ourArrivals(journal)) {
