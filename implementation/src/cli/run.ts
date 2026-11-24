@@ -28,7 +28,7 @@
  *   lfa run --emergency-only # watch the position: act only on emergencies and the hedge
  */
 import { existsSync } from "node:fs";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { zeroAddress, type Address } from "viem";
 import { errorLine, redactUrls } from "../chain/rpc.ts";
@@ -39,9 +39,10 @@ import { Daemon } from "../daemon/daemon.ts";
 import { journalHolder } from "../daemon/lock.ts";
 import { EX_CONFIG, EX_TEMPFAIL, Refusal, refuseDaemonInputs } from "../daemon/refuse.ts";
 import { routeSignals } from "../daemon/signals.ts";
+import { readThresholdProfile, thresholdDelay, ThresholdActivation } from "../daemon/thresholds.ts";
 import { capAlertText, capExcessUsd, exitCodeOf, failureKey, isAcceptanceWatcher, preflight, RestartAlerts, restartAlertsFile, restartNote } from "../daemon/startup.ts";
 import { EpisodeLog, NO_STAGED } from "../engine/episode.ts";
-import { NO_FAULTS, type Goal, type TickResult } from "../engine/types.ts";
+import { configHash, NO_FAULTS, type Goal, type TickResult } from "../engine/types.ts";
 import { verifyExecutor } from "../executor/executor.ts";
 import { createLogger } from "../log/logger.ts";
 import { createAlerter, telegramFromEnv, type Alerter } from "../monitor/alerts.ts";
@@ -76,25 +77,66 @@ async function main(): Promise<void> {
   const dir = (known.dir = existingDataDir(dataDir()));
   refuseDaemonInputs(process.env, process.argv);
   let goal: Goal;
+  let thresholds: string | undefined;
+  let thresholdSha256: string | undefined;
+  let delaySeconds = 0;
+  let checkThresholds = false;
   try {
-    const { values } = parseArgs({ options: { "emergency-only": { type: "boolean", default: false } }, strict: true, allowPositionals: false });
+    const { values } = parseArgs({ options: {
+      "emergency-only": { type: "boolean", default: false },
+      thresholds: { type: "string" }, "threshold-after": { type: "string" },
+      "threshold-sha256": { type: "string" },
+      "check-thresholds": { type: "boolean", default: false },
+    }, strict: true, allowPositionals: false });
     goal = values["emergency-only"] ? { kind: "emergency-only" } : { kind: "run" };
+    thresholds = values.thresholds === undefined ? undefined : resolve(values.thresholds);
+    thresholdSha256 = values["threshold-sha256"];
+    if (thresholdSha256 !== undefined && (!thresholds || !/^[a-f0-9]{64}$/.test(thresholdSha256)))
+      throw new Error("--threshold-sha256 requires --thresholds and a lowercase SHA-256 hash");
+    delaySeconds = thresholdDelay(values["threshold-after"], thresholds !== undefined);
+    checkThresholds = values["check-thresholds"];
+    if (checkThresholds && !thresholds) throw new Error("--check-thresholds requires --thresholds");
+    if (thresholds && goal.kind === "emergency-only") throw new Error("--thresholds cannot be combined with --emergency-only");
   } catch (err) {
-    throw new Refusal(`lfa run: ${errorLine(err)} (it takes --emergency-only and --data-dir)`);
+    throw new Refusal(`lfa run: ${errorLine(err)}`);
   }
+  let profileActive = delaySeconds === 0;
+  const profileRecords = new Map<string, { sha256: string; active: boolean; profile: unknown; baselineHash: string; profileHash: string }>();
+  let initialBase: Config | undefined;
+  let initialProfile: ReturnType<typeof readThresholdProfile> | undefined;
+  const readConfig = () => {
+    const loaded = loadConfig(dir);
+    if (!thresholds) return loaded;
+    const p = readThresholdProfile(thresholds, loaded.config, thresholdSha256);
+    initialBase ??= loaded.config;
+    initialProfile ??= p;
+    const config = profileActive ? p.config : loaded.config;
+    profileRecords.set(configHash(config), { sha256: p.sha256, active: profileActive, profile: p.profile,
+      baselineHash: configHash(loaded.config), profileHash: configHash(p.config) });
+    return { ...loaded, config };
+  };
   // From the files alone (no RPC, no Hyperliquid read): the config, the .env, and what only the operator can fix.
   let loaded: ReturnType<typeof loadConfig>;
   try {
-    loaded = loadConfig(dir);
+    loaded = readConfig();
   } catch (err) {
     throw new Refusal(`lfa run: the config or the .env does not load: ${errorLine(err)}`);
   }
   known.config = loaded.config;
+  if (checkThresholds) {
+    const base = loadConfig(dir).config;
+    const p = readThresholdProfile(thresholds!, base, thresholdSha256);
+    console.log(JSON.stringify({ kind: "lfa-threshold-profile-check.v1", sendsTransactions: false,
+      market: base.strategy.market, profileSha256: p.sha256, delaySeconds,
+      baseline: base.rebalance, effective: p.config.rebalance,
+      note: "Configuration validation only; no wallet, liquidity, execution or readiness check." }));
+    return;
+  }
   // Again with the data directory's .env loaded (loadConfig): LFA_FAULTS or LFA_OVERLAY set there is refused too.
   refuseDaemonInputs(process.env, process.argv);
   const { journalPath } = preflight({ dir, config: loaded.config, env: loaded.env });
 
-  const ctx = await openContext();
+  const ctx = await openContext(loaded);
   await liveTrader(ctx).checkSigner();
   const { signer } = await claimLive(ctx);
   let journal: Journal;
@@ -105,6 +147,15 @@ async function main(): Promise<void> {
     throw new Refusal(`lfa run: ${errorLine(err)}`, journalHolder(journalPath) !== undefined ? EX_TEMPFAIL : EX_CONFIG);
   }
   try {
+    const thresholdState = thresholds ? new ThresholdActivation(journal, thresholds, configHash(initialBase!), configHash(initialProfile!.config)) : undefined;
+    if (thresholdState?.active && !profileActive) {
+      profileActive = true;
+      ctx.config = initialProfile!.config;
+      ctx.market = ctx.config.markets[ctx.config.strategy.market]!;
+      known.config = ctx.config;
+      profileRecords.set(configHash(ctx.config), { sha256: initialProfile!.sha256, active: true, profile: initialProfile!.profile,
+        baselineHash: configHash(initialBase!), profileHash: configHash(ctx.config) });
+    }
     const state = ctx.store.load();
     const executor = state.executor as Address | undefined;
     if (executor) await verifyExecutor(ctx.chain.client, executor, signer.address);
@@ -115,7 +166,14 @@ async function main(): Promise<void> {
     const build = async (config: Config, engineAlerter: Alerter): Promise<EngineVenue> => {
       const c = { ...ctx, config, market: config.markets[config.strategy.market]! };
       const v = liveVenue(c, signer, { executor: executor ?? zeroAddress, ...(state.executorBlock !== undefined && { executorBlock: BigInt(state.executorBlock) }) });
-      return engineVenue(c, v, { journal, config, faults: NO_FAULTS, alerter: engineAlerter });
+      const ev = await engineVenue(c, v, { journal, config, faults: NO_FAULTS, alerter: engineAlerter });
+      if (thresholds) {
+        const record = { kind: "lfa-threshold-profile-applied.v1", configHash: ev.configHash,
+          ...profileRecords.get(ev.configHash), effective: config.rebalance };
+        ctx.log.info("threshold_profile.applied", record);
+        console.log(JSON.stringify(record));
+      }
+      return ev;
     };
 
     // Progress from the journal (the lines the one-shot commands print), and each change of the tick's outcome.
@@ -137,6 +195,7 @@ async function main(): Promise<void> {
       console.log(`${new Date().toISOString()} ${text}`);
       ctx.log.info("notice", { text });
     };
+    let activation: ReturnType<typeof setTimeout> | undefined;
     const onStart = async (ev: EngineVenue) => {
       known.started = true;
       const text =
@@ -144,11 +203,29 @@ async function main(): Promise<void> {
         (open.length > 0 ? `; resuming episode ${open.join(", ")}` : "");
       await notice(text, async () => restartAlerts()?.send("info", "started", text));
       await capAlert(ev);
+      const remainingMs = thresholdState?.arm(delaySeconds, Date.now());
+      if (thresholds && !profileActive && remainingMs !== undefined) {
+        activation = setTimeout(() => {
+          profileActive = true;
+          ctx.log.info("threshold_profile.requested", { delaySeconds, path: thresholds });
+          console.log(`Threshold profile requested after ${delaySeconds}s; waiting for the ordinary config-reload boundary.`);
+          daemon.requestReload();
+        }, remainingMs);
+        activation.unref();
+      }
     };
-    const daemon = new Daemon({ goal, build, config: ctx.config, reload: () => loadConfig(ctx.dataDir).config, alerter, log: ctx.log, onTick, onStart });
+    const beforeTick = (ev: EngineVenue) => {
+      if (!thresholdState) return;
+      const record = profileRecords.get(ev.configHash);
+      if (!record) throw new Error("threshold profile has no validated configuration record");
+      thresholdState.applied(record.active, record.baselineHash, record.profileHash);
+    };
+    const daemon = new Daemon({ goal, build, config: ctx.config, reload: () => readConfig().config, alerter, log: ctx.log, onTick, onStart, beforeTick });
     signals.attach(daemon);
 
-    const r = await daemon.run();
+    let r;
+    try { r = await daemon.run(); }
+    finally { if (activation) clearTimeout(activation); }
     const stopped = `lfa run stopped (${daemon.stopped ?? r.stopped}) after ${r.ticks} tick(s)${r.reloads > 0 ? `, ${r.reloads} config reload(s)` : ""}`;
     await notice(stopped, () => alerter.send("info", stopped));
     restartAlerts()?.forget("started");

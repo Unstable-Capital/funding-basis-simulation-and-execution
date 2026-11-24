@@ -15,10 +15,10 @@ import { createLogger } from "../log/logger.ts";
  * `perp` reads Hyperliquid testnet in mode "testnet" and mainnet otherwise (a paper short is priced on mainnet); where
  * orders go is `Venue.perp`.
  */
-export async function openContext() {
+export async function openContext(loaded?: ReturnType<typeof loadConfig>) {
   const dir = existingDataDir(dataDir());
   console.log(`Data directory: ${dir}`);
-  const { config, env } = loadConfig(dir);
+  const { config, env } = loaded ?? loadConfig(dir);
   // After loadConfig: the data directory's .env may set the proxy.
   const proxied = installProxyFromEnv();
   const { key, market, chain: chainCfg } = selectMarket(config);
