@@ -750,6 +750,19 @@ test("send: after the approval, waits until a lagging RPC shows it; the burn is 
   assert.equal(flaky.sent.length, 1);
 });
 
+test("S31: a CCTP quote exactly at its fee cap is accepted; a fee one USDC base unit above is refused", async () => {
+  const amount = 1_000_000_000n;
+  const route = "toHyperCore";
+  const standard = makeBridge({ evm: fakeEvm({ chainId: 8453 }) }).bridge;
+  const { fee } = await standard.quote(amount, route);
+  assert.ok(fee > 1n);
+  for (const delta of [-1n, 0n, 1n]) {
+    const { bridge } = makeBridge({ evm: fakeEvm({ chainId: 8453 }), config: { maxFeeUsd: Number(fee + delta) / 1e6, maxFeeBps: 0 } });
+    if (delta === -1n) await assert.rejects(bridge.quote(amount, route), /above the cap/);
+    else assert.equal((await bridge.quote(amount, route)).fee, fee);
+  }
+});
+
 test("send: refuses below the minimum, above the fee cap, a stale quote, another chain's quote, or the wrong chain", async () => {
   const { bridge } = makeBridge({ evm: fakeEvm({ chainId: 8453 }) });
   await assert.rejects(bridge.quote(10_000_000n, "toHyperCore"), /below the minimum transfer of 50 USDC/);
