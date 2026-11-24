@@ -19,7 +19,7 @@ export function freezeInputs(o: { journal: string; logs: string; window: Window;
     const next = raw.bytes.indexOf(10, end) + 1;
     const r = JSON.parse(raw.bytes.subarray(end, next - 1).toString("utf8"));
     const at = timestamp(r.at);
-    if (r.seq !== ++seq || at === undefined || !/^[A-Za-z0-9_.:-]{1,180}$/.test(r.id) || !["episode", "bridge", "hlIdentity", "hlKeyIdentity", "engineFailure", "bridge-command", "startup"].includes(r.kind) || typeof r.step !== "string" || !r.data || typeof r.data !== "object" || Array.isArray(r.data)) throw new Error("invalid_checkpoint_journal");
+    if (r.seq !== ++seq || at === undefined || !/^[A-Za-z0-9_.:-]{1,180}$/.test(r.id) || !["episode", "bridge", "hlIdentity", "hlKeyIdentity", "engineFailure", "bridge-command", "startup", "threshold-sequence"].includes(r.kind) || typeof r.step !== "string" || !r.data || typeof r.data !== "object" || Array.isArray(r.data)) throw new Error("invalid_checkpoint_journal");
     if (r.kind === "hlIdentity" || r.kind === "hlKeyIdentity") {
       const d = r.data;
       if (r.final !== true || r.step !== "bound" || d.version !== 1 || d.network !== o.network || typeof d.account !== "string" || d.account.toLowerCase() !== o.account.toLowerCase() || !/^0x[a-f0-9]{40}$/i.test(d.signer) || metadataIds.has(r.id) ||
@@ -27,7 +27,7 @@ export function freezeInputs(o: { journal: string; logs: string; window: Window;
       metadataIds.add(r.id);
     }
     // Keep orchestration/control history verbatim. Its economic completeness is not established by this inventory.
-    if (["engineFailure", "bridge-command", "startup"].includes(r.kind)) issues.push("journal_control_history_unclassified");
+    if (["engineFailure", "bridge-command", "startup", "threshold-sequence"].includes(r.kind)) issues.push("journal_control_history_unclassified");
     if (at < lastAt) regressions++; lastAt = at;
     if (at > o.window.until) stopped = true;
     else if (stopped) ambiguous = true;
