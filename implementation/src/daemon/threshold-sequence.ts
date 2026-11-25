@@ -6,9 +6,10 @@ import type { Config } from "../config/schema.ts";
 import { bridgeRouteFor, transferFromJournal, transferOf } from "../bridge/types.ts";
 import { EpisodeLog, NO_STAGED } from "../engine/episode.ts";
 import { pendingArrival } from "../engine/arrivals.ts";
+import { planGoal } from "../engine/goals.ts";
 import { isSafe } from "../engine/safe.ts";
 import { configHash, type TickResult } from "../engine/types.ts";
-import { planRebalance } from "../rebalance/policy.ts";
+import { distances } from "../rebalance/policy.ts";
 import type { Journal, JournalAction } from "../state/journal.ts";
 import type { EngineVenue } from "../cli/engine-venue.ts";
 import { lastSeq } from "./daemon.ts";
@@ -16,10 +17,11 @@ import { applyThresholdProfile, readThresholdBytes, thresholdProfileSchema } fro
 
 const seconds = z.number().finite().int();
 const direction = z.enum(["toHyperCore", "fromHyperCore"]);
+const ordinaryCause = z.enum(["perp", "lending", "leverage"]);
 const stageSchema = z.strictObject({
   name: z.string().regex(/^[a-z][a-z0-9-]{0,47}$/),
   profile: thresholdProfileSchema.omit({ version: true, market: true }),
-  expect: z.strictObject({ resize: z.enum(["shrink", "grow"]), cause: z.enum(["perp", "lending", "leverage"]), bridge: direction.optional() }),
+  expect: z.strictObject({ resize: z.enum(["shrink", "grow"]), cause: ordinaryCause, bridge: direction.optional() }),
 });
 export const thresholdSequenceSchema = z.strictObject({
   version: z.literal(1), market: z.string().min(1),
@@ -53,7 +55,8 @@ const sizesSchema = z.strictObject({ collateral: z.number().finite().positive(),
 type Sizes = z.infer<typeof sizesSchema>;
 const evidenceSchema = z.strictObject({ episodes: z.array(z.string()).max(100), bridges: z.array(z.string()).max(100) });
 export type SequenceEvidence = z.infer<typeof evidenceSchema>;
-const resultSchema = z.strictObject({ index: z.number().int().nonnegative(), name: z.string(), requestedAtMs: z.number().int(), appliedAtMs: z.number().int(), settledAtMs: z.number().int(), before: sizesSchema, after: sizesSchema, evidence: evidenceSchema });
+const settlementSchema = z.strictObject({ withinOrdinaryBands: z.boolean(), residualCause: ordinaryCause.optional() });
+const resultSchema = z.strictObject({ index: z.number().int().nonnegative(), name: z.string(), requestedAtMs: z.number().int(), appliedAtMs: z.number().int(), settledAtMs: z.number().int(), before: sizesSchema, after: sizesSchema, evidence: evidenceSchema, settlement: settlementSchema.optional() });
 const stateSchema = z.strictObject({
   version: z.literal(1), binding: z.string(), phase: z.enum(["waiting", "requested", "active", "gap", "complete", "failed"]),
   index: z.number().int().min(0).max(15), appliedIndex: z.number().int().min(-1).max(15), changedAtMs: z.number().int(),
@@ -61,7 +64,7 @@ const stateSchema = z.strictObject({
   floor: z.number().int().nonnegative(), before: sizesSchema.nullable(), results: z.array(resultSchema).max(16), failure: z.string().nullable(),
 });
 type SequenceState = z.infer<typeof stateSchema>;
-export interface SequenceObservation { configHash: string; sizes: Sizes; evidence?: SequenceEvidence }
+export interface SequenceObservation { configHash: string; sizes: Sizes; evidence?: SequenceEvidence; settlement?: z.infer<typeof settlementSchema> }
 
 /** Journal-owned cursor. Requested profiles never replace the last applied configuration during crash recovery. */
 export class ThresholdSequenceController {
@@ -144,7 +147,7 @@ export class ThresholdSequenceController {
     this.quietSince = undefined;
     if (s.phase === "active") {
       const result = { index: s.index, name: this.stage.name, requestedAtMs: s.requestedAtMs!, appliedAtMs: s.appliedAtMs!, settledAtMs: this.clock.utc(),
-        before: s.before!, after: observation.sizes, evidence: observation.evidence! };
+        before: s.before!, after: observation.sizes, evidence: observation.evidence!, settlement: observation.settlement };
       const results = [...s.results, result], done = results.length === seq.stages.length;
       this.save({ ...s, results, phase: done ? "complete" : "gap", index: done ? s.index : s.index + 1,
         deadlineMs: null, before: null, floor: 0, requestedAtMs: null, appliedAtMs: null }, done ? "complete" : "settled");
@@ -262,8 +265,15 @@ export async function advanceThresholdSequence(sequence: ThresholdSequenceContro
   try { snapshot = await v.readRaw({ staged: NO_STAGED, goal: { kind: "run" } }); }
   catch { return sequence.observe(null); }
   if (snapshot.down.base || snapshot.down.hl || snapshot.inFlight.length || v.bridge.inFlight().length || new EpisodeLog(v.journal).openIds().length ||
-      !isSafe(snapshot.policy, v.targets, v.config.monitor.maxNetDeltaRatio, []).safe || planRebalance(snapshot.policy, v.policy).kind !== "none")
+      !isSafe(snapshot.policy, v.targets, v.config.monitor.maxNetDeltaRatio, []).safe)
     return sequence.observe(null);
-  return sequence.observe({ configHash: v.configHash, sizes: { collateral: snapshot.policy.collateral, short: snapshot.policy.short },
+  const plan = planGoal({ kind: "run" }, { config: v.config, targets: v.targets, policy: v.policy, snap: snapshot }, NO_STAGED,
+    () => new EpisodeLog(v.journal).newestFirst(), { arrival: pendingArrival(v.journal) })!;
+  // An ordinary risk or leverage trigger can persist after both legs settle when every corrective action is below its floor.
+  const residualCause = plan.kind === "recentre" && (plan.cause === "lending" || plan.cause === "perp" || plan.cause === "leverage") ? plan.cause : undefined;
+  if (plan.steps.length || (plan.kind !== "none" && !residualCause)) return sequence.observe(null);
+  const d = distances(snapshot.policy, v.targets);
+  const settlement = { withinOrdinaryBands: d.lending >= v.targets.lending.trigger && d.perp >= v.targets.perp.trigger, residualCause };
+  return sequence.observe({ configHash: v.configHash, settlement, sizes: { collateral: snapshot.policy.collateral, short: snapshot.policy.short },
     ...(sequence.active && { evidence: sequenceEvidence(sequence, v) }) });
 }
