@@ -286,7 +286,7 @@ export function healthMarkdown(r: HealthReport): string {
     "| Action | Samples | Median ms | p95 ms | Maximum ms |", "|---|---:|---:|---:|---:|"];
   for (const [name, s] of Object.entries(r.timings)) lines.push(`| ${cell(name)} | ${s.count} | ${fixed(s.p50)} | ${fixed(s.p95)} | ${fixed(s.max)} |`);
   if (!Object.keys(r.timings).length) lines.push("| unavailable | 0 | unavailable | unavailable | unavailable |");
-  lines.push("", "| Paired block interval | Status | First fill gap ms | Last fill gap ms |", "|---|---|---:|---:|");
+  lines.push("", "| Paired block interval | Status | Time to first execution on the second step (ms) | Time to last execution on the second step (ms) |", "|---|---|---:|---:|");
   for (const i of r.blockIntervals.slice(-50)) lines.push(`| ${cell(i.episode)} / ${cell(i.kind)} | ${cell(i.status)}${i.negativeClockOrder ? " / clock order inconsistent" : ""} | ${fixed(i.firstGapMs)} | ${fixed(i.lastGapMs)} |`);
   lines.push("", "## Retries", "", "Requested/actual waits are measured sleeps. Failure-to-next-intent gaps also include reads, quotes and other work; they are not just backoff.", "", "| Episode / step / attempt | Operation | Outcome | Requested ms | Actual wait ms |", "|---|---|---|---:|---:|");
   for (const w of r.waits.slice(-50)) lines.push(`| ${cell(w.episode)} / ${cell(w.step)} / ${cell(w.attempt)} | ${cell(w.operation)} | ${cell(w.outcome)} / ${cell(w.spanStatus)} | ${fixed(number(w.requestedMs))} | ${fixed(number(w.actualMs))} |`);

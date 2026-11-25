@@ -192,7 +192,7 @@ export class ThresholdSequenceController {
       status: this.complete ? (retryStages.length ? "coverage-incomplete" : "complete") : "incomplete",
       processedStages: stages.length, completedStages: stages.length - retryStages.length, retryStages,
       totalStages: this.document.sequence.stages.length, failure: this.state?.failure ?? null,
-      activeStage: this.complete ? null : this.stage.name, stages };
+      activeStage: this.complete ? null : this.stage.name, activeStageRequested: this.state?.requestedAtMs != null, stages };
   }
   private save(next: SequenceState, event: string): void {
     // Clock regression must still be able to durably stop a sequence whose earlier results have later timestamps.
