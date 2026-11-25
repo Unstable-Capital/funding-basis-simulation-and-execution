@@ -27,6 +27,11 @@ export function routersFor(chainId: number): Address[] {
 
 /** Upper bound for the local service; the shared quote budget can expire first. */
 const SERVICE_TIMEOUT_MS = 10_000;
+
+// Base's ParaSwap and KyberSwap source catalogs both advertise this operator-priced pool as "lunarbase".
+// Other adapters have provider-specific request IDs, but any route reporting this exact source is ineligible.
+const LUNARBASE = "lunarbase";
+
 /**
  * Quoting gets 10 s in all, including service fallback and rate-limit pauses: one quarter of the existing 40 s
  * recovery reserve, leaving 30 s there for failure reads and the restore (Base's measured step was 11–21 s).
@@ -106,6 +111,7 @@ export function quoteRequest(s: SwapSettings, r: SwapRequest): QuoteRequest {
     slippageBps: s.slippageBps,
     tokenInDecimals: r.tokenIn.decimals,
     tokenOutDecimals: r.tokenOut.decimals,
+    ...(r.chainId === 8453 && { excludedSources: { paraswap: [LUNARBASE], kyberswap: [LUNARBASE] } }),
     ...(s.aggregators && { aggregators: s.aggregators }),
   };
 }
@@ -126,7 +132,7 @@ export function selectRoute(req: QuoteRequest, result: QuoteResult): Route {
     if (!sources.every(s => typeof s === "string" && s.trim().length > 0)) return false;
     const defaults = r.aggregator === "kyberswap" ? kyberswap.excludedSources : r.aggregator === "paraswap" ? paraswap.excludedSources : [];
     // 0x's static 0x_RFQ is covered by the common rule; 1inch has no additional static defaults.
-    return excludedIn(sources, [...defaults, ...(req.excludedSources?.[r.aggregator] ?? [])]).length === 0;
+    return excludedIn(sources, [LUNARBASE, ...defaults, ...(req.excludedSources?.[r.aggregator] ?? [])]).length === 0;
   };
   const usable = (r: Route) => {
     const router = ROUTERS[req.chainId]?.[r.aggregator];
