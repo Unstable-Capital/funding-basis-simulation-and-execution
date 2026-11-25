@@ -100,6 +100,7 @@ import { longResizer } from "../executor/executor.ts";
 import type { Logger } from "../log/logger.ts";
 import { telemetry } from "../log/telemetry.ts";
 import { createAlerter, telegramFromEnv, type Alerter } from "../monitor/alerts.ts";
+import { retryHlInfo } from "../perp/hyperliquid.ts";
 import type { KeyedHyperliquid } from "../perp/keyed.ts";
 import { rebalancePolicy, type Policy } from "../rebalance/policy.ts";
 import { Journal } from "../state/journal.ts";
@@ -128,6 +129,8 @@ export const realSleep = sleep;
 export const driveDefaults = (live: boolean) => ({ pollMs: live ? 5_000 : 1_000, timeoutMs: (live ? 45 : 10) * 60_000 });
 
 export interface EngineVenueOptions {
+  /** The daemon retries its initial public market read. Reloads and cleanup keep their single attempt. */
+  retryMarketRead?: boolean;
   /** Internal finite owner instrumentation; not proof or submission authority. */
   observeBase?: (capture: BaseReadCapture) => void;
   observeSnapshot?: ReadFreshDeps["observe"];
@@ -342,7 +345,9 @@ export async function engineVenue(ctx: Context, v: Venue, o: EngineVenueOptions)
     ...(o.kill && { kill: o.kill }),
     log,
   });
-  const targets = deriveTargets(market.rebalance, market.lltv, (await hl.readMarket(market.hedge.coin)).maxLeverage);
+  const readMarket = () => hl.readMarket(market.hedge.coin);
+  const perpMarket = o.retryMarketRead ? await retryHlInfo("startup market read", readMarket, { sleep }) : await readMarket();
+  const targets = deriveTargets(market.rebalance, market.lltv, perpMarket.maxLeverage);
   const readRaw = createReadFresh({ market, base: reads, hl, bridge, now, sleep, ...(o.observeSnapshot && { observe: o.observeSnapshot }) });
   const faults = o.faults ?? loadFaults(process.env, process.argv, episodeEntries(journal));
   const alerter = o.alerter ?? createAlerter(ctx.log, v.live ? telegramFromEnv(ctx.env) : undefined);

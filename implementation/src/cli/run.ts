@@ -35,7 +35,7 @@ import { errorLine, redactUrls } from "../chain/rpc.ts";
 import { dataDir, existingDataDir, takeDataDirFlag } from "../config/data-dir.ts";
 import { loadConfig } from "../config/load.ts";
 import type { Config } from "../config/schema.ts";
-import { Daemon } from "../daemon/daemon.ts";
+import { Daemon, type DaemonOptions } from "../daemon/daemon.ts";
 import { journalHolder } from "../daemon/lock.ts";
 import { EX_CONFIG, EX_TEMPFAIL, Refusal, refuseDaemonInputs } from "../daemon/refuse.ts";
 import { routeSignals } from "../daemon/signals.ts";
@@ -199,10 +199,10 @@ async function main(): Promise<void> {
     const telegram = telegramFromEnv(ctx.env);
     // The daemon's own alerts as they are; Daemon gives the engine (build) this one deduplicated.
     const alerter: Alerter = createAlerter(ctx.log, telegram);
-    const build = async (config: Config, engineAlerter: Alerter): Promise<EngineVenue> => {
+    const build: DaemonOptions<EngineVenue>["build"] = async (config, engineAlerter, phase) => {
       const c = { ...ctx, config, market: config.markets[config.strategy.market]! };
       const v = liveVenue(c, signer, { executor: executor ?? zeroAddress, ...(state.executorBlock !== undefined && { executorBlock: BigInt(state.executorBlock) }) });
-      const ev = await engineVenue(c, v, { journal, config, faults: NO_FAULTS, alerter: engineAlerter });
+      const ev = await engineVenue(c, v, { journal, config, faults: NO_FAULTS, alerter: engineAlerter, retryMarketRead: phase === "startup" });
       if (thresholds) {
         const record = { kind: "lfa-threshold-profile-applied.v1", configHash: ev.configHash,
           ...profileRecords.get(ev.configHash), effective: config.rebalance };

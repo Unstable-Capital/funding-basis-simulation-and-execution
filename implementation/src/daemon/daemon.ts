@@ -57,7 +57,7 @@ export interface DaemonOptions<V extends DaemonVenue> {
    * The engine on the venue for a config: at start-up, and on each reload (on the same journal). `alerter` is the one
    * to give the engine: the daemon's, deduplicated (the same for every build, so a reload keeps what was sent).
    */
-  build: (config: Config, alerter: Alerter) => Promise<V>;
+  build: (config: Config, alerter: Alerter, phase: "startup" | "reload") => Promise<V>;
   /** The start-up config. */
   config: Config;
   /** SIGHUP: the config as the data directory has it now; throws when it does not load. Without it a reload is refused. */
@@ -169,7 +169,7 @@ export class Daemon<V extends DaemonVenue> {
    */
   async run(): Promise<DaemonResult> {
     const o = this.o;
-    this.v = await o.build(o.config, this.engineAlerter);
+    this.v = await o.build(o.config, this.engineAlerter, "startup");
     const first = await checkSkew(this.v.hl, o.clockSamples);
     // Not alerted here: lfa run alerts every refusal to start, once per condition across systemd's restarts.
     if (!first.ok) throw new Refusal(`refusing to start: ${first.reason}`, EX_TEMPFAIL, `clock:${first.bound}`);
@@ -327,7 +327,7 @@ export class Daemon<V extends DaemonVenue> {
       return false;
     }
     try {
-      this.v = await this.o.build(next, this.engineAlerter);
+      this.v = await this.o.build(next, this.engineAlerter, "reload");
     } catch (err) {
       // The venue could not be built (a read failed): the running engine stays, and the reload is tried again.
       rethrowSubmissionDenial(err);
