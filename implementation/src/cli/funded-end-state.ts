@@ -5,7 +5,7 @@ import { transferFromJournal } from "../bridge/types.ts";
 import { EpisodeLog } from "../engine/episode.ts";
 import { morphoBlueAbi } from "../markets/morpho/abi.ts";
 import { MORPHO_BLUE } from "../markets/morpho/adapter.ts";
-import { Journal } from "../state/journal.ts";
+import { Journal, validateJournalEntry } from "../state/journal.ts";
 import type { Context } from "./context.ts";
 
 /** Bind both public reads to a complete, quiescent economic journal after the close process exits. */
@@ -13,13 +13,27 @@ function journalState(path: string) {
   if (existsSync(path + ".lock") || statSync(path).size > 64 << 20) throw new Error("settlement journal busy or too large");
   const bytes = readFileSync(path);
   if (!bytes.length || bytes.at(-1) !== 10) throw new Error("incomplete settlement journal");
+  const history = new Map<string, { kind: string; done: boolean }>();
+  const kinds = new Set(["episode", "bridge", "startup", "bridge-command", "hlIdentity", "hlKeyIdentity", "engineFailure", "threshold-sequence"]);
+  let offset = 0, expected = 1;
+  while (offset < bytes.length) {
+    const end = bytes.indexOf(10, offset);
+    if (end - offset > 1 << 20 || expected > 500_000) throw new Error("settlement journal record limit");
+    const row = JSON.parse(bytes.subarray(offset, end).toString("utf8"));
+    validateJournalEntry(row, expected++);
+    const previous = history.get(row.id);
+    if (!/^[A-Za-z0-9_.:-]{1,180}$/.test(row.id) || !kinds.has(row.kind) || previous?.done ||
+        (previous && row.kind !== previous.kind)) throw new Error("invalid settlement journal history");
+    history.set(row.id, { kind: row.kind, done: row.final === true });
+    offset = end + 1;
+  }
   const journal = new Journal(path, { readOnly: true });
   try {
     const episodes = new EpisodeLog(journal);
     const pending = journal.open().filter(a => ["episode", "bridge", "bridge-command", "startup"].includes(a.kind)).map(a => a.id);
-    const unresolved = episodes.ids().filter(id => episodes.load(id).open.length > 0);
+    const unresolved = episodes.ids().filter(id => { const ep = episodes.load(id); return !ep.end || ep.open.length > 0; });
     const stranded = journal.actions("bridge").map(transferFromJournal)
-      .filter(t => t.status === "failed" && (t.sourceTx || t.sourceMoved)).map(t => t.id);
+      .filter(t => t.status !== "arrived" && (t.status !== "failed" || t.sourceTx || t.sourceMoved)).map(t => t.id);
     if (!bytes.equals(readFileSync(path)) || existsSync(path + ".lock")) throw new Error("settlement journal changed");
     return { path, sha256: createHash("sha256").update(bytes).digest("hex"), pending, unresolved, stranded };
   } finally { journal.close(); }
