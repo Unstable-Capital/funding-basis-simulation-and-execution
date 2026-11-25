@@ -210,6 +210,14 @@ export const GROWTH_FILL_ALLOWANCE = 0.001;
 export const shortGrowthUnit = (mark: number, mid: number, leverage: number) =>
   mark * (1 + ADVERSE_MOVE) / leverage + Math.max(0, mark - mid) + mark * GROWTH_FILL_ALLOWANCE;
 
+/** A paired forward grow crosses venue reads before it can sell. Budget an extra 50 bps of
+ * incremental notional for a widening spread. Before submitting the long, require 10 bps still
+ * free above the current sell estimate. The eventual sell uses its own fresh affordability check. */
+export function shortGrowthReservationUnit(mark: number, mid: number, leverage: number, phase: "plan" | "before-long"): number {
+  const headroom = phase === "plan" ? ADVERSE_MOVE : GROWTH_FILL_ALLOWANCE;
+  return shortGrowthUnit(mark, mid, leverage) + mark * headroom;
+}
+
 /** Margin to retain on the existing short against a move before the matching growth lands. */
 export function growthEmergencyFloor(mark: number, short: number, t: Targets): number {
   const moved = mark * (1 + ADVERSE_MOVE);
@@ -635,7 +643,7 @@ function capLong(q: number, s: PolicyState, p: Policy, prefundGrowth = false): n
   const capped = capCollateral(q, s, p.targets);
   if (p.rules === "simulation" || capped <= s.collateral) return capped;
   const hl = isolated(s, p);
-  const growable = prefundGrowth ? (s.freeMargin + hl.reservable) / hl.unit : (s.freeMargin + hl.surplus(s.margin, s.short)) / isolated(s, p, true).unit;
+  const growable = prefundGrowth ? (s.freeMargin + hl.reservable) / hl.reservationUnit : (s.freeMargin + hl.surplus(s.margin, s.short)) / isolated(s, p, true).unit;
   return Math.min(capped, Math.max(s.collateral, onGrid(s, s.short + growable, true) / s.ratio));
 }
 
@@ -688,7 +696,7 @@ function isolated(s: PolicyState, p: Policy, grow = false) {
   const emergencyFloor = growthEmergencyFloor(s.mark, s.short, p.targets);
   const available = s.margin - Math.max(floor(s.short), emergencyFloor);
   return { lev, floor, surplus, atTrigger, reservable: available >= MIN_MARGIN_MOVE_USD ? available : 0,
-    unit: shortGrowthUnit(s.mark, s.mid ?? s.mark, lev) };
+    unit: shortGrowthUnit(s.mark, s.mid ?? s.mark, lev), reservationUnit: shortGrowthReservationUnit(s.mark, s.mid ?? s.mark, lev, "plan") };
 }
 
 /**
@@ -724,11 +732,12 @@ function perpSteps(s: PolicyState, p: Policy, size: number, o: { withdraw?: numb
     // fills take margin at the raised setting. Hyperliquid fills only what free USDC covers, so grow only that far.
     const raised = o.prefundGrowth ? hl : isolated(s, p, true);
     const surplus = o.prefundGrowth ? hl.reservable : hl.surplus(margin, short);
-    let grown = Math.min(target, onGrid(s, short + (free + surplus) / raised.unit, true));
+    const unit = o.prefundGrowth ? raised.reservationUnit : raised.unit;
+    let grown = Math.min(target, onGrid(s, short + (free + surplus) / unit, true));
     if (!shortOrder(s, p, short, grown)) grown = short;
-    missing = (target - grown) * raised.unit;
+    missing = (target - grown) * unit;
     if (grown > short) {
-      const take = (grown - short) * raised.unit;
+      const take = (grown - short) * unit;
       const move = take > free ? Math.max(take - free, MIN_MARGIN_MOVE_USD) : 0;
       if (move > 0) steps.push({ kind: "removeMargin", usd: move });
       steps.push({ kind: "resizeShort", size: grown });

@@ -119,7 +119,7 @@ import { engineProfiler, profilingEnabled, type EngineProfileMode, type EnginePr
 import { telemetry, telemetryClock, withTelemetry } from "../log/telemetry.ts";
 import { MIN_ORDER_USD } from "../perp/venue.ts";
 import type { Step } from "../rebalance/policy.ts";
-import { countedState, distances, equity, prefundedShortIndex, shortGrowthUnit } from "../rebalance/policy.ts";
+import { countedState, distances, equity, prefundedShortIndex, shortGrowthReservationUnit, shortGrowthUnit } from "../rebalance/policy.ts";
 import { lendingDistance, perpDistance } from "../strategy/targets.ts";
 import { creditBaseline, creditInFlight, ourArrivals, pendingArrival, transfersIn, type Arrival } from "./arrivals.ts";
 import { NavCreditVisibility, navBorrowShares } from "./nav-credit.ts";
@@ -1195,11 +1195,12 @@ class EpisodeEngine implements Engine {
     };
     const localShort = prefundedShortIndex(ep.plan);
     for (let retries = 0, remainders = 0; ; attempt++) {
+      let executionStep = step;
       if (localShort >= 0) {
         const s = this.snap!.policy;
         const short = ep.plan.steps[localShort]!;
         if (short.kind === "resizeShort" && step.kind === "resizeLong" && !stepProgress(ep.steps.find(x => x.index === index)).swapped) {
-          const usd = (short.size - s.short) * shortGrowthUnit(s.mark, s.mid ?? s.mark, s.perpLeverage ?? this.d.targets.perpLeverage);
+          const usd = (short.size - s.short) * shortGrowthReservationUnit(s.mark, s.mid ?? s.mark, s.perpLeverage ?? this.d.targets.perpLeverage, "before-long");
           if (this.snap!.down.hl || step.collateral <= s.collateral + (s.walletCollateral ?? 0) || !(usd > 0 && usd <= s.freeMargin + 1e-6))
             return { kind: "failed", rung: { level: "L1", reason: "the matching short increase is no longer funded by local free margin" } };
         }
@@ -1207,8 +1208,22 @@ class EpisodeEngine implements Engine {
           return { kind: "held", reason: "both venues must be observable before transferring after a local grow" };
         if ((step.kind === "borrow" || step.kind === "bridge") && unhedged(s, this.d.policy.maxNetDeltaRatio))
           return { kind: "failed", rung: { level: "L1", reason: "the local hedge must be restored before staging or sending the transfer" } };
-        if (step.kind === "resizeShort" && step.size < s.short)
-          return { kind: "failed", rung: { level: "L1", reason: "the pre-transfer growth would now buy back the short" } };
+        if (step.kind === "resizeShort" && index === ep.planBase + localShort) {
+          const snap = this.snap!;
+          if (!this.bothUp(snap)) return { kind: "held", reason: "both venues must be observable to size the pre-transfer hedge" };
+          // The swap can deliver a different quantity from the plan. Match the confirmed long on the venue's lot
+          // grid, within the journaled ceiling and the cash actually available at the existing isolated leverage.
+          const matched = Math.min(step.size, onLots(exposure(s), snap.lot));
+          if (step.size < s.short || (matched < s.short && unhedged(s, this.d.policy.maxNetDeltaRatio)))
+            return { kind: "failed", rung: { level: "L1", reason: "the pre-transfer growth would now buy back the short" } };
+          const unit = shortGrowthUnit(s.mark, s.mid ?? s.mark, s.perpLeverage ?? this.d.targets.perpLeverage);
+          const affordable = onLots(s.short + (s.freeMargin + 1e-6) / unit, snap.lot, Math.floor);
+          // A previously applied sell may already cover the confirmed long. Never buy it back in a growth step.
+          const size = Math.max(s.short, Math.min(matched, affordable));
+          if (unhedged({ ...s, short: size }, this.d.policy.maxNetDeltaRatio))
+            return { kind: "failed", rung: { level: "L2", failed: "growth", reason: "the locally funded short cannot match confirmed Base exposure within hedge tolerance" } };
+          executionStep = { ...step, size };
+        }
       }
       if (step.kind === "resizeShort" && buybackBeforeBridge(ep.plan, index - ep.planBase) && step.size > this.snap!.policy.short) {
         return { kind: "failed", rung: { level: "L1", reason: "the pre-transfer buyback would now grow the short" } };
@@ -1231,7 +1246,7 @@ class EpisodeEngine implements Engine {
       const pre = preOf(snap);
       const slippageBps = ep.plan.kind === "flat" && step.kind === "resizeShort" ? EXECUTION.buyBackSlippageBps[Math.min(retries, EXECUTION.buyBackSlippageBps.length - 1)] : undefined;
       const ctx = this.ctx(ep, index, step, attempt, pre, slippageBps, snap.hlAt);
-      const act = this.call(ep, index, step, snap);
+      const act = this.call(ep, index, executionStep, snap);
       let res: ActionResult | undefined;
       let err: ActionError | undefined;
       const context = { episode: ep.id, step: index, attempt, log: this.d.log, oracle: snap.policy.oracle, evmChainId: this.d.config.chains[this.market.chain]!.chainId };
