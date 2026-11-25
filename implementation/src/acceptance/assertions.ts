@@ -42,7 +42,7 @@ import { endingFault, type EpisodeState } from "../engine/episode.ts";
 import { UNHEDGED_BUDGET } from "../engine/recover.ts";
 import { RECOVERY_LEVELS, type AcceptanceConfig, type EngineConfig, type EpisodePlan, type PriceStamp, type StepDone, type StepIntent } from "../engine/types.ts";
 import { parseFaults } from "../exec/faults.ts";
-import { ADVERSE_MOVE, distances, type PolicyState } from "../rebalance/policy.ts";
+import { ADVERSE_MOVE, distances, prefundedShortIndex, type PolicyState } from "../rebalance/policy.ts";
 import { TAKER_FEE } from "../perp/venue.ts";
 import type { Targets } from "../strategy/targets.ts";
 import { REHEARSAL_MAX_UNHEDGED_SECONDS } from "./config.ts";
@@ -303,8 +303,8 @@ const HL_KINDS = new Set(["resizeShort", "addMargin", "removeMargin"]);
 
 /**
  * A7 on the trail: within each plan (an episode's entries between two plans), no Hyperliquid action (intent) before
- * every Base step's keys of that plan recorded so far are settled, and none of its Base steps after its first
- * Hyperliquid action; the only exception is an emergency's free-margin addMargin (the plan's first step).
+ * every Base step's keys of that plan recorded so far are settled, with an initial emergency margin top-up allowed.
+ * A prefunded forward grow instead requires every predecessor in its explicitly serial plan to be complete.
  */
 export function assertOrder(trail: readonly TrailEntry[], episodes: readonly EpisodeState[]): AssertionResult {
   const problems: string[] = [];
@@ -312,21 +312,30 @@ export function assertOrder(trail: readonly TrailEntry[], episodes: readonly Epi
   for (const ep of episodes) {
     const es = trail.filter((e) => e.episode === ep.id);
     // Plans in journal order: the planned one, each replanned, each L2 recovery's steps.
-    let plan = { kind: (es[0]?.data.plan as { kind: string } | undefined)?.kind ?? ep.planKind, base: 0, size: ((es[0]?.data.plan as { steps: unknown[] } | undefined)?.steps.length ?? 0) };
+    const original = es[0]?.data.plan as EpisodePlan | undefined;
+    let plan = { kind: original?.kind ?? ep.planKind, base: 0, size: original?.steps.length ?? 0, prefunded: !!original && prefundedShortIndex(original) >= 0 };
+    const completed = new Set<number>();
     let openBase = new Set<string>();
     let seenHl = false;
     for (const e of es) {
       if (e.phase === "replanned" || (e.phase === "recovery" && e.data.steps)) {
-        const steps = (e.phase === "replanned" ? (e.data.plan as { steps: unknown[]; kind: string }) : { steps: e.data.steps as unknown[], kind: "hedge" });
-        plan = { kind: steps.kind, base: plan.base + plan.size, size: steps.steps.length };
+        const steps = (e.phase === "replanned" ? (e.data.plan as EpisodePlan) : { steps: e.data.steps as EpisodePlan["steps"], kind: "hedge" as const });
+        plan = { kind: steps.kind, base: plan.base + plan.size, size: steps.steps.length, prefunded: prefundedShortIndex(steps) >= 0 };
         openBase = new Set();
         seenHl = false;
         continue;
       }
       if (e.index === undefined) continue;
+      if (e.phase === "done") completed.add(e.index);
       if (e.phase === "intent") {
         const i = e.data as StepIntent;
         const kind = i.target.kind;
+        if (plan.prefunded) {
+          checked++;
+          for (let prior = plan.base; prior < e.index; prior++)
+            if (!completed.has(prior)) problems.push(`${ep.id} step ${e.index} (${kind}): prefunded growth acted before step ${prior} completed`);
+          continue;
+        }
         const key = `${e.index}:${JSON.stringify(i.key)}`;
         if (BASE_KINDS.has(kind) || (kind === "bridge" && i.target.kind === "bridge" && (i.target as { direction: string }).direction === "toHyperCore")) {
           if (seenHl && BASE_KINDS.has(kind)) problems.push(`${ep.id} step ${e.index} (${kind}): a Base step after a Hyperliquid action of its plan`);
@@ -345,7 +354,7 @@ export function assertOrder(trail: readonly TrailEntry[], episodes: readonly Epi
     }
   }
   if (checked === 0 && problems.length === 0) return na("A7", "no Hyperliquid action after a Base step");
-  return result("A7", problems.length === 0, problems.join("; ") || `${checked} Hyperliquid action(s), each after its plan's Base receipts`);
+  return result("A7", problems.length === 0, problems.join("; ") || `${checked} action(s) checked against their plan's settlement dependencies`);
 }
 
 /** A8. `holdings`: the executor's balances (absent: not read); `flat`: no position (the USDC on each venue is all there is). */

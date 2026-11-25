@@ -28,6 +28,8 @@
  *      the borrow or the shrink that keeps (principle 6). A burn still unmined when bridgeOnce stops following it leaves
  *      its key pending: the group goes on, and the step finishes once the transfer settles (a transfer holds no
  *      position).
+ *      An explicitly locally funded forward grow reserves and verifies margin, grows Base and sells the matching
+ *      short before quoting or staging its separate borrow/send. Each dependency settles before the next step.
  *   3. Hyperliquid steps: removeMargin, resizeShort, addMargin. The policy sizes them from the USDC already on
  *      Hyperliquid; what needs the bridged USDC is the arrival plan (planArrival), planned by a later tick once the
  *      transfer has landed. A group never waits inside for an arrival, but the credit may land inside the group, before
@@ -117,7 +119,7 @@ import { engineProfiler, profilingEnabled, type EngineProfileMode, type EnginePr
 import { telemetry, telemetryClock, withTelemetry } from "../log/telemetry.ts";
 import { MIN_ORDER_USD } from "../perp/venue.ts";
 import type { Step } from "../rebalance/policy.ts";
-import { countedState, distances, equity } from "../rebalance/policy.ts";
+import { countedState, distances, equity, prefundedShortIndex, shortGrowthUnit } from "../rebalance/policy.ts";
 import { lendingDistance, perpDistance } from "../strategy/targets.ts";
 import { creditBaseline, creditInFlight, ourArrivals, pendingArrival, transfersIn, type Arrival } from "./arrivals.ts";
 import { NavCreditVisibility, navBorrowShares } from "./nav-credit.ts";
@@ -820,8 +822,9 @@ class EpisodeEngine implements Engine {
   /** The active plan's steps not done yet, in group order (groupRank). */
   private remaining(ep: EpisodeState): { index: number; step: Step }[] {
     const done = new Set(ep.steps.filter((s) => s.done).map((s) => s.index));
+    const prefunded = prefundedShortIndex(ep.plan) >= 0;
     return ep.plan.steps
-      .map((step, pos) => ({ index: ep.planBase + pos, step, rank: groupRank(ep.plan, step, pos) }))
+      .map((step, pos) => ({ index: ep.planBase + pos, step, rank: prefunded ? 0 : groupRank(ep.plan, step, pos) }))
       .filter((x) => !done.has(x.index))
       .sort((a, b) => a.rank - b.rank || a.index - b.index)
       .map(({ index, step }) => ({ index, step }));
@@ -860,6 +863,8 @@ class EpisodeEngine implements Engine {
       const order = this.remaining(ep);
       // A step whose key is open (its transfer in flight) waits for it; the rest of the group goes on.
       const waiting = new Set(ep.open.map((o) => o.step));
+      if (prefundedShortIndex(ep.plan) >= 0 && order[0] && waiting.has(order[0].index))
+        return this.finish("waiting", ep.id, "waiting for the prefunded growth step to settle");
       if (order.some(x => waiting.has(x.index) && (buybackBeforeBridge(ep.plan, x.index - ep.planBase) ||
           (x.step.kind === "addMargin" && buybackBeforeBridge(ep.plan, x.index - ep.planBase - 1))))) {
         return this.finish("waiting", ep.id, "waiting for the pre-transfer Hyperliquid action to settle");
@@ -1114,6 +1119,8 @@ class EpisodeEngine implements Engine {
     const s = snap.policy;
     const t = this.d.targets;
     const held = s.collateral + (s.walletCollateral ?? 0);
+    if (prefundedShortIndex(ep.plan) >= 0 && (step.kind === "borrow" || step.kind === "bridge") && unhedged(s, this.d.policy.maxNetDeltaRatio))
+      return "the local hedge must be restored before staging or sending the transfer";
     if (step.kind === "resizeLong" && step.collateral > held && !stepProgress(ep.steps.find((x) => x.index === index)).swapped) {
       const debt = s.debt + (step.collateral - held) * s.mark * s.ratio;
       const d = lendingDistance(debt / (step.collateral * s.oracle), t.lltv);
@@ -1186,7 +1193,23 @@ class EpisodeEngine implements Engine {
       if (base === "residue") return { kind: "failed", rung: { level: "L1", reason: "fresh Base residue before flat short attempt" } };
       if (base === "unproved" && !this.canFollowBaseFlat(ep, this.snap!, fallback)) return { kind: "held", reason: "raw Base flat readback unavailable or expired before short attempt" };
     };
+    const localShort = prefundedShortIndex(ep.plan);
     for (let retries = 0, remainders = 0; ; attempt++) {
+      if (localShort >= 0) {
+        const s = this.snap!.policy;
+        const short = ep.plan.steps[localShort]!;
+        if (short.kind === "resizeShort" && step.kind === "resizeLong" && !stepProgress(ep.steps.find(x => x.index === index)).swapped) {
+          const usd = (short.size - s.short) * shortGrowthUnit(s.mark, s.mid ?? s.mark, s.perpLeverage ?? this.d.targets.perpLeverage);
+          if (this.snap!.down.hl || step.collateral <= s.collateral + (s.walletCollateral ?? 0) || !(usd > 0 && usd <= s.freeMargin + 1e-6))
+            return { kind: "failed", rung: { level: "L1", reason: "the matching short increase is no longer funded by local free margin" } };
+        }
+        if ((step.kind === "borrow" || step.kind === "bridge") && (this.snap!.down.hl || this.snap!.down.base))
+          return { kind: "held", reason: "both venues must be observable before transferring after a local grow" };
+        if ((step.kind === "borrow" || step.kind === "bridge") && unhedged(s, this.d.policy.maxNetDeltaRatio))
+          return { kind: "failed", rung: { level: "L1", reason: "the local hedge must be restored before staging or sending the transfer" } };
+        if (step.kind === "resizeShort" && step.size < s.short)
+          return { kind: "failed", rung: { level: "L1", reason: "the pre-transfer growth would now buy back the short" } };
+      }
       if (step.kind === "resizeShort" && buybackBeforeBridge(ep.plan, index - ep.planBase) && step.size > this.snap!.policy.short) {
         return { kind: "failed", rung: { level: "L1", reason: "the pre-transfer buyback would now grow the short" } };
       }
@@ -1403,7 +1426,8 @@ class EpisodeEngine implements Engine {
         // cannot be placed: hedged within the tolerance, the step is done.
         const rest = Math.abs(size - Math.max(0, s.short));
         if (size > 0 && rest > 0 && rest * s.mark < MIN_ORDER_USD && !unhedged(s, this.d.policy.maxNetDeltaRatio)) return undefined;
-        return (ctx) => a.ensureShort(buybackBeforeBridge(ep.plan, index - ep.planBase) ? { size, reduceOnly: true } : { size }, ctx);
+        return (ctx) => a.ensureShort({ size, ...(buybackBeforeBridge(ep.plan, index - ep.planBase) && { reduceOnly: true }),
+          ...(prefundedShortIndex(ep.plan) === index - ep.planBase && { prefundedGrowth: true }) }, ctx);
       }
       case "addMargin": {
         // An emergency puts everything free on the short (it stages and withdraws nothing, and its re-add runs after the
@@ -1417,7 +1441,7 @@ class EpisodeEngine implements Engine {
       case "removeMargin": {
         const usd = step.usd - done.usd;
         if (usd < 0.01) return undefined;
-        return (ctx) => a.ensureMargin({ rawMargin: snap.rawMargin - usd }, ctx);
+        return (ctx) => a.ensureMargin({ rawMargin: snap.rawMargin - usd, ...(prefundedShortIndex(ep.plan) >= 0 && { reserveForGrowth: true }) }, ctx);
       }
       case "bridge": {
         let usd = step.usd;

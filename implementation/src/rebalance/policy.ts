@@ -51,7 +51,7 @@
  *   left (the post-state within x − k of the borrow's, and less than a transfer's worth); the simulation borrows after
  *   the resize.
  *
- * Steps on the lending chain come first, then the Hyperliquid steps that depend on them.
+ * Forward growth can reserve margin first. Both legs settle before the separate borrow that funds its transfer.
  */
 import { feeCapUsd } from "../bridge/config.ts";
 import { HL_WITHDRAW_RESERVE_USD, withdrawalCostUsd } from "../bridge/hypercore.ts";
@@ -73,7 +73,7 @@ export interface PolicyState {
   oracle: number;
   /** Hedge coin's Hyperliquid mark: the short's distance and value. */
   mark: number;
-  /** Live: observed mid used to bound a reduction's buyback at the configured IOC limit. */
+  /** Live: observed mid for the reduction's buyback limit and the local margin needed for a growth sell. */
   mid?: number;
   /** Hedge-coin units per collateral token; the collateral's market price is mark × ratio (trades, equity). */
   ratio: number;
@@ -205,6 +205,28 @@ export const ADVERSE_MOVE = 0.005;
  * mark), on top of the room ADVERSE_MOVE keeps for the mark itself.
  */
 export const GROWTH_FILL_ALLOWANCE = 0.001;
+
+/** Local USDC required per coin sold, including the mark/mid spread and adverse execution allowance. */
+export const shortGrowthUnit = (mark: number, mid: number, leverage: number) =>
+  mark * (1 + ADVERSE_MOVE) / leverage + Math.max(0, mark - mid) + mark * GROWTH_FILL_ALLOWANCE;
+
+/** Margin to retain on the existing short against a move before the matching growth lands. */
+export function growthEmergencyFloor(mark: number, short: number, t: Targets): number {
+  const moved = mark * (1 + ADVERSE_MOVE);
+  return perpMarginFor(t.perp.emergency, t.maintenanceMargin) * short * moved + short * (moved - mark);
+}
+
+/** A forward grow journals the long and matching short before its separate staging borrow.
+ * Older bridge-first plans lack this dependency and retain their original grouping on restart. */
+export function prefundedShortIndex(plan: { kind: string; steps: readonly Step[] }): number {
+  if (plan.kind !== "recentre") return -1;
+  return plan.steps.findIndex((step, i, steps) => {
+    if (step.kind !== "resizeShort" || steps[i - 1]?.kind !== "resizeLong") return false;
+    const borrow = steps[i + 1]?.kind === "addMargin" ? i + 2 : i + 1;
+    const bridge = steps[borrow + 1];
+    return steps[borrow]?.kind === "borrow" && bridge?.kind === "bridge" && bridge.direction === "toHyperCore";
+  });
+}
 
 /**
  * Live: what a sale of collateral may cost beyond its market price (mark × ratio): the aggregator's fee, price impact
@@ -473,14 +495,23 @@ function recentre(s0: PolicyState, p: Policy, d: { lending: number; perp: number
 
   if (lendingEquity(s) >= lendingNeed) {
     let q = capLong(notional / px, s, p);
-    const traded = Math.abs(q - s.collateral) * px;
-    const resized = resizes(s, p, q);
-    // The long after the resize: its trade and costs go on the debt (resize(), line 110).
-    const collateral = resized ? q : s.collateral;
-    const debt = resized ? s.debt + (q - s.collateral) * px + p.costs.resize(traded) : s.debt;
-    // Borrowing is against what Morpho holds: without a resize, not the wallet's collateral (live).
-    const onMorpho = resized ? q : s.collateral - (s.walletCollateral ?? 0);
-    let x = Math.min(collateral * px - debt - lendingNeed, t.targetLtv * onMorpho * s.oracle - debt);
+    const forwardFunding = (q: number) => {
+      const traded = Math.abs(q - s.collateral) * px;
+      const resized = resizes(s, p, q);
+      // The long after the resize: its trade and costs go on the debt (resize(), line 110).
+      const collateral = resized ? q : s.collateral;
+      const debt = resized ? s.debt + (q - s.collateral) * px + p.costs.resize(traded) : s.debt;
+      // Borrowing is against what Morpho holds: without a resize, not the wallet's collateral (live).
+      const onMorpho = resized ? q : s.collateral - (s.walletCollateral ?? 0);
+      const x = Math.min(collateral * px - debt - lendingNeed, t.targetLtv * onMorpho * s.oracle - debt);
+      return { x, resized };
+    };
+    let { x, resized } = forwardFunding(q);
+    if (live && resized && q > s.collateral && transferable(p, x, "toHyperCore")) {
+      // An outbound grow reserves at the current setting and preserves the emergency buffer.
+      q = capLong(q, s, p, true);
+      ({ x, resized } = forwardFunding(q));
+    }
     const send = transferable(p, x, "toHyperCore");
     // Live: a shrink that bridges keeps x in the wallet (one transaction: k ≤ x of it, by its quote), else the borrow.
     let keeps = send && resized && shrinkKeeps(p, s, { soldUsd: (s.collateral - q) * px, x, maxDebt: t.targetLtv * q * s.oracle });
@@ -499,16 +530,22 @@ function recentre(s0: PolicyState, p: Policy, d: { lending: number; perp: number
         projection = "; target margin funded at snapshot sale/IOC/bridge bounds";
       } else projection = `; reduction funding projection unsupported: ${funding.reason}`;
     }
-    const steps: Step[] = [...idle.steps];
-    if (resized) steps.push(keeps ? { kind: "resizeLong", collateral: q, keep: x } : { kind: "resizeLong", collateral: q });
-    if (send && !keeps) steps.push({ kind: "borrow", usd: x });
-    const perp = perpSteps(s, p, resized ? q * s.ratio : keep(s, p), {});
-    // A cash-releasing close funds the send, and the buyback and its margin top-up only use
-    // existing Hyperliquid funds. Keep both off the bridge's critical path.
+    const long: Step[] = resized ? [keeps ? { kind: "resizeLong", collateral: q, keep: x } : { kind: "resizeLong", collateral: q }] : [];
+    const borrow: Step[] = send && !keeps ? [{ kind: "borrow", usd: x }] : [];
+    const transfer: Step[] = send ? [{ kind: "bridge", direction: "toHyperCore", usd: x }] : [];
+    const growFirst = live && send && resized && q > s.collateral && onGrid(s, q * s.ratio) > s.short;
+    const perp = perpSteps(s, p, resized ? q * s.ratio : keep(s, p), { prefundGrowth: growFirst });
     const first = perp.steps[0];
     const buybackFirst = live && keeps && first?.kind === "resizeShort" && first.size < s.short;
-    const transfer: Step[] = send ? [{ kind: "bridge", direction: "toHyperCore", usd: x }] : [];
-    steps.push(...(buybackFirst ? [...perp.steps, ...transfer] : [...transfer, ...perp.steps]));
+    const steps = [...idle.steps];
+    if (growFirst) {
+      // Reserve local cash at the existing leverage before exposing Base. Recheck it before the
+      // long, then settle its matching sell before borrowing or quoting/sending the transfer.
+      const reserve = first?.kind === "removeMargin" ? 1 : 0;
+      steps.push(...perp.steps.slice(0, reserve), ...long, ...perp.steps.slice(reserve), ...borrow, ...transfer);
+    } else {
+      steps.push(...long, ...borrow, ...(buybackFirst ? [...perp.steps, ...transfer] : [...transfer, ...perp.steps]));
+    }
     const rest = perp.missing > 0 ? (send ? "; the short grows the rest of the way on arrival" : `; Hyperliquid lacks ${usd(perp.missing)} to grow the short the rest of the way`) : "";
     return plan("recentre", cause, steps, `${why}, the chain holds the excess${send ? "" : " (too little to bridge)"}${projection}${rest}`);
   }
@@ -594,10 +631,11 @@ const shortOrder = (s: PolicyState, p: Policy, from: number, to: number) => orde
  * cap_q, and live: no further than the short can follow now, in whole lots (the rest of the growth waits for a later
  * re-centre). Surplus margin moves out at the current setting; new fills take margin at the raised one.
  */
-function capLong(q: number, s: PolicyState, p: Policy): number {
+function capLong(q: number, s: PolicyState, p: Policy, prefundGrowth = false): number {
   const capped = capCollateral(q, s, p.targets);
   if (p.rules === "simulation" || capped <= s.collateral) return capped;
-  const growable = (s.freeMargin + isolated(s, p).surplus(s.margin, s.short)) / isolated(s, p, true).unit;
+  const hl = isolated(s, p);
+  const growable = prefundGrowth ? (s.freeMargin + hl.reservable) / hl.unit : (s.freeMargin + hl.surplus(s.margin, s.short)) / isolated(s, p, true).unit;
   return Math.min(capped, Math.max(s.collateral, onGrid(s, s.short + growable, true) / s.ratio));
 }
 
@@ -646,7 +684,11 @@ function isolated(s: PolicyState, p: Policy, grow = false) {
    * ADVERSE_MOVE higher (K3: the engine refuses a staging removal that leaves it under its trigger at the mark now).
    */
   const atTrigger = (size: number) => perpMarginFor(p.targets.perp.trigger, p.targets.maintenanceMargin) * size * moved + size * (moved - s.mark);
-  return { lev, floor, surplus, atTrigger, unit: moved / lev + s.mark * GROWTH_FILL_ALLOWANCE };
+  // Early margin release must leave room above the emergency boundary even at the adverse mark.
+  const emergencyFloor = growthEmergencyFloor(s.mark, s.short, p.targets);
+  const available = s.margin - Math.max(floor(s.short), emergencyFloor);
+  return { lev, floor, surplus, atTrigger, reservable: available >= MIN_MARGIN_MOVE_USD ? available : 0,
+    unit: shortGrowthUnit(s.mark, s.mid ?? s.mark, lev) };
 }
 
 /**
@@ -655,7 +697,7 @@ function isolated(s: PolicyState, p: Policy, grow = false) {
  * Simulation: the short's resize, and the withdrawal as a margin removal (one balance). Live: Hyperliquid's
  * isolated-margin rules (see the header): no order it refuses, and every other free USDC goes on the position.
  */
-function perpSteps(s: PolicyState, p: Policy, size: number, o: { withdraw?: number }): { steps: Step[]; withdrawn: number; missing: number } {
+function perpSteps(s: PolicyState, p: Policy, size: number, o: { withdraw?: number; prefundGrowth?: boolean }): { steps: Step[]; withdrawn: number; missing: number } {
   const withdraw = o.withdraw ?? 0;
   if (p.rules === "simulation") {
     const steps: Step[] = size !== s.short ? [{ kind: "resizeShort", size }] : [];
@@ -680,8 +722,8 @@ function perpSteps(s: PolicyState, p: Policy, size: number, o: { withdraw?: numb
   } else if (target > short && shortOrder(s, p, short, target)) {
     // Surplus margin is moved out first, at the current setting (the removal runs before ensureShort raises it); new
     // fills take margin at the raised setting. Hyperliquid fills only what free USDC covers, so grow only that far.
-    const raised = isolated(s, p, true);
-    const surplus = hl.surplus(margin, short);
+    const raised = o.prefundGrowth ? hl : isolated(s, p, true);
+    const surplus = o.prefundGrowth ? hl.reservable : hl.surplus(margin, short);
     let grown = Math.min(target, onGrid(s, short + (free + surplus) / raised.unit, true));
     if (!shortOrder(s, p, short, grown)) grown = short;
     missing = (target - grown) * raised.unit;

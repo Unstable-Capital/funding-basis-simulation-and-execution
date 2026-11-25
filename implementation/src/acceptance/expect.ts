@@ -24,7 +24,7 @@ import { none, planEmergency, planFlat, planGoal, planHedge, plansArrival, type 
 import { handoverOf, imageDone, unhedged } from "../engine/safe.ts";
 import type { EngineSnapshot, EpisodePlan, Goal } from "../engine/types.ts";
 import { withStaged } from "../exec/snapshot.ts";
-import { countedWallet, equity, MIN_IDLE_USD, type Policy, type PolicyState, type Step } from "../rebalance/policy.ts";
+import { countedWallet, equity, MIN_IDLE_USD, prefundedShortIndex, type Policy, type PolicyState, type Step } from "../rebalance/policy.ts";
 import type { Journal } from "../state/journal.ts";
 import { planStartup } from "../startup/plan.ts";
 import type { Targets } from "../strategy/targets.ts";
@@ -50,6 +50,7 @@ export interface ExpectedPlan {
   byDirection?: Partial<Record<Direction, StepPattern[]>>;
   /** A cash-releasing long reduction has its own order: matching short first, transfer second. */
   withKeptReduction?: StepPattern[];
+  withPrefundedGrowth?: StepPattern[];
   transfer: TransferBasis;
   /**
    * Its transfer to Hyperliquid is staged on the chain by exactly one step, of the transfer's planned amount: a borrow,
@@ -165,7 +166,8 @@ export interface PlanCheck {
 /** The pattern of the plan without its transfer: `noTransfer`, else `steps` without the bridge. */
 const withoutTransfer = (e: ExpectedPlan) => e.noTransfer ?? e.steps.filter((p) => p !== "bridge" && p !== "bridge?");
 /** The pattern of the plan with a transfer `direction`. */
-const withTransfer = (e: ExpectedPlan, direction: Direction, keeping: boolean) =>
+const withTransfer = (e: ExpectedPlan, direction: Direction, plan: Pick<EpisodePlan, "kind" | "steps">, keeping: boolean) =>
+  (direction === "toHyperCore" && prefundedShortIndex(plan) >= 0 ? e.withPrefundedGrowth : undefined) ??
   (direction === "toHyperCore" && keeping ? e.withKeptReduction : undefined) ?? e.byDirection?.[direction] ?? e.steps;
 
 /** A step that stages USDC on the chain for the bridge to Hyperliquid, and how much: a borrow, or a shrink that keeps. */
@@ -201,11 +203,11 @@ export function checkPlan(expected: ExpectedPlan, plan: Pick<EpisodePlan, "kind"
   } else if (transfer.expect === "either") {
     if (bridges.length > 1) problems.push(`${bridges.length} transfers, expected at most one`);
     if (bridges.some((b) => b.direction !== excessWay)) problems.push(`a transfer ${bridges[0]!.direction}, but the excess is ${excessWay} (${transfer.reason})`);
-    const withIt = withTransfer(expected, excessWay, keeping.length > 0);
+    const withIt = withTransfer(expected, excessWay, plan, keeping.length > 0);
     if (!matchSteps(withIt, kinds) && !matchSteps(withoutTransfer(expected), kinds)) problems.push(`steps ${kinds.join(", ") || "none"}, expected ${withIt.join(", ")} or ${withoutTransfer(expected).join(", ")}`);
   } else {
     if (bridges.length !== 1 || bridges[0]!.direction !== transfer.expect) problems.push(`transfers ${bridges.map((b) => b.direction).join(", ") || "none"}, expected one ${transfer.expect} (${transfer.reason})`);
-    const withIt = withTransfer(expected, transfer.expect, keeping.length > 0);
+    const withIt = withTransfer(expected, transfer.expect, plan, keeping.length > 0);
     if (!matchSteps(withIt, kinds)) problems.push(`steps ${kinds.join(", ") || "none"}, expected ${withIt.join(", ")}`);
   }
   return { ok: problems.length === 0, problems, transfer, steps: kinds };
