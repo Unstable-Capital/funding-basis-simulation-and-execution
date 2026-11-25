@@ -119,7 +119,7 @@ import { engineProfiler, profilingEnabled, type EngineProfileMode, type EnginePr
 import { telemetry, telemetryClock, withTelemetry } from "../log/telemetry.ts";
 import { MIN_ORDER_USD } from "../perp/venue.ts";
 import type { Step } from "../rebalance/policy.ts";
-import { countedState, distances, equity, prefundedShortIndex, shortGrowthReservationUnit } from "../rebalance/policy.ts";
+import { countedState, distances, equity, prefundedShortIndex, shortGrowthReservationUnit, shortGrowthUnit } from "../rebalance/policy.ts";
 import { lendingDistance, perpDistance } from "../strategy/targets.ts";
 import { creditBaseline, creditInFlight, ourArrivals, pendingArrival, transfersIn, type Arrival } from "./arrivals.ts";
 import { NavCreditVisibility, navBorrowShares } from "./nav-credit.ts";
