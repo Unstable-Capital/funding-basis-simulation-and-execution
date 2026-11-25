@@ -50,7 +50,7 @@ import { createAlerter, telegramFromEnv, type Alerter } from "../monitor/alerts.
 import type { Journal } from "../state/journal.ts";
 import { openContext } from "./context.ts";
 import { engineJournal } from "./engine-command.ts";
-import { journalReporter } from "./engine-report.ts";
+import { daemonJournalReporter } from "./engine-report.ts";
 import { engineVenue, type EngineVenue } from "./engine-venue.ts";
 import { claimLive, liveTrader, liveVenue } from "./venue.ts";
 
@@ -213,11 +213,9 @@ async function main(): Promise<void> {
     };
 
     // Progress from the journal (the lines the one-shot commands print), and each change of the tick's outcome.
-    let reporter: { ev: EngineVenue; r: ReturnType<typeof journalReporter> } | undefined;
+    const report = daemonJournalReporter(journal);
     let said: string | undefined;
-    const onTick = async (r: TickResult, ev: EngineVenue) => {
-      if (reporter?.ev !== ev) reporter = { ev, r: journalReporter({ ...ctx, config: ev.config }, ev) };
-      await reporter.r.afterTick(r);
+    const onTick = (r: TickResult) => {
       const line = `${r.status}${r.episode ? ` (${r.episode})` : ""}: ${r.reason}${r.safe.safe ? "" : ` [unsafe: ${r.safe.reasons.join("; ")}]`}`;
       if (line !== said) console.log(`${new Date().toISOString()} ${line}`);
       said = line;
@@ -263,7 +261,14 @@ async function main(): Promise<void> {
       thresholdState.applied(record.active, record.baselineHash, record.profileHash);
     };
     const daemon = new Daemon({ goal, build, config: ctx.config, reload: () => readConfig().config, alerter, log: ctx.log, onTick, onStart, beforeTick,
-      tickFinished: async (outcome, ev) => { if (sequence && await advanceThresholdSequence(sequence, outcome, ev)) daemon.requestReload(); },
+      tickFinished: async (outcome, ev) => {
+        try {
+          if (sequence && await advanceThresholdSequence(sequence, outcome, ev)) daemon.requestReload();
+        } finally {
+          // A failed tick or stage can still have written receipts before the failure.
+          await report(ev).catch(err => ctx.log.warn("daemon.journal-report", { error: errorLine(err) }));
+        }
+      },
     });
     signals.attach(daemon);
 
