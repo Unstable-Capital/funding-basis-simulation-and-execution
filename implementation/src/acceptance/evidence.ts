@@ -96,6 +96,14 @@ const MOVES: Record<"freeMargin" | "wallet", ReadonlySet<string>> = {
   wallet: new Set(["resizeLong", "borrow", "repay", "bridge"]),
 };
 
+/** Transfers on different source routes may credit the same HyperCore account. Missing historical
+ * recipient/chain evidence cannot distinguish two otherwise matching destinations. */
+function sharesDestination(a: Transfer, b: Transfer): boolean {
+  if (a.id === b.id || a.direction !== b.direction) return false;
+  if (a.recipient && b.recipient && a.recipient.toLowerCase() !== b.recipient.toLowerCase()) return false;
+  return a.direction === "toHyperCore" || !a.chain || !b.chain || a.chain === b.chain;
+}
+
 /**
  * The transfers `snap` counts in flight (its journal's open ones) whose credit their destination already shows, by id
  * with how it shows: the bridge journals an arrival only once its own source reports it (Iris reports a CCTP forward
@@ -115,6 +123,7 @@ export function creditedInFlight(journal: Journal, snap: Pick<EngineSnapshot, "i
   const out = new Map<string, string>();
   if (snap.inFlight.length === 0) return out;
   const ours = ourTransfers(journal);
+  const history = journal.actions(BRIDGE_KIND).map(a => ({ peer: transferFromJournal(a), last: a.steps.at(-1)!.seq }));
   const entries = journal
     .actions(EPISODE_KIND)
     .flatMap((a) => a.steps.map((e) => ({ e, episode: a.id })))
@@ -131,6 +140,13 @@ export function creditedInFlight(journal: Journal, snap: Pick<EngineSnapshot, "i
     const send = ours.get(t.id);
     const from = send?.seq ?? journal.action(t.id)?.steps[0]?.seq;
     if (from === undefined || !(net > 0)) continue;
+    // A balance rise has no transfer ID. A peer may already have arrived since our send and
+    // disappeared from inFlight, or carry its own receipt while still marked sent. Neither
+    // supplies a second credit attributable to this transfer.
+    const ambiguous = snap.inFlight.some(peer => sharesDestination(t, peer)) ||
+      history.some(({ peer, last }) => sharesDestination(t, peer) &&
+        (last >= from || (peer.status !== "arrived" && peer.status !== "failed")));
+    if (ambiguous) continue;
     /** Our last reading of the destination, and whether no action of ours that may move it came after it. */
     let last: { usd: number; clean: boolean } | undefined;
     const pres = new Map<string, number>();
