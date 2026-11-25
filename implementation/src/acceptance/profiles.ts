@@ -14,6 +14,7 @@ export interface CapitalProfile {
     l2BridgeUsd: number;
     imageFreeUsd: number;
     riseOverlay: SideOverlay;
+    maxMinimalRiseGap?: number;
     cannot: Partial<Record<AcceptanceStage, string>>;
     order?: AcceptanceStage[];
     method?: TriggerMethod;

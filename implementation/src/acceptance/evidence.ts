@@ -128,7 +128,8 @@ export function creditedInFlight(journal: Journal, snap: Pick<EngineSnapshot, "i
       continue;
     }
     const side = creditSide(t.direction);
-    const from = ours.get(t.id)?.seq ?? journal.action(t.id)?.steps[0]?.seq;
+    const send = ours.get(t.id);
+    const from = send?.seq ?? journal.action(t.id)?.steps[0]?.seq;
     if (from === undefined || !(net > 0)) continue;
     /** Our last reading of the destination, and whether no action of ours that may move it came after it. */
     let last: { usd: number; clean: boolean } | undefined;
@@ -142,10 +143,14 @@ export function creditedInFlight(journal: Journal, snap: Pick<EngineSnapshot, "i
       if (name?.index === undefined) continue;
       const key = `${episode}:${name.index}`;
       if (name.phase === "intent") {
-        const kind = (e.data as StepIntent).target.kind;
+        const intent = e.data as StepIntent;
+        // The matching send debits the source. Its own pre-state is a clean baseline
+        // for a later destination credit even when the send was the last group action.
+        const ownSend = e.seq === send?.seq && intent.key.kind === "bridge" && intent.key.direction === t.direction;
+        const movesDestination = !ownSend && MOVES[side].has(intent.target.kind);
         const usd = (e.data as StepIntent).pre[side];
         if (usd === undefined) {
-          if (last && MOVES[side].has(kind)) last = { ...last, clean: false };
+          if (last && movesDestination) last = { ...last, clean: false };
           continue;
         }
         if (last?.clean && rose(usd, last.usd)) {
@@ -153,7 +158,7 @@ export function creditedInFlight(journal: Journal, snap: Pick<EngineSnapshot, "i
           break;
         }
         pres.set(key, usd);
-        last = { usd, clean: !MOVES[side].has(kind) };
+        last = { usd, clean: !movesDestination };
       } else if (name.phase === "done" || name.phase === "failed") {
         const usd = (e.data.observed as LegState | undefined)?.[side];
         // The attempt's pre-state: a stale attempt journaled before its intent (its check against ctx.pre) has none.
