@@ -144,8 +144,15 @@ export function creditedInFlight(journal: Journal, snap: Pick<EngineSnapshot, "i
     // disappeared from inFlight, or carry its own receipt while still marked sent. Neither
     // supplies a second credit attributable to this transfer.
     const ambiguous = snap.inFlight.some(peer => sharesDestination(t, peer)) ||
-      history.some(({ peer, last }) => sharesDestination(t, peer) &&
-        (last >= from || (peer.status !== "arrived" && peer.status !== "failed")));
+      history.some(({ peer, last }) => {
+        if (!sharesDestination(t, peer)) return false;
+        if (last >= from) return true;
+        if (peer.status === "arrived") return false;
+        // A failed transfer whose source moved (or whose withdrawal nonce may still land)
+        // remains unresolved even when the journal marked it final before this send.
+        if (peer.status === "failed") return Boolean(peer.sourceTx || peer.sourceMoved || peer.hlNonce !== undefined);
+        return true;
+      });
     if (ambiguous) continue;
     /** Our last reading of the destination, and whether no action of ours that may move it came after it. */
     let last: { usd: number; clean: boolean } | undefined;
