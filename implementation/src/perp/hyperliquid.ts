@@ -87,6 +87,14 @@ export class HyperliquidVenue implements PerpVenue {
     return { coin, asset, mid, mark: Number(ctx.markPx), fundingRateHourly: Number(ctx.funding), maxLeverage: spec.maxLeverage, szDecimals: spec.szDecimals };
   }
 
+  /** A post-close public read of the default perpetual venue, its resting orders and the spot wallet. */
+  async readSettlementAccount(user: Address) {
+    const [perp, orders, spot] = await Promise.all([this.info.clearinghouseState({ user }),
+      this.info.frontendOpenOrders({ user }), this.info.spotClearinghouseState({ user })]);
+    return { utcMs: perp.time, positions: perp.assetPositions.length, openOrders: orders.length,
+      withdrawable: perp.withdrawable, otherSpot: spot.balances.filter(b => b.coin !== "USDC" && Number(b.total) !== 0).map(b => b.coin) };
+  }
+
   async readAccount(user: Address): Promise<HyperliquidAccount> {
     const [abstraction, perp, spot] = await Promise.all([
       this.info.userAbstraction({ user }),

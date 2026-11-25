@@ -1,4 +1,5 @@
 import { generatePrivateKey as generateDisposableKey, privateKeyToAccount as disposableAccountFromKey } from "viem/accounts";
+import { withFundedLogging } from "../log/logger.ts";
 import { engineVenue, type EngineVenue } from "./engine-venue.ts";
 import { assertFinitePlanReservationsOwnership, type FinitePlanReservationOptions, type FinitePlanReservations } from "../soak/finite-stage-groups.ts";
 import { assertFiniteEvmRegistrarOwnership, type FiniteEvmRegistrar } from "../soak/finite-evm-registrar.ts";
@@ -306,15 +307,18 @@ async function rehearseThenExecuteAs(
       onSent: (c, r) => console.log(`  ✓ ${c.description} (gas ${r.gasUsed})`),
       ...(fees && { fees }),
     });
-  const getExecutor = async (client: PublicClient, signer: Wallet, fees?: () => Promise<TxFees>): Promise<{ executor: Address; executorBlock?: bigint }> => {
+  const getExecutor = async (client: PublicClient, signer: Wallet, fees?: () => Promise<TxFees>, onSetup?: (kind: string) => void): Promise<{ executor: Address; executorBlock?: bigint }> => {
     if (opts.executor === false) return { executor: zeroAddress };
     if (recorded && (await client.getCode({ address: recorded }))) {
       await verifyExecutor(client, recorded, user);
       // An executor deployed before an aggregator router was added allows it first.
-      await send(client, signer, fees)(await prepareRouters(client, recorded));
+      const calls = await prepareRouters(client, recorded);
+      if (calls.length) onSetup?.("register-routers");
+      await send(client, signer, fees)(calls);
       return { executor: recorded, ...(state?.executorBlock !== undefined && { executorBlock: BigInt(state.executorBlock) }) };
     }
     // Its history starts after this block (A6 reads its RouterSet events from there).
+    onSetup?.("deploy");
     const executorBlock = await client.getBlockNumber();
     return { executor: await deployExecutor(client, signer, fees), executorBlock };
   };
@@ -407,7 +411,8 @@ async function rehearseThenExecuteAs(
 
   console.log("\n— Live —");
   const live = liveWallet(ctx, signer);
-  const { executor, executorBlock } = await getExecutor(ctx.chain.client, live);
+  const { executor, executorBlock } = await withFundedLogging(true, () => getExecutor(ctx.chain.client, live, undefined,
+    kind => ctx.log.info("funded.executor_setup", { kind })));
   if (opts.executor !== false && executor !== recorded) {
     ctx.store.save({ ...ctx.store.load(), executor, executorBlock: String(executorBlock) });
     console.log(`Deployed executor ${executor} (after block ${executorBlock})`);

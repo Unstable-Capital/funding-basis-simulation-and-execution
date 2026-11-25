@@ -5,6 +5,8 @@
  *   npm run status
  *   npm run status -- --data-dir /path/to/data     # any command takes --data-dir (or LFA_DATA_DIR)
  */
+import { parseArgs } from "node:util";
+import { fundedEndState } from "./funded-end-state.ts";
 import { erc20Abi, formatEther, formatUnits } from "viem";
 import { redactUrl } from "../chain/rpc.ts";
 import { longAmounts, pct, usd } from "../format.ts";
@@ -14,7 +16,9 @@ import { retryHlInfo } from "../perp/hyperliquid.ts";
 import { openContext, runCli } from "./context.ts";
 
 runCli(async () => {
-  const { proxied, config, env, key, market, chainCfg, chain, lending, perp, store, log } = await openContext();
+  const { values } = parseArgs({ options: { "settlement-since": { type: "string" } } });
+  const ctx = await openContext();
+  const { proxied, config, env, key, market, chainCfg, chain, lending, perp, store, log } = ctx;
   // Hyperliquid's info reads asked again on a timeout (retryHlInfo): the operator reads this between acceptance stages.
   const perpMarket = await retryHlInfo("market read", () => perp.readMarket(market.hedge.coin));
   const t = deriveTargets(config.rebalance, market.lltv, perpMarket.maxLeverage);
@@ -74,4 +78,8 @@ runCli(async () => {
   }
 
   console.log(`\nState: ${store.load().stage} (${store.path})`);
+  if (values["settlement-since"] !== undefined) {
+    if (!wallet) throw new Error("missing settlement wallet");
+    console.log(JSON.stringify(await fundedEndState(ctx, wallet.address, Date.parse(values["settlement-since"]))));
+  }
 });

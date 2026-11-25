@@ -6,7 +6,7 @@ import { assertFiniteSession, type FiniteStorageSession } from "../soak/finite-s
 import { byteHash, fileFloor, finiteError, readExactFile } from "../soak/finite-storage-io.ts";
 
 const FINITE_ACCESS = Symbol("finite-journal-factory");
-function validateFiniteEntry(r: JournalEntry, seq: number): void {
+export function validateJournalEntry(r: JournalEntry, seq: number): void {
   if (!r || r.seq !== seq || typeof r.at !== "string" || !Number.isFinite(Date.parse(r.at)) || typeof r.id !== "string" || typeof r.kind !== "string" || typeof r.step !== "string" ||
     (r.final !== undefined && r.final !== true) || !r.data || typeof r.data !== "object" || Array.isArray(r.data)) throw new Error("finite journal: invalid entry");
 }
@@ -104,7 +104,7 @@ export class Journal {
         let r: JournalEntry;
         try { r = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(raw.subarray(offset, end - 1))) as JournalEntry; }
         catch { throw new Error("finite journal: invalid encoding"); } offset = end;
-        if (this.entries.length >= 500_000) throw new Error("finite journal: history capacity"); validateFiniteEntry(r, this.entries.length + 1);
+        if (this.entries.length >= 500_000) throw new Error("finite journal: history capacity"); validateJournalEntry(r, this.entries.length + 1);
         const prior = actions.get(r.id);
         if (prior?.done || prior && prior.kind !== r.kind) throw new Error("finite journal: conflicting history");
         actions.set(r.id, { kind: r.kind, done: r.final === true });
@@ -183,7 +183,7 @@ export class Journal {
     // Round-trip through JSON so the in-memory copy matches what a reload would see (bigints as strings).
     const line = toJson(entry);
     const buf = Buffer.from(`${line}\n`);
-    if (this.finite) validateFiniteEntry(JSON.parse(line) as JournalEntry, this.entries.length + 1);
+    if (this.finite) validateJournalEntry(JSON.parse(line) as JournalEntry, this.entries.length + 1);
     if (this.finite && (this.size + buf.length > 64 << 20 || buf.length > 1 << 20 || this.entries.length >= 500_000)) throw new Error("finite journal: capacity");
     if (this.finite) this.finiteSnapshot(this.finite);
     this.finite?.assertResource("journal", this, true);

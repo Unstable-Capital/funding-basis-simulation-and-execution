@@ -9,6 +9,7 @@ import { freePerpUsdc } from "../capital/deposits.ts";
 import { equityForPerp, requiredDeposits } from "../capital/plan.ts";
 import { errorLine } from "../chain/rpc.ts";
 import type { Config } from "../config/schema.ts";
+import { withFundedLogging } from "../log/logger.ts";
 import { usd } from "../format.ts";
 import { NO_TRANSFER_USD, planStartup, STARTUP_KIND, type StartPlan } from "../startup/plan.ts";
 import { printStartPlan } from "../startup/print.ts";
@@ -92,7 +93,8 @@ export async function engineCommand(ctx: Context, o: EngineCommandOptions, run: 
     live = engineJournal(ctx, { flat: o.flat ?? false });
   }
   try {
-    if (live) await o.prepare?.(live);
+    const fundedJournal = live;
+    if (fundedJournal && o.prepare) await withFundedLogging(true, () => o.prepare!(fundedJournal));
     // A flat reduces exposure: its rehearsal may fork a pruned endpoint when no archive answers (rehearsalForkUrl).
     await rehearseThenExecute(ctx, { execute: o.execute, rebind: o.rebind ?? false, fundUsd: o.fundUsd, fundPerpUsd: o.fundPerpUsd, lock: false, archiveRequired: !o.flat }, async (v) => {
       await withEngine(ctx, v, v.live ? live : undefined, run, runOptions(o.execute, v, await o.config?.(v)));
@@ -124,8 +126,10 @@ export async function withEngine<T>(
   if (v.live && !live) throw new Error("a live engine run needs the data directory's journal");
   const rehearsal = v.live ? undefined : rehearsalJournal();
   try {
-    const ev = await engineVenue(ctx, v, { journal: live ?? rehearsal!.journal, resizer: reportingResizer(longResizer, ctx), alerter: commandAlerter(ctx.log), ...o });
-    return await f(ev, journalReporter(ctx, ev));
+    return await withFundedLogging(v.live, async () => {
+      const ev = await engineVenue(ctx, v, { journal: live ?? rehearsal!.journal, resizer: reportingResizer(longResizer, ctx), alerter: commandAlerter(ctx.log), ...o });
+      return f(ev, journalReporter(ctx, ev));
+    });
   } finally {
     rehearsal?.dispose();
   }
