@@ -426,7 +426,7 @@ class JournaledActions implements Actions {
 
   // ── Hyperliquid ────────────────────────────────────────────────────────────────────────────────────────────────
 
-  async ensureShort(target: { size: number }, ctx: ActionContext): Promise<ActionResult> {
+  async ensureShort(target: { size: number; reduceOnly?: true }, ctx: ActionContext): Promise<ActionResult> {
     const K = "resizeShort";
     try {
       this.fire(ctx, `before:${K}.quote`);
@@ -441,6 +441,7 @@ class JournaledActions implements Actions {
       // Whole lots, truncated; nothing to do under one.
       const lots = Math.floor(Math.abs(target.size - held) / lot + 1e-9);
       if (lots === 0) return this.hlDone(r, 0);
+      if (target.reduceOnly && target.size > held) return { kind: "stale", observed: hlLegs(r) };
       const { mark } = r.market;
       if (target.size < held) {
         // Reduce-only. Every order is ≥ $10, reduce-only too, except one for the whole remaining size.

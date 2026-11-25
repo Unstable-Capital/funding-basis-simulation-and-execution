@@ -489,11 +489,18 @@ function recentre(s0: PolicyState, p: Policy, d: { lending: number; perp: number
         projection = "; target margin funded at snapshot sale/IOC/bridge bounds";
       } else projection = `; reduction funding projection unsupported: ${funding.reason}`;
     }
-    const chain: Step[] = resized ? [keeps ? { kind: "resizeLong", collateral: q, keep: x } : { kind: "resizeLong", collateral: q }] : [];
-    if (send) chain.push(...(keeps ? [] : [{ kind: "borrow", usd: x } as Step]), { kind: "bridge", direction: "toHyperCore", usd: x });
+    const steps: Step[] = [...idle.steps];
+    if (resized) steps.push(keeps ? { kind: "resizeLong", collateral: q, keep: x } : { kind: "resizeLong", collateral: q });
+    if (send && !keeps) steps.push({ kind: "borrow", usd: x });
     const perp = perpSteps(s, p, resized ? q * s.ratio : keep(s, p), {});
+    // A cash-releasing close funds the send, and the buyback and its margin top-up only use
+    // existing Hyperliquid funds. Keep both off the bridge's critical path.
+    const first = perp.steps[0];
+    const buybackFirst = live && keeps && first?.kind === "resizeShort" && first.size < s.short;
+    const transfer: Step[] = send ? [{ kind: "bridge", direction: "toHyperCore", usd: x }] : [];
+    steps.push(...(buybackFirst ? [...perp.steps, ...transfer] : [...transfer, ...perp.steps]));
     const rest = perp.missing > 0 ? (send ? "; the short grows the rest of the way on arrival" : `; Hyperliquid lacks ${usd(perp.missing)} to grow the short the rest of the way`) : "";
-    return plan("recentre", cause, [...idle.steps, ...chain, ...perp.steps], `${why}, the chain holds the excess${send ? "" : " (too little to bridge)"}${projection}${rest}`);
+    return plan("recentre", cause, steps, `${why}, the chain holds the excess${send ? "" : " (too little to bridge)"}${projection}${rest}`);
   }
   // Live: a target notional under the legs (the targets' leverage lowered, or equity lost) shrinks both legs first,
   // the long before the short (K3): the withdrawal then leaves the smaller short at its target margin, where beside

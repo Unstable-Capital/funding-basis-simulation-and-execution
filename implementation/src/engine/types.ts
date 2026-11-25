@@ -86,7 +86,7 @@ type _StepIsJournaled = Assert<Same<z.infer<typeof stepSchema>, Step>>;
  * Where each step acts (a bridge step from the venue it leaves: a send to Hyperliquid is a Base burn). One group runs
  * its Base steps, each confirmed; then the bridge send to Hyperliquid; then its Hyperliquid steps (those needing the
  * bridged USDC wait for its arrival, a later group); then a withdrawal from Hyperliquid, after the Hyperliquid steps that
- * free its USDC (engine.ts groupRank). Exceptions: a perp emergency puts free Hyperliquid USDC on the short first; an
+ * free its USDC (engine.ts groupRank). A cash-releasing close confirms its matching buyback and funded top-up before the send. Exceptions: a perp emergency puts free Hyperliquid USDC on the short first; an
  * emergency, or a hedge restore, acts on the venue that responds.
  */
 export const STEP_VENUE = {
@@ -659,7 +659,7 @@ export interface Actions {
    */
   ensureDebt(target: { debt: number }, ctx: ActionContext): Promise<ActionResult>;
   /** resizeShort: IOC orders with cloids; surplus margin moved out, or the leverage setting raised, before growing (each its own key, settled before the next). */
-  ensureShort(target: { size: number }, ctx: ActionContext): Promise<ActionResult>;
+  ensureShort(target: { size: number; reduceOnly?: true }, ctx: ActionContext): Promise<ActionResult>;
   /**
    * addMargin / removeMargin: the short's rawMargin to `rawMargin` as ctx.pre read it, i.e. `rawMargin` −
    * ctx.pre.rawMargin moved (without it, from the rawMargin read now): funding settled since stays on the margin;

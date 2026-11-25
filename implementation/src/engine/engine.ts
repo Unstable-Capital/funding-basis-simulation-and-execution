@@ -23,7 +23,7 @@
  *      expected post-state) before the next step starts, so nothing that depends on it acts on a guess. A rise's
  *      shrink keeps what the chain bridges (resizeLong.keep, policy.ts shrinkKeeps: k ≤ x, what its quote's minimum
  *      covers), the shrink and the borrow in one transaction, one Base step fewer while the hedge is off (live: 20–35
- *      s each); the bridge then sends the k it kept.
+ *      s each); the matching reduce-only short buyback confirms next, before the bridge sends the retained amount.
  *   2. The bridge send to Hyperliquid (the burn on Base). Its quote passed its fee cap before the step that stages it,
  *      the borrow or the shrink that keeps (principle 6). A burn still unmined when bridgeOnce stops following it leaves
  *      its key pending: the group goes on, and the step finishes once the transfer settles (a transfer holds no
@@ -860,6 +860,10 @@ class EpisodeEngine implements Engine {
       const order = this.remaining(ep);
       // A step whose key is open (its transfer in flight) waits for it; the rest of the group goes on.
       const waiting = new Set(ep.open.map((o) => o.step));
+      if (order.some(x => waiting.has(x.index) && (buybackBeforeBridge(ep.plan, x.index - ep.planBase) ||
+          (x.step.kind === "addMargin" && buybackBeforeBridge(ep.plan, x.index - ep.planBase - 1))))) {
+        return this.finish("waiting", ep.id, "waiting for the pre-transfer Hyperliquid action to settle");
+      }
       const ready = order.filter((x) => !waiting.has(x.index));
       // A venue that cannot be read (or a key of ours still settling that a step there could double): an emergency
       // acts on the rest, as far as the other leg's safety allows; anything else halts, hedged (haltHedged). The
@@ -1183,6 +1187,9 @@ class EpisodeEngine implements Engine {
       if (base === "unproved" && !this.canFollowBaseFlat(ep, this.snap!, fallback)) return { kind: "held", reason: "raw Base flat readback unavailable or expired before short attempt" };
     };
     for (let retries = 0, remainders = 0; ; attempt++) {
+      if (step.kind === "resizeShort" && buybackBeforeBridge(ep.plan, index - ep.planBase) && step.size > this.snap!.policy.short) {
+        return { kind: "failed", rung: { level: "L1", reason: "the pre-transfer buyback would now grow the short" } };
+      }
       const beforeAdmission = flatBoundary(); if (beforeAdmission) return beforeAdmission;
       // After plan fitness/bridge prequote, and again on every retry. A denial must escape the venue-error
       // ladder: neither a new economic attempt nor automatic recovery may spend an unreserved remainder.
@@ -1396,7 +1403,7 @@ class EpisodeEngine implements Engine {
         // cannot be placed: hedged within the tolerance, the step is done.
         const rest = Math.abs(size - Math.max(0, s.short));
         if (size > 0 && rest > 0 && rest * s.mark < MIN_ORDER_USD && !unhedged(s, this.d.policy.maxNetDeltaRatio)) return undefined;
-        return (ctx) => a.ensureShort({ size }, ctx);
+        return (ctx) => a.ensureShort(buybackBeforeBridge(ep.plan, index - ep.planBase) ? { size, reduceOnly: true } : { size }, ctx);
       }
       case "addMargin": {
         // An emergency puts everything free on the short (it stages and withdraws nothing, and its re-add runs after the
@@ -1910,8 +1917,18 @@ class EpisodeEngine implements Engine {
  * steps 1; the bridge send to Hyperliquid (a Base burn) 2; Hyperliquid steps 3; a withdrawal from Hyperliquid 4 (it
  * sends what the Hyperliquid steps before it freed). Ties keep the plan's order.
  */
-function groupRank(plan: Pick<EpisodePlan, "kind">, step: Step, pos: number): number {
+/** Only new cash-releasing plans encode this adjacent pair. Old journaled bridge-first plans retain their order. */
+function buybackBeforeBridge(plan: EpisodePlan, pos: number): boolean {
+  const shrink = plan.steps[pos - 1];
+  const next = plan.steps[pos + 1];
+  const bridge = next?.kind === "addMargin" ? plan.steps[pos + 2] : next;
+  return plan.kind === "recentre" && plan.steps[pos]?.kind === "resizeShort" &&
+    shrink?.kind === "resizeLong" && (shrink.keep ?? 0) > 0 && bridge?.kind === "bridge" && bridge.direction === "toHyperCore";
+}
+
+function groupRank(plan: EpisodePlan, step: Step, pos: number): number {
   if (plan.kind === "emergency" && pos === 0 && step.kind === "addMargin") return 0;
+  if (buybackBeforeBridge(plan, pos) || (step.kind === "addMargin" && buybackBeforeBridge(plan, pos - 1))) return 2;
   if (step.kind === "bridge") return step.direction === "toHyperCore" ? 2 : 4;
   return STEP_VENUE[step.kind] === "base" ? 1 : 3;
 }
