@@ -1,7 +1,7 @@
 import { erc20Abi, parseAbi, parseEventLogs, slice, zeroAddress, type Address, type TransactionReceipt } from "viem";
 import { bridgeAddresses } from "../bridge/addresses.ts";
 import { addressToBytes32, checkHyperCoreBurnMessage, checkWithdrawalMessage, decodeMessage, messageTransmitterV2Abi, tokenMessengerV2Abi } from "../bridge/cctp.ts";
-import { navRowsHash, uniqueCredits, type HistoricalNavCredit, type HistoricalNavCredits } from "../engine/nav-credit-history.ts";
+import { matchesNavCredit, navRowsHash, uniqueCredits, type HistoricalNavCredit, type HistoricalNavCredits } from "../engine/nav-credit-history.ts";
 import type { JournalAction } from "../state/journal.ts";
 
 const routes = bridgeAddresses("mainnet", "base");
@@ -10,7 +10,7 @@ const hash = /^0x[0-9a-f]{64}$/, units = /^(0|[1-9][0-9]{0,77})$/;
 const same = (a: unknown, b: string) => typeof a === "string" && a.toLowerCase() === b.toLowerCase();
 export interface CreditHistoryReads {
   /** Successful receipt and matching canonical block with transaction membership, from the requested chain. */
-  destination(chainId: 8453 | 999, tx: string, signal: AbortSignal): Promise<{ receipt: TransactionReceipt; utcMs: number }>;
+  destination(chainId: 8453 | 999, tx: string, signal: AbortSignal): Promise<{ receipt: TransactionReceipt; utcMs: number; finalized?: { number: number; hash: string } }>;
   iris(sourceDomain: number, sourceTx: string, signal: AbortSignal): Promise<unknown>;
   /** A nontruncated response for this wallet/time interval. */
   ledger(owner: Address, start: number, end: number, signal: AbortSignal): Promise<unknown>;
@@ -29,7 +29,7 @@ function matchedLedger(raw: unknown, owner: Address, net: bigint, utcMs: number)
     /^(0|[1-9][0-9]*)(\.[0-9]{1,8})?$/.test(r.delta.amount) && BigInt(r.delta.amount.split(".")[0]! + (r.delta.amount.split(".")[1] ?? "").padEnd(8, "0")) === net * 100n));
 }
 
-export async function collectHistoricalNavCredits(actions: readonly JournalAction[], owner: Address, reads: CreditHistoryReads, signal: AbortSignal): Promise<HistoricalNavCredits> {
+export async function collectHistoricalNavCredits(actions: readonly JournalAction[], owner: Address, reads: CreditHistoryReads, signal: AbortSignal, previous?: HistoricalNavCredits): Promise<HistoricalNavCredits> {
   const throughSeq = actions.reduce((s, a) => Math.max(s, a.steps.at(-1)?.seq ?? 0), 0);
   const bridges = actions.filter(a => a.kind === "bridge" && a.done && a.step === "arrived");
   const candidates = bridges.filter(a => {
@@ -45,13 +45,21 @@ export async function collectHistoricalNavCredits(actions: readonly JournalActio
     if (typeof value !== "string") continue;
     const key = value.toLowerCase(); if (identities.has(key)) duplicated.add(key); identities.add(key);
   }
+  const reusable = new Map(previous?.account === owner.toLowerCase() ? previous.credits.map(p => [p.bridge, p]) : []);
+  const todo = candidates.filter(a => {
+    if ([a.data.sourceTx, a.data.destinationTx, a.data.messageNonce].some(k => duplicated.has(String(k).toLowerCase()))) return false;
+    const p = reusable.get(a.id);
+    if (p && matchesNavCredit(p, a, owner.toLowerCase(), previous!.throughSeq)) { verified.push(p); return false; }
+    return true;
+  }).sort((a, b) => a.steps.at(-1)!.seq - b.steps.at(-1)!.seq);
+  const reused = verified.length, pivot = todo.findIndex(a => a.steps.at(-1)!.seq > (previous?.resumeAfterSeq ?? 0));
+  const work = pivot <= 0 ? todo : [...todo.slice(pivot), ...todo.slice(0, pivot)];
   let next = 0;
   async function worker() {
-    while (next < candidates.length && next < 128 && !signal.aborted) {
-      const a = candidates[next++]!, d = a.data;
+    while (next < work.length && next < 128 && !signal.aborted) {
+      const a = work[next++]!, d = a.data;
       try {
         const tx = String(d.destinationTx), nonce = String(d.messageNonce);
-        if ([tx, nonce, String(d.sourceTx)].some(k => duplicated.has(k))) continue;
         const forward = d.direction === "toHyperCore", dst = forward ? routes.hyperEvm : routes.evm, src = forward ? routes.evm : routes.hyperEvm;
         const amount = BigInt(String(d.amount)), fee = BigInt(String(d.feeExecuted)), net = amount - fee;
         if (fee > BigInt(String(d.fee)) || net <= 0n) continue;
@@ -66,10 +74,12 @@ export async function collectHistoricalNavCredits(actions: readonly JournalActio
           checkHyperCoreBurnMessage(routes, m, { recipient: owner, amount, maxFee: BigInt(String(d.fee)) });
           if (!same(m.body.messageSender, addressToBytes32(owner))) continue;
         } else checkWithdrawalMessage(routes, m, { recipient: owner, amount });
-        const { receipt, utcMs } = await reads.destination(forward ? 999 : 8453, tx, signal);
+        const { receipt, utcMs, finalized } = await reads.destination(forward ? 999 : 8453, tx, signal);
         if (receipt.status !== "success" || receipt.transactionHash !== tx || !hash.test(receipt.blockHash) ||
             receipt.blockNumber <= 0n || receipt.blockNumber > BigInt(Number.MAX_SAFE_INTEGER) || !Number.isSafeInteger(utcMs) || utcMs <= 0 ||
-            receipt.logs.some(l => l.removed || l.blockHash !== receipt.blockHash || l.transactionHash !== receipt.transactionHash)) continue;
+            receipt.logs.some((l, i, logs) => l.removed !== false || l.blockHash !== receipt.blockHash || l.blockNumber !== receipt.blockNumber ||
+              l.transactionHash !== receipt.transactionHash || l.transactionIndex !== receipt.transactionIndex || !Number.isSafeInteger(l.logIndex) ||
+              l.logIndex < 0 || (i > 0 && l.logIndex <= logs[i - 1]!.logIndex))) continue;
         const logs = (issuer: Address) => receipt.logs.filter(l => same(l.address, issuer));
         const message = unique(parseEventLogs({ logs: logs(dst.messageTransmitter), abi: messageTransmitterV2Abi, eventName: "MessageReceived" }));
         if (message.args.nonce !== nonce || message.args.sourceDomain !== src.domain || !same(message.args.sender, m.sender) ||
@@ -79,7 +89,12 @@ export async function collectHistoricalNavCredits(actions: readonly JournalActio
         const recipient = forward ? routes.hyperEvm.coreDepositWallet : owner, sender = forward ? routes.hyperEvm.cctpForwarder : zeroAddress;
         unique(parseEventLogs({ logs: logs(dst.usdc), abi: erc20Abi, eventName: "Transfer" }).filter(e => same(e.args.from, sender) && same(e.args.to, recipient) && e.args.value === net));
         const proof = { bridge: a.id, rowsSha256: navRowsHash(a), destinationTx: tx, blockHash: receipt.blockHash, block: Number(receipt.blockNumber), messageNonce: nonce, creditedUsdcUnits: net.toString() };
-        if (!forward) { verified.push({ ...proof, direction: "fromHyperCore" }); continue; }
+        if (!forward) {
+          if (finalized && Number.isSafeInteger(finalized.number) && finalized.number >= proof.block && hash.test(finalized.hash) &&
+              (finalized.number !== proof.block || finalized.hash === proof.blockHash))
+            verified.push({ ...proof, direction: "fromHyperCore", finalizedBlock: finalized.number, finalizedBlockHash: finalized.hash });
+          continue;
+        }
         const send = unique(parseEventLogs({ logs: logs(routes.hyperEvm.coreDepositWallet), abi: walletAbi, eventName: "SendAsset" }));
         if (!same(send.args.coreRecipient, owner) || send.args.destinationDex !== 0 || send.args.coreAmount !== net * 100n) continue;
         const ledger = matchedLedger(await reads.ledger(owner, utcMs, utcMs + 4999, signal), owner, net, utcMs);
@@ -87,7 +102,8 @@ export async function collectHistoricalNavCredits(actions: readonly JournalActio
       } catch { /* Unavailable, malformed and non-unique observations leave the existing NAV guard in force. */ }
     }
   }
-  await Promise.all(Array.from({ length: Math.min(4, candidates.length) }, worker));
-  return { kind: "lfa-historical-nav-credits.v1", account: owner.toLowerCase(), network: "mainnet", throughSeq, examined: bridges.length,
-    credits: uniqueCredits(verified).sort((a, b) => a.bridge.localeCompare(b.bridge)) };
+  await Promise.all(Array.from({ length: Math.min(4, work.length) }, worker));
+  const credits = uniqueCredits(verified).sort((a, b) => a.bridge.localeCompare(b.bridge));
+  return { kind: "lfa-historical-nav-credits.v2", account: owner.toLowerCase(), network: "mainnet", throughSeq, examined: bridges.length,
+    credits, checked: next, reused, unprovedEligible: candidates.length - credits.length, resumeAfterSeq: next ? work[next - 1]!.steps.at(-1)!.seq : (previous?.resumeAfterSeq ?? 0) };
 }

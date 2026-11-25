@@ -578,6 +578,7 @@ export function createReadFresh(d: ReadFreshDeps): ReadFresh {
       },
       rawMargin: h.rawMargin!,
       hlAt: hl.at,
+      ...(hl.state.clearinghouseUtcMs !== undefined && { hlAccountAtMs: hl.state.clearinghouseUtcMs }),
       staged: o.staged,
       prices: { oracle: base.oracle, block: base.block, mark: hl.market.mark, ts: poll.now() },
       lot,

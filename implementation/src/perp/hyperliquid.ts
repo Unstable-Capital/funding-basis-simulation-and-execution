@@ -261,6 +261,7 @@ export class HyperliquidTrader extends HyperliquidVenue implements PerpTrader, K
     // Without a position the setting is read on its own.
     const leverage = p ? p.leverage : (await this.info.activeAssetData({ user, coin })).leverage;
     return {
+      clearinghouseUtcMs: perp.time,
       account: toAccount(abstraction, perp, spot),
       position: p
         ? {

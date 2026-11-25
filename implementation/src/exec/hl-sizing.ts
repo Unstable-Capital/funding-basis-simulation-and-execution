@@ -17,7 +17,7 @@ const reading = z.strictObject({
   market: z.strictObject({ coin: z.string().min(1).max(64), asset: count.max(100000), mid: positive, mark: positive,
     fundingRateHourly: number, maxLeverage: positive.int().max(1000), szDecimals: count.max(8) }),
   state: z.strictObject({
-    leverage,
+    clearinghouseUtcMs: count.optional(), leverage,
     position: z.strictObject({ size: number, entryPrice: number.nonnegative(), rawMargin: number, margin: number,
       liquidationPrice: number.nonnegative().nullable() }).nullable(),
     account: z.strictObject({ abstraction: z.string().min(1).max(64), perpEquity: number, withdrawable: number.nonnegative(), spotUsdc: number.nonnegative(),

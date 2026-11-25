@@ -601,10 +601,10 @@ class EpisodeEngine implements Engine {
           quiescent: navQuiescent, creditsVisible: true, observationScopeId: this.observationScopeId, readStartedAtMs, readCompletedAtMs, readElapsedMs, observedAtMs: diagnosticClock(() => this.d.now()) };
         const eligible = observedStrategyNav(fresh, navOptions);
         // Only a fully eligible fresh read can advance diagnostic credit evidence. No fallback or stale read does.
-        const strategyNav = eligible.status === "observed" && !this.navCredits.observe(fresh)
+        const strategyNav = eligible.status === "observed" && !this.navCredits.observe(fresh, navOptions.observedAtMs)
           ? observedStrategyNav(fresh, { ...navOptions, creditsVisible: false }) : eligible;
         return { context: "read", status: fresh.down.base || fresh.down.hl ? "partial" : "fresh", configHash: this.d.configHash,
-          down: { base: !!fresh.down.base, hl: !!fresh.down.hl }, baseBlock: fresh.prices.block, hlAt: fresh.hlAt,
+          down: { base: !!fresh.down.base, hl: !!fresh.down.hl }, baseBlock: fresh.prices.block, hlAt: fresh.hlAt, hlAccountAtMs: fresh.hlAccountAtMs,
           policy: { collateral: p.collateral, debt: p.debt, short: p.short, margin: p.margin, freeMargin: p.freeMargin, wallet: p.wallet, oracle: p.oracle, mark: p.mark, mid: p.mid, ratio: p.ratio, lot: fresh.lot, walletCollateral: p.walletCollateral, perpLeverage: p.perpLeverage, entryPrice: p.entryPrice, inFlight: p.inFlight, cross: p.cross },
           distances: { lending: Number.isFinite(d.lending) ? d.lending : null, perp: Number.isFinite(d.perp) ? d.perp : null }, equityUsd: total, countedCollateral: counted.collateral, countedWalletUsd: counted.wallet,
           leverage: total > 0 ? counted.collateral * counted.ratio * counted.mark / total : null,

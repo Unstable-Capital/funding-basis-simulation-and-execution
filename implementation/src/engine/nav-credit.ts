@@ -2,12 +2,12 @@
 import { formatUnits } from "viem";
 import { BRIDGE_KIND, transferFromJournal, type Direction } from "../bridge/types.ts";
 import { preOf } from "../exec/snapshot.ts";
-import { observedActionReadSchema } from "../log/strategy-nav.ts";
+import { NAV_MAX_READ_AGE_MS, observedActionReadSchema } from "../log/strategy-nav.ts";
 import type { JournalAction, JournalEntry } from "../state/journal.ts";
 import { transfersIn } from "./arrivals.ts";
 import { EPISODE_KIND, parseEpisodeStep, type ActionKey, type EngineSnapshot, type LegState, type PriceStamp } from "./types.ts";
 
-import { navRowsHash, type HistoricalNavCredit, type HistoricalNavCredits } from "./nav-credit-history.ts";
+import { matchesNavCredit, type HistoricalNavCredit, type HistoricalNavCredits } from "./nav-credit-history.ts";
 
 const FIELDS = { toHyperCore: ["freeMargin", "rawMargin", "short"], fromHyperCore: ["wallet", "collateral", "debt"] } as const;
 type Worth = { cash: number; other: number; size: number; borrowShares?: string; collateral?: number; walletCollateral?: number };
@@ -52,8 +52,12 @@ const lowerBound = (rows: readonly JournalEntry[], seq: number): number => {
 };
 
 export class NavCreditVisibility {
-  constructor(private readonly decimals: { collateral: number; loan: number } = { collateral: 8, loan: 6 }, private readonly historical?: HistoricalNavCredits) {}
-  private certified: HistoricalNavCredit[] = [];
+  constructor(private readonly decimals: { collateral: number; loan: number } = { collateral: 8, loan: 6 }, private readonly historical?: HistoricalNavCredits) {
+    this.byBridge = new Map(historical?.credits.map(p => [p.bridge, p]));
+  }
+  private readonly byBridge: ReadonlyMap<string, HistoricalNavCredit>;
+  private baseFloor = 0;
+  private coreFloor = 0;
   private readonly shown = new Set<string>();
   private lastSeq = -1;
   private lastInventory = "";
@@ -70,7 +74,7 @@ export class NavCreditVisibility {
       this.lastSeq = seq;
       this.lastInventory = inventory;
       this.pending = [];
-      this.certified = [];
+      this.baseFloor = 0; this.coreFloor = 0;
       this.blocked = false;
       const anchors = new Set<unknown>(), duplicates = new Set<unknown>();
       if (this.historical) for (const a of bridgeActions) for (const key of [a.data.sourceTx, a.data.destinationTx, a.data.messageNonce]) {
@@ -88,12 +92,12 @@ export class NavCreditVisibility {
           if (a.step !== "arrived") { if (a.step !== "failed" || t.sourceTx || t.sourceMoved || t.hlNonce !== undefined) this.blocked = true; continue; }
           const usd = Number(formatUnits(t.amount - t.fee, 6));
           const identity = JSON.stringify([a.id, t.chain, t.route, a.data.network, t.recipient, direction, String(t.amount), String(t.fee), a.steps[0]!.seq, a.steps.at(-1)!.seq, sent?.seq]);
-          const publicProof = this.historical?.credits.find(c => c.bridge === a.id);
+          const publicProof = this.byBridge.get(a.id);
           if (publicProof && [t.sourceTx, t.destinationTx, t.messageNonce].every(k => k && !duplicates.has(k.toLowerCase())) &&
-              a.steps.at(-1)!.seq <= this.historical!.throughSeq && publicProof.direction === direction &&
-              a.data.network === "mainnet" && t.chain === "base" && t.recipient.toLowerCase() === this.historical!.account &&
-              publicProof.destinationTx === t.destinationTx && publicProof.messageNonce === t.messageNonce && publicProof.rowsSha256 === navRowsHash(a)) {
-            this.certified.push(publicProof); continue;
+              matchesNavCredit(publicProof, a, this.historical!.account, this.historical!.throughSeq)) {
+            if (publicProof.direction === "fromHyperCore") this.baseFloor = Math.max(this.baseFloor, publicProof.block);
+            else this.coreFloor = Math.max(this.coreFloor, publicProof.ledgerUtcMs);
+            continue;
           }
           if (this.shown.has(identity)) continue;
           if (!sent || !finite(usd) || usd <= 0) { this.blocked = true; continue; }
@@ -150,10 +154,13 @@ export class NavCreditVisibility {
   }
 
   /** O(unresolved transfers), using only this fresh snapshot and prepared history; no journal or venue calls. */
-  observe(s: EngineSnapshot): boolean {
+  observe(s: EngineSnapshot, observedAtMs = s.prices.ts): boolean {
     if (s.down.base || s.down.hl || s.inFlight.length || s.policy.inFlight) return false;
     // Receipt/ledger history cannot qualify a fresh response from a venue that still precedes that credit.
-    if (this.certified.some(p => p.direction === "fromHyperCore" ? !(s.prices.block >= p.block) : !(s.hlAt !== undefined && s.hlAt >= p.ledgerUtcMs))) return false;
+    const coreTime = s.hlAccountAtMs;
+    if (this.baseFloor > 0 && !(s.prices.block >= this.baseFloor)) return false;
+    if (this.coreFloor > 0 && !(coreTime !== undefined && Number.isSafeInteger(coreTime) && coreTime >= this.coreFloor &&
+        coreTime <= observedAtMs && observedAtMs - coreTime <= NAV_MAX_READ_AGE_MS)) return false;
     try {
       const raw = preOf(s);
       const principal = navBorrowShares(s, this.decimals.collateral, this.decimals.loan);

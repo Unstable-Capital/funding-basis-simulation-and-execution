@@ -346,7 +346,8 @@ export async function engineVenue(ctx: Context, v: Venue, o: EngineVenueOptions)
   const readRaw = createReadFresh({ market, base: reads, hl, bridge, now, sleep, ...(o.observeSnapshot && { observe: o.observeSnapshot }) });
   const faults = o.faults ?? loadFaults(process.env, process.argv, episodeEntries(journal));
   const alerter = o.alerter ?? createAlerter(ctx.log, v.live ? telegramFromEnv(ctx.env) : undefined);
-  const navCreditHistory = v.live && v.chain.route.network === "mainnet" && v.chain.route.chain === "base"
+  const navCreditHistory = v.live && v.chain.route.network === "mainnet" && v.chain.route.chain === "base" &&
+    identity?.network === "mainnet" && identity.account.toLowerCase() === v.user.toLowerCase()
     ? readNavHistory(process.env.LFA_PILOT_NAV_CREDITS, process.env.LFA_PILOT_NAV_SHA256, v.user) : undefined;
   const c = composeEngine({ ...(navCreditHistory && { navCreditHistory }), config, targets, journal, readFresh: readRaw, actions, bridge, alerter, log, faults, now, sleep,
     ...(o.groupAdmission && { groupAdmission: o.groupAdmission }), ...(o.enterOperation && { enterOperation: o.enterOperation }) });
