@@ -3,25 +3,30 @@ import { dirname, isAbsolute, join, parse, resolve } from "node:path";
 import type { ExecutionGapReport, ReadSources } from "./collect.ts";
 import { LIMITS, type Network } from "./model.ts";
 
+export async function boundedEvidenceJson(response: Response): Promise<unknown> {
+  if (!response.ok || !response.body) throw new Error("request_failed");
+  const reader = response.body.getReader();
+  const chunks: Uint8Array[] = []; let length = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read(); if (done) break;
+      length += value.byteLength;
+      if (length > LIMITS.reportBytes) throw new Error("request_failed");
+      chunks.push(value);
+    }
+    return JSON.parse(Buffer.concat(chunks).toString("utf8"));
+  } finally { await reader.cancel().catch(() => {}); }
+}
+
+export async function boundedEvidencePost(url: string, body: unknown, signal: AbortSignal): Promise<unknown> {
+  const response = await fetch(url, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body), signal, redirect: "error" });
+  return boundedEvidenceJson(response);
+}
+
 /** Fixed read-only endpoints/methods; no signer, wallet environment loading, /exchange or eth_send* capability. */
 export function publicReadSources(rpcs: ReadonlyMap<number, readonly string[]>, network: Network): ReadSources {
   const host = network === "mainnet" ? "hyperliquid.xyz" : "hyperliquid-testnet.xyz";
   let id = 0;
-  const post = async (url: string, body: unknown, signal: AbortSignal): Promise<unknown> => {
-    const response = await fetch(url, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body), signal, redirect: "error" });
-    if (!response.ok || !response.body) throw new Error("request_failed");
-    const reader = response.body.getReader();
-    const chunks: Uint8Array[] = []; let length = 0;
-    try {
-      for (;;) {
-        const { done, value } = await reader.read(); if (done) break;
-        length += value.byteLength;
-        if (length > LIMITS.reportBytes) throw new Error("request_failed");
-        chunks.push(value);
-      }
-      return JSON.parse(Buffer.concat(chunks).toString("utf8"));
-    } finally { await reader.cancel().catch(() => {}); }
-  };
   return {
     async evm(chainId, method, params, signal) {
       if (!["eth_chainId", "eth_getTransactionReceipt", "eth_getBlockByHash"].includes(method)) throw new Error("request_failed");
@@ -31,7 +36,7 @@ export function publicReadSources(rpcs: ReadonlyMap<number, readonly string[]>, 
         if (signal.aborted) throw new Error("request_timeout");
         try {
           const requestId = ++id;
-          const response = await post(url, { jsonrpc: "2.0", id: requestId, method, params }, signal) as { id?: unknown; result?: unknown; error?: unknown };
+          const response = await boundedEvidencePost(url, { jsonrpc: "2.0", id: requestId, method, params }, signal) as { id?: unknown; result?: unknown; error?: unknown };
           if (response.id !== requestId || response.error || response.result === undefined) throw new Error("request_failed");
           return response.result;
         } catch { /* Try the next configured endpoint under the same bounded request. Never retain its raw error. */ }
@@ -40,11 +45,11 @@ export function publicReadSources(rpcs: ReadonlyMap<number, readonly string[]>, 
     },
     info: (body, signal) => {
       if (body.type !== "orderStatus" && body.type !== "userFillsByTime") throw new Error("request_failed");
-      return post(`https://api.${host}/info`, body, signal);
+      return boundedEvidencePost(`https://api.${host}/info`, body, signal);
     },
     explorer: (body, signal) => {
       if (body.type !== "txDetails" && body.type !== "blockDetails") throw new Error("request_failed");
-      return post(`https://rpc.${host}/explorer`, body, signal);
+      return boundedEvidencePost(`https://rpc.${host}/explorer`, body, signal);
     },
   };
 }

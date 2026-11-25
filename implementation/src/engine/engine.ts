@@ -281,7 +281,7 @@ class EpisodeEngine implements Engine {
     if (configHash(d.config) !== d.configHash) throw new Error("EngineDeps.configHash is not the hash of EngineDeps.config");
     this.log = new EpisodeLog(d.journal);
     this.market = d.config.markets[d.config.strategy.market]!;
-    this.navCredits = new NavCreditVisibility({ collateral: this.market.collateral.decimals, loan: this.market.loan.decimals });
+    this.navCredits = new NavCreditVisibility({ collateral: this.market.collateral.decimals, loan: this.market.loan.decimals }, d.navCreditHistory);
     this.config = JSON.parse(JSON.stringify(d.config)) as Record<string, unknown>;
     // Our last receipt's block on this chain, so a restart never plans on a reading older than what it already did;
     // and the legs as our last steps left them, for a venue this process cannot read yet.
@@ -601,10 +601,10 @@ class EpisodeEngine implements Engine {
           quiescent: navQuiescent, creditsVisible: true, observationScopeId: this.observationScopeId, readStartedAtMs, readCompletedAtMs, readElapsedMs, observedAtMs: diagnosticClock(() => this.d.now()) };
         const eligible = observedStrategyNav(fresh, navOptions);
         // Only a fully eligible fresh read can advance diagnostic credit evidence. No fallback or stale read does.
-        const strategyNav = eligible.status === "observed" && !this.navCredits.observe(fresh)
+        const strategyNav = eligible.status === "observed" && !this.navCredits.observe(fresh, navOptions.observedAtMs)
           ? observedStrategyNav(fresh, { ...navOptions, creditsVisible: false }) : eligible;
         return { context: "read", status: fresh.down.base || fresh.down.hl ? "partial" : "fresh", configHash: this.d.configHash,
-          down: { base: !!fresh.down.base, hl: !!fresh.down.hl }, baseBlock: fresh.prices.block, hlAt: fresh.hlAt,
+          down: { base: !!fresh.down.base, hl: !!fresh.down.hl }, baseBlock: fresh.prices.block, hlAt: fresh.hlAt, hlAccountAtMs: fresh.hlAccountAtMs,
           policy: { collateral: p.collateral, debt: p.debt, short: p.short, margin: p.margin, freeMargin: p.freeMargin, wallet: p.wallet, oracle: p.oracle, mark: p.mark, mid: p.mid, ratio: p.ratio, lot: fresh.lot, walletCollateral: p.walletCollateral, perpLeverage: p.perpLeverage, entryPrice: p.entryPrice, inFlight: p.inFlight, cross: p.cross },
           distances: { lending: Number.isFinite(d.lending) ? d.lending : null, perp: Number.isFinite(d.perp) ? d.perp : null }, equityUsd: total, countedCollateral: counted.collateral, countedWalletUsd: counted.wallet,
           leverage: total > 0 ? counted.collateral * counted.ratio * counted.mark / total : null,

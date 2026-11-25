@@ -692,6 +692,8 @@ export interface EngineSnapshot {
   rawMargin: number;
   /** When its Hyperliquid reading was taken (HlReading.at; Hyperliquid down: its last good reading's): ActionContext.hlAt. */
   hlAt?: number;
+  /** Source timestamp of the actual perpetual equity, when supplied by the venue. */
+  hlAccountAtMs?: number;
   staged: Staged;
   /** For a venue that is down, its last good reading; the engine completes each ActionResult's prices from these. */
   prices: PriceStamp;
@@ -846,6 +848,7 @@ export interface EngineDeps {
   engine: EngineConfig;
   targets: Targets;
   policy: Policy;
+  navCreditHistory?: import("./nav-credit-history.ts").HistoricalNavCredits;
   /** The process's one writer, shared with the bridge. */
   journal: Journal;
   readFresh: ReadFresh;

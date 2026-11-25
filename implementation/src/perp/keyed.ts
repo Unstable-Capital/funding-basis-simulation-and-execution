@@ -38,6 +38,8 @@ export interface KeyedPosition {
 
 /** One read of the account and the coin. */
 export interface HlState {
+  /** Venue timestamp of the exact clearinghouseState response carrying account.perpEquity. */
+  clearinghouseUtcMs?: number;
   account: HyperliquidAccount;
   /** The coin's position, or null. */
   position: KeyedPosition | null;
