@@ -277,7 +277,7 @@ async function main(): Promise<void> {
         console.log(JSON.stringify(summary));
       }
     }
-    if (sequence && !sequence.complete) throw new Error("threshold sequence incomplete; inspect its stage summary before another run");
+    if (sequence && sequence.summary().status !== "complete") throw new Error("threshold sequence coverage incomplete; inspect its stage summary before another run");
     const stopped = `lfa run stopped (${daemon.stopped ?? r.stopped}) after ${r.ticks} tick(s)${r.reloads > 0 ? `, ${r.reloads} config reload(s)` : ""}`;
     await notice(stopped, () => alerter.send("info", stopped));
     restartAlerts()?.forget("started");

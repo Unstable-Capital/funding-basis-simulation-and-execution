@@ -9,7 +9,8 @@ import { pendingArrival } from "../engine/arrivals.ts";
 import { planGoal } from "../engine/goals.ts";
 import { isSafe } from "../engine/safe.ts";
 import { configHash, type TickResult } from "../engine/types.ts";
-import { distances } from "../rebalance/policy.ts";
+import { countedState, distances, ordinaryTriggers, type PolicyState } from "../rebalance/policy.ts";
+import { deriveTargets, type Targets } from "../strategy/targets.ts";
 import type { Journal, JournalAction } from "../state/journal.ts";
 import type { EngineVenue } from "../cli/engine-venue.ts";
 import { lastSeq } from "./daemon.ts";
@@ -21,8 +22,10 @@ const ordinaryCause = z.enum(["perp", "lending", "leverage"]);
 const stageSchema = z.strictObject({
   name: z.string().regex(/^[a-z][a-z0-9-]{0,47}$/),
   profile: thresholdProfileSchema.omit({ version: true, market: true }),
+  onRiskPreemption: z.literal("record-and-continue").optional(),
   expect: z.strictObject({ resize: z.enum(["shrink", "grow"]), cause: ordinaryCause, bridge: direction.optional() }),
-});
+}).refine(s => !s.onRiskPreemption || (s.expect.cause === "leverage" && s.expect.resize === "grow"),
+  "risk preemption is only supported for leverage growth");
 export const thresholdSequenceSchema = z.strictObject({
   version: z.literal(1), market: z.string().min(1),
   initialWaitSeconds: seconds.min(0).max(600), settleSeconds: seconds.min(1).max(600),
@@ -53,18 +56,29 @@ export function readThresholdSequence(path: string, base: Config, expectedSha256
 
 const sizesSchema = z.strictObject({ collateral: z.number().finite().positive(), short: z.number().finite().positive() });
 type Sizes = z.infer<typeof sizesSchema>;
-const evidenceSchema = z.strictObject({ episodes: z.array(z.string()).max(100), bridges: z.array(z.string()).max(100) });
+const previewSchema = z.strictObject({
+  lending: z.number().finite(), lendingTrigger: z.number().finite(), perp: z.number().finite(), perpTrigger: z.number().finite(),
+  leverage: z.number().finite(), leverageTrigger: z.number().finite(), ordinaryWinner: ordinaryCause.nullable(), fired: z.array(ordinaryCause).max(3),
+});
+/** The upcoming profile uses the same coin's maintenance margin and LLTV as the current venue. */
+export function previewOrdinaryTriggers(config: Config, current: Targets, reading: PolicyState) {
+  const t = deriveTargets(config.rebalance, current.lltv, 1 / (2 * current.maintenanceMargin));
+  const d = distances(reading, t);
+  const { leverage, leverageTrigger, fired } = ordinaryTriggers(countedState(reading, config.capital.maxEquityUsd), d, t);
+  return { ...d, lendingTrigger: t.lending.trigger, perpTrigger: t.perp.trigger, leverage, leverageTrigger, ordinaryWinner: fired[0] ?? null, fired };
+}
+const evidenceSchema = z.strictObject({ preemptedBy: z.enum(["lending", "perp"]).optional(), episodes: z.array(z.string()).max(100), bridges: z.array(z.string()).max(100) });
 export type SequenceEvidence = z.infer<typeof evidenceSchema>;
 const settlementSchema = z.strictObject({ withinOrdinaryBands: z.boolean(), residualCause: ordinaryCause.optional() });
-const resultSchema = z.strictObject({ index: z.number().int().nonnegative(), name: z.string(), requestedAtMs: z.number().int(), appliedAtMs: z.number().int(), settledAtMs: z.number().int(), before: sizesSchema, after: sizesSchema, evidence: evidenceSchema, settlement: settlementSchema.optional() });
+const resultSchema = z.strictObject({ preview: previewSchema.optional(), index: z.number().int().nonnegative(), name: z.string(), requestedAtMs: z.number().int(), appliedAtMs: z.number().int(), settledAtMs: z.number().int(), before: sizesSchema, after: sizesSchema, evidence: evidenceSchema, settlement: settlementSchema.optional() });
 const stateSchema = z.strictObject({
   version: z.literal(1), binding: z.string(), phase: z.enum(["waiting", "requested", "active", "gap", "complete", "failed"]),
   index: z.number().int().min(0).max(15), appliedIndex: z.number().int().min(-1).max(15), changedAtMs: z.number().int(),
   deadlineMs: z.number().int().nullable(), requestedAtMs: z.number().int().nullable(), appliedAtMs: z.number().int().nullable(),
-  floor: z.number().int().nonnegative(), before: sizesSchema.nullable(), results: z.array(resultSchema).max(16), failure: z.string().nullable(),
+  preview: previewSchema.optional(), floor: z.number().int().nonnegative(), before: sizesSchema.nullable(), results: z.array(resultSchema).max(16), failure: z.string().nullable(),
 });
 type SequenceState = z.infer<typeof stateSchema>;
-export interface SequenceObservation { configHash: string; sizes: Sizes; evidence?: SequenceEvidence; settlement?: z.infer<typeof settlementSchema> }
+export interface SequenceObservation { configHash: string; sizes: Sizes; evidence?: SequenceEvidence; settlement?: z.infer<typeof settlementSchema>; preview?: z.infer<typeof previewSchema> }
 
 /** Journal-owned cursor. Requested profiles never replace the last applied configuration during crash recovery. */
 export class ThresholdSequenceController {
@@ -94,6 +108,9 @@ export class ThresholdSequenceController {
   }
   get config(): Config { return this.state && this.state.appliedIndex >= 0 ? this.document.configs[this.state.appliedIndex]! : this.base; }
   get reloadConfig(): Config { return this.state?.phase === "requested" ? this.document.configs[this.state.index]! : this.config; }
+  get upcomingConfig(): Config | undefined {
+    return this.state?.phase === "waiting" || this.state?.phase === "gap" ? this.document.configs[this.state.index] : undefined;
+  }
   get requested(): boolean { return this.state?.phase === "requested"; }
   get complete(): boolean { return this.state?.phase === "complete"; }
   get stage() { return this.document.sequence.stages[this.state?.index ?? 0]!; }
@@ -147,15 +164,15 @@ export class ThresholdSequenceController {
     this.quietSince = undefined;
     if (s.phase === "active") {
       const result = { index: s.index, name: this.stage.name, requestedAtMs: s.requestedAtMs!, appliedAtMs: s.appliedAtMs!, settledAtMs: this.clock.utc(),
-        before: s.before!, after: observation.sizes, evidence: observation.evidence!, settlement: observation.settlement };
+        preview: s.preview, before: s.before!, after: observation.sizes, evidence: observation.evidence!, settlement: observation.settlement };
       const results = [...s.results, result], done = results.length === seq.stages.length;
       this.save({ ...s, results, phase: done ? "complete" : "gap", index: done ? s.index : s.index + 1,
-        deadlineMs: null, before: null, floor: 0, requestedAtMs: null, appliedAtMs: null }, done ? "complete" : "settled");
+        deadlineMs: null, preview: undefined, before: null, floor: 0, requestedAtMs: null, appliedAtMs: null }, done ? "complete" : "settled");
       this.deadlineMono = undefined;
       return false;
     }
     const now = this.clock.utc(), timeout = seq.stageTimeoutSeconds * 1000;
-    this.save({ ...s, phase: "requested", floor: lastSeq(this.journal), before: observation.sizes,
+    this.save({ ...s, phase: "requested", preview: observation.preview, floor: lastSeq(this.journal), before: observation.sizes,
       requestedAtMs: now, appliedAtMs: null, deadlineMs: now + timeout }, "requested");
     this.deadlineMono = this.clock.mono() + timeout;
     return true;
@@ -169,10 +186,13 @@ export class ThresholdSequenceController {
     return this.summary();
   }
   summary() {
+    const stages = this.state?.results ?? [];
+    const retryStages = stages.filter(s => s.evidence.preemptedBy).map(s => s.name);
     return { kind: "lfa-threshold-sequence-summary.v1", sequenceSha256: this.document.sha256,
-      status: this.complete ? "complete" : "incomplete", completedStages: this.state?.results.length ?? 0,
+      status: this.complete ? (retryStages.length ? "coverage-incomplete" : "complete") : "incomplete",
+      processedStages: stages.length, completedStages: stages.length - retryStages.length, retryStages,
       totalStages: this.document.sequence.stages.length, failure: this.state?.failure ?? null,
-      activeStage: this.complete ? null : this.stage.name, stages: this.state?.results ?? [] };
+      activeStage: this.complete ? null : this.stage.name, stages };
   }
   private save(next: SequenceState, event: string): void {
     // Clock regression must still be able to durably stop a sequence whose earlier results have later timestamps.
@@ -183,7 +203,9 @@ export class ThresholdSequenceController {
     this.state = value;
     this.event(event, { kind: "lfa-threshold-sequence-event.v1", event, index: event === "settled" ? value.results.at(-1)!.index : value.index,
       stage: event === "settled" ? value.results.at(-1)!.name : this.stage.name, phase: value.phase, sequenceSha256: this.document.sha256,
-      completedStages: value.results.length, utc: new Date(value.changedAtMs).toISOString(), observedUtcMs });
+      processedStages: value.results.length, completedStages: value.results.filter(r => !r.evidence.preemptedBy).length,
+      ...(value.results.at(-1)?.evidence.preemptedBy && (event === "settled" || event === "complete") && { preemptedBy: value.results.at(-1)!.evidence.preemptedBy }),
+      ...(event === "requested" && value.preview && { preview: value.preview }), utc: new Date(value.changedAtMs).toISOString(), observedUtcMs });
   }
   private validate(s: SequenceState): void {
     const n = this.document.sequence.stages.length;
@@ -191,7 +213,7 @@ export class ThresholdSequenceController {
     if (s.floor > lastSeq(this.journal) || s.appliedIndex > s.index || s.results.length > n) bad();
     for (const [i, r] of s.results.entries()) {
       const stage = this.document.sequence.stages[i]!, sign = stage.expect.resize === "grow" ? 1 : -1;
-      if (r.index !== i || r.name !== stage.name || r.requestedAtMs > r.appliedAtMs || r.appliedAtMs > r.settledAtMs || r.settledAtMs > s.changedAtMs ||
+      if ((r.evidence.preemptedBy && !stage.onRiskPreemption) || r.index !== i || r.name !== stage.name || r.requestedAtMs > r.appliedAtMs || r.appliedAtMs > r.settledAtMs || r.settledAtMs > s.changedAtMs ||
           (i > 0 && r.requestedAtMs < s.results[i - 1]!.settledAtMs) || !r.evidence.episodes.length ||
           (stage.expect.bridge && !r.evidence.bridges.length) || sign * (r.after.collateral - r.before.collateral) <= 1e-10 || sign * (r.after.short - r.before.short) <= 1e-10) bad();
     }
@@ -211,7 +233,7 @@ export class ThresholdSequenceController {
 
 /** Only the stage's own completed recentre episodes and their specific bridge IDs qualify. */
 export function sequenceEvidence(sequence: ThresholdSequenceController, v: Pick<EngineVenue, "journal" | "configHash" | "market" | "mode">): SequenceEvidence | undefined {
-  const episodes = new EpisodeLog(v.journal), actions = v.journal.actions(), matched: string[] = [], bridges = new Set<string>();
+  const episodes = new EpisodeLog(v.journal), actions = v.journal.actions();
   // A failed transfer drops out of inFlight even when the source already debited. Another arrived bridge
   // must not hide it. Inspect this stage's chain/route inventory even if no episode ever recorded a done step.
   for (const action of actions) {
@@ -221,43 +243,58 @@ export function sequenceEvidence(sequence: ThresholdSequenceController, v: Pick<
     if (transfer.sourceMoved || transfer.sourceTx) sequence.fail("stage-transfer-failed-after-source");
   }
   const candidates = actions.filter(a => a.kind === "episode" && a.steps[0]!.seq > sequence.floor).map(a => ({ a, ep: episodes.load(a.id) }));
-  const ordinary = (a: JournalAction, kind: "recentre" | "arrival") => episodes.entries(a.id).every(e =>
-    e.phase !== "recovery" && ((e.phase !== "planned" && e.phase !== "replanned") ||
-      (e.data.plan.kind === kind && (kind === "arrival" || e.data.plan.cause === sequence.stage.expect.cause))));
-  const roots = candidates.filter(({ a, ep }) => ep.configHash === v.configHash && ep.plan.kind === "recentre" && ep.planKind === "recentre" &&
-    ep.plan.cause === sequence.stage.expect.cause && ep.end === "completed" && ordinary(a, "recentre"));
   for (const { ep } of candidates) if (ep.end && ep.end !== "completed") sequence.fail("stage-episode-aborted");
-  for (const { ep } of roots) for (const step of ep.steps) {
-    const id = step.done?.transferId;
-    if (!id || !step.settled.some(s => s.status === "applied" && s.by === "engine" && s.transferId === id && step.intents[s.intent]?.target.kind === "bridge")) continue;
-    const a = v.journal.action(id);
-    if (!a || a.kind !== "bridge" || a.steps[0]!.seq <= sequence.floor || !transferOf(a, v.market.chain, bridgeRouteFor(v.mode))) continue;
-    if (transferFromJournal(a).status === "arrived") bridges.add(id);
-  }
-  const linked = candidates.filter(({ a, ep }) => {
-    if (ep.configHash !== v.configHash || ep.plan.kind !== "arrival" || ep.planKind !== "arrival" || ep.end !== "completed" || !ordinary(a, "arrival")) return false;
-    // Replay precisely the journal prefix the engine saw before planning this arrival. Do not borrow future state.
-    const prefix: Pick<Journal, "actions"> = { actions: kind => actions.flatMap(x => {
-      if (kind && x.kind !== kind) return [];
-      const steps = x.steps.filter(e => e.seq < a.steps[0]!.seq), first = steps[0], last = steps.at(-1);
-      return !first || !last ? [] : [{ id: x.id, kind: x.kind, steps, step: last.step, done: last.final === true,
-        data: Object.assign({}, ...steps.map(e => e.data)), startedAt: first.at, updatedAt: last.at }];
-    }) };
-    const arrival = pendingArrival(prefix);
-    return arrival !== undefined && bridges.has(arrival.id);
-  });
-  let long = false, short = false;
-  for (const { ep } of [...roots, ...linked]) {
-    matched.push(ep.id);
-    for (const step of ep.steps) {
-      if (!step.done) continue;
-      const applied = step.settled.filter(x => x.status === "applied" && x.by === "engine").map(x => step.intents[x.intent]!);
-      long ||= applied.some(i => i.target.kind === "resizeLong" && i.key.kind === "baseTx");
-      short ||= applied.some(i => i.target.kind === "resizeShort" && i.key.kind === "hlOrder");
+  const expected = sequence.stage.expect.cause;
+  function evidenceFor(cause: z.infer<typeof ordinaryCause>): SequenceEvidence | undefined {
+    const preempted = cause !== expected;
+    const matched: string[] = [], bridges = new Set<string>();
+    const ordinary = (a: JournalAction, kind: "recentre" | "arrival") => episodes.entries(a.id).every(e =>
+      e.phase !== "recovery" && (!preempted || e.phase !== "settled" || e.data.by === "engine") && ((e.phase !== "planned" && e.phase !== "replanned") ||
+        (e.data.plan.kind === kind && (kind === "arrival" || e.data.plan.cause === cause))));
+    const roots = candidates.filter(({ a, ep }) => ep.configHash === v.configHash && ep.plan.kind === "recentre" && ep.planKind === "recentre" &&
+      ep.plan.cause === cause && ep.end === "completed" && ordinary(a, "recentre"));
+    if (!roots.length) return;
+    for (const { ep } of roots) for (const step of ep.steps) {
+      const id = step.done?.transferId;
+      if (!id || !step.settled.some(s => s.status === "applied" && s.by === "engine" && s.transferId === id && step.intents[s.intent]?.target.kind === "bridge")) continue;
+      const a = v.journal.action(id);
+      if (!a || a.kind !== "bridge" || a.steps[0]!.seq <= sequence.floor || !transferOf(a, v.market.chain, bridgeRouteFor(v.mode))) continue;
+      if (transferFromJournal(a).status === "arrived") bridges.add(id);
     }
+    const linked = candidates.filter(({ a, ep }) => {
+      if (ep.configHash !== v.configHash || ep.plan.kind !== "arrival" || ep.planKind !== "arrival" || ep.end !== "completed" || !ordinary(a, "arrival")) return false;
+      // Replay precisely the journal prefix the engine saw before planning this arrival. Do not borrow future state.
+      const prefix: Pick<Journal, "actions"> = { actions: kind => actions.flatMap(x => {
+        if (kind && x.kind !== kind) return [];
+        const steps = x.steps.filter(e => e.seq < a.steps[0]!.seq), first = steps[0], last = steps.at(-1);
+        return !first || !last ? [] : [{ id: x.id, kind: x.kind, steps, step: last.step, done: last.final === true,
+          data: Object.assign({}, ...steps.map(e => e.data)), startedAt: first.at, updatedAt: last.at }];
+      }) };
+      const arrival = pendingArrival(prefix);
+      return arrival !== undefined && bridges.has(arrival.id);
+    });
+    let long = false, short = false;
+    for (const { ep } of [...roots, ...linked]) {
+      matched.push(ep.id);
+      for (const step of ep.steps) {
+        if (!step.done) continue;
+        const applied = step.settled.filter(x => x.status === "applied" && x.by === "engine").map(x => step.intents[x.intent]!);
+        long ||= applied.some(i => i.target.kind === "resizeLong" && i.key.kind === "baseTx");
+        short ||= applied.some(i => i.target.kind === "resizeShort" && i.key.kind === "hlOrder" && (!preempted || (i.key.side === "sell" && !i.key.reduceOnly)));
+      }
+    }
+    const expectedBridge = !sequence.stage.expect.bridge || [...bridges].some(id => transferFromJournal(v.journal.action(id)!).direction === sequence.stage.expect.bridge);
+    if (preempted && (matched.length !== candidates.length || [...bridges].some(id =>
+      transferFromJournal(v.journal.action(id)!).direction !== sequence.stage.expect.bridge) ||
+      actions.some(a => a.kind === "bridge" && a.steps[0]!.seq > sequence.floor && !bridges.has(a.id)))) return;
+    if (!long || !short || !expectedBridge) return;
+    const evidence: SequenceEvidence = { episodes: matched, bridges: [...bridges] };
+    if (preempted && cause !== "leverage") evidence.preemptedBy = cause;
+    return evidence;
   }
-  const expectedBridge = !sequence.stage.expect.bridge || [...bridges].some(id => transferFromJournal(v.journal.action(id)!).direction === sequence.stage.expect.bridge);
-  return roots.length > 0 && long && short && expectedBridge ? { episodes: matched, bridges: [...bridges] } : undefined;
+  const requested = evidenceFor(expected);
+  if (requested || !sequence.stage.onRiskPreemption) return requested;
+  return evidenceFor("lending") ?? evidenceFor("perp");
 }
 
 /** Shared by the actual daemon and the fork test: always acquire a new two-venue reading before advancing. */
@@ -282,6 +319,10 @@ export async function advanceThresholdSequence(sequence: ThresholdSequenceContro
   if (plan.steps.length || (plan.kind !== "none" && !residualCause)) return sequence.observe(null);
   const d = distances(snapshot.policy, v.targets);
   const settlement = { withinOrdinaryBands: d.lending >= v.targets.lending.trigger && d.perp >= v.targets.perp.trigger, residualCause };
-  return sequence.observe({ configHash: v.configHash, settlement, sizes: { collateral: snapshot.policy.collateral, short: snapshot.policy.short },
+  const upcoming = sequence.upcomingConfig;
+  // Only a finite fresh read can provide a prospective detector snapshot for the next reload.
+  const preview = upcoming && previewSchema.safeParse(previewOrdinaryTriggers(upcoming, v.targets, snapshot.policy));
+  if (preview && !preview.success) return sequence.observe(null);
+  return sequence.observe({ configHash: v.configHash, settlement, ...(preview && { preview: preview.data }), sizes: { collateral: snapshot.policy.collateral, short: snapshot.policy.short },
     ...(sequence.active && { evidence: sequenceEvidence(sequence, v) }) });
 }

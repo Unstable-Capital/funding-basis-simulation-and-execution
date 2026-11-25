@@ -270,6 +270,17 @@ export function distances(s: PolicyState, t: Targets): { lending: number; perp: 
   };
 }
 
+/** Ordinary triggers in production priority order. Other work such as emergencies can supersede them. */
+export function ordinaryTriggers(s: PolicyState, d: ReturnType<typeof distances>, t: Targets) {
+  const leverage = s.collateral * price(s) / equity(s);
+  const leverageTrigger = t.leverage * (1 - t.relever);
+  const fired: ("lending" | "perp" | "leverage")[] = [];
+  if (d.lending < t.lending.trigger) fired.push("lending");
+  if (d.perp < t.perp.trigger) fired.push("perp");
+  if (t.relever > 0 && leverage < leverageTrigger) fired.push("leverage");
+  return { leverage, leverageTrigger, fired };
+}
+
 /**
  * cap_q (lines 120–130): the largest long the lending leg can grow to, buying at the market price, with the oracle LTV
  * still at target. Matters when the oracle lags the market.
@@ -308,9 +319,8 @@ export function planRebalance(reading: PolicyState, p: Policy): Plan {
   const fixable = hedging && perpSteps(s, p, s.collateral * s.ratio, {}).missing === 0;
   const d = distances(reading, t);
   if (d.lending < t.lending.emergency || d.perp < t.perp.emergency) return emergency(s, p, d);
-  const leverage = (s.collateral * price(s)) / equity(s);
-  const cause =
-    d.lending < t.lending.trigger ? "lending" : d.perp < t.perp.trigger ? "perp" : t.relever > 0 && leverage < t.leverage * (1 - t.relever) ? "leverage" : null;
+  const { leverage, fired } = ordinaryTriggers(s, d, t);
+  const cause = fired[0];
   const state = `lending ${pct(d.lending)} · perp ${pct(d.perp)} from liquidation · leverage ${leverage.toFixed(2)}x (target ${t.leverage.toFixed(2)}x)`;
   if (s.inFlight) {
     if (fixable) return hedge(s, p);
