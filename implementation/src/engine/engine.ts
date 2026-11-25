@@ -119,7 +119,7 @@ import { engineProfiler, profilingEnabled, type EngineProfileMode, type EnginePr
 import { telemetry, telemetryClock, withTelemetry } from "../log/telemetry.ts";
 import { MIN_ORDER_USD } from "../perp/venue.ts";
 import type { Step } from "../rebalance/policy.ts";
-import { countedState, distances, equity, prefundedShortIndex, shortGrowthUnit } from "../rebalance/policy.ts";
+import { countedState, distances, equity, prefundedShortIndex, shortGrowthReservationUnit } from "../rebalance/policy.ts";
 import { lendingDistance, perpDistance } from "../strategy/targets.ts";
 import { creditBaseline, creditInFlight, ourArrivals, pendingArrival, transfersIn, type Arrival } from "./arrivals.ts";
 import { NavCreditVisibility, navBorrowShares } from "./nav-credit.ts";
@@ -1199,7 +1199,7 @@ class EpisodeEngine implements Engine {
         const s = this.snap!.policy;
         const short = ep.plan.steps[localShort]!;
         if (short.kind === "resizeShort" && step.kind === "resizeLong" && !stepProgress(ep.steps.find(x => x.index === index)).swapped) {
-          const usd = (short.size - s.short) * shortGrowthUnit(s.mark, s.mid ?? s.mark, s.perpLeverage ?? this.d.targets.perpLeverage);
+          const usd = (short.size - s.short) * shortGrowthReservationUnit(s.mark, s.mid ?? s.mark, s.perpLeverage ?? this.d.targets.perpLeverage, "before-long");
           if (this.snap!.down.hl || step.collateral <= s.collateral + (s.walletCollateral ?? 0) || !(usd > 0 && usd <= s.freeMargin + 1e-6))
             return { kind: "failed", rung: { level: "L1", reason: "the matching short increase is no longer funded by local free margin" } };
         }
