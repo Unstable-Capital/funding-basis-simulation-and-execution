@@ -212,6 +212,14 @@ export class ThresholdSequenceController {
 /** Only the stage's own completed recentre episodes and their specific bridge IDs qualify. */
 export function sequenceEvidence(sequence: ThresholdSequenceController, v: Pick<EngineVenue, "journal" | "configHash" | "market" | "mode">): SequenceEvidence | undefined {
   const episodes = new EpisodeLog(v.journal), actions = v.journal.actions(), matched: string[] = [], bridges = new Set<string>();
+  // A failed transfer drops out of inFlight even when the source already debited. Another arrived bridge
+  // must not hide it. Inspect this stage's chain/route inventory even if no episode ever recorded a done step.
+  for (const action of actions) {
+    if (action.kind !== "bridge" || action.step !== "failed" || action.steps[0]!.seq <= sequence.floor ||
+        !transferOf(action, v.market.chain, bridgeRouteFor(v.mode))) continue;
+    const transfer = transferFromJournal(action);
+    if (transfer.sourceMoved || transfer.sourceTx) sequence.fail("stage-transfer-failed-after-source");
+  }
   const candidates = actions.filter(a => a.kind === "episode" && a.steps[0]!.seq > sequence.floor).map(a => ({ a, ep: episodes.load(a.id) }));
   const ordinary = (a: JournalAction, kind: "recentre" | "arrival") => episodes.entries(a.id).every(e =>
     e.phase !== "recovery" && ((e.phase !== "planned" && e.phase !== "replanned") ||
