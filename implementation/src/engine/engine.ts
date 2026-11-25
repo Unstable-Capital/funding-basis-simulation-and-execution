@@ -281,7 +281,7 @@ class EpisodeEngine implements Engine {
     if (configHash(d.config) !== d.configHash) throw new Error("EngineDeps.configHash is not the hash of EngineDeps.config");
     this.log = new EpisodeLog(d.journal);
     this.market = d.config.markets[d.config.strategy.market]!;
-    this.navCredits = new NavCreditVisibility({ collateral: this.market.collateral.decimals, loan: this.market.loan.decimals });
+    this.navCredits = new NavCreditVisibility({ collateral: this.market.collateral.decimals, loan: this.market.loan.decimals }, d.navCreditHistory);
     this.config = JSON.parse(JSON.stringify(d.config)) as Record<string, unknown>;
     // Our last receipt's block on this chain, so a restart never plans on a reading older than what it already did;
     // and the legs as our last steps left them, for a venue this process cannot read yet.

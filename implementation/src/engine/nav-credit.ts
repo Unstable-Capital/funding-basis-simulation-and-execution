@@ -7,6 +7,8 @@ import type { JournalAction, JournalEntry } from "../state/journal.ts";
 import { transfersIn } from "./arrivals.ts";
 import { EPISODE_KIND, parseEpisodeStep, type ActionKey, type EngineSnapshot, type LegState, type PriceStamp } from "./types.ts";
 
+import { navRowsHash, type HistoricalNavCredit, type HistoricalNavCredits } from "./nav-credit-history.ts";
+
 const FIELDS = { toHyperCore: ["freeMargin", "rawMargin", "short"], fromHyperCore: ["wallet", "collateral", "debt"] } as const;
 type Worth = { cash: number; other: number; size: number; borrowShares?: string; collateral?: number; walletCollateral?: number };
 type Pending = { identity: string; direction: Direction; usd: number; last?: Worth; outgoing: number; currentAllowed: boolean };
@@ -50,7 +52,8 @@ const lowerBound = (rows: readonly JournalEntry[], seq: number): number => {
 };
 
 export class NavCreditVisibility {
-  constructor(private readonly decimals: { collateral: number; loan: number } = { collateral: 8, loan: 6 }) {}
+  constructor(private readonly decimals: { collateral: number; loan: number } = { collateral: 8, loan: 6 }, private readonly historical?: HistoricalNavCredits) {}
+  private certified: HistoricalNavCredit[] = [];
   private readonly shown = new Set<string>();
   private lastSeq = -1;
   private lastInventory = "";
@@ -62,12 +65,18 @@ export class NavCreditVisibility {
     try {
       const seq = actions.reduce((n, a) => Math.max(n, a.steps.at(-1)?.seq ?? 0), 0);
       const bridgeActions = actions.filter(a => a.kind === BRIDGE_KIND);
-      const inventory = JSON.stringify(bridgeActions.map(a => [a.id, a.step, a.done, a.data.chain, a.data.route, a.data.network, a.data.recipient, a.data.direction, a.data.amount, a.data.fee, a.data.sourceTx, a.data.sourceMoved, a.data.hlNonce, a.steps[0]?.seq, a.steps.at(-1)?.seq]));
+      const inventory = JSON.stringify(bridgeActions.map(a => [a.id, a.step, a.done, a.data.chain, a.data.route, a.data.network, a.data.recipient, a.data.direction, a.data.amount, a.data.fee, a.data.sourceTx, a.data.destinationTx, a.data.messageNonce, a.data.feeExecuted, a.data.sourceMoved, a.data.hlNonce, a.steps[0]?.seq, a.steps.at(-1)?.seq]));
       if (seq === this.lastSeq && inventory === this.lastInventory) return;
       this.lastSeq = seq;
       this.lastInventory = inventory;
       this.pending = [];
+      this.certified = [];
       this.blocked = false;
+      const anchors = new Set<unknown>(), duplicates = new Set<unknown>();
+      if (this.historical) for (const a of bridgeActions) for (const key of [a.data.sourceTx, a.data.destinationTx, a.data.messageNonce]) {
+        if (typeof key !== "string") continue;
+        const canonical = key.toLowerCase(); if (anchors.has(canonical)) duplicates.add(canonical); anchors.add(canonical);
+      }
       const ours = transfersIn(actions);
       const transfers = bridgeActions.map(a => ({ a, t: transferFromJournal(a), sent: ours.get(a.id) }));
       const entries = actions.filter(a => a.kind === EPISODE_KIND).flatMap(a => a.steps).sort((a, b) => a.seq - b.seq);
@@ -79,6 +88,13 @@ export class NavCreditVisibility {
           if (a.step !== "arrived") { if (a.step !== "failed" || t.sourceTx || t.sourceMoved || t.hlNonce !== undefined) this.blocked = true; continue; }
           const usd = Number(formatUnits(t.amount - t.fee, 6));
           const identity = JSON.stringify([a.id, t.chain, t.route, a.data.network, t.recipient, direction, String(t.amount), String(t.fee), a.steps[0]!.seq, a.steps.at(-1)!.seq, sent?.seq]);
+          const publicProof = this.historical?.credits.find(c => c.bridge === a.id);
+          if (publicProof && [t.sourceTx, t.destinationTx, t.messageNonce].every(k => k && !duplicates.has(k.toLowerCase())) &&
+              a.steps.at(-1)!.seq <= this.historical!.throughSeq && publicProof.direction === direction &&
+              a.data.network === "mainnet" && t.chain === "base" && t.recipient.toLowerCase() === this.historical!.account &&
+              publicProof.destinationTx === t.destinationTx && publicProof.messageNonce === t.messageNonce && publicProof.rowsSha256 === navRowsHash(a)) {
+            this.certified.push(publicProof); continue;
+          }
           if (this.shown.has(identity)) continue;
           if (!sent || !finite(usd) || usd <= 0) { this.blocked = true; continue; }
           const next = side[i + 1], until = next ? next.sent?.seq ?? next.a.steps[0]!.seq : Infinity;
@@ -136,6 +152,8 @@ export class NavCreditVisibility {
   /** O(unresolved transfers), using only this fresh snapshot and prepared history; no journal or venue calls. */
   observe(s: EngineSnapshot): boolean {
     if (s.down.base || s.down.hl || s.inFlight.length || s.policy.inFlight) return false;
+    // Receipt/ledger history cannot qualify a fresh response from a venue that still precedes that credit.
+    if (this.certified.some(p => p.direction === "fromHyperCore" ? !(s.prices.block >= p.block) : !(s.hlAt !== undefined && s.hlAt >= p.ledgerUtcMs))) return false;
     try {
       const raw = preOf(s);
       const principal = navBorrowShares(s, this.decimals.collateral, this.decimals.loan);
