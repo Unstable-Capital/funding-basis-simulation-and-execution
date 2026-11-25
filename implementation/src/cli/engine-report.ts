@@ -15,14 +15,15 @@
  * for a start's L4), a halt with its `lfa resolve` commands, each transfer's progress.
  */
 import { formatUnits, parseUnits } from "viem";
-import { BRIDGE_KIND, transferFromJournal } from "../bridge/types.ts";
+import { BRIDGE_KIND } from "../bridge/types.ts";
+import { lastSeq } from "../daemon/daemon.ts";
 import { EpisodeLog, type EpisodeState, type StepRecord } from "../engine/episode.ts";
 import { EPISODE_KIND, parseEpisodeStep, type ActionKey, type EpisodePlan, type LongResizer, type StepDone, type StepFailed, type StepIntent, type TickResult } from "../engine/types.ts";
 import type { Step } from "../rebalance/policy.ts";
 import { longAmounts, pct, swapLine, usd } from "../format.ts";
 import type { Logger } from "../log/logger.ts";
 import type { Alerter } from "../monitor/alerts.ts";
-import type { JournalEntry } from "../state/journal.ts";
+import type { Journal, JournalEntry } from "../state/journal.ts";
 import { hedgeExposure } from "../strategy/hedge.ts";
 import type { Context } from "./context.ts";
 import type { CommandVenue } from "./engine-command.ts";
@@ -34,6 +35,7 @@ type ReportVenue = Pick<CommandVenue, "journal" | "hl" | "targets"> & {
 };
 type Print = (line: string) => void;
 const say: Print = (line) => console.log(line);
+const ackSource = "price from order acknowledgements, weighted by acknowledged quantity";
 
 /** The long's resize API, printing what each resize is quoted at (the lines `open` printed before P6b). */
 export function reportingResizer(inner: LongResizer, ctx: Pick<Context, "key" | "market">, print: Print = say): LongResizer {
@@ -73,15 +75,12 @@ export function commandAlerter(log: Logger, print: Print = say): Alerter {
 
 /**
  * Prints the engine's progress from the journal: call afterTick() with each tick's result (driveGoal's onTick). Only
- * entries appended after it was made are reported.
+ * entries appended after its cursor are reported. A daemon keeps one cursor for its whole run.
  */
-export function journalReporter(ctx: Pick<Context, "key" | "market" | "config">, ev: ReportVenue, print: Print = say) {
+export function journalReporter(ctx: Pick<Context, "key" | "market" | "config">, ev: ReportVenue, print: Print = say, cursor = { seq: lastSeq(ev.journal) }) {
   const { market } = ctx;
   const coin = market.hedge.coin;
   const log = new EpisodeLog(ev.journal);
-  const lastSeq = () => ev.journal.actions().reduce((m, a) => Math.max(m, ...a.steps.map((s) => s.seq)), 0);
-  let seen = lastSeq();
-  const transfers = new Map(ev.journal.actions(BRIDGE_KIND).map((a) => [a.id, a.step]));
   const route = ev.venue.chain.route.network === "mainnet" ? ctx.config.bridge.mode : ev.venue.chain.route.network;
   /** What ran, for a command's summary. */
   const ran = { long: false, short: false, opened: false };
@@ -125,18 +124,13 @@ export function journalReporter(ctx: Pick<Context, "key" | "market" | "config">,
         if (key.kind === "bridge") print(`Bridging ${usd(key.usd)} ${key.direction} (${route})…`);
         return;
       }
-      case "settled": {
-        const intent = record?.intents[d.intent as number];
-        if (intent?.key.kind === "bridge" && d.status === "applied" && typeof d.transferId === "string") print(`  transfer ${d.transferId}: sent`);
-        return;
-      }
       case "failed": {
         const f = d as unknown as StepFailed;
         const target = record?.intents.at(-1)?.target ?? stepAt(e.id, name.index!);
         print(`  ${target?.kind ?? `step ${name.index}`} attempt ${f.attempt} failed (${f.class}): ${f.error}`);
         if (record) {
           for (const line of receiptLines(record, f.attempt)) print(line);
-          for (const fill of shortFills([record], f.attempt)) print(`  Short fills on ${ev.hl.network}: ${fillText(fill, coin)}`);
+          for (const fill of shortFills([record], f.attempt)) print(`  Short fills on ${ev.hl.network}: ${fillText(fill, coin)}${fill.price === undefined ? "" : ` (${ackSource})`}`);
         }
         return;
       }
@@ -203,7 +197,7 @@ export function journalReporter(ctx: Pick<Context, "key" | "market" | "config">,
       case "resizeShort": {
         ran.short ||= target.size === 0;
         const fills = shortFills([record]);
-        for (const fill of fills) print(`Short on ${ev.hl.network}: ${fillText(fill, coin)} (step fills, quantity-weighted)`);
+        for (const fill of fills) print(`Short on ${ev.hl.network}: ${fillText(fill, coin)}${fill.price === undefined ? "" : ` (${ackSource})`}`);
         if (!fills.length) print("  No applied short order recorded for this step.");
         if (typeof d.observed.short === "number") print(`  Short position readback: ${d.observed.short} ${coin} (target ${target.size}).`);
         return;
@@ -228,7 +222,8 @@ export function journalReporter(ctx: Pick<Context, "key" | "market" | "config">,
     const execution = fills.length ? fills.map(fill => fillText(fill, coin, true)).join(", ") : "no applied short order recorded";
     print(
       `Short on ${ev.hl.network}: ${execution}, ${state.leverage.value}x ${state.leverage.type}, ` +
-        `margin ${usd(p.margin)} = ${pct(p.margin / (size * mark))} of notional (target ${pct(ev.targets.perpMarginRatio)})`,
+        `margin ${usd(p.margin)} = ${pct(p.margin / (size * mark))} of notional (target ${pct(ev.targets.perpMarginRatio)})` +
+        (fills.some(f => f.price !== undefined) ? ` (${ackSource})` : ""),
     );
     print(`Hedged: ${exposure.toFixed(6)} ${coin} long vs ${size} ${coin} short.`);
   }
@@ -237,21 +232,23 @@ export function journalReporter(ctx: Pick<Context, "key" | "market" | "config">,
     ran,
     /** Report what the journal gained since the last call, and each transfer's progress. */
     async afterTick(_r?: TickResult): Promise<void> {
-      const fresh = ev.journal.actions().flatMap((a) => a.steps).filter((s) => s.seq > seen).sort((a, b) => a.seq - b.seq);
+      const fresh = ev.journal.actions().flatMap((a) => a.steps).filter((s) => s.seq > cursor.seq).sort((a, b) => a.seq - b.seq);
       for (const e of fresh) {
         if (e.kind === BRIDGE_KIND) {
-          // A transfer's progress (its send is reported with its bridge step).
-          if (e.step !== "intent" && e.step !== "sending" && e.step !== "sent" && transfers.get(e.id) !== e.step) {
-            const t = transferFromJournal(ev.journal.action(e.id)!);
-            print(`  transfer ${e.id}: ${e.step === "arrived" || e.step === "failed" ? e.step : t.status}${e.data.note ? ` (${e.data.note as string})` : ""}`);
-          }
-          transfers.set(e.id, e.step);
+          print(`  transfer ${e.id}: ${e.step}${e.data.note ? ` (${e.data.note as string})` : ""}`);
         } else if (e.kind === EPISODE_KIND) {
           const ep = log.load(e.id);
           await onEntry(e, ep).catch((err: unknown) => print(`  (could not report ${e.step}: ${(err as Error).message})`));
         }
+        cursor.seq = e.seq;
       }
-      if (fresh.length) seen = fresh.at(-1)!.seq;
     },
   };
+}
+
+/** Capture the journal head before the first engine build and retain it across every threshold reload. */
+export function daemonJournalReporter(journal: Journal, print: Print = say) {
+  const cursor = { seq: lastSeq(journal) };
+  return (ev: ReportVenue & Pick<CommandVenue, "config" | "market">) =>
+    journalReporter({ config: ev.config, market: ev.market, key: ev.config.strategy.market }, ev, print, cursor).afterTick();
 }
