@@ -292,6 +292,15 @@ export function healthMarkdown(r: HealthReport): string {
   for (const w of r.waits.slice(-50)) lines.push(`| ${cell(w.episode)} / ${cell(w.step)} / ${cell(w.attempt)} | ${cell(w.operation)} | ${cell(w.outcome)} / ${cell(w.spanStatus)} | ${fixed(number(w.requestedMs))} | ${fixed(number(w.actualMs))} |`);
   lines.push("", "| Episode / step / attempt | Action outcome | Failure class | Failure-to-next-intent ms |", "|---|---|---|---:|");
   for (const e of r.episodes.slice(-50)) for (const a of e.attempts) if (a.failureClass || a.retryGapObservedMs !== undefined) lines.push(`| ${cell(e.id)} / ${a.step} / ${a.attempt} | ${cell(a.outcome)} | ${cell(a.failureClass)} | ${fixed(a.retryGapObservedMs)} |`);
+  const refusedSells = r.episodes.flatMap(e => e.attempts.flatMap(a => a.prefundedSellRefusal ? [{ id: e.id, step: a.step, attempt: a.attempt, v: a.prefundedSellRefusal }] : []));
+  if (refusedSells.length) {
+    lines.push("", "## Locally refused prefunded sells", "", "| Episode / step / attempt | Order size | Lots | Mark / mid | Leverage | Free USDC | Required USDC | Shortfall USDC |",
+      "|---|---:|---:|---:|---:|---:|---:|---:|");
+    for (const { id, step, attempt, v } of refusedSells) {
+      const need = Math.max(v.initialMarkRequiredUsdc, v.currentMarkRequiredUsdc);
+      lines.push(`| ${cell(id)} / ${step} / ${attempt} | ${fixed(v.orderSize, 8)} | ${v.lots} | ${fixed(v.mark, 6)} / ${fixed(v.mid, 6)} | ${v.leverage} | ${fixed(v.freeUsdc, 6)} | ${fixed(need, 6)} | ${fixed(need - v.freeUsdc, 6)} |`);
+    }
+  }
   lines.push("", "## Rebalances and recovery", "", "Trigger values are the nearest preceding readable sample within 30 seconds, not reconstructed from plan prose. Startup, rebalance, arrival and cleanup episodes are separate; a completed episode is not proof of every risk target. Full history is in JSON.", "", "| Reference / episode | Plan / cause / outcome | Long room | Short room | Leverage gap | Allocation gap USD | Failures / replans |", "|---|---|---:|---:|---:|---:|---:|");
   for (const [index, e] of r.episodes.entries()) lines.push(`| E${index + 1} / ${cell(e.id)} | ${cell(e.planKind)} / ${cell(e.cause)} / ${cell(e.outcome)} | ${pct(e.triggerSnapshot?.lendingDistance)} | ${pct(e.triggerSnapshot?.perpDistance)} | ${pct(e.triggerSnapshot?.leverageGapRatio)} | ${fixed(e.triggerSnapshot?.allocationGapUsd)} | ${e.failureEvents} / ${e.replans} |`);
   lines.push("", ...activityMarkdown(r.episodes, r.bridges));

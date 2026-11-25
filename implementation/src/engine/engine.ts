@@ -1266,7 +1266,8 @@ class EpisodeEngine implements Engine {
       const error = res ? (res.kind === "partial" ? "filled short of the target" : "the venue no longer shows ctx.pre: nothing was done") : err!.message;
       const observed = res?.observed ?? err?.observed;
       const costUsd = res && res.kind === "partial" ? res.costUsd : (err?.costUsd ?? 0);
-      const failed: StepFailed = { class: cls, attempt, error, costUsd, ...(observed && { observed }), ...(observedRead && { observedRead }) };
+      const failed: StepFailed = { class: cls, attempt, error, costUsd,
+        ...(err?.prefundedSellRefusal && { prefundedSellRefusal: err.prefundedSellRefusal }), ...(observed && { observed }), ...(observedRead && { observedRead }) };
       let controlError: string | undefined;
       if (err instanceof RepayWalletShortfall && step.kind === "repay" && !restoresHedge(ep.plan.kind)) {
         try { recordRepayFailure(this.d.journal, ep, index, attempt, failed); }
