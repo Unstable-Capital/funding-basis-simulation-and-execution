@@ -93,7 +93,8 @@ export async function engineCommand(ctx: Context, o: EngineCommandOptions, run: 
     live = engineJournal(ctx, { flat: o.flat ?? false });
   }
   try {
-    if (live) await o.prepare?.(live);
+    const fundedJournal = live;
+    if (fundedJournal && o.prepare) await withFundedLogging(true, () => o.prepare!(fundedJournal));
     // A flat reduces exposure: its rehearsal may fork a pruned endpoint when no archive answers (rehearsalForkUrl).
     await rehearseThenExecute(ctx, { execute: o.execute, rebind: o.rebind ?? false, fundUsd: o.fundUsd, fundPerpUsd: o.fundPerpUsd, lock: false, archiveRequired: !o.flat }, async (v) => {
       await withEngine(ctx, v, v.live ? live : undefined, run, runOptions(o.execute, v, await o.config?.(v)));

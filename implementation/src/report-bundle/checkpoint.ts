@@ -56,6 +56,10 @@ export function freezeInputs(o: { journal: string; logs: string; window: Window;
       files.push({ ...file, source: captured.source });
       const input: InputFile = { sha256: file.sha256, bytes: captured.bytes.length, completeBytes: captured.bytes.length, tornTailBytes: 0, rows }; logRows += rows.length;
       logs.push(input);
+      if (!issues.includes("unjournaled_executor_setup") && rows.some(r => {
+        const at = timestamp(r.ts);
+        return r.event === "funded.executor_setup" && at !== undefined && at >= o.window.since && at <= o.window.until;
+      })) issues.push("unjournaled_executor_setup");
       if (captured.source.tornTailBytes) issues.push("telemetry_torn_tail");
     }
   } catch { issues.push("telemetry_capture_failed"); }
