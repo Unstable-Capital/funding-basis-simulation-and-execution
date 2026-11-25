@@ -62,7 +62,7 @@ import { HlSizingTrace, type HlActionSizing } from "./hl-sizing.ts";
 import type { Call, LendingMarket } from "../markets/types.ts";
 import { HlTransportError, type HlReply, type KeyedHyperliquid, type SignedSend } from "../perp/keyed.ts";
 import { limitPriceFor, lotOf, MIN_ORDER_USD, removalFloor, TAKER_FEE, wholeLots } from "../perp/venue.ts";
-import { ADVERSE_MOVE, GROWTH_FILL_ALLOWANCE, MIN_KEEP_REPAY_USD } from "../rebalance/policy.ts";
+import { ADVERSE_MOVE, MIN_KEEP_REPAY_USD, growthEmergencyFloor, shortGrowthUnit } from "../rebalance/policy.ts";
 import type { Journal, JournalEntry } from "../state/journal.ts";
 import { checkHlKeyIdentity, ensureHlIdentity, isHlJournalKey, recordHlKeyIdentity } from "../state/hl-identity.ts";
 import { buyOracleCheck, sellOracleCheck } from "../strategy/long.ts";
@@ -426,7 +426,7 @@ class JournaledActions implements Actions {
 
   // ── Hyperliquid ────────────────────────────────────────────────────────────────────────────────────────────────
 
-  async ensureShort(target: { size: number; reduceOnly?: true }, ctx: ActionContext): Promise<ActionResult> {
+  async ensureShort(target: { size: number; reduceOnly?: true; prefundedGrowth?: true }, ctx: ActionContext): Promise<ActionResult> {
     const K = "resizeShort";
     try {
       this.fire(ctx, `before:${K}.quote`);
@@ -441,7 +441,7 @@ class JournaledActions implements Actions {
       // Whole lots, truncated; nothing to do under one.
       const lots = Math.floor(Math.abs(target.size - held) / lot + 1e-9);
       if (lots === 0) return this.hlDone(r, 0);
-      if (target.reduceOnly && target.size > held) return { kind: "stale", observed: hlLegs(r) };
+      if ((target.reduceOnly && target.size > held) || (target.prefundedGrowth && target.size < held)) return { kind: "stale", observed: hlLegs(r) };
       const { mark } = r.market;
       if (target.size < held) {
         // Reduce-only. Every order is ≥ $10, reduce-only too, except one for the whole remaining size.
@@ -463,10 +463,14 @@ class JournaledActions implements Actions {
       // Free USDC for the growth as the policy sizes it (isolated().unit): the notional at the mark ADVERSE_MOVE higher,
       // over the setting, and the fill's distance under the mark, which Hyperliquid also takes (HL-RULES test 6): the
       // mid's under it, plus GROWTH_FILL_ALLOWANCE.
-      const need = (lev: number) => size * ((mark * (1 + ADVERSE_MOVE)) / lev + Math.max(0, mark - r.market.mid) + mark * GROWTH_FILL_ALLOWANCE);
+      const need = (lev: number) => size * shortGrowthUnit(r.market.mark, r.market.mid, lev);
       const free = () => hlLegs(r).freeMargin!;
       // Short of the need by more than a micro-USDC (margin moves in whole ones: a float may land a hair under).
       const lacks = (lev: number) => need(lev) - free() > 1e-6;
+      if (target.prefundedGrowth) {
+        if (lacks(r.state.leverage.value)) throw new ActionError("infeasible", "the matching sell is no longer funded by local free margin");
+        return await this.order(K, { side: "sell", size, reduceOnly: false }, r, ctx, sizing);
+      }
       if (lacks(r.state.leverage.value) && r.state.position) {
         // Surplus margin first, down to the removal floor with headroom.
         const move = microUp(Math.min(this.removable(r), need(r.state.leverage.value) - free()));
@@ -494,7 +498,7 @@ class JournaledActions implements Actions {
     }
   }
 
-  async ensureMargin(target: { rawMargin: number }, ctx: ActionContext): Promise<ActionResult> {
+  async ensureMargin(target: { rawMargin: number; reserveForGrowth?: true }, ctx: ActionContext): Promise<ActionResult> {
     try {
       const guess: HlStepKind = ctx.pre.rawMargin !== undefined && target.rawMargin < ctx.pre.rawMargin ? "removeMargin" : "addMargin";
       this.fire(ctx, `before:${guess}.quote`);
@@ -521,7 +525,8 @@ class JournaledActions implements Actions {
         if (usd < MARGIN_EPSILON_USD) throw new ActionError("infeasible", `no free USDC to add (${hlLegs(r).freeMargin} free)`);
       } else {
         // Removals stop at the removal floor, with headroom for the mark moving before the move lands.
-        usd = -microDown(Math.min(-delta, this.removable(r)));
+        const room = target.reserveForGrowth ? p.margin - growthEmergencyFloor(r.market.mark, Math.abs(p.size), this.targets(r)) : Infinity;
+        usd = -microDown(Math.max(0, Math.min(-delta, this.removable(r), room)));
         if (-usd < MARGIN_EPSILON_USD) throw new ActionError("infeasible", `the margin is at the removal floor (max(notional / leverage, 10%) with ${ADVERSE_MOVE * 100}% headroom)`);
       }
       const after = await this.moveMargin(K, usd, r, ctx, sizing, "target-margin");
