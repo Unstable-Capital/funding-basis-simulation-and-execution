@@ -25,6 +25,21 @@ import { fundingSlack, hlLegs, readHl, type PollDeps } from "./snapshot.ts";
 import { rethrowSubmissionDenial } from "./admission.ts";
 
 export type HlOrderKey = Extract<ActionKey, { kind: "hlOrder" }>;
+/** The frozen journal keeps a direct IOC acknowledgement's price in its settlement note. */
+export function ackFillNote(oid: number, key: HlOrderKey, filled: number, price: number): string {
+  return `order ${oid} (${key.cloid}) filled ${filled} of ${key.size} at ${price}`;
+}
+
+/** orderStatus reconciliation records a quantity but no execution price. Only accept the complete matching acknowledgement. */
+export function ackFillPrice(key: HlOrderKey, note: string, filled: number): number | undefined {
+  const match = /^order (\d+) .* at (\S+)$/.exec(note);
+  if (!match) return undefined;
+  const oid = Number(match[1]);
+  const price = Number(match[2]);
+  if (!Number.isSafeInteger(oid) || !(price > 0 && Number.isFinite(price))) return undefined;
+  return note === ackFillNote(oid, key, filled, price) ? price : undefined;
+}
+
 export type HlSignedKey = Extract<ActionKey, { kind: "hlMargin" | "hlLeverage" }>;
 
 export interface HlKeyDeps extends PollDeps {

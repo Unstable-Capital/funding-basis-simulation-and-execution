@@ -69,7 +69,7 @@ import { buyOracleCheck, sellOracleCheck } from "../strategy/long.ts";
 import { deriveTargets, perpDistance, type Targets } from "../strategy/targets.ts";
 import { bumpMinOut, DrillError, DrillReject, fireFault, isKill, killProcess } from "./drill.ts";
 import { rethrowSubmissionDenial } from "./admission.ts";
-import { awaitHlOrder, hlGiveUpAt, settleOrder, settleSigned, type HlKeyDeps, type HlOrderKey, type HlSignedKey } from "./hl-keys.ts";
+import { ackFillNote, awaitHlOrder, hlGiveUpAt, settleOrder, settleSigned, type HlKeyDeps, type HlOrderKey, type HlSignedKey } from "./hl-keys.ts";
 import { baseLegs, casMismatches, fundingPayment, fundingSlack, hlLegs, hlShows, hoursCrossed, journaledBlock, pollHl, readHl, type BaseReading, type BaseReads, type HlReading, type PollDeps } from "./snapshot.ts";
 import { sleep } from "../time.ts";
 
@@ -847,7 +847,7 @@ class JournaledActions implements Actions {
     if (reply?.status === "filled") {
       filled = reply.size;
       avgPrice = reply.avgPrice;
-      this.settle1(ctx, K, key, { status: "applied", note: `order ${reply.oid} (${cloid}) filled ${filled} of ${size} at ${avgPrice}`, filled });
+      this.settle1(ctx, K, key, { status: "applied", note: ackFillNote(reply.oid, key, filled, avgPrice), filled });
     } else if (reply?.status === "refused") {
       this.settle1(ctx, K, key, { status: "none", note: `order ${cloid} refused: ${reply.error}` });
       throw new ActionError("refused", `${o.side} ${size} ${this.coin}: ${reply.error}`);
