@@ -53,6 +53,7 @@ import {
   type SignedHlAction,
 } from "../engine/types.ts";
 import type { Logger } from "../log/logger.ts";
+import { prefundedSellRefusalSchema } from "../log/prefunded-sell.ts";
 import { telemetry, withTelemetry } from "../log/telemetry.ts";
 import { RepayWalletShortfall } from "../engine/failures.ts";
 import { ORACLE_PRICE_SCALE } from "../markets/morpho/math.ts";
@@ -443,6 +444,7 @@ class JournaledActions implements Actions {
       if (lots === 0) return this.hlDone(r, 0);
       if ((target.reduceOnly && target.size > held) || (target.prefundedGrowth && target.size < held)) return { kind: "stale", observed: hlLegs(r) };
       const { mark } = r.market;
+      const initialReadAtMs = r.at;
       if (target.size < held) {
         // Reduce-only. Every order is ≥ $10, reduce-only too, except one for the whole remaining size.
         const closing = target.size < lot / 2;
@@ -470,8 +472,20 @@ class JournaledActions implements Actions {
       const lacks = (lev: number) => need(lev) - free() > 1e-6;
       if (target.prefundedGrowth) {
         const lev = r.state.leverage.value;
-        if (lacks(lev) || size * shortGrowthUnit(r.market.mark, r.market.mid, lev) - free() > 1e-6)
-          throw new ActionError("infeasible", "the matching sell is no longer funded by local free margin");
+        const freeUsdc = free(), initialMarkRequiredUsdc = need(lev);
+        const currentMarkRequiredUsdc = size * shortGrowthUnit(r.market.mark, r.market.mid, lev);
+        const toleranceUsdc = 1e-6;
+        if (initialMarkRequiredUsdc - freeUsdc > toleranceUsdc || currentMarkRequiredUsdc - freeUsdc > toleranceUsdc) {
+          // Preserve the actual action-local inputs even if the refusal precedes the first order intent.
+          const diagnostic = prefundedSellRefusalSchema.safeParse({
+            version: 1, initialReadAtMs, readAtMs: r.at, initialMark: mark, mark: r.market.mark, mid: r.market.mid,
+            leverage: lev, heldShort: held, targetShort: target.size, orderSize: size, lots, lotSize: lot, freeUsdc,
+            initialMarkRequiredUsdc, currentMarkRequiredUsdc, toleranceUsdc,
+            engineReadAtMs: ctx.hlAt, engineFreeUsdc: ctx.pre.freeMargin, engineLeverage: ctx.pre.perpLeverage,
+          });
+          throw new ActionError("infeasible", "the matching sell is no longer funded by local free margin",
+            diagnostic.success ? { prefundedSellRefusal: diagnostic.data } : {});
+        }
         return await this.order(K, { side: "sell", size, reduceOnly: false }, r, ctx, sizing);
       }
       if (lacks(r.state.leverage.value) && r.state.position) {

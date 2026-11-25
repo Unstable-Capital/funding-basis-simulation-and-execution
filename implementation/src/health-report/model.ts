@@ -1,4 +1,5 @@
 /** Offline health projection. Source journals remain private; signed payloads never enter the report. */
+import { prefundedSellRefusalSchema, type PrefundedSellRefusal } from "../log/prefunded-sell.ts";
 import { createHash } from "node:crypto";
 import { readFileSync, statSync } from "node:fs";
 import { observedActionReadSchema, strategyNavSchema, type StrategyNav } from "../log/strategy-nav.ts";
@@ -63,6 +64,7 @@ export interface IntentDetail {
 }
 export interface Attempt {
   step: number; attempt: number; operation?: string; firstIntentAtMs?: number; outcomeAtMs?: number; outcome: string;
+  prefundedSellRefusal?: PrefundedSellRefusal;
   costEstimateUsd: number; intents: number; failureClass?: string; retryGapObservedMs?: number;
   /** Additive journal observations, not receipt/fill verification. The old intents field remains a count. */
   journalSeq: number; intentDetails: IntentDetail[]; observed?: RecordedState;
@@ -216,7 +218,13 @@ export function episodesOf(rows: readonly Row[], window: Window, samples: readon
           const read = observedActionReadSchema.safeParse(d.observedRead);
           if (read.success && read.data.readCompletedAtMs <= at && at - read.data.readStartedAtMs <= 30_000) a.observedRead = read.data;
           a.transferId = label(d.transferId);
-          if (phase === "failed") { failureEvents++; a.failureClass = label(d.class); } else completedSteps++;
+          if (phase === "failed") {
+            failureEvents++; a.failureClass = label(d.class);
+            if (a.operation === "resizeShort" && a.failureClass === "infeasible" && d.prefundedSellRefusal) {
+              const evidence = prefundedSellRefusalSchema.safeParse(d.prefundedSellRefusal);
+              if (evidence.success) a.prefundedSellRefusal = evidence.data;
+            }
+          } else completedSteps++;
         }
         attempts.set(key, a);
       } else if (e.step === "replanned") {

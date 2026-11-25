@@ -11,6 +11,7 @@
  * - Existing types are reused, not copied: the policy's Step and Plan, the bridge's Transfer and Direction, the
  *   executor's plans, Journal. Compile-time checks fail if the policy's Step or Plan drift from the schemas here.
  */
+import { prefundedSellRefusalSchema, type PrefundedSellRefusal } from "../log/prefunded-sell.ts";
 import { createHash } from "node:crypto";
 import { keccak256, stringToHex, type Address, type Hex, type PublicClient } from "viem";
 import { z } from "zod";
@@ -348,7 +349,7 @@ export const EPISODE_DATA = {
   /** The step reached its target, its keys settled: it is closed. */
   done: z.strictObject({ observed: legStateSchema, prices: priceStampSchema, costUsd: z.number(), transferId: z.string().optional(), observedRead: observedActionReadSchema.optional() }),
   /** One attempt failed (a partial fill too: `done` would close the step). `costUsd`: paid anyway (a revert's gas, a partial fill's fees). */
-  failed: z.strictObject({ class: z.enum(FAILURE_CLASSES), attempt: count, error: z.string(), costUsd: z.number(), observed: legStateSchema.optional(), observedRead: observedActionReadSchema.optional() }),
+  failed: z.strictObject({ prefundedSellRefusal: prefundedSellRefusalSchema.optional(), class: z.enum(FAILURE_CLASSES), attempt: count, error: z.string(), costUsd: z.number(), observed: legStateSchema.optional(), observedRead: observedActionReadSchema.optional() }),
   /** A drill fault fired in `attempt`, journaled before it is applied (before a kill): A11 counts these; loadFaults does not re-arm them. */
   fault: z.strictObject({ attempt: count, point: faultPointSchema, kind: z.enum(FAULT_KINDS) }),
   /** Only on divergence, a new emergency or an infeasible step; `count` ≤ engine.maxReplans. */
@@ -619,12 +620,14 @@ export class ActionError extends Error {
   /** Paid anyway: a reverted tx's gas. */
   readonly costUsd: number;
   readonly observed?: LegState;
+  readonly prefundedSellRefusal?: PrefundedSellRefusal;
   constructor(
     readonly failure: FailureClass,
     message: string,
-    o: ErrorOptions & { costUsd?: number; observed?: LegState } = {},
+    o: ErrorOptions & { costUsd?: number; observed?: LegState; prefundedSellRefusal?: PrefundedSellRefusal } = {},
   ) {
     super(message, o);
+    this.prefundedSellRefusal = o.prefundedSellRefusal;
     this.costUsd = o.costUsd ?? 0;
     this.observed = o.observed;
   }
