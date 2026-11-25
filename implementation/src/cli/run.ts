@@ -316,7 +316,8 @@ start().then(
     const message = redactUrls(err instanceof Error ? err.message : String(err));
     console.error(message);
     try {
-      await restartAlerts()?.send("critical", failureKey(err, code), `lfa run ${known.started ? "stopped on an error" : "could not start"} (exit ${code}: ${restartNote(code)}): ${message}`);
+      const next = process.env.LFA_PILOT_PHASE === "run" ? "returning control to the funded pilot" : restartNote(code);
+      await restartAlerts()?.send("critical", failureKey(err, code), `lfa run ${known.started ? "stopped on an error" : "could not start"} (exit ${code}: ${next}): ${message}`);
     } catch (e) {
       console.error(`(the alert could not be sent: ${errorLine(e)})`);
     }
