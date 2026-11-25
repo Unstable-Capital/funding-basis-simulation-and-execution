@@ -12,9 +12,9 @@ const credit = z.discriminatedUnion("direction", [
   z.object({ ...common, direction: z.literal("toHyperCore"), ledgerHash: hex, ledgerUtcMs: z.number().int().positive().safe() }).strict(),
 ]);
 export type HistoricalNavCredit = z.infer<typeof credit>;
-const artifact = z.object({ kind: z.literal("lfa-historical-nav-credits.v2"), account: z.string().regex(/^0x[0-9a-f]{40}$/),
+const artifact = z.object({ kind: z.literal("lfa-historical-nav-credits.v3"), account: z.string().regex(/^0x[0-9a-f]{40}$/),
   network: z.literal("mainnet"), throughSeq: z.number().int().nonnegative().safe(), examined: z.number().int().nonnegative(), checked: z.number().int().nonnegative(), reused: z.number().int().nonnegative(), unprovedEligible: z.number().int().nonnegative(),
-  resumeAfterSeq: z.number().int().nonnegative().safe(), credits: z.array(credit).max(100_000) }).strict();
+  resumeAfterSeq: z.number().int().nonnegative().safe(), ambiguousRows: z.array(digest).max(100_000), credits: z.array(credit).max(100_000) }).strict();
 export type HistoricalNavCredits = z.infer<typeof artifact>;
 export const navRowsHash = (a: JournalAction) => createHash("sha256").update(JSON.stringify(a.steps)).digest("hex");
 

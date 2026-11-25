@@ -24,9 +24,6 @@ export function historicalDestinationReads(endpoints: Record<8453 | 999, string[
         }
         if (!await qualified.get(key)) continue;
         const receipt = await rpc(url, "eth_getTransactionReceipt", [hash], signal) as RpcTransactionReceipt;
-        const block = await rpc(url, "eth_getBlockByNumber", [receipt.blockNumber, false], signal) as { hash: string; number: string; timestamp: string; transactions: string[] };
-        if (receipt.transactionHash !== hash || block.hash !== receipt.blockHash || block.number !== receipt.blockNumber || block.transactions[Number(receipt.transactionIndex)] !== hash)
-          throw new Error("receipt outside canonical block");
         if (chain === 8453 && !finalized.has(key)) {
           finalized.set(key, rpc(url, "eth_getBlockByNumber", ["finalized", false], signal).then(value => {
             const head = value as { number: string; hash: string };
@@ -35,7 +32,12 @@ export function historicalDestinationReads(endpoints: Record<8453 | 999, string[
           }));
         }
         const floor = await finalized.get(key);
-        if (floor && (BigInt(floor.number) < BigInt(receipt.blockNumber) || BigInt(floor.number) === BigInt(receipt.blockNumber) && floor.hash !== block.hash)) continue;
+        if (floor && BigInt(floor.number) < BigInt(receipt.blockNumber)) continue;
+        // Resolve canonical membership AFTER the finality read. A receipt captured at the former tip may have been reorged.
+        const block = await rpc(url, "eth_getBlockByNumber", [receipt.blockNumber, false], signal) as { hash: string; number: string; timestamp: string; transactions: string[] };
+        if (receipt.transactionHash !== hash || block.hash !== receipt.blockHash || block.number !== receipt.blockNumber || block.transactions[Number(receipt.transactionIndex)] !== hash)
+          throw new Error("receipt outside canonical block");
+        if (floor && BigInt(floor.number) === BigInt(receipt.blockNumber) && floor.hash !== block.hash) continue;
         return { receipt: formatTransactionReceipt(receipt), utcMs: Number(BigInt(block.timestamp) * 1000n), ...(floor && { finalized: floor }) };
       } catch { /* Retry the complete pair on a different chain-qualified endpoint within the existing budget. */ }
     }

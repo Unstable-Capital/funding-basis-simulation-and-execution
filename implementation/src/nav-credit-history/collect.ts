@@ -45,14 +45,18 @@ export async function collectHistoricalNavCredits(actions: readonly JournalActio
     if (typeof value !== "string") continue;
     const key = value.toLowerCase(); if (identities.has(key)) duplicated.add(key); identities.add(key);
   }
+  const knownAmbiguity = new Set(previous?.account === owner.toLowerCase() ? previous.ambiguousRows : []);
+  const ambiguousRows = new Set<string>();
   const reusable = new Map(previous?.account === owner.toLowerCase() ? previous.credits.map(p => [p.bridge, p]) : []);
   const todo = candidates.filter(a => {
     if ([a.data.sourceTx, a.data.destinationTx, a.data.messageNonce].some(k => duplicated.has(String(k).toLowerCase()))) return false;
+    const rowHash = navRowsHash(a);
+    if (knownAmbiguity.has(rowHash)) { ambiguousRows.add(rowHash); return false; }
     const p = reusable.get(a.id);
     if (p && matchesNavCredit(p, a, owner.toLowerCase(), previous!.throughSeq)) { verified.push(p); return false; }
     return true;
   }).sort((a, b) => a.steps.at(-1)!.seq - b.steps.at(-1)!.seq);
-  const reused = verified.length, pivot = todo.findIndex(a => a.steps.at(-1)!.seq > (previous?.resumeAfterSeq ?? 0));
+  const pivot = todo.findIndex(a => a.steps.at(-1)!.seq > (previous?.resumeAfterSeq ?? 0));
   const work = pivot <= 0 ? todo : [...todo.slice(pivot), ...todo.slice(0, pivot)];
   let next = 0;
   async function worker() {
@@ -104,6 +108,9 @@ export async function collectHistoricalNavCredits(actions: readonly JournalActio
   }
   await Promise.all(Array.from({ length: Math.min(4, work.length) }, worker));
   const credits = uniqueCredits(verified).sort((a, b) => a.bridge.localeCompare(b.bridge));
-  return { kind: "lfa-historical-nav-credits.v2", account: owner.toLowerCase(), network: "mainnet", throughSeq, examined: bridges.length,
-    credits, checked: next, reused, unprovedEligible: candidates.length - credits.length, resumeAfterSeq: next ? work[next - 1]!.steps.at(-1)!.seq : (previous?.resumeAfterSeq ?? 0) };
+  const surviving = new Set(credits);
+  for (const p of verified) if (!surviving.has(p)) ambiguousRows.add(p.rowsSha256);
+  const reused = credits.filter(p => reusable.get(p.bridge) === p).length;
+  return { kind: "lfa-historical-nav-credits.v3", account: owner.toLowerCase(), network: "mainnet", throughSeq, examined: bridges.length,
+    credits, ambiguousRows: [...ambiguousRows].sort(), checked: next, reused, unprovedEligible: candidates.length - credits.length, resumeAfterSeq: next ? work[next - 1]!.steps.at(-1)!.seq : (previous?.resumeAfterSeq ?? 0) };
 }
