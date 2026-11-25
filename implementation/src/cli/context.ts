@@ -37,7 +37,10 @@ export async function openContext(loaded?: ReturnType<typeof loadConfig>) {
     lending: createLendingMarket(key, market, chain.client),
     perp: new HyperliquidVenue(config.mode === "testnet" ? "testnet" : "mainnet"),
     store: new StateStore(resolve(dir, config.paths.state)),
-    log: createLogger({ dir: resolve(dir, config.paths.logs), stdout: false }),
+    log: createLogger({ dir: resolve(dir, config.paths.logs), stdout: false,
+      ...(config.mode === "live" && process.env.LFA_PILOT_LOG_DIR && {
+        pilot: { dir: process.env.LFA_PILOT_LOG_DIR, daemon: process.env.LFA_PILOT_PHASE === "run" },
+      }) }),
   };
 }
 

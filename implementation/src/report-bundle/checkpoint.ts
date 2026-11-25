@@ -27,7 +27,9 @@ export function freezeInputs(o: { journal: string; logs: string; window: Window;
       metadataIds.add(r.id);
     }
     // Keep orchestration/control history verbatim. Its economic completeness is not established by this inventory.
-    if (["engineFailure", "bridge-command", "startup", "threshold-sequence"].includes(r.kind)) issues.push("journal_control_history_unclassified");
+    if (at >= o.window.since && at <= o.window.until &&
+        ["engineFailure", "bridge-command", "startup", "threshold-sequence"].includes(r.kind) &&
+        !issues.includes("journal_control_history_unclassified")) issues.push("journal_control_history_unclassified");
     if (at < lastAt) regressions++; lastAt = at;
     if (at > o.window.until) stopped = true;
     else if (stopped) ambiguous = true;

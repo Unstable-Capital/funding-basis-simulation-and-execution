@@ -9,6 +9,7 @@ import { freePerpUsdc } from "../capital/deposits.ts";
 import { equityForPerp, requiredDeposits } from "../capital/plan.ts";
 import { errorLine } from "../chain/rpc.ts";
 import type { Config } from "../config/schema.ts";
+import { withFundedLogging } from "../log/logger.ts";
 import { usd } from "../format.ts";
 import { NO_TRANSFER_USD, planStartup, STARTUP_KIND, type StartPlan } from "../startup/plan.ts";
 import { printStartPlan } from "../startup/print.ts";
@@ -124,8 +125,10 @@ export async function withEngine<T>(
   if (v.live && !live) throw new Error("a live engine run needs the data directory's journal");
   const rehearsal = v.live ? undefined : rehearsalJournal();
   try {
-    const ev = await engineVenue(ctx, v, { journal: live ?? rehearsal!.journal, resizer: reportingResizer(longResizer, ctx), alerter: commandAlerter(ctx.log), ...o });
-    return await f(ev, journalReporter(ctx, ev));
+    return await withFundedLogging(v.live, async () => {
+      const ev = await engineVenue(ctx, v, { journal: live ?? rehearsal!.journal, resizer: reportingResizer(longResizer, ctx), alerter: commandAlerter(ctx.log), ...o });
+      return f(ev, journalReporter(ctx, ev));
+    });
   } finally {
     rehearsal?.dispose();
   }
