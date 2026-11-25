@@ -223,6 +223,7 @@ export const quotesOf = (r: SwapRecord): SwapQuote[] => ("quotes" in r.plan ? r.
 /** A LongResizer that records every plan it hands out (the harness wires it into the engine's actions). */
 export function recordingResizer(inner: LongResizer, out: SwapRecord[], now: () => number = Date.now): LongResizer {
   return {
+    ...(inner.prepareWalletSale && { prepareWalletSale: inner.prepareWalletSale.bind(inner) }),
     async prepareGrow(p) {
       const plan = await inner.prepareGrow(p);
       out.push({ at: now(), kind: "grow", input: p.debt + (p.equity ?? 0n), plan });
