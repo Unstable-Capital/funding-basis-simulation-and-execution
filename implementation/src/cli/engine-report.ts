@@ -40,6 +40,7 @@ export function reportingResizer(inner: LongResizer, ctx: Pick<Context, "key" | 
   const { collateral, loan } = ctx.market;
   const whole = (x: bigint, decimals: number) => Number(formatUnits(x, decimals));
   return {
+    ...(inner.prepareWalletSale && { prepareWalletSale: inner.prepareWalletSale.bind(inner) }),
     async prepareGrow(p) {
       const plan = await inner.prepareGrow(p);
       const equity = whole(p.equity ?? 0n, loan.decimals);
