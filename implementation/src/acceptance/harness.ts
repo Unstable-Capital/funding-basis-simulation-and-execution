@@ -707,7 +707,7 @@ async function runStage(d: StageDeps): Promise<StageRecord> {
       run.predicted = predictPlan(goal, fresh, { config, targets: se.ev.targets, policy, journal: venue.journal });
       const expected = phase.expect(c);
       const transfer = expectTransfer(expected.transfer, fresh, { config, targets: se.ev.targets, policy, rebalance: startRebalances(new EpisodeLog(venue.journal).newestFirst()) });
-      run.check = checkPlan(expected, run.predicted, transfer);
+      run.check = checkPlan(expected, run.predicted, transfer, { snapshot: fresh, policy });
       d.print(`    plan: ${run.predicted.kind}${run.predicted.cause ? `/${run.predicted.cause}` : ""} [${run.check.steps.join(", ")}] · ${transfer.reason}${run.check.ok ? "" : ` · MISMATCH: ${run.check.problems.join("; ")}`}`);
     } catch (err) {
       run.outcome = "failed";

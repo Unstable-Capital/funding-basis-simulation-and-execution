@@ -22,7 +22,7 @@ import { EpisodeLog } from "../engine/episode.ts";
 const usd = (x: number) => `$${x.toFixed(2)}`;
 
 const describe = (e: ExpectedPlan) =>
-  `${e.kind}${e.cause ? `/${e.cause}` : ""} [${(e.steps.length ? e.steps : (e.byDirection?.toHyperCore ?? [])).join(", ")}]${e.withKeptReduction ? ` or, with retained proceeds, [${e.withKeptReduction.join(", ")}]` : ""}${e.withPrefundedGrowth ? ` or, with locally funded growth, [${e.withPrefundedGrowth.join(", ")}]` : ""}${e.noTransfer ? ` or, with no transfer, [${e.noTransfer.join(", ")}]` : ""} · transfer: ${typeof e.transfer === "object" ? `always ${e.transfer.fixed}` : e.transfer === "excess" ? "by the excess (the direction rule)" : e.transfer === "start" ? "by the split's gap" : e.transfer === "consolidate" ? "Hyperliquid's USDC, if over minTransferUsd" : "none"}${e.staged ? "; one to Hyperliquid staged by a borrow, or kept by the shrink (one transaction: its close keeps k ≤ the transfer, by its quote, and the bridge sends k)" : ""}`;
+  `${e.kind}${e.cause ? `/${e.cause}` : ""} [${(e.steps.length ? e.steps : (e.byDirection?.toHyperCore ?? [])).join(", ")}]${e.withKeptReduction ? ` or, with retained proceeds, [${e.withKeptReduction.join(", ")}]` : ""}${e.withPrefundedGrowth ? ` or, with locally funded growth, [${e.withPrefundedGrowth.join(", ")}]` : ""}${e.localMarginRelease ? " or, for funded bridge-free growth, [repay?, removeMargin, resizeLong, resizeShort]" : ""}${e.noTransfer ? ` or, with no transfer, [${e.noTransfer.join(", ")}]` : ""} · transfer: ${typeof e.transfer === "object" ? `always ${e.transfer.fixed}` : e.transfer === "excess" ? "by the excess (the direction rule)" : e.transfer === "start" ? "by the split's gap" : e.transfer === "consolidate" ? "Hyperliquid's USDC, if over minTransferUsd" : "none"}${e.staged ? "; one to Hyperliquid staged by a borrow, or kept by the shrink (one transaction: its close keeps k ≤ the transfer, by its quote, and the bridge sends k)" : ""}`;
 
 /** A phase's goal kind without a reading (the goals depend on it only for an image's size). */
 function goalKind(ph: StageSpec["phases"][number]): string {
@@ -117,7 +117,7 @@ export function previewLines(p: PreviewInput): string[] {
           const goalNow = ph.goal(ctx);
           const plan = predictPlan(goalNow, p.snap!, { config, targets, policy, journal: p.journal! });
           const transfer = expectTransfer(ph.expect({ method: p.method }).transfer, p.snap!, { config, targets, policy, rebalance: startRebalances(new EpisodeLog(p.journal!).newestFirst()) });
-          const check = checkPlan(ph.expect({ method: p.method }), plan, transfer);
+          const check = checkPlan(ph.expect({ method: p.method }), plan, transfer, { snapshot: p.snap!, policy });
           out.push(`       now: ${planLine(plan)} — ${plan.reason}`);
           out.push(`       plan check now: ${check.ok ? "matches" : `MISMATCH (${check.problems.join("; ")})`} · ${transfer.reason}`);
         }

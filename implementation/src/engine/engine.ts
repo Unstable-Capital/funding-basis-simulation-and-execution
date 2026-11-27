@@ -119,13 +119,13 @@ import { engineProfiler, profilingEnabled, type EngineProfileMode, type EnginePr
 import { telemetry, telemetryClock, withTelemetry } from "../log/telemetry.ts";
 import { MIN_ORDER_USD } from "../perp/venue.ts";
 import type { Step } from "../rebalance/policy.ts";
-import { countedState, distances, equity, prefundedShortIndex, shortGrowthReservationUnit, shortGrowthUnit } from "../rebalance/policy.ts";
+import { countedState, distances, equity, growthMarginFloor, matchedIsolatedGrowth, MIN_MARGIN_MOVE_USD, prefundedShortIndex, shortGrowthReservationUnit, shortGrowthUnit } from "../rebalance/policy.ts";
 import { lendingDistance, perpDistance } from "../strategy/targets.ts";
 import { creditBaseline, creditInFlight, ourArrivals, pendingArrival, transfersIn, type Arrival } from "./arrivals.ts";
 import { NavCreditVisibility, navBorrowShares } from "./nav-credit.ts";
 import { endingFault, EpisodeLog, fingerprint, keyId, mayRecord, NO_STAGED, openIntents, type EpisodeState } from "./episode.ts";
 import { diverges, expectedPost, staging, stagedAfter, stagingFor, stepProgress } from "./expect.ts";
-import { planEmergency, planFlat, planGoal, planHedge, planLocal, plansArrival, type GoalContext } from "./goals.ts";
+import { planEmergency, planFlat, planGoal, planHedge, planLocal, planRun, plansArrival, type GoalContext } from "./goals.ts";
 import { hedgeSteps, nextRung, outOfRetries, overBudget, resolveCommands, restoresHedge, rungIndex, type Failure, type Rung } from "./recover.ts";
 import { belowEmergency, breaker, exposure, handoverOf, hedgeOffSince, imageDone, inWindow, isSafe, onLots, orderOpen, sameStreak, unhedged, venueOf, waitsForKeys } from "./safe.ts";
 import { startMarginPlan } from "./start-margin.ts";
@@ -216,6 +216,8 @@ type Outcome =
   | { kind: "preempted"; emergency: EpisodePlan }
   /** The bridge send is in flight, its key pending: the step finishes once the transfer settles; the group goes on. */
   | { kind: "pending" }
+  /** A released local reservation must remain associated with its original journaled plan. */
+  | { kind: "waitingForReserve" }
   /** A typed deterministic repeat stops normal work, with the ordinary hedge-first halt. */
   | { kind: "held"; reason: string };
 type Status = TickResult["status"];
@@ -414,7 +416,8 @@ class EpisodeEngine implements Engine {
     try {
       emergency = this.emergencyPlan(read);
     } catch (err) {
-      return haltTick(`cannot plan on this reading: ${errorLine(err)}`);
+      const why = `cannot plan on this reading: ${errorLine(err)}`;
+      return ep && this.reservationPending(ep) ? this.waitForReservationRead(ep, why) : haltTick(why);
     }
     if (settling) {
       if (!emergency) return this.finish("waiting", settling.id, `episode ${settling.id} runs under another config: its ${settling.open.length} key(s) settle before it is aborted to local; only an emergency acts meanwhile`);
@@ -467,6 +470,7 @@ class EpisodeEngine implements Engine {
    * episode halts (L5). `unread`: driveGoal waits for the next tick rather than stop.
    */
   private unreadTick(why: string, ep: EpisodeState | undefined): TickResult {
+    if (ep && this.reservationPending(ep)) return this.waitForReservationRead(ep, why);
     this.unreadSince ??= this.d.now();
     if (ep && this.d.now() - this.unreadSince >= this.d.engine.maxUnhedgedSeconds * 1000) return this.halt(ep.id, why);
     this.once("unread", "critical", `${why}: nothing acts until a venue answers`);
@@ -723,8 +727,8 @@ class EpisodeEngine implements Engine {
     // The guards stop what is not an invariant: a hedge restore, or anything run while a leg is in emergency (a flat)
     // or the hedge is off (a group half done), acts on the venue that responds whatever they say.
     if (!(ep.plan.kind === "hedge" || this.invariant(emergency))) {
-      const why = this.venueHalt(snap)?.why;
-      if (why) return this.halt(ep.id, why);
+      const halt = this.venueHalt(snap);
+      if (halt) return halt.unread && this.reservationPending(ep) ? this.waitForReservationRead(ep, halt.why) : this.halt(ep.id, halt.why);
       const br = this.breaker(ep.goal);
       if (br) return this.halt(ep.id, `breaker: ${br}`);
       const capped = this.gasCapped(this.remaining(ep).map((x) => x.step));
@@ -864,6 +868,7 @@ class EpisodeEngine implements Engine {
       // restore of a group that halted.
       if (ep.halted && !emergency && !(restoring && ep.plan.kind === "hedge")) return this.finish("halted", ep.id, ep.halted.reason);
       const snap = this.snap!;
+      if (!this.bothUp(snap) && this.reservationPending(ep)) return this.waitForReservationRead(ep, this.blockedBy(snap, false));
       const order = this.remaining(ep);
       // A step whose key is open (its transfer in flight) waits for it; the rest of the group goes on.
       const waiting = new Set(ep.open.map((o) => o.step));
@@ -927,11 +932,34 @@ class EpisodeEngine implements Engine {
         if (order.length > 0 || ep.open.length > 0) return this.finish("waiting", ep.id, `the group ran; the transfer of step ${[...waiting].join(", ")} is in flight: the episode ends once it settles`);
         return this.complete(ep);
       }
+      const wait = this.bridgeFreeReserveWait(ep, next.index, next.step, snap);
+      if (wait) {
+        // The pending reservation is safe to retain only while the existing legs remain hedged.
+        if (this.bothUp(snap) && unhedged(snap.policy, this.d.policy.maxNetDeltaRatio)) {
+          const r = climb(ep, next.index, { level: "L2", failed: "other", reason: "the existing hedge changed while waiting for the local short reserve" });
+          if (r) return r;
+        } else if (this.tickGoal?.kind === "flat" && ep.open.length === 0) {
+          const reason = "operator close supersedes the waiting bridge-free growth";
+          this.log.end(ep.id, "aborted", { reason, costUsd: ep.costUsd, next: this.tickGoal, by: "operator" });
+          return this.finish("ended", ep.id, reason, "aborted");
+        } else if (this.bothUp(snap) && snap.policy.cross === false && snap.policy.freeMargin >= MIN_MARGIN_MOVE_USD &&
+            distances(snap.policy, this.d.targets).perp < this.d.targets.perp.trigger) {
+          const reason = "the existing short crossed its ordinary trigger while waiting; restore its available margin";
+          this.replan(ep, { kind: "recentre", cause: "perp", steps: [{ kind: "addMargin", usd: snap.policy.freeMargin }], reason }, reason);
+        } else {
+          const protective = this.ordinaryProtection(snap);
+          if (!protective) return this.finish("waiting", ep.id, wait);
+          this.replan(ep, protective, `ordinary risk reduction supersedes the waiting local growth: ${protective.reason}`);
+        }
+        expect = undefined;
+        continue;
+      }
       // Principle 3: the previous step's expected post-state, on the fresh reading, before the next acts.
       if (expect) {
         const off = diverges(expect, preOf(snap), snap.lot, 0.001 * snap.policy.short * snap.policy.mark);
         expect = undefined;
         if (off.length > 0) {
+          if (this.reservationPending(ep)) return this.finish("waiting", ep.id, `recheck the released margin after divergence: ${off.join(", ")}`);
           const r = climb(ep, next.index, { level: "L1", reason: `diverged from the previous step's expected post-state: ${off.join(", ")}` });
           if (r) return r;
           continue;
@@ -972,6 +1000,7 @@ class EpisodeEngine implements Engine {
       flatReadback = undefined; // One immediate following step only; never reuse across replan or another action.
       const out = await this.runStep(ep, next.index, next.step, fallback);
       if (out.kind === "done" && out.baseFlatReadback) flatReadback = { readback: out.baseFlatReadback, planBase: ep.planBase };
+      if (out.kind === "waitingForReserve") continue; // latest reading goes through the group’s wait/repair/close decision
       if (out.kind === "held") {
         // As for an ordinary failed rung, restore/judge on the venues now, never the pre-attempt snapshot.
         await this.reread(ep.id);
@@ -1025,7 +1054,8 @@ class EpisodeEngine implements Engine {
         try {
           em = this.emergencyPlan(fresh);
         } catch (err) {
-          return this.halt(ep.id, `cannot plan on this reading: ${errorLine(err)}`);
+          const why = `cannot plan on this reading: ${errorLine(err)}`, current = this.log.load(ep.id);
+          return this.reservationPending(current) ? this.waitForReservationRead(current, why) : this.halt(ep.id, why);
         }
         const now = this.log.load(ep.id);
         if (em && this.preempts(now, em)) {
@@ -1111,6 +1141,53 @@ class EpisodeEngine implements Engine {
 
   private bothUp(snap: EngineSnapshot): boolean {
     return !snap.down.base && !snap.down.hl;
+  }
+
+  /** Preserve a settled, outstanding early release across unreadable venues. Never adopt an unsettled Base key. */
+  private reservationPending(ep: EpisodeState): boolean {
+    const short = prefundedShortIndex(ep.plan);
+    if (short < 2 || short !== ep.plan.steps.length - 1 || ep.open.length > 0) return false;
+    const release = ep.steps.find(s => s.index === ep.planBase + short - 2);
+    const long = ep.steps.find(s => s.index === ep.planBase + short - 1);
+    return !!release?.done && !long?.done && !stepProgress(long).swapped;
+  }
+
+  private waitForReservationRead(ep: EpisodeState, why: string): TickResult {
+    this.once(`unread-reserve-${ep.id}`, "critical", `held local growth until both venues can be verified: ${why}`);
+    return { ...this.finish("waiting", ep.id, `held local growth: ${why}`), unread: true };
+  }
+
+  /** While waiting, a fresh ordinary trigger can supersede the grow with a risk-reducing plan.
+   * Never release the reserve into an alternative plan that increases either leg, or borrows on endangered lending. */
+  private ordinaryProtection(snap: EngineSnapshot): EpisodePlan | undefined {
+    if (!this.bothUp(snap)) return;
+    const s = snap.policy, d = distances(s, this.d.targets);
+    const lending = d.lending < this.d.targets.lending.trigger;
+    if (!lending && d.perp >= this.d.targets.perp.trigger) return;
+    const p = planRun(this.goalContext(snap));
+    if (p.kind !== "recentre" || !p.steps.length || p.steps.some(step =>
+      step.kind === "resizeLong" && step.collateral > s.collateral + (s.walletCollateral ?? 0) ||
+      step.kind === "resizeShort" && step.size > s.short ||
+      lending && (step.kind === "borrow" || step.kind === "bridge" && step.direction === "toHyperCore"))) return;
+    return p;
+  }
+
+  /** After releasing isolated margin, keep this plan open until its complete matched sell can still be funded.
+   * A generic replan could misinterpret the newly released cash as ordinary free equity. Emergency and flat
+   * preemption remain available. A confirmed swap continues to hedge/recover through the usual paths. */
+  private bridgeFreeReserveWait(ep: EpisodeState, index: number, step: Step, snap: EngineSnapshot): string | undefined {
+    if (step.kind !== "resizeLong" || stepProgress(ep.steps.find(s => s.index === index)).swapped) return;
+    const shortIndex = prefundedShortIndex(ep.plan);
+    if (shortIndex < 0 || shortIndex !== ep.plan.steps.length - 1) return;
+    const sell = ep.plan.steps[shortIndex]!, s = snap.policy;
+    if (!this.bothUp(snap) || !matchedIsolatedGrowth(s) || sell.kind !== "resizeShort" || sell.size !== onLots(step.collateral * s.ratio, snap.lot))
+      return "waiting for the original matched isolated pair and its current book before growing on Base";
+    if (!(s.margin >= growthMarginFloor(s.mark, s.short, this.d.targets, "trigger")))
+      return "waiting for the released short margin to clear its adverse-price trigger floor";
+    const usd = (sell.size - s.short) * shortGrowthReservationUnit(s.mark, s.mid!, s.perpLeverage!, "before-long");
+    if (!(step.collateral > s.collateral && usd > 0 && usd <= s.freeMargin + 1e-6))
+      return "waiting for the complete matching short increase to be funded by local free margin";
+    return this.unfit(ep, index, step, snap);
   }
 
   /**
@@ -1200,6 +1277,8 @@ class EpisodeEngine implements Engine {
     const localShort = prefundedShortIndex(ep.plan);
     for (let retries = 0, remainders = 0; ; attempt++) {
       let executionStep = step;
+      const wait = this.bridgeFreeReserveWait(ep, index, step, this.snap!);
+      if (wait) return { kind: "waitingForReserve" };
       if (localShort >= 0) {
         const s = this.snap!.policy;
         const short = ep.plan.steps[localShort]!;
@@ -1214,12 +1293,12 @@ class EpisodeEngine implements Engine {
           return { kind: "failed", rung: { level: "L1", reason: "the local hedge must be restored before staging or sending the transfer" } };
         if (step.kind === "resizeShort" && index === ep.planBase + localShort) {
           const snap = this.snap!;
-          if (!this.bothUp(snap)) return { kind: "held", reason: "both venues must be observable to size the pre-transfer hedge" };
+          if (!this.bothUp(snap)) return { kind: "held", reason: "both venues must be observable to size the prefunded hedge" };
           // The swap can deliver a different quantity from the plan. Match the confirmed long on the venue's lot
           // grid, within the journaled ceiling and the cash actually available at the existing isolated leverage.
           const matched = Math.min(step.size, onLots(exposure(s), snap.lot));
           if (step.size < s.short || (matched < s.short && unhedged(s, this.d.policy.maxNetDeltaRatio)))
-            return { kind: "failed", rung: { level: "L1", reason: "the pre-transfer growth would now buy back the short" } };
+            return { kind: "failed", rung: { level: "L1", reason: "the prefunded growth would now buy back the short" } };
           const unit = shortGrowthUnit(s.mark, s.mid ?? s.mark, s.perpLeverage ?? this.d.targets.perpLeverage);
           const affordable = onLots(s.short + (s.freeMargin + 1e-6) / unit, snap.lot, Math.floor);
           // A previously applied sell may already cover the confirmed long. Never buy it back in a growth step.
@@ -1461,7 +1540,9 @@ class EpisodeEngine implements Engine {
       case "removeMargin": {
         const usd = step.usd - done.usd;
         if (usd < 0.01) return undefined;
-        return (ctx) => a.ensureMargin({ rawMargin: snap.rawMargin - usd, ...(prefundedShortIndex(ep.plan) >= 0 && { reserveForGrowth: true }) }, ctx);
+        const short = prefundedShortIndex(ep.plan);
+        return (ctx) => a.ensureMargin({ rawMargin: snap.rawMargin - usd,
+          ...(short >= 0 && { reserveForGrowth: short === ep.plan.steps.length - 1 ? "trigger" : "emergency" }) }, ctx);
       }
       case "bridge": {
         let usd = step.usd;
