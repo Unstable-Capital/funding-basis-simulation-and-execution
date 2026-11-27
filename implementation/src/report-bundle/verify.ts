@@ -74,7 +74,7 @@ export function verifyBundle(path: string) {
       let navRecovery: NavRecoveryProof | undefined;
       if (files.has("nav-credit-history.json")) {
         const history = parseNavHistory(parsed("nav-credit-history.json"), manifest.account);
-        check(history && manifest.network === "mainnet" && manifest.account === manifest.evmAccount && history.throughSeq === manifest.checkpoint.throughSeq);
+        check(history && !manifest.checkpoint.ambiguousSuffix && !manifest.issues.includes("journal_torn_tail") && manifest.network === "mainnet" && manifest.account === manifest.evmAccount && history.throughSeq === manifest.checkpoint.throughSeq);
         navRecovery = { history: history!, actions: foldJournalActions(journal.rows as unknown as JournalEntry[]) };
       }
       const replay = buildHealthReport({ journal, logs, navRecovery, window: manifest.window, economics: reports["run-evidence.json"], executionGaps: reports["execution-gaps.json"] });

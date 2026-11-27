@@ -75,7 +75,7 @@ export async function generateBundle(o: BundleOptions, sources: Sources) {
       let navRecovery: NavRecoveryProof | undefined;
       // Spend only the remaining worker allowance, reserving time for the health report and durable manifest.
       const remaining = Math.floor((o.supervisorMs ?? 300_000) - (performance.now() - started) - 15_000);
-      if (sources.nav && identity.network === "mainnet" && identity.account === identity.evmAccount &&
+      if (sources.nav && !c.cutoff.ambiguousSuffix && !c.issues.includes("journal_torn_tail") && identity.network === "mainnet" && identity.account === identity.evmAccount &&
           remaining > 0 && c.logs.some(l => l.rows.some(r => r.event === "telemetry.snapshot" &&
             (r.strategyNav as { deferred?: unknown } | undefined)?.deferred))) {
         try {
