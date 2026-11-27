@@ -12,7 +12,7 @@ import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { InfoClient } from "@nktkas/hyperliquid";
-import { createPublicClient, createWalletClient, custom, keccak256, parseTransaction, type Address, type Hex, type PublicClient } from "viem";
+import { createPublicClient, createWalletClient, custom, keccak256, numberToHex, parseTransaction, type Address, type Hex, type PublicClient } from "viem";
 import { generatePrivateKey, privateKeyToAccount, type PrivateKeyAccount } from "viem/accounts";
 import { base } from "viem/chains";
 import { bridgeAddresses } from "../src/bridge/addresses.ts";
@@ -214,6 +214,41 @@ test("send: a refused simulation signs, journals and sends nothing, and leaves t
   assert.deepEqual(order, ["refresh after 1 estimates"]); // only the refused call's estimate came before it
   assert.equal(parseTransaction(out.key.raw).data, "0xbeef");
   assert.equal(out.key.nonce, 0); // the refused call used up nothing
+});
+
+test("quoted Base swap must pass eth_call with its exact gas, fees and refreshed bytes before signing or recording", async t => {
+  const w = world({ automine: true });
+  t.after(() => w.journal.close());
+  const rec = keyRecorder(w.journal);
+  // Nov 25 fork receipt on Base, block 62,143,206. Its parent's passing gas estimate was non-monotone.
+  const estimate = 2_528_781n;
+  const signedGas = 3_417_415n; // (estimate + 100,000 Morpho reserve) × 1.3
+  w.client.estimateGas = async () => estimate;
+  let route: Hex = "0xbeef";
+  const swap = { ...call("0xdead"), gasHeadroom: 100_000n, refresh: async () => route };
+  const sends = t.mock.method(w.account, "signTransaction");
+  const checked: unknown[] = [];
+  w.chain.onRequest = (method, params) => {
+    if (method !== "eth_call") return;
+    checked.push(params);
+    if (route === "0xbeef") throw Object.assign(new Error("execution reverted: transfer reverted"), { code: 3 });
+  };
+  await assert.rejects(w.lane.send(swap, rec), TxRefusedError);
+  assert.equal(sends.mock.callCount(), 0);
+  assert.deepEqual([rec.keys(), w.chain.broadcasts], [[], []]);
+  route = "0xcafe";
+  const out = await w.lane.send(swap, rec);
+  assert.equal(out.status, "success");
+  const tx = parseTransaction(out.key.raw);
+  assert.equal(tx.gas, signedGas);
+  for (const [i, data] of ["0xbeef", "0xcafe"].entries()) {
+    assert.deepEqual(checked[i], [{ type: "0x2", from: w.account.address, to: tx.to, data, value: "0x0",
+      nonce: numberToHex(tx.nonce!), gas: numberToHex(tx.gas!), maxFeePerGas: numberToHex(tx.maxFeePerGas!),
+      maxPriorityFeePerGas: numberToHex(tx.maxPriorityFeePerGas!) }, "latest"]);
+  }
+  assert.equal(checked.length, 2);
+  assert.equal(sends.mock.callCount(), 1);
+  assertOnePerNonce(w, rec, 0, out.key.hash);
 });
 
 test("protocol gas headroom is signed only after simulation and affordability, with ordinary nonce/record/deadline rules", async () => {

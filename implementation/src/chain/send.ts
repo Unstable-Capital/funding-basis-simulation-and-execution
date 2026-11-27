@@ -1,4 +1,5 @@
-import { BaseError, type Account, type Chain, type Hex, type PublicClient, type TransactionReceipt, type Transport, type WalletClient } from "viem";
+import { BaseError, formatTransactionRequest, isHex, type Account, type Address, type Chain, type Hex, type PublicClient, type TransactionReceipt, type Transport, type WalletClient } from "viem";
+import { getCallError } from "viem/utils";
 import type { Call } from "../markets/types.ts";
 import { errorLine, isViemRevert } from "./rpc.ts";
 
@@ -15,6 +16,17 @@ export function gasForCall(estimate: bigint, multiplier: number, call: Pick<Call
   return ((estimate + headroom) * BigInt(Math.round(multiplier * 100))) / 100n;
 }
 
+/** Aggregator routes may take different branches at different gas limits. Check the final EVM message directly. */
+export async function simulateSwapGas(client: PublicClient, from: Address, tx: TxFees & { to: Address; data: Hex; gas: bigint; nonce?: number }): Promise<void> {
+  const request = formatTransactionRequest({ ...tx, from, type: "eip1559", value: 0n });
+  // A raw eth_call preserves the sender and propagates EVM reverts, including OffchainLookup.
+  const result = await client.request({ method: "eth_call", params: [request, "latest"] }).catch((error: unknown) => {
+    if (error instanceof BaseError) throw getCallError(error, { ...tx, account: from });
+    throw error;
+  });
+  if (!isHex(result) || result.length % 2 !== 0) throw new Error("swap gas simulation returned invalid EVM data");
+}
+
 export interface SendOptions {
   /**
    * Multiply the passing estimate plus any protocol-specific Call.gasHeadroom; default 1.3.
@@ -26,7 +38,7 @@ export interface SendOptions {
   /** Pause before each re-quote (default 1 s): a route through moving pools may simulate again a moment later. */
   requoteDelayMs?: number;
   /**
-   * The fees each transaction is signed with, asked right before it is sent; default the wallet's own estimate. A fork
+   * The fees each transaction is signed with. For quoted calls the default EIP-1559 fees are fixed before the final simulation. A fork
    * rehearsal passes the live chain's (anvil's default tip is ~140× Base's), the bridge TxLane's rule (chain/txlane.ts
    * baseFees).
    */
@@ -44,7 +56,7 @@ export class UnconfirmedTransactionError extends Error {}
  */
 export class ReplacedTransactionError extends Error {}
 
-/** A call's simulation (its gas estimate) reverted on every attempt: nothing was signed or sent. */
+/** A call's simulation reverted on every attempt: nothing was signed or sent. */
 export class SimulationRevertedError extends Error {}
 
 /**
@@ -66,7 +78,7 @@ export function isRevert(err: unknown): boolean {
 
 /**
  * Send calls one at a time, in order: rebuild a call's data if it says so (a fresh swap quote), estimate gas (which
- * also simulates and so surfaces reverts before anything is signed), pad it, send, and require a successful receipt
+ * also simulates and so surfaces reverts before anything is signed), pad it, verify a quoted swap at its final gas and fees, send, and require a successful receipt
  * of that very transaction before the next call (one that another transaction at its nonce replaced did not land:
  * ReplacedTransactionError). A quoted call whose simulation reverts (e.g. an aggregator route that no longer fills its
  * minimum) is quoted again and re-simulated, at most REQUOTES_ON_REVERT more times, under the same checks; then it is
@@ -76,14 +88,13 @@ export async function sendCalls(
   client: PublicClient,
   wallet: WalletClient<Transport, Chain, Account>,
   calls: Call[],
-  { gasMultiplier = 1.3, onSent, onRequote, requoteDelayMs = 1_000, fees, receiptTimeoutMs }: SendOptions = {},
+  options: SendOptions = {},
 ): Promise<TransactionReceipt[]> {
   const receipts: TransactionReceipt[] = [];
   for (const prepared of calls) {
-    const { data, estimate } = await simulate(client, wallet, prepared, { onRequote, requoteDelayMs });
-    const call = { ...prepared, data };
-    const gas = gasForCall(estimate, gasMultiplier, call);
-    const hash = await wallet.sendTransaction({ to: call.to, data: call.data, gas, ...(fees && (await fees())) });
+    const { call, gas, fees } = await simulate(client, wallet, prepared, options);
+    const hash = await wallet.sendTransaction({ to: call.to, data: call.data, gas, ...fees });
+    const { receiptTimeoutMs } = options;
     const receipt = await client.waitForTransactionReceipt({ hash, ...(receiptTimeoutMs !== undefined && { timeout: receiptTimeoutMs }) }).catch((err: unknown) => {
       throw new UnconfirmedTransactionError(`transaction ${hash} (${call.description}) was sent but not confirmed and may still land: ${errorLine(err)}`, { cause: err });
     });
@@ -91,34 +102,39 @@ export async function sendCalls(
       throw new ReplacedTransactionError(`transaction ${hash} (${call.description}) did not land: ${receipt.transactionHash} took its nonce`);
     }
     if (receipt.status !== "success") throw new Error(`transaction ${hash} reverted: ${call.description}`);
-    onSent?.(call, receipt);
+    options.onSent?.(call, receipt);
     receipts.push(receipt);
   }
   return receipts;
 }
 
-/**
- * The call's data (re-quoted when it has refresh()) and its gas estimate, from the first attempt whose simulation
- * passes. A refused re-quote (its checks fail) throws at once: only a revert is retried.
- */
+/** An estimate or final-gas revert can require a fresh quote. Each attempt holds one destination and calldata. */
 async function simulate(
   client: PublicClient,
   wallet: WalletClient<Transport, Chain, Account>,
-  call: Call,
-  o: Pick<SendOptions, "onRequote" | "requoteDelayMs">,
-): Promise<{ data: Hex; estimate: bigint }> {
-  const attempts = call.refresh ? 1 + REQUOTES_ON_REVERT : 1;
+  prepared: Call,
+  { gasMultiplier = 1.3, fees, onRequote, requoteDelayMs = 1_000 }: SendOptions,
+): Promise<{ call: Call; gas: bigint; fees?: TxFees }> {
+  const refresh = prepared.refresh?.bind(prepared);
+  const attempts = refresh ? 1 + REQUOTES_ON_REVERT : 1;
   for (let attempt = 1; ; attempt++) {
-    const data = call.refresh ? await call.refresh() : call.data;
+    const data = refresh ? await refresh() : prepared.data;
+    const call = { ...prepared, data };
     try {
-      return { data, estimate: await client.estimateGas({ account: wallet.account, to: call.to, data }) };
+      const estimate = await client.estimateGas({ account: wallet.account, to: call.to, data });
+      const gas = gasForCall(estimate, gasMultiplier, call);
+      if (!refresh) return { call, gas, fees: await fees?.() };
+      const { maxFeePerGas, maxPriorityFeePerGas } = fees ? await fees() : await client.estimateFeesPerGas();
+      const fixedFees = { maxFeePerGas, maxPriorityFeePerGas };
+      await simulateSwapGas(client, wallet.account.address, { to: call.to, data, gas, ...fixedFees });
+      return { call, gas, fees: fixedFees };
     } catch (err) {
-      if (!call.refresh || !isRevert(err)) throw err;
+      if (!refresh || !isRevert(err)) throw err;
       if (attempt >= attempts) {
         throw new SimulationRevertedError(`${call.description}: its simulation reverted on ${attempts} quotes (last: ${errorLine(err)}); nothing was sent`, { cause: err });
       }
-      o.onRequote?.(call, attempt + 1, err as Error);
-      if (o.requoteDelayMs) await new Promise((r) => setTimeout(r, o.requoteDelayMs));
+      onRequote?.(prepared, attempt + 1, err as Error);
+      if (requoteDelayMs) await new Promise((r) => setTimeout(r, requoteDelayMs));
     }
   }
 }

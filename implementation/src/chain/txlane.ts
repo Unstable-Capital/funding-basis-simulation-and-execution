@@ -19,7 +19,7 @@ import type { Logger } from "../log/logger.ts";
 import type { Call } from "../markets/types.ts";
 import type { JournaledTx, NonceAllocator } from "./nonce.ts";
 import { errorLine, PinnedReader, type ReadFloor } from "./rpc.ts";
-import { gasForCall, type TxFees } from "./send.ts";
+import { gasForCall, simulateSwapGas, type TxFees } from "./send.ts";
 import { sleep } from "../time.ts";
 import { emitQuotes, receiptTelemetry, submissionTelemetry } from "../log/telemetry.ts";
 import type { RawSender } from "./admitted-send.ts";
@@ -183,9 +183,10 @@ export class TxLane {
     await this.checkChain();
     emitQuotes(this.d.log, call, "initial");
     // P4's re-quote of a swap belongs here, before the estimate and the signature: never after.
+    const refresh = call.refresh?.bind(call);
     let data: Hex;
     try {
-      data = call.refresh ? await call.refresh() : call.data;
+      data = refresh ? await refresh() : call.data;
     } catch (err) {
       throw new TxRefusedError(`${call.description}: re-quote refused (${errorLine(err)}); nothing was sent`, { cause: err });
     }
@@ -202,7 +203,15 @@ export class TxLane {
     const gas = gasForCall(estimate, gasMultiplier, finalCall);
     const fees = await this.affordable(finalCall, gas, await baseFees(client, ctx.urgent, this.d.tip), ctx.urgent);
     const key = await this.d.nonces.withNonce(async (nonce) => {
-      const prepared = await this.prepareKey({ to: finalCall.to, data: finalCall.data, gas, nonce, ...fees }, ctx, ctx.urgent, undefined, builder);
+      const tx = { to: finalCall.to, data: finalCall.data, gas, nonce, ...fees };
+      if (refresh) {
+        try {
+          await simulateSwapGas(client, this.account, tx);
+        } catch (err) {
+          throw new TxRefusedError(`${finalCall.description}: refused by final gas simulation at ${gas} gas (${errorLine(err)}); nothing was sent`, { cause: err });
+        }
+      }
+      const prepared = await this.prepareKey(tx, ctx, ctx.urgent, undefined, builder);
       const k = prepared.key;
       await ctx.at?.("before:intent");
       prepared.assertCurrent?.();
