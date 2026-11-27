@@ -349,7 +349,6 @@ export class HyperCoreBridge implements Bridge {
 
   /** A mined burn or deposit: "sent" with what it emitted, or failed if it reverted (its nonce is spent: it can never land). */
   private settleSource(t: Transfer, receipt: TransactionReceipt): void {
-    receiptTelemetry(this.d.log, receipt, this.addresses.evm.chainId);
     if (receipt.status !== "success") return this.fail(t.id, `the ${t.route === "across" ? "deposit" : "burn"} ${receipt.transactionHash} reverted; nothing was bridged`);
     this.step(t.id, "sent", this.sourceFromReceipt(t, receipt));
   }
@@ -496,7 +495,10 @@ export class HyperCoreBridge implements Bridge {
       if (seen.mined.receipt.blockNumber > floor.block) floor.block = seen.mined.receipt.blockNumber;
       floor.at = (this.d.now ?? Date.now)();
     }
-    return seen.mined?.tx.hash === key.hash ? seen.mined.receipt : "replaced";
+    if (seen.mined?.tx.hash !== key.hash) return "replaced";
+    // Source settlement advances out of sending. A read-only mint can be polled repeatedly.
+    if (step === "sending") receiptTelemetry(this.d.log, seen.mined.receipt, this.addresses.evm.chainId);
+    return seen.mined.receipt;
   }
 
   /** Cancels are write-ahead bridge keys too; they never replace the source/mint hash used to decode events. */
