@@ -1192,7 +1192,7 @@ class EpisodeEngine implements Engine {
   private bridgeFreeReserveWait(ep: EpisodeState, index: number, step: Step, snap: EngineSnapshot): string | undefined {
     if (step.kind === "addMargin" && step.restoreGrowthRelease) {
       const remaining = step.usd - stepProgress(ep.steps.find(s => s.index === index)).usd;
-      if (remaining >= 0.01 && (!matchedIsolatedGrowth(snap.policy) || remaining > snap.policy.freeMargin + 1e-6))
+      if (Math.round(remaining * 1e6) > 0 && (!matchedIsolatedGrowth(snap.policy) || Math.round(remaining * 1e6) > Math.floor(snap.policy.freeMargin * 1e6 + 1e-6)))
         return `return of released margin pending: ${remaining.toFixed(6)} USDC due, ${snap.policy.freeMargin.toFixed(6)} free`;
     }
     if (step.kind !== "resizeLong" || stepProgress(ep.steps.find(s => s.index === index)).swapped) return;
@@ -1370,7 +1370,7 @@ class EpisodeEngine implements Engine {
         ...(ownMark !== undefined && { mark: ownMark }) });
       const observedRead = rawObserved && [rawObserved.freeMargin, rawObserved.rawMargin, rawObserved.short].every(n => typeof n === "number" && Number.isFinite(n)) && readEvidence.success ? readEvidence.data : undefined;
       if (res?.kind === "done") {
-        if (step.kind === "addMargin" && step.restoreGrowthRelease && step.usd - stepProgress(ep.steps.find(s => s.index === index)).usd >= 0.01)
+        if (step.kind === "addMargin" && step.restoreGrowthRelease && Math.round((step.usd - stepProgress(ep.steps.find(s => s.index === index)).usd) * 1e6) > 0)
           return { kind: "waitingForReturn", reason: "the completed margin action did not return its journaled release in full; recheck its remaining balance" };
         const prices = { ...snap.prices, ...defined(res.prices) } as PriceStamp;
         this.log.append(ep.id, "done", { observed: res.observed, prices, costUsd: res.costUsd, ...(observedRead && { observedRead }), ...(res.transferId && { transferId: res.transferId }) }, index);
@@ -1556,6 +1556,11 @@ class EpisodeEngine implements Engine {
         // reduction, on a fresh reading): the policy plans the released margin net of a cushion (ADVERSE_MOVE) that would
         // leave the perp under its trigger. Anything else adds at most its plan.
         const want = ep.plan.kind === "start" ? Math.max(0, this.d.targets.perpMarginRatio * s.short * s.mark - s.margin) : Infinity;
+        if (step.restoreGrowthRelease) {
+          const micros = Math.round((step.usd - done.usd) * 1e6);
+          if (micros <= 0) return undefined;
+          return (ctx) => a.ensureMargin({ rawMargin: snap.rawMargin + micros / 1e6, restoreGrowthRelease: true }, ctx);
+        }
         const usd = ep.plan.kind === "emergency" ? this.addable(ep, index, snap) : Math.min(step.usd - done.usd, want, this.addable(ep, index, snap));
         if (usd < 0.01 || !(s.short > 0)) return undefined;
         return (ctx) => a.ensureMargin({ rawMargin: snap.rawMargin + usd }, ctx);
