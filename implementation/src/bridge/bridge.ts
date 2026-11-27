@@ -496,8 +496,8 @@ export class HyperCoreBridge implements Bridge {
       floor.at = (this.d.now ?? Date.now)();
     }
     if (seen.mined?.tx.hash !== key.hash) return "replaced";
-    // The signed lane records original receipts itself. This read-only lookup owns its receipt observation.
-    receiptTelemetry(this.d.log, seen.mined.receipt, this.addresses.evm.chainId);
+    // Source settlement advances out of sending. A read-only mint can be polled repeatedly.
+    if (step === "sending") receiptTelemetry(this.d.log, seen.mined.receipt, this.addresses.evm.chainId);
     return seen.mined.receipt;
   }
 
