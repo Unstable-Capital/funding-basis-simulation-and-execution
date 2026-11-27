@@ -125,7 +125,7 @@ import { creditBaseline, creditInFlight, ourArrivals, pendingArrival, transfersI
 import { NavCreditVisibility, navBorrowShares } from "./nav-credit.ts";
 import { endingFault, EpisodeLog, fingerprint, keyId, mayRecord, NO_STAGED, openIntents, type EpisodeState } from "./episode.ts";
 import { diverges, expectedPost, staging, stagedAfter, stagingFor, stepProgress } from "./expect.ts";
-import { planEmergency, planFlat, planGoal, planHedge, planLocal, plansArrival, type GoalContext } from "./goals.ts";
+import { planEmergency, planFlat, planGoal, planHedge, planLocal, planRun, plansArrival, type GoalContext } from "./goals.ts";
 import { hedgeSteps, nextRung, outOfRetries, overBudget, resolveCommands, restoresHedge, rungIndex, type Failure, type Rung } from "./recover.ts";
 import { belowEmergency, breaker, exposure, handoverOf, hedgeOffSince, imageDone, inWindow, isSafe, onLots, orderOpen, sameStreak, unhedged, venueOf, waitsForKeys } from "./safe.ts";
 import { startMarginPlan } from "./start-margin.ts";
@@ -416,7 +416,8 @@ class EpisodeEngine implements Engine {
     try {
       emergency = this.emergencyPlan(read);
     } catch (err) {
-      return haltTick(`cannot plan on this reading: ${errorLine(err)}`);
+      const why = `cannot plan on this reading: ${errorLine(err)}`;
+      return ep && this.reservationPending(ep) ? this.waitForReservationRead(ep, why) : haltTick(why);
     }
     if (settling) {
       if (!emergency) return this.finish("waiting", settling.id, `episode ${settling.id} runs under another config: its ${settling.open.length} key(s) settle before it is aborted to local; only an emergency acts meanwhile`);
@@ -469,6 +470,7 @@ class EpisodeEngine implements Engine {
    * episode halts (L5). `unread`: driveGoal waits for the next tick rather than stop.
    */
   private unreadTick(why: string, ep: EpisodeState | undefined): TickResult {
+    if (ep && this.reservationPending(ep)) return this.waitForReservationRead(ep, why);
     this.unreadSince ??= this.d.now();
     if (ep && this.d.now() - this.unreadSince >= this.d.engine.maxUnhedgedSeconds * 1000) return this.halt(ep.id, why);
     this.once("unread", "critical", `${why}: nothing acts until a venue answers`);
@@ -725,8 +727,8 @@ class EpisodeEngine implements Engine {
     // The guards stop what is not an invariant: a hedge restore, or anything run while a leg is in emergency (a flat)
     // or the hedge is off (a group half done), acts on the venue that responds whatever they say.
     if (!(ep.plan.kind === "hedge" || this.invariant(emergency))) {
-      const why = this.venueHalt(snap)?.why;
-      if (why) return this.halt(ep.id, why);
+      const halt = this.venueHalt(snap);
+      if (halt) return halt.unread && this.reservationPending(ep) ? this.waitForReservationRead(ep, halt.why) : this.halt(ep.id, halt.why);
       const br = this.breaker(ep.goal);
       if (br) return this.halt(ep.id, `breaker: ${br}`);
       const capped = this.gasCapped(this.remaining(ep).map((x) => x.step));
@@ -866,6 +868,7 @@ class EpisodeEngine implements Engine {
       // restore of a group that halted.
       if (ep.halted && !emergency && !(restoring && ep.plan.kind === "hedge")) return this.finish("halted", ep.id, ep.halted.reason);
       const snap = this.snap!;
+      if (!this.bothUp(snap) && this.reservationPending(ep)) return this.waitForReservationRead(ep, this.blockedBy(snap, false));
       const order = this.remaining(ep);
       // A step whose key is open (its transfer in flight) waits for it; the rest of the group goes on.
       const waiting = new Set(ep.open.map((o) => o.step));
@@ -943,7 +946,11 @@ class EpisodeEngine implements Engine {
             distances(snap.policy, this.d.targets).perp < this.d.targets.perp.trigger) {
           const reason = "the existing short crossed its ordinary trigger while waiting; restore its available margin";
           this.replan(ep, { kind: "recentre", cause: "perp", steps: [{ kind: "addMargin", usd: snap.policy.freeMargin }], reason }, reason);
-        } else return this.finish("waiting", ep.id, wait);
+        } else {
+          const protective = this.ordinaryProtection(snap);
+          if (!protective) return this.finish("waiting", ep.id, wait);
+          this.replan(ep, protective, `ordinary risk reduction supersedes the waiting local growth: ${protective.reason}`);
+        }
         expect = undefined;
         continue;
       }
@@ -952,6 +959,7 @@ class EpisodeEngine implements Engine {
         const off = diverges(expect, preOf(snap), snap.lot, 0.001 * snap.policy.short * snap.policy.mark);
         expect = undefined;
         if (off.length > 0) {
+          if (this.reservationPending(ep)) return this.finish("waiting", ep.id, `recheck the released margin after divergence: ${off.join(", ")}`);
           const r = climb(ep, next.index, { level: "L1", reason: `diverged from the previous step's expected post-state: ${off.join(", ")}` });
           if (r) return r;
           continue;
@@ -1046,7 +1054,8 @@ class EpisodeEngine implements Engine {
         try {
           em = this.emergencyPlan(fresh);
         } catch (err) {
-          return this.halt(ep.id, `cannot plan on this reading: ${errorLine(err)}`);
+          const why = `cannot plan on this reading: ${errorLine(err)}`, current = this.log.load(ep.id);
+          return this.reservationPending(current) ? this.waitForReservationRead(current, why) : this.halt(ep.id, why);
         }
         const now = this.log.load(ep.id);
         if (em && this.preempts(now, em)) {
@@ -1134,6 +1143,35 @@ class EpisodeEngine implements Engine {
     return !snap.down.base && !snap.down.hl;
   }
 
+  /** Preserve a settled, outstanding early release across unreadable venues. Never adopt an unsettled Base key. */
+  private reservationPending(ep: EpisodeState): boolean {
+    const short = prefundedShortIndex(ep.plan);
+    if (short < 2 || short !== ep.plan.steps.length - 1 || ep.open.length > 0) return false;
+    const release = ep.steps.find(s => s.index === ep.planBase + short - 2);
+    const long = ep.steps.find(s => s.index === ep.planBase + short - 1);
+    return !!release?.done && !long?.done && !stepProgress(long).swapped;
+  }
+
+  private waitForReservationRead(ep: EpisodeState, why: string): TickResult {
+    this.once(`unread-reserve-${ep.id}`, "critical", `held local growth until both venues can be verified: ${why}`);
+    return { ...this.finish("waiting", ep.id, `held local growth: ${why}`), unread: true };
+  }
+
+  /** While waiting, a fresh ordinary trigger can supersede the grow with a risk-reducing plan.
+   * Never release the reserve into an alternative plan that increases either leg, or borrows on endangered lending. */
+  private ordinaryProtection(snap: EngineSnapshot): EpisodePlan | undefined {
+    if (!this.bothUp(snap)) return;
+    const s = snap.policy, d = distances(s, this.d.targets);
+    const lending = d.lending < this.d.targets.lending.trigger;
+    if (!lending && d.perp >= this.d.targets.perp.trigger) return;
+    const p = planRun(this.goalContext(snap));
+    if (p.kind !== "recentre" || !p.steps.length || p.steps.some(step =>
+      step.kind === "resizeLong" && step.collateral > s.collateral + (s.walletCollateral ?? 0) ||
+      step.kind === "resizeShort" && step.size > s.short ||
+      lending && (step.kind === "borrow" || step.kind === "bridge" && step.direction === "toHyperCore"))) return;
+    return p;
+  }
+
   /** After releasing isolated margin, keep this plan open until its complete matched sell can still be funded.
    * A generic replan could misinterpret the newly released cash as ordinary free equity. Emergency and flat
    * preemption remain available. A confirmed swap continues to hedge/recover through the usual paths. */
@@ -1149,6 +1187,7 @@ class EpisodeEngine implements Engine {
     const usd = (sell.size - s.short) * shortGrowthReservationUnit(s.mark, s.mid!, s.perpLeverage!, "before-long");
     if (!(step.collateral > s.collateral && usd > 0 && usd <= s.freeMargin + 1e-6))
       return "waiting for the complete matching short increase to be funded by local free margin";
+    return this.unfit(ep, index, step, snap);
   }
 
   /**
