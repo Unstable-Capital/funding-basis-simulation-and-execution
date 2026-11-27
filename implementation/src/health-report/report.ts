@@ -2,6 +2,7 @@ import { array, bridgesOf, decimal, episodesOf, exposureOf, journalAsOf, label, 
 import { decodeTelemetry, intervalHasTelemetryBreak } from "./telemetry.ts";
 import { createHash } from "node:crypto";
 import { auditEvidenceCoverage } from "./evidence-coverage.ts";
+import { observationDiagnostics } from "./observation-diagnostics.ts";
 import { navOf } from "./nav.ts";
 import { recoverDeferredNav, type NavRecoveryProof } from "./nav-recovery.ts";
 import { activityMarkdown } from "./activity.ts";
@@ -125,9 +126,10 @@ export function buildHealthReport(input: ReportInputs) {
   });
   const samples = rows.flatMap(r => { const s = sampleOf(r); return s ? [s] : []; });
   const episodes = episodesOf(input.journal.rows, window, samples), bridges = bridgesOf(input.journal.rows, window);
-  const { rows: _prefixRows, ...journalCutoff } = journalAsOf(input.journal.rows, window.until);
+  const { rows: prefixRows, ...journalCutoff } = journalAsOf(input.journal.rows, window.until);
   const events = rows.filter(r => r.schemaVersion === 1 && r.event !== "telemetry.snapshot" && String(r.event).startsWith("telemetry.") && (number(r.observedAtMs) ?? timestamp(r.ts)!) >= window.since).map(diagnostic);
   const runCoverage = new Map(decoded.coverage.runs.map(r => [r.processRunId, r]));
+  const diagnostics = observationDiagnostics(rows, samples, prefixRows, !journalCutoff.ambiguousCutoff && journalCutoff.clockRegressions === 0, runCoverage, window, maxSampleGapMs);
   const exposure = exposureOf(samples, window, maxSampleGapMs, (a, b) => a.eventSeq !== undefined && b.eventSeq !== undefined && !intervalHasTelemetryBreak(runCoverage.get(a.processRunId!), a.eventSeq, b.eventSeq));
   const strategyNav = { ...navOf(samples, window, maxSampleGapMs, (a, b) => a.eventSeq !== undefined && b.eventSeq !== undefined && !intervalHasTelemetryBreak(runCoverage.get(a.processRunId!), a.eventSeq, b.eventSeq)),
     supplemental: recoverDeferredNav(samples, window, input.navRecovery) };
@@ -179,6 +181,13 @@ export function buildHealthReport(input: ReportInputs) {
       submissionToBlockMs: submittedAt !== undefined && tx.blockTime !== undefined ? tx.blockTime - submittedAt : undefined,
       timeQualification: "Local submission clock versus chain block time (one-second resolution); negative values are retained, not clamped." };
   });
+  const walletGas = receiptCosts.filter(r => r.complete && r.payer === "evm-account" && r.blockTimeMs !== undefined && r.nativeCost !== undefined);
+  const attributionGaps = {
+    systemGasUnknown: { recordedExecutions: economics.available ? accounting.systemExecutionsWithUnknownGas : null },
+    walletGasUsdMarks: { completeNativeReceipts: economics.available ? walletGas.length : null,
+      withoutUsdMark: economics.available ? walletGas.filter(r => r.usd === undefined).length : null },
+    externalFlows: { status: "unreconciled", unmatchedCount: null, unmatchedUsd: null },
+  };
   const signedQuotes = events.filter(e => e.event === "telemetry.swap_quote" && e.stage === "signed");
   const quotes = signedQuotes.map(e => {
     const tx = economics.transactions.find(t => t.hash?.toLowerCase() === String(e.txHash).toLowerCase());
@@ -254,7 +263,7 @@ export function buildHealthReport(input: ReportInputs) {
     summary: { verdict: findings.some(f => f.severity === "attention") ? "attention" : "observed; accounting remains qualified", episodes: episodes.length, completedEpisodes: episodes.filter(e => e.outcome === "completed").length,
       failureEvents: episodes.reduce((n, e) => n + e.failureEvents, 0), unresolvedKeys: episodes.reduce((n, e) => n + e.unresolvedKeys, 0), bridges: bridges.length, arrivedBridges: bridges.filter(b => b.status === "arrived").length,
       journalCostEstimateUsd: episodes.reduce((n, e) => n + e.journalCostEstimateUsd, 0) },
-    coverage, journalCutoff, findings, exposure, strategyNav, timings, requestTimings, waits, spans, accounting, receiptCosts, quotes, blockIntervals: intervals, episodes, evmInclusionOrder,
+    coverage, journalCutoff, findings, exposure, strategyNav, observationDiagnostics: { ...diagnostics, attributionGaps }, timings, requestTimings, waits, spans, accounting, receiptCosts, quotes, blockIntervals: intervals, episodes, evmInclusionOrder,
     bridges: bridges.map(b => ({ ...b, precedingSnapshot: samples.findLast(s => s.readable && s.atMs <= b.startMs && s.atMs >= b.startMs - 30_000) })),
     samples: samples.filter(s => s.atMs >= window.since), executionEvents: events, economics,
     qualifications: [
@@ -288,6 +297,16 @@ export function healthMarkdown(r: HealthReport): string {
     ...(r.strategyNav.supplemental.candidates ? [`Post-run credit verification recovered ${r.strategyNav.supplemental.recovered.length}/${r.strategyNav.supplemental.candidates} eligible observations. Original live coverage is retained above.`,
       ...r.strategyNav.supplemental.recovered.slice(-10).map(s => `- ${new Date(s.atMs).toISOString()} · $${fixed(s.usd, 6)} · scope ${s.observationScopeId} · Base block ${s.baseBlock}`), ""] : []),
     r.strategyNav.qualification, "",
+    ...(r.observationDiagnostics.bridgeCreditFollowUps.length ? [
+      "### Bridge-credit observation gaps", "",
+      "The original NAV was withheld on each row. The last column measures the delay to a later live observation. A bracketed journal arrival gives timing context only.", "",
+      "| Journal arrival (UTC) | Withheld sample (UTC) | Next observed NAV (UTC) | Later NAV (USD) | Delay from withheld (ms) |",
+      "|---|---|---|---:|---:|",
+      ...r.observationDiagnostics.bridgeCreditFollowUps.slice(-50).map(f => `| ${f.bracketedArrival ? cell(f.bracketedArrival.bridge) + " " + new Date(f.bracketedArrival.atMs).toISOString() : "unavailable"} | ${new Date(f.withheld.atMs).toISOString()} | ${f.nextObserved ? new Date(f.nextObserved.atMs).toISOString() : "unavailable"} | ${fixed(f.nextObserved?.usd, 6)} | ${cell(f.nextObserved?.delayMs)} |`), ""] : []),
+    ...(r.observationDiagnostics.readFailures.length ? ["### Failed reads", "",
+      "Subsequent success refers to a captured request with the same process, endpoint, method and recorded attempt context. The request arguments and retry cause are unknown.", "",
+      "| Failed read (UTC) | Method / endpoint | Next success (UTC) | Elapsed (ms) |", "|---|---|---|---:|",
+      ...r.observationDiagnostics.readFailures.slice(-50).map(f => `| ${new Date(f.atMs).toISOString()} | ${cell(f.method)} / ${cell(f.endpoint)} | ${f.nextSuccess ? new Date(f.nextSuccess.atMs).toISOString() : "unavailable"} | ${cell(f.nextSuccess?.delayMs)} |`), ""] : []),
     "## Execution time", "", "Local inclusive action durations; receipts, API polling and readback can be included. Block intervals are separate.", "",
     "| Action | Samples | Median ms | p95 ms | Maximum ms |", "|---|---:|---:|---:|---:|"];
   for (const [name, s] of Object.entries(r.timings)) lines.push(`| ${cell(name)} | ${s.count} | ${fixed(s.p50)} | ${fixed(s.p95)} | ${fixed(s.max)} |`);
@@ -320,6 +339,8 @@ export function healthMarkdown(r: HealthReport): string {
     `Observed funding cash: $${fixed(r.accounting.observedFundingCashUsd)} (coverage: ${cell(r.accounting.fundingCoverage)}).`, "",
     "| Native asset | Known receipt cost (wei/base units) | Receipts with total | Incomplete receipts |", "|---|---:|---:|---:|");
   for (const [asset, g] of Object.entries(r.accounting.gasByAsset)) lines.push(`| ${cell(asset)} | ${g.knownWei} | ${g.receiptsWithTotal} | ${g.incompleteReceipts} |`);
+  const gaps = r.observationDiagnostics.attributionGaps;
+  lines.push("", `Recorded system executions with unknown gas cost: ${cell(gaps.systemGasUnknown.recordedExecutions)}. Complete wallet-paid native gas receipts without a USD mark: ${cell(gaps.walletGasUsdMarks.withoutUsdMark)} of ${cell(gaps.walletGasUsdMarks.completeNativeReceipts)}. External deposits and withdrawals lack a reconciled ledger, so the unmatched count and amount are unknown.`);
   lines.push("", `Third-party/relayer gas receipts excluded from strategy gas totals: ${r.accounting.thirdPartyGasReceipts}.`, "", "| Receipt | Native asset / payer | Native cost | USD valuation | Complete |", "|---|---|---:|---:|---|");
   for (const c of r.receiptCosts.slice(-50)) lines.push(`| ${cell(c.hash)} | ${cell(c.nativeAsset)} / ${cell(c.payer)} | ${fixed(c.nativeCost, 10)} | ${fixed(c.usd, 6)} | ${c.complete} |`);
   if (r.economics.transactions.some(t => t.systemExecution)) {

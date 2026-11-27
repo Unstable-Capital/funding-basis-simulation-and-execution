@@ -78,6 +78,8 @@ export function verifyBundle(path: string) {
         navRecovery = { history: history!, actions: foldJournalActions(journal.rows as unknown as JournalEntry[]) };
       }
       const replay = buildHealthReport({ journal, logs, navRecovery, window: manifest.window, economics: reports["run-evidence.json"], executionGaps: reports["execution-gaps.json"] });
+      const diagnostics = reports["health-report.json"].observationDiagnostics;
+      if (diagnostics !== undefined) check(isDeepStrictEqual(diagnostics, replay.observationDiagnostics));
       const supplemental = reports["health-report.json"].strategyNav?.supplemental;
       if (supplemental !== undefined || navRecovery) check(isDeepStrictEqual(supplemental, replay.strategyNav.supplemental));
       if (replay.summary.verdict === "attention" || manifest.issues.length || manifest.collectors.economics.status !== "complete" || manifest.collectors.gaps.status !== "complete") check(manifest.collectors.health.status === "partial");
