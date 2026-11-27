@@ -606,13 +606,19 @@ export function planArrival(reading: PolicyState, p: Policy, direction: Directio
   return plan("arrival", undefined, [...repaying, ...resize(repaid, p, q)], why);
 }
 
+/** A positive, observed isolated short and book, matched to the pledged long on the current lot grid. */
+export function matchedIsolatedGrowth(s: PolicyState): boolean {
+  const positive = [s.perpLeverage, s.mid, s.entryPrice, s.mark, s.ratio, s.lot, s.short];
+  return s.cross === false && (s.walletCollateral ?? 0) === 0 &&
+    positive.every(n => n !== undefined && Number.isFinite(n) && n > 0) &&
+    onGrid(s, s.collateral * s.ratio) === s.short;
+}
+
 /** For an already matched pair growing without a transfer, move a fully funded margin release
  * out of the hedge gap only if the existing short still clears its ordinary trigger at the
  * adverse mark. No change in either target or in fallback ordering when the full sell cannot fit. */
 function earlyMarginGrowth(s: PolicyState, p: Policy, q: number): Step[] | undefined {
-  if (p.rules !== "live" || q <= s.collateral || s.cross !== false || (s.walletCollateral ?? 0) > 0) return;
-  if ((s.perpLeverage ?? 0) <= 0 || (s.mid ?? 0) <= 0 || (s.entryPrice ?? 0) <= 0) return;
-  if (!(s.short > 0) || onGrid(s, s.collateral * s.ratio) !== s.short || !resizes(s, p, q)) return;
+  if (p.rules !== "live" || q <= s.collateral || !matchedIsolatedGrowth(s) || !resizes(s, p, q)) return;
   const size = onGrid(s, q * s.ratio);
   const [release, sell] = perpSteps(s, p, size, { prefundGrowth: true }).steps;
   if (release?.kind !== "removeMargin" || sell?.kind !== "resizeShort" || sell.size !== size ||
