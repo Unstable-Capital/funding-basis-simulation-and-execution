@@ -1,4 +1,4 @@
-import { BaseError, formatTransactionRequest, isHex, type Account, type Address, type Chain, type Hex, type PublicClient, type TransactionReceipt, type Transport, type WalletClient } from "viem";
+import { BaseError, ExecutionRevertedError, RpcRequestError, formatTransactionRequest, isHex, type Account, type Address, type Chain, type Hex, type PublicClient, type TransactionReceipt, type Transport, type WalletClient } from "viem";
 import { getCallError } from "viem/utils";
 import type { Call } from "../markets/types.ts";
 import { errorLine, isViemRevert } from "./rpc.ts";
@@ -21,7 +21,15 @@ export async function simulateSwapGas(client: PublicClient, from: Address, tx: T
   const request = formatTransactionRequest({ ...tx, from, type: "eip1559", value: 0n });
   // A raw eth_call preserves the sender and propagates EVM reverts, including OffchainLookup.
   const result = await client.request({ method: "eth_call", params: [request, "latest"] }).catch((error: unknown) => {
-    if (error instanceof BaseError) throw getCallError(error, { ...tx, account: from });
+    // Only a node response can report an EVM failure. A transport can echo "execution reverted" in its body.
+    if (error instanceof BaseError && error.walk(cause => {
+      if (!(cause instanceof Error) || !("code" in cause)) return false;
+      if (cause.code === ExecutionRevertedError.code) return true;
+      // Some nodes use a generic JSON-RPC code and put the EVM reason in its message.
+      return (cause instanceof RpcRequestError || !(cause instanceof BaseError)) && (cause.code === -32000 || cause.code === -32603);
+    })) {
+      throw getCallError(error, { ...tx, account: from });
+    }
     throw error;
   });
   if (!isHex(result) || result.length % 2 !== 0) throw new Error("swap gas simulation returned invalid EVM data");
