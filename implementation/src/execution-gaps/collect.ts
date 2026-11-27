@@ -29,7 +29,7 @@ export interface ExecutionGapReport {
   journal: { sha256: string; throughSeq: number; episodes: string[]; range?: JournalRange; scope: "selected-episodes" | "full-history-of-episodes-touched-in-range" };
   metric: "paired-resize-execution-intervals";
   qualifications: string[]; actions: ActionEvidence[]; intervals: Interval[];
-  summary: { verifiedActions: number; unresolvedActions: number; verifiedIntervals: number; largestNonnegativePairedGapMs?: number; requests: number; budgetExhausted: boolean };
+  summary: { verifiedActions: number; unresolvedActions: number; verifiedIntervals: number; largestNonnegativePairedGapMs?: number; requests: number; explorerRetries: number; budgetExhausted: boolean };
 }
 type Obj = Record<string, unknown>;
 const object = (x: unknown): Obj => { if (!x || typeof x !== "object" || Array.isArray(x)) throw new Error("invalid_response"); return x as Obj; };
@@ -52,33 +52,43 @@ export async function collectExecutionGaps(snapshot: Snapshot, selected: readonl
   const expires = performance.now() + totalMs;
   let requests = 0;
   let totalFills = 0;
+  let explorerRetries = 0;
   let budgetExhausted = false;
   const cache = new Map<string, Promise<unknown>>();
-  const read = <T>(key: string, f: (signal: AbortSignal) => Promise<T>): Promise<T> => {
+  const attempt = async <T>(f: (signal: AbortSignal) => Promise<T>, timeoutMs: number): Promise<T> => {
+    const started = performance.now();
+    if (started >= expires || requests >= LIMITS.requests) { budgetExhausted = true; throw new Error("budget_exhausted"); }
+    requests++;
+    const controller = new AbortController();
+    const requestDeadline = Math.min(expires, started + timeoutMs);
+    const cappedByTotal = requestDeadline === expires;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const expired = () => {
+      // Latch the scheduled total-budget boundary even if timer rounding fires slightly before the clock.
+      if (cappedByTotal || performance.now() >= expires) budgetExhausted = true;
+      controller.abort(); return new Error("request_timeout");
+    };
+    const checkReply = () => { if (controller.signal.aborted || performance.now() >= requestDeadline) throw expired(); };
+    try {
+      const timeout = new Promise<never>((_, reject) => { timer = setTimeout(() => reject(expired()), Math.max(0, requestDeadline - performance.now())); });
+      const value = await Promise.race([Promise.resolve().then(() => { checkReply(); return f(controller.signal); }), timeout]);
+      // A synchronous transport can return after the deadline before the due timer gets its turn.
+      checkReply();
+      return value;
+    } finally { if (timer) clearTimeout(timer); }
+  };
+  const read = <T>(key: string, f: (signal: AbortSignal) => Promise<T>, explorer?: "transaction" | "block"): Promise<T> => {
     if (budgetExhausted || performance.now() >= expires) { budgetExhausted = true; return Promise.reject(new Error("budget_exhausted")); }
     const cached = cache.get(key); if (cached) return cached as Promise<T>;
-    const result = (async () => {
-      const started = performance.now();
-      if (started >= expires || requests >= LIMITS.requests) { budgetExhausted = true; throw new Error("budget_exhausted"); }
-      requests++;
-      const controller = new AbortController();
-      const requestDeadline = Math.min(expires, started + LIMITS.requestMs);
-      const cappedByTotal = requestDeadline === expires;
-      let timer: ReturnType<typeof setTimeout> | undefined;
-      const expired = () => {
-        // Latch the scheduled total-budget boundary even if timer rounding fires slightly before the clock.
-        if (cappedByTotal || performance.now() >= expires) budgetExhausted = true;
-        controller.abort(); return new Error("request_timeout");
-      };
-      const checkReply = () => { if (controller.signal.aborted || performance.now() >= requestDeadline) throw expired(); };
-      try {
-        const timeout = new Promise<never>((_, reject) => { timer = setTimeout(() => reject(expired()), Math.max(0, requestDeadline - performance.now())); });
-        const value = await Promise.race([Promise.resolve().then(() => { checkReply(); return f(controller.signal); }), timeout]);
-        // A synchronous transport can return after the deadline before the due timer gets its turn.
-        checkReply();
-        return value;
-      } finally { if (timer) clearTimeout(timer); }
-    })();
+    const timeoutMs = explorer === "block" ? LIMITS.explorerBlockMs : LIMITS.requestMs;
+    const result = attempt(f, timeoutMs).catch(async (error: unknown) => {
+      const transient = error instanceof TypeError || error instanceof Error && ["temporarily_unavailable", "request_timeout"].includes(error.message);
+      if (!explorer || !transient || budgetExhausted || requests >= LIMITS.requests || performance.now() + 250 >= expires) throw error;
+      await new Promise(resolve => setTimeout(resolve, 250));
+      if (performance.now() >= expires) { budgetExhausted = true; throw error; }
+      explorerRetries++;
+      return attempt(f, timeoutMs);
+    });
     cache.set(key, result); return result;
   };
   const timestamp = (x: unknown) => { const t = integer(x, true); if (t > now + 60_000) throw new Error("future_timestamp"); return t; };
@@ -97,24 +107,32 @@ export async function collectExecutionGaps(snapshot: Snapshot, selected: readonl
     const time = timestamp(hexNumber(b.timestamp) * 1000);
     return { chain: "evm", chainId: c.chainId, blockNumber: height, blockHash, timestampMs: time, resolutionMs: 1000, transactionHash: c.hash!, inclusionPosition: evmInclusionPosition(c.hash!, r.transactionIndex, b.transactions) };
   };
-  const hlBlock = async (f: FillEvidence): Promise<Stamp> => {
-    const response = object(await read(`hltx:${f.transactionHash}`, s => sources.explorer({ type: "txDetails", hash: f.transactionHash }, s)));
-    const tx = object(response.tx);
-    if (response.type !== "txDetails" || hash(tx.hash) !== f.transactionHash || tx.error !== null) throw new Error("explorer_transaction_mismatch");
-    const height = integer(tx.block);
-    const txTime = timestamp(tx.time);
-    const responseBlock = object(await read(`hlblock:${height}`, s => sources.explorer({ type: "blockDetails", height }, s)));
-    const b = object(responseBlock.blockDetails);
-    if (responseBlock.type !== "blockDetails" || integer(b.height) !== height || !Array.isArray(b.txs)) throw new Error("explorer_block_mismatch");
-    const blockHash = hash(b.hash);
-    const blockTime = timestamp(b.blockTime);
-    const member = b.txs.find(x => { const t = object(x); return typeof t.hash === "string" && t.hash.toLowerCase() === f.transactionHash; });
-    if (!member) throw new Error("explorer_membership_missing");
-    const mt = object(member);
-    if (integer(mt.block) !== height || timestamp(mt.time) !== txTime || mt.error !== null) throw new Error("explorer_transaction_mismatch");
-    // Info execution time and Explorer time are independent fields; mismatches are retained, never substituted.
-    if (f.fillTimeMs !== txTime || txTime !== blockTime) throw new Error("fill_block_time_mismatch");
-    return { chain: "hypercore", blockNumber: height, blockHash, timestampMs: blockTime, resolutionMs: 1, transactionHash: f.transactionHash };
+  const fillsByHash = new Map<string, FillEvidence[]>();
+  const hlBlock = async (transactionHash: string): Promise<Stamp> => {
+    const { height, txTime } = await read(`hltx:${transactionHash}`, async signal => {
+      const response = object(await sources.explorer({ type: "txDetails", hash: transactionHash }, signal));
+      const tx = object(response.tx);
+      if (response.type !== "txDetails" || hash(tx.hash) !== transactionHash || tx.error !== null) throw new Error("explorer_transaction_mismatch");
+      return { height: integer(tx.block, true), txTime: timestamp(tx.time) };
+    }, "transaction");
+    // Retain only the requested members of each multi-megabyte block in the shared cache.
+    const block = await read(`hlblock:${height}`, async signal => {
+      const reply = object(await sources.explorer({ type: "blockDetails", height }, signal));
+      const b = object(reply.blockDetails);
+      if (reply.type !== "blockDetails" || integer(b.height) !== height || !Array.isArray(b.txs) ||
+          b.numTxs !== undefined && b.numTxs !== b.txs.length) throw new Error("explorer_block_mismatch");
+      const members = new Map<string, { block: unknown; time: unknown; succeeded: boolean } | null>();
+      for (const row of b.txs) {
+        const member = object(row), memberHash = hash(member.hash);
+        if (fillsByHash.has(memberHash)) members.set(memberHash, members.has(memberHash) ? null : { block: member.block, time: member.time, succeeded: member.error === null });
+      }
+      return { hash: hash(b.hash), time: timestamp(b.blockTime), members };
+    }, "block");
+    const member = block.members.get(transactionHash);
+    if (member === undefined) throw new Error("explorer_membership_missing");
+    if (!member || integer(member.block) !== height || timestamp(member.time) !== txTime || !member.succeeded) throw new Error("explorer_transaction_mismatch");
+    if (txTime !== block.time) throw new Error("fill_block_time_mismatch");
+    return { chain: "hypercore", blockNumber: height, blockHash: block.hash, timestampMs: block.time, resolutionMs: 1, transactionHash };
   };
   const short = async (c: Candidate): Promise<Partial<ActionEvidence>> => {
     const status = object(await read(`order:${c.cloid}`, s => sources.info({ type: "orderStatus", user: o.account, oid: c.cloid }, s)));
@@ -157,11 +175,12 @@ export async function collectExecutionGaps(snapshot: Snapshot, selected: readonl
     }
     const fills = [...byId.values()].sort((a, b) => a.fillTimeMs - b.fillTimeMs || a.tid - b.tid);
     for (const f of fills) {
-      try { f.block = await hlBlock(f); } catch (e) { f.issue = code(e); }
+      const group = fillsByHash.get(f.transactionHash);
+      if (group) group.push(f); else fillsByHash.set(f.transactionHash, [f]);
     }
     const complete = expected !== undefined && sum === units(expected) && sum > 0n;
-    const verified = complete && fills.every(f => f.block !== undefined);
-    return { oid, fills, matchedSize: decimal(sum), quantityComplete: complete, partialOrder: sum < units(c.requestedSize!), status: verified ? "verified" : "incomplete", ...(!verified && { issue: paginationIssue ?? (!complete ? "fill_quantity_unproven" : "fill_block_unverified") }) };
+    return { oid, fills, matchedSize: decimal(sum), quantityComplete: complete, partialOrder: sum < units(c.requestedSize!), status: "incomplete",
+      issue: paginationIssue ?? (complete ? "fill_block_unverified" : "fill_quantity_unproven") };
   };
   const actions: ActionEvidence[] = [];
   for (const c of selected) {
@@ -176,6 +195,23 @@ export async function collectExecutionGaps(snapshot: Snapshot, selected: readonl
     }
     actions.push(record);
   }
+  // Get every available receipt and account fill before spending the remaining shared budget on blocks.
+  const pending = fillsByHash.entries();
+  const resolveBlocks = async () => {
+    for (const [transactionHash, fills] of pending) {
+      try {
+        const block = await hlBlock(transactionHash);
+        for (const fill of fills) {
+          if (fill.fillTimeMs === block.timestampMs) fill.block = block;
+          else fill.issue = "fill_block_time_mismatch";
+        }
+      } catch (error) { for (const fill of fills) fill.issue = code(error); }
+    }
+  };
+  await Promise.all([resolveBlocks(), resolveBlocks()]);
+  for (const a of actions) {
+    if (a.quantityComplete && a.fills?.length && a.fills.every(f => f.block)) { a.status = "verified"; delete a.issue; }
+  }
   const intervals = pairedIntervals(actions);
   const gaps = intervals.filter(i => i.status === "verified" && i.kind !== "long-unwind" && i.lastGapMs !== undefined && i.lastGapMs >= 0).map(i => i.lastGapMs!);
   return {
@@ -183,7 +219,7 @@ export async function collectExecutionGaps(snapshot: Snapshot, selected: readonl
     journal: { sha256: snapshot.sha256, throughSeq: snapshot.throughSeq, episodes: snapshot.episodes.map(e => e.state.id), ...(snapshot.range && { range: snapshot.range }), scope: snapshot.range ? "full-history-of-episodes-touched-in-range" : "selected-episodes" }, metric: "paired-resize-execution-intervals",
     qualifications: ["Intervals pair consecutive resize steps within an episode; they do not reconstruct total net-delta exposure or prove a full hedge.", "Base/Ethereum block timestamps have one-second resolution; HyperCore block timestamps have millisecond resolution. Cross-chain clocks are independent.", "First/all fill times refer to all matched, quantity-reconciled fills of the paired step, including partial orders; they are not local receipt/readback times.", "Unknown, failed, missing and unpaired actions remain explicit. No local/fill timestamp is substituted for a missing block timestamp.", "Only original executor open/close and short orders are paired. Debt-only, margin, approval, cancellation and bridge actions do not change the paired leg quantity.", "Hyperliquid fill history is retention-limited; exact quantity reconciliation is required even when a response page is short.", "Short-order account association currently supports direct-owner L1 proof only. API-wallet, unsigned or vault histories remain unverified, including metadata-bound API wallets.", ...(snapshot.range ? [`Journal scope is (${snapshot.range.fromSeqExclusive}, ${snapshot.range.toSeqInclusive}]: all episodes touched from before stage settlement through final cleanup/watcher restoration. Their earlier history is included as context; per-action rangeContext describes journal intent/settlement records, not when execution occurred.`] : [])],
     actions, intervals,
-    summary: { verifiedActions: actions.filter(a => a.status === "verified").length, unresolvedActions: actions.filter(a => a.status === "incomplete" || a.status === "unverified" || a.status === "unsettled").length, verifiedIntervals: intervals.filter(i => i.status === "verified").length, ...(gaps.length > 0 && { largestNonnegativePairedGapMs: Math.max(...gaps) }), requests, budgetExhausted: budgetExhausted || performance.now() >= expires },
+    summary: { verifiedActions: actions.filter(a => a.status === "verified").length, unresolvedActions: actions.filter(a => a.status === "incomplete" || a.status === "unverified" || a.status === "unsettled").length, verifiedIntervals: intervals.filter(i => i.status === "verified").length, ...(gaps.length > 0 && { largestNonnegativePairedGapMs: Math.max(...gaps) }), requests, explorerRetries, budgetExhausted: budgetExhausted || performance.now() >= expires },
   };
 }
 

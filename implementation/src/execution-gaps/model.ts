@@ -7,7 +7,7 @@ import { episodeEntrySchema, type EpisodeEntry } from "../engine/types.ts";
 import { leverageExecutorAbi } from "../executor/artifact.ts";
 import { ownerSigned } from "../state/hl-identity.ts";
 
-export const LIMITS = { journalBytes: 64 * 1024 * 1024, actions: 500, requests: 1024, pagesPerOrder: 8, fillsPerOrder: 10_000, reportBytes: 8 * 1024 * 1024, requestMs: 10_000, totalMs: 120_000 } as const;
+export const LIMITS = { journalBytes: 64 * 1024 * 1024, actions: 500, requests: 1024, pagesPerOrder: 8, fillsPerOrder: 10_000, reportBytes: 8 * 1024 * 1024, requestMs: 10_000, explorerBlockMs: 80_000, explorerBlockBytes: 16 << 20, totalMs: 120_000 } as const;
 export type Network = "mainnet" | "testnet";
 export interface JournalRange { fromSeqExclusive: number; toSeqInclusive: number }
 export interface Selection { episodes?: readonly string[]; since?: number; until?: number; range?: JournalRange }
