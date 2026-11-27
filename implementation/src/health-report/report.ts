@@ -3,6 +3,7 @@ import { decodeTelemetry, intervalHasTelemetryBreak } from "./telemetry.ts";
 import { createHash } from "node:crypto";
 import { auditEvidenceCoverage } from "./evidence-coverage.ts";
 import { navOf } from "./nav.ts";
+import { recoverDeferredNav, type NavRecoveryProof } from "./nav-recovery.ts";
 import { activityMarkdown } from "./activity.ts";
 import { inclusionOrder, inclusionMarkdown, hasSystemMembership } from "./inclusion-order.ts";
 
@@ -21,7 +22,7 @@ function diagnostic(row: Row): Row {
 
 export interface ReportInputs {
   journal: InputFile; logs: InputFile[]; window: Window; maxSampleGapMs?: number;
-  executionGaps?: unknown; economics?: unknown; generatedAt?: number;
+  executionGaps?: unknown; economics?: unknown; generatedAt?: number; navRecovery?: NavRecoveryProof;
   evidenceProvenance?: { executionGaps?: EvidenceProvenance; economics?: EvidenceProvenance };
 }
 interface EvidenceProvenance { sha256: string; bytes: number; basis: "file-bytes" | "canonical-object-json" }
@@ -128,7 +129,8 @@ export function buildHealthReport(input: ReportInputs) {
   const events = rows.filter(r => r.schemaVersion === 1 && r.event !== "telemetry.snapshot" && String(r.event).startsWith("telemetry.") && (number(r.observedAtMs) ?? timestamp(r.ts)!) >= window.since).map(diagnostic);
   const runCoverage = new Map(decoded.coverage.runs.map(r => [r.processRunId, r]));
   const exposure = exposureOf(samples, window, maxSampleGapMs, (a, b) => a.eventSeq !== undefined && b.eventSeq !== undefined && !intervalHasTelemetryBreak(runCoverage.get(a.processRunId!), a.eventSeq, b.eventSeq));
-  const strategyNav = navOf(samples, window, maxSampleGapMs, (a, b) => a.eventSeq !== undefined && b.eventSeq !== undefined && !intervalHasTelemetryBreak(runCoverage.get(a.processRunId!), a.eventSeq, b.eventSeq));
+  const strategyNav = { ...navOf(samples, window, maxSampleGapMs, (a, b) => a.eventSeq !== undefined && b.eventSeq !== undefined && !intervalHasTelemetryBreak(runCoverage.get(a.processRunId!), a.eventSeq, b.eventSeq)),
+    supplemental: recoverDeferredNav(samples, window, input.navRecovery) };
   const spans = decoded.spans.filter(s => (s.startAtMs ?? s.endAtMs!) <= window.until && (s.endAtMs ?? s.startAtMs!) >= window.since).map(s => ({ ...s, entirelyWithinWindow: s.startAtMs !== undefined && s.endAtMs !== undefined && s.startAtMs >= window.since && s.endAtMs <= window.until }));
   const timings: Record<string, ReturnType<typeof statistics>> = {};
   const durationValues = new Map<string, number[]>();
@@ -219,6 +221,7 @@ export function buildHealthReport(input: ReportInputs) {
   if (input.executionGaps !== undefined && !gapsMatch) attention("block_evidence_source_mismatch", "Block evidence is not bound to this journal or an exact earlier prefix; it was excluded.");
   if (input.economics !== undefined && !economicsMatch) attention("economic_evidence_source_mismatch", "Economics evidence is not bound to this journal or an exact earlier prefix; it was excluded.");
   if (!samples.length) attention("missing_state_telemetry", "No versioned position samples: liquidation-distance history, equity path and sampled delta exposure are unavailable.");
+  if (strategyNav.supplemental.candidates > strategyNav.supplemental.recovered.length) attention("nav_credit_recovery_incomplete", "Some measured NAV snapshots still lack a qualifying destination credit or venue timestamp. Their balances remain unvalued.");
   if (samples.some(s => !s.readable)) attention("unavailable_venue_reads", "Some position reads were unavailable. Treat their risk and exposure as unknown; inspect availability and recovery before a longer run.");
   if (exposure.unobservedMs > maxSampleGapMs) attention("observation_gaps", "The requested window contains uncovered time. Sampling cannot establish continuous hedging or health during these gaps.");
   if (exposure.clockDiscontinuousRuns.length) attention("clock_discontinuity", "Wall-clock time moved backwards; exposure integration excludes affected process runs.");
@@ -281,6 +284,9 @@ export function healthMarkdown(r: HealthReport): string {
     `Uncapped account NAV: ${r.strategyNav.observedSamples}/${r.strategyNav.totalSamples} qualifying observations on a restricted asset basis. Includes wallet stables, marked lending collateral less debt, entire perp-account equity and free spot USDC; excludes native gas assets and held standard-account spot USDC.`, "",
     ...r.strategyNav.scopes.map(s => `- Scope ${s.observationScopeId}: $${fixed(s.firstUsd)} at ${new Date(s.firstAtMs).toISOString()} → $${fixed(s.lastUsd)} at ${new Date(s.lastAtMs).toISOString()}; endpoint change $${fixed(s.endpointChangeUsd)}; missing intervals ${s.missingIntervals.length}${s.endpointChangeCensored ? " (censored path)" : ""}; contiguous sampled drawdown $${fixed(s.sampledDrawdownUsd)}.`),
     ...(r.strategyNav.scopes.length ? [] : ["Uncapped NAV change: unavailable (no qualifying metric observations)."]), "",
+    ...(r.strategyNav.unavailableSamples ? [`Withheld live NAV samples by reason: ${Object.entries(r.strategyNav.reasons).map(([reason, count]) => `${reason} (${count})`).join(", ")}.`, ""] : []),
+    ...(r.strategyNav.supplemental.candidates ? [`Post-run credit verification recovered ${r.strategyNav.supplemental.recovered.length}/${r.strategyNav.supplemental.candidates} eligible observations. Original live coverage is retained above.`,
+      ...r.strategyNav.supplemental.recovered.slice(-10).map(s => `- ${new Date(s.atMs).toISOString()} · $${fixed(s.usd, 6)} · scope ${s.observationScopeId} · Base block ${s.baseBlock}`), ""] : []),
     r.strategyNav.qualification, "",
     "## Execution time", "", "Local inclusive action durations; receipts, API polling and readback can be included. Block intervals are separate.", "",
     "| Action | Samples | Median ms | p95 ms | Maximum ms |", "|---|---:|---:|---:|---:|"];

@@ -3,10 +3,9 @@ import { statSync, writeFileSync } from "node:fs";
 import { isAbsolute } from "node:path";
 import { parseArgs } from "node:util";
 import { isAddress, type Address } from "viem";
-import { boundedEvidenceJson, boundedEvidencePost } from "../execution-gaps/io.ts";
-import { collectHistoricalNavCredits, type CreditHistoryReads } from "../nav-credit-history/collect.ts";
+import { collectHistoricalNavCredits } from "../nav-credit-history/collect.ts";
 import { installProxyFromEnv } from "../net/proxy.ts";
-import { historicalDestinationReads } from "../nav-credit-history/source.ts";
+import { publicNavCreditReads } from "../nav-credit-history/source.ts";
 import { readNavHistory } from "../engine/nav-credit-history.ts";
 import { Journal } from "../state/journal.ts";
 
@@ -17,16 +16,7 @@ async function main() {
   installProxyFromEnv();
   const endpoints = { 8453: (process.env.BASE_RPC_URLS || "https://mainnet.base.org").split(","), 999: (process.env.HYPEREVM_RPC_URLS || "https://rpc.hyperliquid.xyz/evm").split(",") };
   const deadline = AbortSignal.timeout(45_000);
-  const reads: CreditHistoryReads = {
-    destination: historicalDestinationReads(endpoints),
-    async iris(domain, sourceTx, signal) {
-      return boundedEvidenceJson(await fetch(`https://iris-api.circle.com/v2/messages/${domain}?transactionHash=${sourceTx}`,
-        { signal: AbortSignal.any([signal, AbortSignal.timeout(4500)]), redirect: "error" }));
-    },
-    ledger(owner, startTime, endTime, signal) {
-      return boundedEvidencePost("https://api.hyperliquid.xyz/info", { type: "userNonFundingLedgerUpdates", user: owner, startTime, endTime }, AbortSignal.any([signal, AbortSignal.timeout(4500)]));
-    },
-  };
+  const reads = publicNavCreditReads(endpoints);
   const history = new Journal(journal, { readOnly: true });
   try {
     const result = await collectHistoricalNavCredits(history.actions(), account as Address, reads, deadline, readNavHistory(previous, sha, account));

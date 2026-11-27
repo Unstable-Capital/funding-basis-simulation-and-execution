@@ -250,6 +250,7 @@ export function episodeEntries(journal: Journal): EpisodeEntry[] {
 /** What composeEngine puts together: the venue's parts (or sim-world's, in a test) and the engine's own. */
 export interface ComposeEngineDeps {
   navCreditHistory?: HistoricalNavCredits;
+  navCreditAccount?: string;
   enterOperation?: () => () => void;
   groupAdmission?: GroupAdmission;
   config: Config;
@@ -280,7 +281,7 @@ export function composeEngine(d: ComposeEngineDeps): { engine: Engine; readFresh
   const policy = rebalancePolicy(config, targets);
   const readFresh = startReads(d.readFresh, { config, targets, bridge: d.bridge, journal, now, sleep, log, hooks, ...(d.creditWaitMs !== undefined && { creditWaitMs: d.creditWaitMs }) });
   const hash = configHash(config);
-  const engine = createEngine({ ...(d.navCreditHistory && { navCreditHistory: d.navCreditHistory }), config, configHash: hash, engine: config.engine, targets, policy, journal, readFresh, actions: d.actions, alerter: d.alerter, log, faults: d.faults, now, sleep,
+  const engine = createEngine({ navCreditAccount: d.navCreditAccount, ...(d.navCreditHistory && { navCreditHistory: d.navCreditHistory }), config, configHash: hash, engine: config.engine, targets, policy, journal, readFresh, actions: d.actions, alerter: d.alerter, log, faults: d.faults, now, sleep,
     ...(d.groupAdmission && { groupAdmission: d.groupAdmission }), ...(d.enterOperation && { enterOperation: d.enterOperation }) });
   return { engine, readFresh, hooks, policy, configHash: hash };
 }
@@ -351,10 +352,11 @@ export async function engineVenue(ctx: Context, v: Venue, o: EngineVenueOptions)
   const readRaw = createReadFresh({ market, base: reads, hl, bridge, now, sleep, ...(o.observeSnapshot && { observe: o.observeSnapshot }) });
   const faults = o.faults ?? loadFaults(process.env, process.argv, episodeEntries(journal));
   const alerter = o.alerter ?? createAlerter(ctx.log, v.live ? telegramFromEnv(ctx.env) : undefined);
-  const navCreditHistory = v.live && v.chain.route.network === "mainnet" && v.chain.route.chain === "base" &&
+  const navCreditAccount = v.live && v.chain.route.network === "mainnet" && v.chain.route.chain === "base" &&
     identity?.network === "mainnet" && identity.account.toLowerCase() === v.user.toLowerCase()
-    ? readNavHistory(process.env.LFA_PILOT_NAV_CREDITS, process.env.LFA_PILOT_NAV_SHA256, v.user) : undefined;
-  const c = composeEngine({ ...(navCreditHistory && { navCreditHistory }), config, targets, journal, readFresh: readRaw, actions, bridge, alerter, log, faults, now, sleep,
+    ? v.user.toLowerCase() : undefined;
+  const navCreditHistory = navCreditAccount ? readNavHistory(process.env.LFA_PILOT_NAV_CREDITS, process.env.LFA_PILOT_NAV_SHA256, navCreditAccount) : undefined;
+  const c = composeEngine({ navCreditAccount, ...(navCreditHistory && { navCreditHistory }), config, targets, journal, readFresh: readRaw, actions, bridge, alerter, log, faults, now, sleep,
     ...(o.groupAdmission && { groupAdmission: o.groupAdmission }), ...(o.enterOperation && { enterOperation: o.enterOperation }) });
   const mode = v.live ? "live" : v.chain.route.network === "testnet-float" ? "testnet" : "fork";
   return { venue: v, mode, config, configHash: c.configHash, market, targets, policy: c.policy, journal, nonces, lane, hl, bridge, reads, actions, readRaw, readFresh: c.readFresh, faults, engine: c.engine, hooks: c.hooks };

@@ -26,6 +26,19 @@ export interface JournalEntry {
   data: Record<string, unknown>;
 }
 
+/** Fold an already validated journal prefix in first-seen action order. */
+export function foldJournalActions(entries: readonly JournalEntry[], kind?: string): JournalAction[] {
+  const byId = new Map<string, JournalEntry[]>();
+  const ofKind = new Set<string>();
+  for (const e of entries) {
+    const steps = byId.get(e.id);
+    if (steps) steps.push(e);
+    else byId.set(e.id, [e]);
+    if (!kind || e.kind === kind) ofKind.add(e.id);
+  }
+  return [...ofKind].map((id) => folded(id, byId.get(id)!));
+}
+
 /** An action folded from its steps: `data` merges every step's data, later steps winning. */
 export interface JournalAction {
   id: string;
@@ -247,15 +260,7 @@ export class Journal {
 
   /** Every action, oldest first, optionally of one kind: one pass over the journal (an engine tick asks often). */
   actions(kind?: string): JournalAction[] {
-    const byId = new Map<string, JournalEntry[]>();
-    const ofKind = new Set<string>();
-    for (const e of this.entries) {
-      const steps = byId.get(e.id);
-      if (steps) steps.push(e);
-      else byId.set(e.id, [e]);
-      if (!kind || e.kind === kind) ofKind.add(e.id);
-    }
-    return [...ofKind].map((id) => folded(id, byId.get(id)!));
+    return foldJournalActions(this.entries, kind);
   }
 
   /** Actions that have not ended: what a restart must reconcile. */

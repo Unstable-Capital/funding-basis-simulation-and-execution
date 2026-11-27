@@ -1,5 +1,5 @@
 import { formatTransactionReceipt, type RpcTransactionReceipt } from "viem";
-import { boundedEvidencePost } from "../execution-gaps/io.ts";
+import { boundedEvidenceJson, boundedEvidencePost } from "../execution-gaps/io.ts";
 import type { CreditHistoryReads } from "./collect.ts";
 
 /** Validate every actual endpoint; the receipt and canonical height lookup must be served by that same endpoint. */
@@ -19,17 +19,20 @@ export function historicalDestinationReads(endpoints: Record<8453 | 999, string[
       if (signal.aborted) break;
       try {
         if (!qualified.has(key)) {
-          const check = rpc(url, "eth_chainId", [], signal).then(v => BigInt(String(v)) === BigInt(chain)).catch(() => false);
+          const check = rpc(url, "eth_chainId", [], signal).then(v => BigInt(String(v)) === BigInt(chain));
+          void check.catch(() => { qualified.delete(key); });
           qualified.set(key, check);
         }
         if (!await qualified.get(key)) continue;
         const receipt = await rpc(url, "eth_getTransactionReceipt", [hash], signal) as RpcTransactionReceipt;
         if (chain === 8453 && !finalized.has(key)) {
-          finalized.set(key, rpc(url, "eth_getBlockByNumber", ["finalized", false], signal).then(value => {
+          const headRead = rpc(url, "eth_getBlockByNumber", ["finalized", false], signal).then(value => {
             const head = value as { number: string; hash: string };
             if (!/^0x[0-9a-f]{64}$/.test(head.hash)) throw new Error("unavailable finalized block");
             return { number: Number(BigInt(head.number)), hash: head.hash };
-          }));
+          });
+          finalized.set(key, headRead);
+          void headRead.catch(() => { finalized.delete(key); });
         }
         const floor = await finalized.get(key);
         if (floor && BigInt(floor.number) < BigInt(receipt.blockNumber)) continue;
@@ -42,5 +45,18 @@ export function historicalDestinationReads(endpoints: Record<8453 | 999, string[
       } catch { /* Retry the complete pair on a different chain-qualified endpoint within the existing budget. */ }
     }
     throw new Error("canonical receipt unavailable");
+  };
+}
+
+export function publicNavCreditReads(endpoints: Record<8453 | 999, string[]>): CreditHistoryReads {
+  return {
+    destination: historicalDestinationReads(endpoints),
+    async iris(domain, sourceTx, signal) {
+      return boundedEvidenceJson(await fetch(`https://iris-api.circle.com/v2/messages/${domain}?transactionHash=${sourceTx}`,
+        { signal: AbortSignal.any([signal, AbortSignal.timeout(4500)]), redirect: "error" }));
+    },
+    ledger(owner, startTime, endTime, signal) {
+      return boundedEvidencePost("https://api.hyperliquid.xyz/info", { type: "userNonFundingLedgerUpdates", user: owner, startTime, endTime }, AbortSignal.any([signal, AbortSignal.timeout(4500)]));
+    },
   };
 }

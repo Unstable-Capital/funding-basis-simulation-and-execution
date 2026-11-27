@@ -18,6 +18,13 @@ const artifact = z.object({ kind: z.literal("lfa-historical-nav-credits.v3"), ac
 export type HistoricalNavCredits = z.infer<typeof artifact>;
 export const navRowsHash = (a: JournalAction) => createHash("sha256").update(JSON.stringify(a.steps)).digest("hex");
 
+/** Commit to the complete bridge inventory seen before a fresh NAV read. A changed row changes the digest. */
+export function navInventoryHash(bridges: readonly JournalAction[]): string {
+  const h = createHash("sha256");
+  for (const b of bridges) h.update(navRowsHash(b));
+  return h.digest("hex");
+}
+
 export function matchesNavCredit(p: HistoricalNavCredit, a: JournalAction, owner: string, cutoff: number): boolean {
   const d = a.data;
   return a.kind === "bridge" && a.done && a.step === "arrived" && a.steps.at(-1)!.seq <= cutoff && a.id === p.bridge &&
@@ -50,8 +57,17 @@ export function readNavHistory(path: string | undefined, sha: string | undefined
       if (readSync(fd, bytes, 0, bytes.length, 0) !== bytes.length || fstatSync(fd).size !== bytes.length) return;
     } finally { closeSync(fd); }
     if (createHash("sha256").update(bytes).digest("hex") !== sha) return;
-    const h = artifact.parse(JSON.parse(bytes.toString()));
-    if (h.account !== account.toLowerCase() || h.credits.length > h.examined || h.reused > h.credits.length || h.checked > 128 || h.unprovedEligible > h.examined - h.credits.length || uniqueCredits(h.credits).length !== h.credits.length) return;
-    return h;
+    return parseNavHistory(JSON.parse(bytes.toString()), account);
   } catch { return; }
+}
+
+export function parseNavHistory(value: unknown, account: string): HistoricalNavCredits | undefined {
+  const parsed = artifact.safeParse(value);
+  if (!parsed.success) return;
+  const h = parsed.data;
+  if (h.account !== account.toLowerCase() || h.credits.length > h.examined || h.reused > h.credits.length || h.checked > 128 ||
+    h.unprovedEligible > h.examined - h.credits.length || uniqueCredits(h.credits).length !== h.credits.length) return;
+  const ambiguous = new Set(h.ambiguousRows);
+  if (h.credits.some(p => ambiguous.has(p.rowsSha256))) return;
+  return h;
 }

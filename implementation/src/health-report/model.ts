@@ -47,7 +47,7 @@ export interface Sample {
   lendingTarget?: number; perpTarget?: number; lendingEmergency?: number; perpEmergency?: number;
   netDeltaCoins?: number; netDeltaUsd?: number; toleranceUsd?: number;
   lendingEquityUsd?: number; lendingTargetEquityUsd?: number; allocationGapUsd?: number;
-  baseBlock?: number; sourceAtMs?: number; borrowAprContinuous?: number; fundingRateHourly?: number;
+  baseBlock?: number; hlAccountAtMs?: number; sourceAtMs?: number; borrowAprContinuous?: number; fundingRateHourly?: number;
   strategyNav?: StrategyNav;
 }
 const OPERATIONS = ["resizeLong", "resizeShort", "borrow", "repay", "bridge", "addMargin", "removeMargin"] as const;
@@ -144,7 +144,7 @@ export function sampleOf(row: Row): Sample | undefined {
   const nav = strategyNavSchema.safeParse(row.strategyNav);
   return {
     atMs, eventSeq: number(row.eventSeq), processRunId: label(row.processRunId), episode: label(row.episode), configHash: label(row.configHash),
-    ...(nav.success && { strategyNav: nav.data }),
+    ...(nav.success && { strategyNav: nav.data }), hlAccountAtMs: number(row.hlAccountAtMs),
     readable: row.status !== "unavailable" && row.status !== "partial" && !baseDown && !hlDown && Q !== undefined && S !== undefined && mark !== undefined,
     baseDown, hlDown, collateral: Q, suppliedCollateral: rawQ, countedCollateral: countedQ, short: S, debtUsd: debt, mark, oracle: number(p.oracle), ratio, lotCoins: number(p.lot),
     walletUsd: number(row.countedWalletUsd) ?? number(p.wallet), marginUsd: number(p.margin), freeMarginUsd: number(p.freeMargin), inFlight: typeof p.inFlight === "boolean" ? p.inFlight : undefined,
