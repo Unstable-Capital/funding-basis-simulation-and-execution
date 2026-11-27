@@ -6,24 +6,31 @@ import type { EngineSnapshot } from "../engine/types.ts";
 export const NAV_BASIS = "marked-lending-wallet-stables-entire-perp-equity-free-spot-ex-native-v1";
 export const NAV_MAX_READ_AGE_MS = 30_000;
 const finite = z.number().finite();
+const measuredComponents = z.object({ collateralUsd: finite.nonnegative(), debtUsd: finite.nonnegative(), walletStablesUsd: finite.nonnegative(), perpEquityUsd: finite, freeSpotUsdc: finite.nonnegative() }).strict();
 export const strategyNavSchema = z.object({
   schemaVersion: z.literal(1), basis: z.literal(NAV_BASIS), observationScopeId: z.uuid(),
   status: z.enum(["observed", "unavailable"]), usd: finite.nullable(),
   reason: z.enum(["active-or-unresolved", "venue-unavailable", "in-flight", "bridge-credit-unverified", "unsupported-account", "invalid-clock", "stale-read", "invalid-balances"]).nullable(),
   abstraction: z.enum(["default", "disabled", "unifiedAccount"]).nullable(),
   readWindow: z.object({ startedAtMs: finite.nullable(), completedAtMs: finite.nullable(), elapsedMs: finite.nullable(), observedAtMs: finite.nullable(), maxAgeMs: z.literal(NAV_MAX_READ_AGE_MS) }).strict(),
-  components: z.object({ collateralUsd: finite.nonnegative(), debtUsd: finite.nonnegative(), walletStablesUsd: finite.nonnegative(), perpEquityUsd: finite, freeSpotUsdc: finite.nonnegative() }).strict().optional(),
+  components: measuredComponents.optional(),
+  /** Measured inputs held back solely for destination-credit verification. The live value stays null. */
+  deferred: z.object({ account: z.string().regex(/^0x[0-9a-f]{40}$/), throughSeq: z.number().int().positive().safe(),
+    inventorySha256: z.string().regex(/^[0-9a-f]{64}$/), components: measuredComponents }).strict().optional(),
 }).strict().superRefine((v, ctx) => {
   const observed = v.status === "observed";
   if (observed !== (v.usd !== null && v.reason === null && v.abstraction !== null && v.components !== undefined) ||
     (!observed && (v.usd !== null || v.reason === null || v.components !== undefined))) {
     ctx.addIssue({ code: "custom", message: "inconsistent NAV status" }); return;
   }
-  if (observed) {
+  if (v.deferred && (observed || v.reason !== "bridge-credit-unverified" || v.abstraction === null))
+    ctx.addIssue({ code: "custom", message: "invalid deferred NAV evidence" });
+  if (observed || v.deferred) {
     const w = v.readWindow, c = v.components!;
     if ([w.startedAtMs, w.completedAtMs, w.elapsedMs, w.observedAtMs].some(x => x === null || x < 0) ||
       w.completedAtMs! < w.startedAtMs! || w.observedAtMs! < w.completedAtMs! || w.elapsedMs! > w.maxAgeMs || w.observedAtMs! - w.startedAtMs! > w.maxAgeMs)
       ctx.addIssue({ code: "custom", message: "invalid observed read window" });
+    if (!observed) return;
     const sum = c.collateralUsd - c.debtUsd + c.walletStablesUsd + c.perpEquityUsd + c.freeSpotUsdc;
     if (!Number.isFinite(sum) || Math.abs(sum - v.usd!) > 1e-8 * Math.max(1, Math.abs(sum))) ctx.addIssue({ code: "custom", message: "inconsistent NAV components" });
   }

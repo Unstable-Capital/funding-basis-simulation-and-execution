@@ -7,7 +7,7 @@ import type { JournalAction, JournalEntry } from "../state/journal.ts";
 import { transfersIn } from "./arrivals.ts";
 import { EPISODE_KIND, parseEpisodeStep, type ActionKey, type EngineSnapshot, type LegState, type PriceStamp } from "./types.ts";
 
-import { matchesNavCredit, type HistoricalNavCredit, type HistoricalNavCredits } from "./nav-credit-history.ts";
+import { matchesNavCredit, navInventoryHash, type HistoricalNavCredit, type HistoricalNavCredits } from "./nav-credit-history.ts";
 
 const FIELDS = { toHyperCore: ["freeMargin", "rawMargin", "short"], fromHyperCore: ["wallet", "collateral", "debt"] } as const;
 type Worth = { cash: number; other: number; size: number; borrowShares?: string; collateral?: number; walletCollateral?: number };
@@ -52,7 +52,7 @@ const lowerBound = (rows: readonly JournalEntry[], seq: number): number => {
 };
 
 export class NavCreditVisibility {
-  constructor(private readonly decimals: { collateral: number; loan: number } = { collateral: 8, loan: 6 }, private readonly historical?: HistoricalNavCredits) {
+  constructor(private readonly decimals: { collateral: number; loan: number } = { collateral: 8, loan: 6 }, private readonly historical?: HistoricalNavCredits, private readonly account = historical?.account) {
     this.byBridge = new Map(historical?.credits.map(p => [p.bridge, p]));
   }
   private readonly byBridge: ReadonlyMap<string, HistoricalNavCredit>;
@@ -61,6 +61,11 @@ export class NavCreditVisibility {
   private readonly shown = new Set<string>();
   private lastSeq = -1;
   private lastInventory = "";
+  private inventoryHash?: string;
+
+  recoveryAnchor() {
+    if (this.inventoryHash && this.account) return { account: this.account, throughSeq: this.lastSeq, inventorySha256: this.inventoryHash };
+  }
   private blocked = true;
   private pending: Pending[] = [];
 
@@ -72,6 +77,9 @@ export class NavCreditVisibility {
       const inventory = JSON.stringify(bridgeActions.map(a => [a.id, a.step, a.done, a.data.chain, a.data.route, a.data.network, a.data.recipient, a.data.direction, a.data.amount, a.data.fee, a.data.sourceTx, a.data.destinationTx, a.data.messageNonce, a.data.feeExecuted, a.data.sourceMoved, a.data.hlNonce, a.steps[0]?.seq, a.steps.at(-1)?.seq]));
       if (seq === this.lastSeq && inventory === this.lastInventory) return;
       this.lastSeq = seq;
+      if (inventory !== this.lastInventory && this.account) {
+        this.inventoryHash = bridgeActions.length && bridgeActions.every(a => a.done) ? navInventoryHash(bridgeActions) : undefined;
+      }
       this.lastInventory = inventory;
       this.pending = [];
       this.baseFloor = 0; this.coreFloor = 0;
@@ -149,7 +157,7 @@ export class NavCreditVisibility {
       }
       if (transfers.some(x => x.t.direction !== "toHyperCore" && x.t.direction !== "fromHyperCore")) this.blocked = true;
     } catch {
-      this.blocked = true; this.pending = []; this.lastSeq = -1;
+      this.blocked = true; this.pending = []; this.inventoryHash = undefined; this.lastSeq = -1;
     }
   }
 

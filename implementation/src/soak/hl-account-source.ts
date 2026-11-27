@@ -37,7 +37,7 @@ function accountReading(facts: HlAccountFacts, p: { coin: string; asset: number;
   return { at: started, acquisition,
     market: { coin: p.coin, asset: p.asset, szDecimals: p.szDecimals, maxLeverage: facts.asset.maxLeverage,
       mid: Number(facts.context.midPx ?? facts.context.markPx), mark: Number(facts.context.markPx), fundingRateHourly: Number(facts.context.funding) },
-    state: { leverage: { type: setting.type, value: setting.value }, position: x ? { size: Number(x.szi), entryPrice: Number(x.entryPx),
+    state: { clearinghouseUtcMs: facts.initial.time, leverage: { type: setting.type, value: setting.value }, position: x ? { size: Number(x.szi), entryPrice: Number(x.entryPx),
       rawMargin: x.leverage.type === "isolated" ? Number(x.leverage.rawUsd) : Number(x.marginUsed), margin: Number(x.marginUsed), liquidationPrice: x.liquidationPx === null ? null : Number(x.liquidationPx) } : null,
       account: { abstraction: facts.abstraction, perpEquity: Number(facts.initial.marginSummary.accountValue), withdrawable: Number(facts.initial.withdrawable), spotUsdc: freeSpot,
         positions: x ? [{ coin: x.coin, size: Number(x.szi), entryPrice: Number(x.entryPx), liquidationPrice: x.liquidationPx === null ? null : Number(x.liquidationPx),
@@ -62,7 +62,11 @@ export function validateRetainedHlAccount(o: HlAccountObservation, p: Readonly<H
   check(start <= end && end < until && until === start + BigInt(o.notAfterUtcMs - o.startedAtUtcMs) * 1000000n);
   const acquisition = { clockId: o.sourceId, startedAtUtcMs: o.startedAtUtcMs, completedAtUtcMs: o.completedAtUtcMs,
     startedAtMonotonicNs: o.startedAtMonotonicNs, completedAtMonotonicNs: o.completedAtMonotonicNs };
-  check(configHash(o.reading) === configHash(accountReading(facts, p, o.startedAtUtcMs, acquisition)));
+  const expected = accountReading(facts, p, o.startedAtUtcMs, acquisition);
+  // Earlier v1 observations hashed the original account projection without its venue timestamp.
+  // Validate their exact original representation. Never add a timestamp to legacy evidence.
+  if (!Object.hasOwn(o.reading.state, "clearinghouseUtcMs")) delete expected.state.clearinghouseUtcMs;
+  check(configHash(o.reading) === configHash(expected));
 }
 const check = (x: unknown): void => { if (!x) throw Error("hl-source:observation-unavailable"); };
 const freeze = <T>(x: T): T => { if (x && typeof x === "object") { Object.values(x).forEach(freeze); Object.freeze(x); } return x; };

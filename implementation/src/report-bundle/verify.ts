@@ -1,4 +1,7 @@
 /** Integrity check, not a proof of truthful providers, finality or safe trading. */
+import { foldJournalActions, type JournalEntry } from "../state/journal.ts";
+import { parseNavHistory } from "../engine/nav-credit-history.ts";
+import type { NavRecoveryProof } from "../health-report/nav-recovery.ts";
 import { join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { boundedRows, capture, jsonBytes, sha256, type SavedFile } from "./files.ts";
@@ -16,7 +19,7 @@ export function verifyBundle(path: string) {
   const files = new Map<string, SavedFile>(), contents = new Map<string, Buffer>();
   let logBytes = 0, logCount = 0, gapBytes = 0, healthBytes = 0;
   for (const file of manifest.files) {
-    check(typeof file.name === "string" && /^(?:request\.json|inventory\.json|journal\.ndjson|telemetry-\d{1,2}\.ndjson|run-evidence\.json|execution-gaps\.(?:json|md)|health-report\.(?:json|md))$/.test(file.name) && !files.has(file.name) && Number.isSafeInteger(file.bytes) && file.bytes >= 0 && file.bytes <= 128 << 20 && /^[a-f0-9]{64}$/.test(file.sha256));
+    check(typeof file.name === "string" && /^(?:request\.json|inventory\.json|journal\.ndjson|telemetry-\d{1,2}\.ndjson|nav-credit-history\.json|run-evidence\.json|execution-gaps\.(?:json|md)|health-report\.(?:json|md))$/.test(file.name) && !files.has(file.name) && Number.isSafeInteger(file.bytes) && file.bytes >= 0 && file.bytes <= 128 << 20 && /^[a-f0-9]{64}$/.test(file.sha256));
     if (file.name.startsWith("telemetry-")) { logBytes += file.bytes; logCount++; check(logBytes <= 512 << 20 && logCount <= 40); }
     else if (file.name.startsWith("health-report.")) { healthBytes += file.bytes; check(healthBytes <= 64 << 20); }
     else if (file.name.startsWith("execution-gaps.")) { gapBytes += file.bytes; check(gapBytes <= 8 << 20); }
@@ -68,7 +71,15 @@ export function verifyBundle(path: string) {
     if (reports["health-report.json"]) {
       let remaining = 500_000;
       const logs = [...files.keys()].filter(n => n.startsWith("telemetry-")).map(name => { const result = input(name, remaining); remaining -= result.rows.length; return result; });
-      const replay = buildHealthReport({ journal, logs, window: manifest.window, economics: reports["run-evidence.json"], executionGaps: reports["execution-gaps.json"] });
+      let navRecovery: NavRecoveryProof | undefined;
+      if (files.has("nav-credit-history.json")) {
+        const history = parseNavHistory(parsed("nav-credit-history.json"), manifest.account);
+        check(history && manifest.network === "mainnet" && manifest.account === manifest.evmAccount && history.throughSeq === manifest.checkpoint.throughSeq);
+        navRecovery = { history: history!, actions: foldJournalActions(journal.rows as unknown as JournalEntry[]) };
+      }
+      const replay = buildHealthReport({ journal, logs, navRecovery, window: manifest.window, economics: reports["run-evidence.json"], executionGaps: reports["execution-gaps.json"] });
+      const supplemental = reports["health-report.json"].strategyNav?.supplemental;
+      if (supplemental !== undefined || navRecovery) check(isDeepStrictEqual(supplemental, replay.strategyNav.supplemental));
       if (replay.summary.verdict === "attention" || manifest.issues.length || manifest.collectors.economics.status !== "complete" || manifest.collectors.gaps.status !== "complete") check(manifest.collectors.health.status === "partial");
     }
   }

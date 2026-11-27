@@ -1,4 +1,9 @@
 /** One keyless evidence workflow; no execution, wallet, configuration loader or writer ownership. */
+import type { Address } from "viem";
+import { collectHistoricalNavCredits, type CreditHistoryReads } from "../nav-credit-history/collect.ts";
+import { readNavHistory } from "../engine/nav-credit-history.ts";
+import type { NavRecoveryProof } from "../health-report/nav-recovery.ts";
+import { foldJournalActions, type JournalEntry } from "../state/journal.ts";
 import { randomUUID } from "node:crypto";
 import { collectRunEvidence, type ReadSources as EconomicSources } from "../run-evidence/collect.ts";
 import { runSnapshot, LIMITS as ECON_LIMITS, type Network } from "../run-evidence/model.ts";
@@ -12,17 +17,19 @@ import { freezeInputs, type Checkpoint } from "./checkpoint.ts";
 
 export interface BundleOptions {
   journal: string; logs: string; output: string; account: string; evmAccount: string; network: Network; window: Window;
+  navCache?: string; navCacheSha256?: string;
   collectorMs?: number; build?: string; supervisorMs?: number;
   /** Aggregate logical file-byte ceiling, including failed temporary publications. */
   maxBytes?: number;
 }
-export interface Sources { economics: EconomicSources; gaps: GapSources }
+export interface Sources { economics: EconomicSources; gaps: GapSources; nav?: CreditHistoryReads }
 type Status = { status: "complete" | "partial" | "failed" | "skipped"; reason?: string; elapsedMs: number; requests?: number; decodedResponseBytes?: number; files: SavedFile[] };
 /** No arbitrary strings enter public artifacts. All source errors are mapped at their phase boundary. */
 export async function generateBundle(o: BundleOptions, sources: Sources) {
   o = Object.freeze({ journal: o.journal, logs: o.logs, output: o.output, account: o.account, evmAccount: o.evmAccount, network: o.network,
+    navCache: o.navCache, navCacheSha256: o.navCacheSha256,
     window: Object.freeze({ since: o.window.since, until: o.window.until }), collectorMs: o.collectorMs, build: o.build, supervisorMs: o.supervisorMs, maxBytes: o.maxBytes });
-  const now = Date.now(), totalMs = o.collectorMs ?? 120_000;
+  const started = performance.now(), now = Date.now(), totalMs = o.collectorMs ?? 120_000;
   if (![o.account, o.evmAccount].every(x => /^0x[a-f0-9]{40}$/i.test(x)) || !["mainnet", "testnet"].includes(o.network) ||
     !Number.isSafeInteger(o.window.since) || !Number.isSafeInteger(o.window.until) || o.window.since < 0 || o.window.until < o.window.since || o.window.until > now || o.window.until - o.window.since > ECON_LIMITS.windowMs ||
     !Number.isSafeInteger(totalMs) || totalMs < 1 || totalMs > 120_000 || o.supervisorMs !== undefined && (!Number.isSafeInteger(o.supervisorMs) || o.supervisorMs < 1 || o.supervisorMs > 300_000) ||
@@ -65,10 +72,25 @@ export async function generateBundle(o: BundleOptions, sources: Sources) {
         gapReport = report; files.push(saved, md);
         gaps = { status: report.summary.unresolvedActions || report.summary.budgetExhausted ? "partial" : "complete", ...(report.summary.unresolvedActions || report.summary.budgetExhausted ? { reason: report.summary.budgetExhausted ? "collection_budget_exhausted" : "evidence_unresolved" } : {}), elapsedMs: performance.now() - start, requests: report.summary.requests, files: [saved, md] };
       } catch { gaps = { status: "failed", reason: "gap_collection_failed", elapsedMs: performance.now() - start, files: [] }; }
+      let navRecovery: NavRecoveryProof | undefined;
+      // Spend only the remaining worker allowance, reserving time for the health report and durable manifest.
+      const remaining = Math.floor((o.supervisorMs ?? 300_000) - (performance.now() - started) - 15_000);
+      if (sources.nav && identity.network === "mainnet" && identity.account === identity.evmAccount &&
+          remaining > 0 && c.logs.some(l => l.rows.some(r => r.event === "telemetry.snapshot" &&
+            (r.strategyNav as { deferred?: unknown } | undefined)?.deferred))) {
+        try {
+          const actions = foldJournalActions(c.journal.rows as unknown as JournalEntry[]);
+          const previous = readNavHistory(o.navCache, o.navCacheSha256, identity.account);
+          const history = await collectHistoricalNavCredits(actions, identity.account as Address, sources.nav,
+            AbortSignal.timeout(Math.min(totalMs, remaining, 45_000)), previous);
+          files.push(output.write("nav-credit-history.json", jsonBytes(history), 8 << 20));
+          navRecovery = { actions, history };
+        } catch { issues.push("nav_credit_recovery_unavailable"); }
+      }
       start = performance.now();
       try {
         const provenance = (s: Status) => { const f = s.files[0]; return f && { sha256: f.sha256, bytes: f.bytes, basis: "file-bytes" as const }; };
-        const report = buildHealthReport({ journal: c.journal, logs: c.logs, window: o.window, generatedAt: now, economics: economicReport, executionGaps: gapReport, evidenceProvenance: { economics: provenance(economics), executionGaps: provenance(gaps) } });
+        const report = buildHealthReport({ journal: c.journal, logs: c.logs, window: o.window, generatedAt: now, navRecovery, economics: economicReport, executionGaps: gapReport, evidenceProvenance: { economics: provenance(economics), executionGaps: provenance(gaps) } });
         for (const issue of [...new Set(issues)]) report.findings.push({ severity: "attention", code: `bundle_${issue}`, message: "Bundle capture is incomplete or qualified; inspect manifest.json." });
         for (const [name, s] of Object.entries({ economics, gaps })) if (s.status !== "complete") report.findings.push({ severity: "attention", code: `bundle_${name}_${s.status}`, message: "Required evidence collection is incomplete; inspect manifest.json." });
         if (report.findings.some(f => f.severity === "attention")) report.summary.verdict = "attention";

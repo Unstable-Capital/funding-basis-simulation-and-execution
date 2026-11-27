@@ -848,6 +848,7 @@ export interface EngineDeps {
   engine: EngineConfig;
   targets: Targets;
   policy: Policy;
+  navCreditAccount?: string;
   navCreditHistory?: import("./nav-credit-history.ts").HistoricalNavCredits;
   /** The process's one writer, shared with the bridge. */
   journal: Journal;
