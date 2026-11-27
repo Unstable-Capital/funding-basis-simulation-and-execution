@@ -128,7 +128,7 @@ export type Step =
   | { kind: "bridge"; direction: Direction; usd: number }
   | { kind: "resizeShort"; size: number }
   /** Isolated margin: free perps USDC onto the short (add), or off it (remove). */
-  | { kind: "addMargin"; usd: number }
+  | { kind: "addMargin"; usd: number; restoreGrowthRelease?: true }
   | { kind: "removeMargin"; usd: number };
 
 export interface Plan {

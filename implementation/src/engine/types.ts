@@ -78,7 +78,7 @@ export const stepSchema = z.discriminatedUnion("kind", [
   z.strictObject({ kind: z.literal("repay"), usd: amount }),
   z.strictObject({ kind: z.literal("bridge"), direction, usd: amount }),
   z.strictObject({ kind: z.literal("resizeShort"), size: amount }),
-  z.strictObject({ kind: z.literal("addMargin"), usd: amount }),
+  z.strictObject({ kind: z.literal("addMargin"), usd: amount, restoreGrowthRelease: z.literal(true).optional() }),
   z.strictObject({ kind: z.literal("removeMargin"), usd: amount }),
 ]);
 type _StepIsJournaled = Assert<Same<z.infer<typeof stepSchema>, Step>>;
