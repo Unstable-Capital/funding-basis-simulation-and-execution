@@ -315,6 +315,7 @@ export function assertOrder(trail: readonly TrailEntry[], episodes: readonly Epi
     const original = es[0]?.data.plan as EpisodePlan | undefined;
     let plan = { kind: original?.kind ?? ep.planKind, base: 0, size: original?.steps.length ?? 0, prefunded: !!original && prefundedShortIndex(original) >= 0 };
     const completed = new Set<number>();
+    const serialIntents = new Map<number, { count: number; unsettled: Set<number> }>();
     let openBase = new Set<string>();
     let seenHl = false;
     for (const e of es) {
@@ -326,11 +327,19 @@ export function assertOrder(trail: readonly TrailEntry[], episodes: readonly Epi
         continue;
       }
       if (e.index === undefined) continue;
-      if (e.phase === "done") completed.add(e.index);
+      if (plan.prefunded && e.phase === "settled" && (e.data.status === "applied" || e.data.status === "none"))
+        serialIntents.get(e.index)?.unsettled.delete(Number(e.data.intent));
+      if (e.phase === "done") {
+        if (plan.prefunded && serialIntents.get(e.index)?.unsettled.size)
+          problems.push(`${ep.id} step ${e.index}: prefunded growth completed before its intents settled`);
+        completed.add(e.index);
+      }
       if (e.phase === "intent") {
         const i = e.data as StepIntent;
         const kind = i.target.kind;
         if (plan.prefunded) {
+          const keys = serialIntents.get(e.index) ?? { count: 0, unsettled: new Set<number>() };
+          keys.unsettled.add(keys.count++); serialIntents.set(e.index, keys);
           checked++;
           for (let prior = plan.base; prior < e.index; prior++)
             if (!completed.has(prior)) problems.push(`${ep.id} step ${e.index} (${kind}): prefunded growth acted before step ${prior} completed`);

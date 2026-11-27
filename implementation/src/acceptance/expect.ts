@@ -21,10 +21,11 @@ import type { Config } from "../config/schema.ts";
 import { pendingArrival } from "../engine/arrivals.ts";
 import { EpisodeLog, NO_STAGED } from "../engine/episode.ts";
 import { none, planEmergency, planFlat, planGoal, planHedge, plansArrival, type GoalContext } from "../engine/goals.ts";
-import { handoverOf, imageDone, unhedged } from "../engine/safe.ts";
+import { handoverOf, imageDone, onLots, unhedged } from "../engine/safe.ts";
 import type { EngineSnapshot, EpisodePlan, Goal } from "../engine/types.ts";
 import { withStaged } from "../exec/snapshot.ts";
-import { countedWallet, equity, MIN_IDLE_USD, prefundedShortIndex, type Policy, type PolicyState, type Step } from "../rebalance/policy.ts";
+import { ADVERSE_MOVE, countedWallet, equity, growthMarginFloor, matchedIsolatedGrowth, MIN_IDLE_USD, MIN_MARGIN_MOVE_USD, prefundedShortIndex, shortGrowthReservationUnit, type Policy, type PolicyState, type Step } from "../rebalance/policy.ts";
+import { orderable, removalFloor } from "../perp/venue.ts";
 import type { Journal } from "../state/journal.ts";
 import { planStartup } from "../startup/plan.ts";
 import type { Targets } from "../strategy/targets.ts";
@@ -51,6 +52,8 @@ export interface ExpectedPlan {
   /** A cash-releasing long reduction has its own order: matching short first, transfer second. */
   withKeptReduction?: StepPattern[];
   withPrefundedGrowth?: StepPattern[];
+  /** This stage may grow both legs on its own cash after releasing isolated margin first. */
+  localMarginRelease?: boolean;
   transfer: TransferBasis;
   /**
    * Its transfer to Hyperliquid is staged on the chain by exactly one step, of the transfer's planned amount: a borrow,
@@ -179,8 +182,30 @@ const stagedBy = (s: Step): number | undefined => (s.kind === "borrow" ? s.usd :
  */
 export const stepLabels = (steps: readonly Step[]): string[] => steps.map((s) => (s.kind === "resizeLong" && (s.keep ?? 0) > 0 ? `resizeLong(keeps ≤ ${s.keep!.toFixed(2)})` : s.kind));
 
+type FreshGrowth = { snapshot: EngineSnapshot; policy: Policy };
+/** Validate the new ordering against observed positions, book, available margin and the matched target. */
+function qualifiedLocalGrowth(plan: Pick<EpisodePlan, "kind" | "steps">, fresh?: FreshGrowth): boolean {
+  if (!fresh || fresh.policy.rules !== "live" || fresh.snapshot.down.base !== undefined || fresh.snapshot.down.hl !== undefined) return false;
+  const s = fresh.snapshot.policy, p = fresh.policy;
+  if (!matchedIsolatedGrowth(s) || plan.kind !== "recentre") return false;
+  const wallet = countedWallet(s, p.maxEquityUsd), repay = Math.min(wallet, s.debt);
+  const first = plan.steps[0];
+  if (wallet > MIN_IDLE_USD && repay > 0 ? first?.kind !== "repay" || Math.abs(first.usd - repay) > 1e-6 : first?.kind === "repay") return false;
+  const steps = first?.kind === "repay" ? plan.steps.slice(1) : plan.steps;
+  const [release, long, sell] = steps;
+  if (steps.length !== 3 || release?.kind !== "removeMargin" || long?.kind !== "resizeLong" || sell?.kind !== "resizeShort" ||
+      !(long.collateral > s.collateral && sell.size > s.short) || (long.keep ?? 0) !== 0 ||
+      sell.size !== onLots(long.collateral * s.ratio, s.lot!) || !orderable(s.short, sell.size, s.mark * (1 - ADVERSE_MOVE) * (1 - p.slippageBps / 10_000), s.lot!)) return false;
+  const cost = (sell.size - s.short) * shortGrowthReservationUnit(s.mark, s.mid!, s.perpLeverage!, "plan");
+  const moved = s.mark * (1 + ADVERSE_MOVE);
+  const minimumMargin = Math.max(growthMarginFloor(s.mark, s.short, p.targets, "trigger"),
+    removalFloor(s.short * Math.max(moved, s.entryPrice!), s.perpLeverage!) + s.short * (moved - s.mark));
+  return cost > s.freeMargin && Math.abs(release.usd - Math.max(MIN_MARGIN_MOVE_USD, cost - s.freeMargin)) <= 1e-6 &&
+    s.margin - release.usd >= minimumMargin;
+}
+
 /** Assert `plan` against `expected`, its transfer by `transfer` (see the module comment). */
-export function checkPlan(expected: ExpectedPlan, plan: Pick<EpisodePlan, "kind" | "cause" | "steps">, transfer: TransferExpectation): PlanCheck {
+export function checkPlan(expected: ExpectedPlan, plan: Pick<EpisodePlan, "kind" | "cause" | "steps">, transfer: TransferExpectation, fresh?: FreshGrowth): PlanCheck {
   const problems: string[] = [];
   const kinds = plan.steps.map((s) => s.kind);
   // What stages the transfer to Hyperliquid: one step, of its planned amount (a borrow, or the shrink that keeps it: k ≤
@@ -196,15 +221,18 @@ export function checkPlan(expected: ExpectedPlan, plan: Pick<EpisodePlan, "kind"
   if (plan.kind !== expected.kind) problems.push(`kind ${plan.kind}, expected ${expected.kind}`);
   if (expected.cause !== undefined && plan.cause !== expected.cause) problems.push(`cause ${plan.cause ?? "none"}, expected ${expected.cause}`);
   const bridges = plan.steps.filter((s): s is Extract<Step, { kind: "bridge" }> => s.kind === "bridge");
+  const ordinaryLocal = withoutTransfer(expected);
+  const localPattern: StepPattern[] = expected.localMarginRelease && !bridges.length && qualifiedLocalGrowth(plan, fresh)
+    ? ["repay?", "removeMargin", "resizeLong", "resizeShort"] : ordinaryLocal;
   const excessWay: Direction = transfer.excessUsd >= 0 ? "toHyperCore" : "fromHyperCore";
   if (transfer.expect === "none") {
     if (bridges.length > 0) problems.push(`a transfer ${bridges.map((b) => b.direction).join(", ")}, expected none (${transfer.reason})`);
-    if (!matchSteps(withoutTransfer(expected), kinds)) problems.push(`steps ${kinds.join(", ") || "none"}, expected ${withoutTransfer(expected).join(", ")}`);
+    if (!matchSteps(localPattern, kinds)) problems.push(`steps ${kinds.join(", ") || "none"}, expected ${localPattern.join(", ")}`);
   } else if (transfer.expect === "either") {
     if (bridges.length > 1) problems.push(`${bridges.length} transfers, expected at most one`);
     if (bridges.some((b) => b.direction !== excessWay)) problems.push(`a transfer ${bridges[0]!.direction}, but the excess is ${excessWay} (${transfer.reason})`);
     const withIt = withTransfer(expected, excessWay, plan, keeping.length > 0);
-    if (!matchSteps(withIt, kinds) && !matchSteps(withoutTransfer(expected), kinds)) problems.push(`steps ${kinds.join(", ") || "none"}, expected ${withIt.join(", ")} or ${withoutTransfer(expected).join(", ")}`);
+    if (!matchSteps(withIt, kinds) && !matchSteps(localPattern, kinds)) problems.push(`steps ${kinds.join(", ") || "none"}, expected ${withIt.join(", ")} or ${localPattern.join(", ")}`);
   } else {
     if (bridges.length !== 1 || bridges[0]!.direction !== transfer.expect) problems.push(`transfers ${bridges.map((b) => b.direction).join(", ") || "none"}, expected one ${transfer.expect} (${transfer.reason})`);
     const withIt = withTransfer(expected, transfer.expect, plan, keeping.length > 0);
