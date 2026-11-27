@@ -210,7 +210,7 @@ export const GROWTH_FILL_ALLOWANCE = 0.001;
 export const shortGrowthUnit = (mark: number, mid: number, leverage: number) =>
   mark * (1 + ADVERSE_MOVE) / leverage + Math.max(0, mark - mid) + mark * GROWTH_FILL_ALLOWANCE;
 
-/** A paired forward grow crosses venue reads before it can sell. Budget an extra 50 bps of
+/** A prefunded grow crosses venue reads before it can sell. Budget an extra 50 bps of
  * incremental notional for a widening spread. Before submitting the long, require 10 bps still
  * free above the current sell estimate. The eventual sell uses its own fresh affordability check. */
 export function shortGrowthReservationUnit(mark: number, mid: number, leverage: number, phase: "plan" | "before-long"): number {
@@ -219,17 +219,17 @@ export function shortGrowthReservationUnit(mark: number, mid: number, leverage: 
 }
 
 /** Margin to retain on the existing short against a move before the matching growth lands. */
-export function growthEmergencyFloor(mark: number, short: number, t: Targets): number {
+export function growthMarginFloor(mark: number, short: number, t: Targets, boundary: "emergency" | "trigger"): number {
   const moved = mark * (1 + ADVERSE_MOVE);
-  return perpMarginFor(t.perp.emergency, t.maintenanceMargin) * short * moved + short * (moved - mark);
+  return perpMarginFor(t.perp[boundary], t.maintenanceMargin) * short * moved + short * (moved - mark);
 }
 
-/** A forward grow journals the long and matching short before its separate staging borrow.
- * Older bridge-first plans lack this dependency and retain their original grouping on restart. */
+/** Recognize journaled, explicitly prefunded pairs. Older long-first plans keep their original execution order. */
 export function prefundedShortIndex(plan: { kind: string; steps: readonly Step[] }): number {
   if (plan.kind !== "recentre") return -1;
   return plan.steps.findIndex((step, i, steps) => {
     if (step.kind !== "resizeShort" || steps[i - 1]?.kind !== "resizeLong") return false;
+    if (i === steps.length - 1 && steps[i - 2]?.kind === "removeMargin") return true;
     const borrow = steps[i + 1]?.kind === "addMargin" ? i + 2 : i + 1;
     const bridge = steps[borrow + 1];
     return steps[borrow]?.kind === "borrow" && bridge?.kind === "bridge" && bridge.direction === "toHyperCore";
@@ -551,6 +551,8 @@ function recentre(s0: PolicyState, p: Policy, d: { lending: number; perp: number
       // long, then settle its matching sell before borrowing or quoting/sending the transfer.
       const reserve = first?.kind === "removeMargin" ? 1 : 0;
       steps.push(...perp.steps.slice(0, reserve), ...long, ...perp.steps.slice(reserve), ...borrow, ...transfer);
+    } else if (!send && resized) {
+      steps.push(...(earlyMarginGrowth(s, p, q) ?? [...long, ...perp.steps]));
     } else {
       steps.push(...long, ...borrow, ...(buybackFirst ? [...perp.steps, ...transfer] : [...transfer, ...perp.steps]));
     }
@@ -568,7 +570,8 @@ function recentre(s0: PolicyState, p: Policy, d: { lending: number; perp: number
   if (!transferable(p, x, "fromHyperCore")) {
     // Live: nothing worth bridging, so both legs go as far towards target as each side can on its own (a relever
     // whose long grew only as far as its short could follow finishes here once the margin has landed).
-    const steps = live ? resize(s, p, capLong(notional / px, s, p)) : [];
+    const q = live ? capLong(notional / px, s, p) : down;
+    const steps = live ? earlyMarginGrowth(s, p, q) ?? resize(s, p, q) : [];
     return plan("recentre", cause, [...idle.steps, ...steps], `${why}, Hyperliquid holds the excess: ${usd(Math.max(0, x))} is too little to bridge`);
   }
   const shrink: Step[] = first ? [{ kind: "resizeLong", collateral: down }] : [];
@@ -601,6 +604,20 @@ export function planArrival(reading: PolicyState, p: Policy, direction: Directio
   if (live && !(reading.collateral > 0)) return plan("arrival", undefined, repaying, why);
   const q = capLong((equity(repaid) * t.leverage) / price(repaid), repaid, p);
   return plan("arrival", undefined, [...repaying, ...resize(repaid, p, q)], why);
+}
+
+/** For an already matched pair growing without a transfer, move a fully funded margin release
+ * out of the hedge gap only if the existing short still clears its ordinary trigger at the
+ * adverse mark. No change in either target or in fallback ordering when the full sell cannot fit. */
+function earlyMarginGrowth(s: PolicyState, p: Policy, q: number): Step[] | undefined {
+  if (p.rules !== "live" || q <= s.collateral || s.cross !== false || (s.walletCollateral ?? 0) > 0) return;
+  if ((s.perpLeverage ?? 0) <= 0 || (s.mid ?? 0) <= 0 || (s.entryPrice ?? 0) <= 0) return;
+  if (!(s.short > 0) || onGrid(s, s.collateral * s.ratio) !== s.short || !resizes(s, p, q)) return;
+  const size = onGrid(s, q * s.ratio);
+  const [release, sell] = perpSteps(s, p, size, { prefundGrowth: true }).steps;
+  if (release?.kind !== "removeMargin" || sell?.kind !== "resizeShort" || sell.size !== size ||
+      s.margin - release.usd < growthMarginFloor(s.mark, s.short, p.targets, "trigger")) return;
+  return [release, { kind: "resizeLong", collateral: q }, sell];
 }
 
 /** resize() (lines 101–117): the long to `q` tokens at the market price and the short to q × ratio, if it `resizes`. */
@@ -693,7 +710,7 @@ function isolated(s: PolicyState, p: Policy, grow = false) {
    */
   const atTrigger = (size: number) => perpMarginFor(p.targets.perp.trigger, p.targets.maintenanceMargin) * size * moved + size * (moved - s.mark);
   // Early margin release must leave room above the emergency boundary even at the adverse mark.
-  const emergencyFloor = growthEmergencyFloor(s.mark, s.short, p.targets);
+  const emergencyFloor = growthMarginFloor(s.mark, s.short, p.targets, "emergency");
   const available = s.margin - Math.max(floor(s.short), emergencyFloor);
   return { lev, floor, surplus, atTrigger, reservable: available >= MIN_MARGIN_MOVE_USD ? available : 0,
     unit: shortGrowthUnit(s.mark, s.mid ?? s.mark, lev), reservationUnit: shortGrowthReservationUnit(s.mark, s.mid ?? s.mark, lev, "plan") };

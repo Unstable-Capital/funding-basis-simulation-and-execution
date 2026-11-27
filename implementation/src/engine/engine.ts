@@ -119,7 +119,7 @@ import { engineProfiler, profilingEnabled, type EngineProfileMode, type EnginePr
 import { telemetry, telemetryClock, withTelemetry } from "../log/telemetry.ts";
 import { MIN_ORDER_USD } from "../perp/venue.ts";
 import type { Step } from "../rebalance/policy.ts";
-import { countedState, distances, equity, prefundedShortIndex, shortGrowthReservationUnit, shortGrowthUnit } from "../rebalance/policy.ts";
+import { countedState, distances, equity, growthMarginFloor, prefundedShortIndex, shortGrowthReservationUnit, shortGrowthUnit } from "../rebalance/policy.ts";
 import { lendingDistance, perpDistance } from "../strategy/targets.ts";
 import { creditBaseline, creditInFlight, ourArrivals, pendingArrival, transfersIn, type Arrival } from "./arrivals.ts";
 import { NavCreditVisibility, navBorrowShares } from "./nav-credit.ts";
@@ -1205,6 +1205,8 @@ class EpisodeEngine implements Engine {
         const short = ep.plan.steps[localShort]!;
         if (short.kind === "resizeShort" && step.kind === "resizeLong" && !stepProgress(ep.steps.find(x => x.index === index)).swapped) {
           const usd = (short.size - s.short) * shortGrowthReservationUnit(s.mark, s.mid ?? s.mark, s.perpLeverage ?? this.d.targets.perpLeverage, "before-long");
+          if (localShort === ep.plan.steps.length - 1 && s.margin < growthMarginFloor(s.mark, s.short, this.d.targets, "trigger"))
+            return { kind: "failed", rung: { level: "L1", reason: "the released short margin no longer clears its adverse-price trigger floor" } };
           if (this.snap!.down.hl || step.collateral <= s.collateral + (s.walletCollateral ?? 0) || !(usd > 0 && usd <= s.freeMargin + 1e-6))
             return { kind: "failed", rung: { level: "L1", reason: "the matching short increase is no longer funded by local free margin" } };
         }
@@ -1214,12 +1216,12 @@ class EpisodeEngine implements Engine {
           return { kind: "failed", rung: { level: "L1", reason: "the local hedge must be restored before staging or sending the transfer" } };
         if (step.kind === "resizeShort" && index === ep.planBase + localShort) {
           const snap = this.snap!;
-          if (!this.bothUp(snap)) return { kind: "held", reason: "both venues must be observable to size the pre-transfer hedge" };
+          if (!this.bothUp(snap)) return { kind: "held", reason: "both venues must be observable to size the prefunded hedge" };
           // The swap can deliver a different quantity from the plan. Match the confirmed long on the venue's lot
           // grid, within the journaled ceiling and the cash actually available at the existing isolated leverage.
           const matched = Math.min(step.size, onLots(exposure(s), snap.lot));
           if (step.size < s.short || (matched < s.short && unhedged(s, this.d.policy.maxNetDeltaRatio)))
-            return { kind: "failed", rung: { level: "L1", reason: "the pre-transfer growth would now buy back the short" } };
+            return { kind: "failed", rung: { level: "L1", reason: "the prefunded growth would now buy back the short" } };
           const unit = shortGrowthUnit(s.mark, s.mid ?? s.mark, s.perpLeverage ?? this.d.targets.perpLeverage);
           const affordable = onLots(s.short + (s.freeMargin + 1e-6) / unit, snap.lot, Math.floor);
           // A previously applied sell may already cover the confirmed long. Never buy it back in a growth step.
@@ -1461,7 +1463,9 @@ class EpisodeEngine implements Engine {
       case "removeMargin": {
         const usd = step.usd - done.usd;
         if (usd < 0.01) return undefined;
-        return (ctx) => a.ensureMargin({ rawMargin: snap.rawMargin - usd, ...(prefundedShortIndex(ep.plan) >= 0 && { reserveForGrowth: true }) }, ctx);
+        const short = prefundedShortIndex(ep.plan);
+        return (ctx) => a.ensureMargin({ rawMargin: snap.rawMargin - usd,
+          ...(short >= 0 && { reserveForGrowth: short === ep.plan.steps.length - 1 ? "trigger" : "emergency" }) }, ctx);
       }
       case "bridge": {
         let usd = step.usd;

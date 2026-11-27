@@ -63,7 +63,7 @@ import { HlSizingTrace, type HlActionSizing } from "./hl-sizing.ts";
 import type { Call, LendingMarket } from "../markets/types.ts";
 import { HlTransportError, type HlReply, type KeyedHyperliquid, type SignedSend } from "../perp/keyed.ts";
 import { limitPriceFor, lotOf, MIN_ORDER_USD, removalFloor, TAKER_FEE, wholeLots } from "../perp/venue.ts";
-import { ADVERSE_MOVE, MIN_KEEP_REPAY_USD, growthEmergencyFloor, shortGrowthUnit } from "../rebalance/policy.ts";
+import { ADVERSE_MOVE, MIN_KEEP_REPAY_USD, growthMarginFloor, shortGrowthUnit } from "../rebalance/policy.ts";
 import type { Journal, JournalEntry } from "../state/journal.ts";
 import { checkHlKeyIdentity, ensureHlIdentity, isHlJournalKey, recordHlKeyIdentity } from "../state/hl-identity.ts";
 import { buyOracleCheck, sellOracleCheck } from "../strategy/long.ts";
@@ -515,7 +515,7 @@ class JournaledActions implements Actions {
     }
   }
 
-  async ensureMargin(target: { rawMargin: number; reserveForGrowth?: true }, ctx: ActionContext): Promise<ActionResult> {
+  async ensureMargin(target: { rawMargin: number; reserveForGrowth?: "emergency" | "trigger" }, ctx: ActionContext): Promise<ActionResult> {
     try {
       const guess: HlStepKind = ctx.pre.rawMargin !== undefined && target.rawMargin < ctx.pre.rawMargin ? "removeMargin" : "addMargin";
       this.fire(ctx, `before:${guess}.quote`);
@@ -543,10 +543,10 @@ class JournaledActions implements Actions {
       } else {
         // Removals stop at the removal floor, with headroom for the mark moving before the move lands.
         usd = -microDown(Math.min(-delta, this.removable(r)));
-        // A changed emergency buffer invalidates this reservation. Replan its amount before
+        // A changed margin buffer invalidates this reservation. Replan its amount before
         // signing rather than silently substituting a move the sizing witness cannot reproduce.
-        if (target.reserveForGrowth && p.margin + usd < growthEmergencyFloor(r.market.mark, Math.abs(p.size), this.targets(r)))
-          throw new ActionError("infeasible", "the local margin reservation would cross the adverse-price emergency floor");
+        if (target.reserveForGrowth && p.margin + usd < growthMarginFloor(r.market.mark, Math.abs(p.size), this.targets(r), target.reserveForGrowth))
+          throw new ActionError("infeasible", `the local margin reservation would cross the adverse-price ${target.reserveForGrowth} floor`);
         if (-usd < MARGIN_EPSILON_USD) throw new ActionError("infeasible", `the margin is at the removal floor (max(notional / leverage, 10%) with ${ADVERSE_MOVE * 100}% headroom)`);
       }
       const after = await this.moveMargin(K, usd, r, ctx, sizing, "target-margin");

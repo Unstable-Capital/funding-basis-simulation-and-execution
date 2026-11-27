@@ -668,7 +668,7 @@ export interface Actions {
    * ctx.pre.rawMargin moved (without it, from the rawMargin read now): funding settled since stays on the margin;
    * adds stop at what is free, removals at the removal floor.
    */
-  ensureMargin(target: { rawMargin: number; reserveForGrowth?: true }, ctx: ActionContext): Promise<ActionResult>;
+  ensureMargin(target: { rawMargin: number; reserveForGrowth?: "emergency" | "trigger" }, ctx: ActionContext): Promise<ActionResult>;
   /** bridge: one transfer for stepKey(episode, step), adopting one an intent of the step started; never resent. Done once sent. */
   bridgeOnce(target: { direction: Direction; usd: number }, ctx: ActionContext): Promise<ActionResult>;
   /**
