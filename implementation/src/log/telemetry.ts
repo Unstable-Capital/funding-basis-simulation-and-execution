@@ -4,6 +4,7 @@ import { randomUUID } from "node:crypto";
 import { z } from "zod";
 import type { Logger } from "./logger.ts";
 import type { TransactionReceipt } from "viem";
+import { isBaseChain, receiptFeeTermsCovered } from "../evidence/receipt-gas.ts";
 import { strategyNavSchema } from "./strategy-nav.ts";
 
 const finite = z.number().finite();
@@ -78,16 +79,10 @@ export function receiptTelemetry(log: Pick<Logger, "info"> | undefined, receipt:
   telemetry(log, "evm_receipt", () => {
     const l1 = (receipt as { l1Fee?: bigint | null }).l1Fee;
     const extra = receipt as unknown as Record<string, unknown>;
-    const nonzero = (value: unknown) => {
-      if (value === undefined || value === null) return false;
-      try { return BigInt(value as string | number | bigint) !== 0n; } catch { return true; }
-    };
-    // These fees are outside the existing execution+L1 calculation. Never certify its subtotal as a full cost.
-    const unsupported = extra.type === "eip4844" || extra.type === "0x3" ||
-      [extra.blobGasUsed, extra.blobGasPrice, extra.operatorFeeScalar, extra.operatorFeeConstant, extra.operatorFee].some(nonzero);
+    const complete = receiptFeeTermsCovered(chainId, extra) && (isBaseChain(chainId) ? l1 != null : chainId === 1 || chainId === 11155111);
     return { txHash: receipt.transactionHash, chainId, blockNumber: String(receipt.blockNumber), blockHash: receipt.blockHash, status: receipt.status,
       gasUsed: String(receipt.gasUsed), effectiveGasPrice: String(receipt.effectiveGasPrice), ...(l1 != null && { l1FeeWei: String(l1) }),
-      nativeCostWei: String(receipt.gasUsed * receipt.effectiveGasPrice + (l1 ?? 0n)), nativeCostIsComplete: !unsupported && (chainId === 1 || (chainId === 8453 && l1 != null)), nativeSymbol: "ETH", source: "receipt" };
+      nativeCostWei: String(receipt.gasUsed * receipt.effectiveGasPrice + (l1 ?? 0n)), nativeCostIsComplete: complete, nativeSymbol: "ETH", source: "receipt" };
   });
 }
 

@@ -5,6 +5,7 @@ import { performance } from "node:perf_hooks";
 import { decimal, units, type Candidate } from "../execution-gaps/model.ts";
 import { collectSystemExecution, type SystemEvidence } from "./system.ts";
 import { LIMITS, type Network, type RunSnapshot, type Transaction } from "./model.ts";
+import { isBaseChain, receiptFeeTermsCovered } from "../evidence/receipt-gas.ts";
 import { EVM_POSITION_ISSUES, evmInclusionPosition, type EvmInclusionPosition } from "../evidence/evm-position.ts";
 
 export interface ReadSources {
@@ -169,16 +170,13 @@ export async function collectRunEvidence(snapshot: RunSnapshot, sources: ReadSou
       e.inclusionPosition = evmInclusionPosition(t.hash, r.transactionIndex, b.transactions);
       e.withinWindow = e.block.timeMs >= snapshot.window.startTime && e.block.timeMs <= snapshot.window.endTime;
       e.receiptStatus = r.status === "0x1" ? "success" : "reverted";
-      const gas: GasEvidence = { nativeAsset: nativeAsset(t.chainId), payer: address(r.from) === evmAccount ? "evm-account" : "other", coverage: "incomplete", l1DataFee: { status: t.chainId === 8453 || t.chainId === 84532 ? "missing" : "not-applicable" } };
+      const gas: GasEvidence = { nativeAsset: nativeAsset(t.chainId), payer: address(r.from) === evmAccount ? "evm-account" : "other", coverage: "incomplete", l1DataFee: { status: isBaseChain(t.chainId) ? "missing" : "not-applicable" } };
       e.gas = gas;
       if (r.gasUsed !== undefined && r.effectiveGasPrice !== undefined) {
         const used = hex(r.gasUsed), price = hex(r.effectiveGasPrice); gas.gasUsed = String(used); gas.effectiveGasPriceWei = String(price); gas.executionWei = String(used * price);
         if (gas.l1DataFee.status === "not-applicable") gas.l1DataFee.wei = "0";
         if (r.l1Fee !== undefined && r.l1Fee !== null) gas.l1DataFee = { status: "reported", wei: String(hex(r.l1Fee)) };
-        // Additional fee schedules change across hardforks. Do not mislabel execution+L1 as the full total when
-        // a nonzero operator term or unsupported blob fee is present; never guess a hardfork from the current date.
-        const extra = r.type === "0x3" || [r.operatorFeeScalar, r.operatorFeeConstant].some(v => v !== undefined && v !== null && hex(v) !== 0n);
-        if (gas.l1DataFee.wei !== undefined && !extra) { gas.totalWei = String(used * price + BigInt(gas.l1DataFee.wei)); gas.coverage = "complete"; }
+        if (gas.l1DataFee.wei !== undefined && receiptFeeTermsCovered(t.chainId, r)) { gas.totalWei = String(used * price + BigInt(gas.l1DataFee.wei)); gas.coverage = "complete"; }
       }
       e.swapFlow = swapFlow(t, r);
       e.coverage = gas.coverage === "complete" ? "verified" : "incomplete";
