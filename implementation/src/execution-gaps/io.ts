@@ -3,24 +3,27 @@ import { dirname, isAbsolute, join, parse, resolve } from "node:path";
 import type { ExecutionGapReport, ReadSources } from "./collect.ts";
 import { LIMITS, type Network } from "./model.ts";
 
-export async function boundedEvidenceJson(response: Response): Promise<unknown> {
-  if (!response.ok || !response.body) throw new Error("request_failed");
+export async function boundedEvidenceJson(response: Response, maxBytes: number = LIMITS.reportBytes): Promise<unknown> {
+  if (!response.ok || !response.body) {
+    await response.body?.cancel().catch(() => {});
+    throw new Error(response.status === 429 || response.status >= 500 ? "temporarily_unavailable" : "request_failed");
+  }
   const reader = response.body.getReader();
   const chunks: Uint8Array[] = []; let length = 0;
   try {
     for (;;) {
       const { done, value } = await reader.read(); if (done) break;
       length += value.byteLength;
-      if (length > LIMITS.reportBytes) throw new Error("request_failed");
+      if (length > maxBytes) throw new Error("request_failed");
       chunks.push(value);
     }
     return JSON.parse(Buffer.concat(chunks).toString("utf8"));
   } finally { await reader.cancel().catch(() => {}); }
 }
 
-export async function boundedEvidencePost(url: string, body: unknown, signal: AbortSignal): Promise<unknown> {
+export async function boundedEvidencePost(url: string, body: unknown, signal: AbortSignal, maxBytes?: number): Promise<unknown> {
   const response = await fetch(url, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body), signal, redirect: "error" });
-  return boundedEvidenceJson(response);
+  return boundedEvidenceJson(response, maxBytes);
 }
 
 /** Fixed read-only endpoints/methods; no signer, wallet environment loading, /exchange or eth_send* capability. */
@@ -49,7 +52,7 @@ export function publicReadSources(rpcs: ReadonlyMap<number, readonly string[]>, 
     },
     explorer: (body, signal) => {
       if (body.type !== "txDetails" && body.type !== "blockDetails") throw new Error("request_failed");
-      return boundedEvidencePost(`https://rpc.${host}/explorer`, body, signal);
+      return boundedEvidencePost(`https://rpc.${host}/explorer`, body, signal, body.type === "blockDetails" ? LIMITS.explorerBlockBytes : LIMITS.reportBytes);
     },
   };
 }
