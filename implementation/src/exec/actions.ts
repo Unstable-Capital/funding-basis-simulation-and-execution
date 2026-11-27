@@ -515,7 +515,7 @@ class JournaledActions implements Actions {
     }
   }
 
-  async ensureMargin(target: { rawMargin: number; reserveForGrowth?: "emergency" | "trigger" }, ctx: ActionContext): Promise<ActionResult> {
+  async ensureMargin(target: { rawMargin: number; reserveForGrowth?: "emergency" | "trigger"; restoreGrowthRelease?: true }, ctx: ActionContext): Promise<ActionResult> {
     try {
       const guess: HlStepKind = ctx.pre.rawMargin !== undefined && target.rawMargin < ctx.pre.rawMargin ? "removeMargin" : "addMargin";
       this.fire(ctx, `before:${guess}.quote`);
@@ -523,7 +523,7 @@ class JournaledActions implements Actions {
       this.checkShortable(r);
       const stale = this.stale(ctx, hlLegs(r), { lot: lotOf(r.market.szDecimals), rawSlack: this.fundingRoom(ctx, r) });
       if (stale) return stale;
-      const sizing = new HlSizingTrace({ kind: "margin", rawMargin: target.rawMargin }, r, ctx, this.targets(r), this.d.config.execution.slippageBps, this.fundingRoom(ctx, r));
+      const sizing = new HlSizingTrace({ kind: "margin", rawMargin: target.rawMargin, ...(target.restoreGrowthRelease && { restoreGrowthRelease: true }) }, r, ctx, this.targets(r), this.d.config.execution.slippageBps, this.fundingRoom(ctx, r));
       const p = r.state.position;
       if (!p) throw new ActionError("infeasible", `no ${this.coin} position to move margin on`);
       // The step's amount, fixed from the reading it was sized on (ctx.pre, which the compare-and-set just matched), as
@@ -532,14 +532,19 @@ class JournaledActions implements Actions {
       // the withdrawal sized on all m frees (policy.ts perpSteps: free + m − the reserve) was infeasible: L3, aborted.
       // Without ctx.pre.rawMargin, from the rawMargin now. Capped, as before, at what is free (an add) or removable (a
       // removal) now.
-      const delta = target.rawMargin - (ctx.pre.rawMargin ?? p.rawMargin);
+      const rawDelta = target.rawMargin - (ctx.pre.rawMargin ?? p.rawMargin);
+      const delta = target.restoreGrowthRelease ? Math.round(rawDelta * 1e6) / 1e6 : rawDelta;
       const K: HlStepKind = delta < 0 ? "removeMargin" : "addMargin";
-      if (Math.abs(delta) < MARGIN_EPSILON_USD) return this.hlDone(r, 0);
+      if (target.restoreGrowthRelease) {
+        // The journal records exact applied signed micro-USDC. Never sign a smaller recovery deposit.
+        if (!(delta > 0 && delta <= microDown(hlLegs(r).freeMargin!)))
+          throw new ActionError("infeasible", `cannot restore the exact released margin: ${delta.toFixed(6)} USDC due, ${hlLegs(r).freeMargin!.toFixed(6)} free`);
+      } else if (Math.abs(delta) < MARGIN_EPSILON_USD) return this.hlDone(r, 0);
       this.fire(ctx, `after:${K}.quote`);
       let usd: number;
       if (delta > 0) {
         usd = microDown(Math.min(delta, hlLegs(r).freeMargin!));
-        if (usd < MARGIN_EPSILON_USD) throw new ActionError("infeasible", `no free USDC to add (${hlLegs(r).freeMargin} free)`);
+        if (!target.restoreGrowthRelease && usd < MARGIN_EPSILON_USD) throw new ActionError("infeasible", `no free USDC to add (${hlLegs(r).freeMargin} free)`);
       } else {
         // Removals stop at the removal floor, with headroom for the mark moving before the move lands.
         usd = -microDown(Math.min(-delta, this.removable(r)));

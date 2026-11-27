@@ -78,7 +78,7 @@ export const stepSchema = z.discriminatedUnion("kind", [
   z.strictObject({ kind: z.literal("repay"), usd: amount }),
   z.strictObject({ kind: z.literal("bridge"), direction, usd: amount }),
   z.strictObject({ kind: z.literal("resizeShort"), size: amount }),
-  z.strictObject({ kind: z.literal("addMargin"), usd: amount }),
+  z.strictObject({ kind: z.literal("addMargin"), usd: amount, restoreGrowthRelease: z.literal(true).optional() }),
   z.strictObject({ kind: z.literal("removeMargin"), usd: amount }),
 ]);
 type _StepIsJournaled = Assert<Same<z.infer<typeof stepSchema>, Step>>;
@@ -668,7 +668,7 @@ export interface Actions {
    * ctx.pre.rawMargin moved (without it, from the rawMargin read now): funding settled since stays on the margin;
    * adds stop at what is free, removals at the removal floor.
    */
-  ensureMargin(target: { rawMargin: number; reserveForGrowth?: "emergency" | "trigger" }, ctx: ActionContext): Promise<ActionResult>;
+  ensureMargin(target: { rawMargin: number; reserveForGrowth?: "emergency" | "trigger"; restoreGrowthRelease?: true }, ctx: ActionContext): Promise<ActionResult>;
   /** bridge: one transfer for stepKey(episode, step), adopting one an intent of the step started; never resent. Done once sent. */
   bridgeOnce(target: { direction: Direction; usd: number }, ctx: ActionContext): Promise<ActionResult>;
   /**

@@ -218,6 +218,7 @@ type Outcome =
   | { kind: "pending" }
   /** A released local reservation must remain associated with its original journaled plan. */
   | { kind: "waitingForReserve" }
+  | { kind: "waitingForReturn"; reason: string }
   /** A typed deterministic repeat stops normal work, with the ordinary hedge-first halt. */
   | { kind: "held"; reason: string };
 type Status = TickResult["status"];
@@ -948,8 +949,17 @@ class EpisodeEngine implements Engine {
           this.replan(ep, { kind: "recentre", cause: "perp", steps: [{ kind: "addMargin", usd: snap.policy.freeMargin }], reason }, reason);
         } else {
           const protective = this.ordinaryProtection(snap);
-          if (!protective) return this.finish("waiting", ep.id, wait);
-          this.replan(ep, protective, `ordinary risk reduction supersedes the waiting local growth: ${protective.reason}`);
+          if (protective) {
+            this.replan(ep, protective, `ordinary risk reduction supersedes the waiting local growth: ${protective.reason}`);
+          } else {
+            if (next.step.kind === "addMargin") return this.finish("waiting", ep.id, wait);
+            const released = stepProgress(ep.steps.find(s => s.index === next.index - 1)).usd;
+            const s = snap.policy;
+            if (!matchedIsolatedGrowth(s) || !(released > 0 && released <= s.freeMargin + 1e-6))
+              return this.finish("waiting", ep.id, `${wait}; released ${released.toFixed(6)} USDC, ${s.freeMargin.toFixed(6)} free`);
+            const reason = `cancel the ineligible growth and restore its ${released.toFixed(6)} USDC release: ${wait}`;
+            this.replan(ep, { kind: "recentre", steps: [{ kind: "addMargin", usd: released, restoreGrowthRelease: true }], reason }, reason);
+          }
         }
         expect = undefined;
         continue;
@@ -1000,6 +1010,7 @@ class EpisodeEngine implements Engine {
       flatReadback = undefined; // One immediate following step only; never reuse across replan or another action.
       const out = await this.runStep(ep, next.index, next.step, fallback);
       if (out.kind === "done" && out.baseFlatReadback) flatReadback = { readback: out.baseFlatReadback, planBase: ep.planBase };
+      if (out.kind === "waitingForReturn") return this.finish("waiting", ep.id, out.reason);
       if (out.kind === "waitingForReserve") continue; // latest reading goes through the group’s wait/repair/close decision
       if (out.kind === "held") {
         // As for an ordinary failed rung, restore/judge on the venues now, never the pre-attempt snapshot.
@@ -1145,6 +1156,9 @@ class EpisodeEngine implements Engine {
 
   /** Preserve a settled, outstanding early release across unreadable venues. Never adopt an unsettled Base key. */
   private reservationPending(ep: EpisodeState): boolean {
+    const first = ep.plan.steps[0];
+    if (first?.kind === "addMargin" && first.restoreGrowthRelease)
+      return ep.open.length === 0 && !ep.steps.find(s => s.index === ep.planBase)?.done;
     const short = prefundedShortIndex(ep.plan);
     if (short < 2 || short !== ep.plan.steps.length - 1 || ep.open.length > 0) return false;
     const release = ep.steps.find(s => s.index === ep.planBase + short - 2);
@@ -1176,6 +1190,11 @@ class EpisodeEngine implements Engine {
    * A generic replan could misinterpret the newly released cash as ordinary free equity. Emergency and flat
    * preemption remain available. A confirmed swap continues to hedge/recover through the usual paths. */
   private bridgeFreeReserveWait(ep: EpisodeState, index: number, step: Step, snap: EngineSnapshot): string | undefined {
+    if (step.kind === "addMargin" && step.restoreGrowthRelease) {
+      const remaining = step.usd - stepProgress(ep.steps.find(s => s.index === index)).usd;
+      if (Math.round(remaining * 1e6) > 0 && (!matchedIsolatedGrowth(snap.policy) || Math.round(remaining * 1e6) > Math.floor(snap.policy.freeMargin * 1e6 + 1e-6)))
+        return `return of released margin pending: ${remaining.toFixed(6)} USDC due, ${snap.policy.freeMargin.toFixed(6)} free`;
+    }
     if (step.kind !== "resizeLong" || stepProgress(ep.steps.find(s => s.index === index)).swapped) return;
     const shortIndex = prefundedShortIndex(ep.plan);
     if (shortIndex < 0 || shortIndex !== ep.plan.steps.length - 1) return;
@@ -1351,6 +1370,8 @@ class EpisodeEngine implements Engine {
         ...(ownMark !== undefined && { mark: ownMark }) });
       const observedRead = rawObserved && [rawObserved.freeMargin, rawObserved.rawMargin, rawObserved.short].every(n => typeof n === "number" && Number.isFinite(n)) && readEvidence.success ? readEvidence.data : undefined;
       if (res?.kind === "done") {
+        if (step.kind === "addMargin" && step.restoreGrowthRelease && Math.round((step.usd - stepProgress(ep.steps.find(s => s.index === index)).usd) * 1e6) > 0)
+          return { kind: "waitingForReturn", reason: "the completed margin action did not return its journaled release in full; recheck its remaining balance" };
         const prices = { ...snap.prices, ...defined(res.prices) } as PriceStamp;
         this.log.append(ep.id, "done", { observed: res.observed, prices, costUsd: res.costUsd, ...(observedRead && { observedRead }), ...(res.transferId && { transferId: res.transferId }) }, index);
         if (res.prices.block !== undefined) this.minBlock = Math.max(this.minBlock ?? 0, res.prices.block);
@@ -1400,6 +1421,8 @@ class EpisodeEngine implements Engine {
       const hedged = !unhedged(this.snap!.policy, this.d.policy.maxNetDeltaRatio);
       const f: Failure = { cls, error, step, preShort: pre.short ?? 0, goal: ep.goal.kind, plan: ep.plan.kind, retries, remainders, maxRetries: this.d.engine.maxRetries, staging: staging(ep, index, step), hedged };
       let rung = this.budgeted(ep, f, nextRung(f));
+      if (step.kind === "addMargin" && step.restoreGrowthRelease && rung.level === "L1")
+        return { kind: "waitingForReturn", reason: `the return of released margin still needs reconciliation: ${error}` };
       // L2's time limit is on the hedge: a step after the restore (its released margin re-added) is past it.
       if (rung.level === "L0" && deadline !== undefined && !hedged && this.d.now() + rung.delayMs > deadline) rung = { level: "L5", reason: `the hedge is not restored within engine.maxUnhedgedSeconds (${this.d.engine.maxUnhedgedSeconds} s): ${error}` };
       if (rung.level !== "L0") return { kind: "failed", rung };
@@ -1533,6 +1556,11 @@ class EpisodeEngine implements Engine {
         // reduction, on a fresh reading): the policy plans the released margin net of a cushion (ADVERSE_MOVE) that would
         // leave the perp under its trigger. Anything else adds at most its plan.
         const want = ep.plan.kind === "start" ? Math.max(0, this.d.targets.perpMarginRatio * s.short * s.mark - s.margin) : Infinity;
+        if (step.restoreGrowthRelease) {
+          const micros = Math.round((step.usd - done.usd) * 1e6);
+          if (micros <= 0) return undefined;
+          return (ctx) => a.ensureMargin({ rawMargin: snap.rawMargin + micros / 1e6, restoreGrowthRelease: true }, ctx);
+        }
         const usd = ep.plan.kind === "emergency" ? this.addable(ep, index, snap) : Math.min(step.usd - done.usd, want, this.addable(ep, index, snap));
         if (usd < 0.01 || !(s.short > 0)) return undefined;
         return (ctx) => a.ensureMargin({ rawMargin: snap.rawMargin + usd }, ctx);

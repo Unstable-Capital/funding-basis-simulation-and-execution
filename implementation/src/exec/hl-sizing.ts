@@ -33,7 +33,7 @@ const decision = z.discriminatedUnion("kind", [
 export const hlSizingSchema = z.strictObject({
   kind: z.literal("hl-action-sizing.v1"),
   target: z.discriminatedUnion("kind", [z.strictObject({ kind: z.literal("short"), size: number.nonnegative() }),
-    z.strictObject({ kind: z.literal("margin"), rawMargin: number })]),
+    z.strictObject({ kind: z.literal("margin"), rawMargin: number, restoreGrowthRelease: z.literal(true).optional() })]),
   context: z.strictObject({ pre: legStateSchema, hlAt: count.nullable(), credit: z.strictObject({ freeMargin: number.nonnegative(), wallet: number.nonnegative() }),
     rawFundingSlack: number.nonnegative(), slippageBps: count.max(9999), slippageFrom: z.enum(["config", "context"]) }),
   targets: z.strictObject({ openingLeverage: positive.int().max(1000), maintenanceMargin: positive, perpTrigger: number.nonnegative() }),
@@ -90,8 +90,13 @@ export function validateHlSizing(input: HlActionSizing): HlActionSizing {
       check(v.decisions.length === 1 && d.kind === "margin" && d.purpose === "target-margin" && r.state.position);
       if (d.kind !== "margin" || !r.state.position) throw new Error("hl-sizing:mismatch");
       const delta = v.target.rawMargin - (v.context.pre.rawMargin ?? r.state.position.rawMargin);
-      const expected = delta > 0 ? microDown(Math.min(delta, hlLegs(r).freeMargin!)) : -microDown(Math.min(-delta, removable(r)));
-      check(Math.abs(delta) >= .01 && Math.abs(expected) >= .01 && d.usd === expected);
+      if (v.target.restoreGrowthRelease) {
+        const owed = Math.round(delta * 1e6) / 1e6;
+        check(owed > 0 && owed <= microDown(hlLegs(r).freeMargin!) && d.usd === owed);
+      } else {
+        const expected = delta > 0 ? microDown(Math.min(delta, hlLegs(r).freeMargin!)) : -microDown(Math.min(-delta, removable(r)));
+        check(Math.abs(delta) >= .01 && Math.abs(expected) >= .01 && d.usd === expected);
+      }
       continue;
     }
     const lots = Math.floor(Math.abs(v.target.size - held) / lot + 1e-9), shrinking = v.target.size < held;
