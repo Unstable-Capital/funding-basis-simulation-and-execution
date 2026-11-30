@@ -618,7 +618,7 @@ class EpisodeEngine implements Engine {
           distances: { lending: Number.isFinite(d.lending) ? d.lending : null, perp: Number.isFinite(d.perp) ? d.perp : null }, equityUsd: total, countedCollateral: counted.collateral, countedWalletUsd: counted.wallet,
           leverage: total > 0 ? counted.collateral * counted.ratio * counted.mark / total : null,
           targets: { targetLtv: t.targetLtv, perpMarginRatio: t.perpMarginRatio, leverage: t.leverage, lltv: t.lltv, maintenanceMargin: t.maintenanceMargin, lending: t.lending, perp: t.perp, relever: t.relever },
-          maxNetDeltaRatio: this.d.policy.maxNetDeltaRatio, minTransferUsd: this.d.policy.minTransferUsd, staged: fresh.staged, rates: fresh.rates,
+          maxNetDeltaRatio: this.d.policy.maxNetDeltaRatio, minTransferUsd: this.d.policy.minTransferUsd, minRebalanceTransferUsd: this.d.policy.minRebalanceTransferUsd, staged: fresh.staged, rates: fresh.rates,
           strategyNav };
       }, ep ? { episode: ep.id } : {});
       if (hlExpect && fresh.down.hl) this.unshown = hlExpect;
@@ -1262,7 +1262,7 @@ class EpisodeEngine implements Engine {
       const started = telemetryClock();
       telemetry(this.d.log, "attempt", () => ({ phase: "start", operation: "quoteBridge" }), context);
       try {
-        const target = { direction: step.direction, usd: step.usd };
+        const target = { direction: step.direction, usd: step.usd, purpose: this.bridgePurpose(ep) };
         const ctx = { fault: (p: FaultPoint) => this.fault(ep.id, index, attempt, p) };
         await withTelemetry(context, () => this.profile ? this.profile("action", "quoteBridge", profileMode(ep, retries > 0), () => this.d.actions.quoteBridge(target, ctx)) : this.d.actions.quoteBridge(target, ctx));
         telemetry(this.d.log, "attempt", () => ({ phase: "end", operation: "quoteBridge", durationMs: telemetryClock() - started, outcome: "done" }), context);
@@ -1590,11 +1590,18 @@ class EpisodeEngine implements Engine {
           // at the slippage bound, so a burn of x there is refused, and each retry with it. Floored to the base unit
           // (the staged sum's float noise, under a millionth of one, is not a unit short).
           usd = Math.min(usd, Math.floor(ep.staged.chainUsd * 1e6 + 1e-6) / 1e6);
-          if (usd < this.d.policy.minTransferUsd) return undefined;
+          const policy = this.d.policy;
+          const ordinary = this.bridgePurpose(ep) === "rebalance";
+          const minimum = ordinary ? policy.minRebalanceTransferUsd! : policy.minTransferUsd;
+          if (usd < minimum || (ordinary && usd <= policy.costs.bridgeFee(usd, step.direction))) return undefined;
         }
-        return (ctx) => a.bridgeOnce({ direction: step.direction, usd }, ctx);
+        return (ctx) => a.bridgeOnce({ direction: step.direction, usd, purpose: this.bridgePurpose(ep) }, ctx);
       }
     }
+  }
+
+  private bridgePurpose(ep: EpisodeState): "rebalance" | undefined {
+    return ep.plan.kind === "recentre" && ep.goal.kind === "run" && this.d.policy.minRebalanceTransferUsd !== undefined ? "rebalance" : undefined;
   }
 
   /** The plan stages USDC for its transfer to Hyperliquid: a borrow, or a shrink that keeps (expect.ts stagingFor). */
