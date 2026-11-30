@@ -1,3 +1,4 @@
+import { ARRIVAL_CASH_KIND, validArrivalCashRecord } from "../engine/arrival-cash-record.ts";
 import { auditEvidenceCoverage } from "../health-report/evidence-coverage.ts";
 import { readLines, timestamp, type InputFile, type Window } from "../health-report/model.ts";
 import { boundedRows, capture, jsonBytes, logFiles, sha256, type BundleDirectory, type Captured, type SavedFile } from "./files.ts";
@@ -19,7 +20,11 @@ export function freezeInputs(o: { journal: string; logs: string; window: Window;
     const next = raw.bytes.indexOf(10, end) + 1;
     const r = JSON.parse(raw.bytes.subarray(end, next - 1).toString("utf8"));
     const at = timestamp(r.at);
-    if (r.seq !== ++seq || at === undefined || !/^[A-Za-z0-9_.:-]{1,180}$/.test(r.id) || !["episode", "bridge", "hlIdentity", "hlKeyIdentity", "engineFailure", "bridge-command", "startup", "threshold-sequence"].includes(r.kind) || typeof r.step !== "string" || !r.data || typeof r.data !== "object" || Array.isArray(r.data)) throw new Error("invalid_checkpoint_journal");
+    if (r.seq !== ++seq || at === undefined || !/^[A-Za-z0-9_.:-]{1,180}$/.test(r.id) || !["episode", "bridge", "hlIdentity", "hlKeyIdentity", "engineFailure", "bridge-command", "startup", "threshold-sequence", ARRIVAL_CASH_KIND].includes(r.kind) || typeof r.step !== "string" || !r.data || typeof r.data !== "object" || Array.isArray(r.data)) throw new Error("invalid_checkpoint_journal");
+    if (r.kind === ARRIVAL_CASH_KIND) {
+      if (!validArrivalCashRecord(r) || metadataIds.has(r.id)) throw new Error("invalid_arrival_cash_record");
+      metadataIds.add(r.id);
+    }
     if (r.kind === "hlIdentity" || r.kind === "hlKeyIdentity") {
       const d = r.data;
       if (r.final !== true || r.step !== "bound" || d.version !== 1 || d.network !== o.network || typeof d.account !== "string" || d.account.toLowerCase() !== o.account.toLowerCase() || !/^0x[a-f0-9]{40}$/i.test(d.signer) || metadataIds.has(r.id) ||
