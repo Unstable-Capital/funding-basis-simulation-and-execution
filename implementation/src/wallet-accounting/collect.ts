@@ -35,6 +35,7 @@ const fixedIssues = [
   "bridge_cash_mismatch",
   "bridge_inventory",
   "cash_residual",
+  "ledger_window_conflict",
   "invalid_precision",
   "invalid_or_unavailable_evidence",
   "deadline",
@@ -64,6 +65,20 @@ export const walletSchema = z.strictObject({
 
 export type WalletAccounting = z.infer<typeof walletSchema>;
 
+function ledgerWindowsAgree(c: z.infer<typeof cashSchema>, f: z.infer<typeof sendFeesSchema>) {
+  if (f.coverage !== "reported-window") return true;
+  const interval = f.fees.filter((v) => v.timeMs > c.opening.hlTimeMs && v.timeMs <= c.closing.hlTimeMs);
+  const outgoing = c.bridgeMovements.filter((m) => m.direction === "fromHyperCore");
+  return (
+    interval.length === outgoing.length &&
+    outgoing.every((m) =>
+      interval.some(
+        (x) =>
+          x.hash === m.ledgerHash && x.timeMs === m.timeMs && parseUnits(x.amount, 8) === parseUnits(m.walletSendFeeUsdc, 8),
+      ),
+    )
+  );
+}
 /** Recheck the derived sidecar against its source receipt identities and exact arithmetic before publishing. */
 export function consistentWallet(
   w: WalletAccounting,
@@ -210,20 +225,7 @@ export function consistentWallet(
       })
     )
       return false;
-    if (f.coverage === "reported-window") {
-      const interval = f.fees.filter((v) => v.timeMs > c.opening.hlTimeMs && v.timeMs <= c.closing.hlTimeMs);
-      const outgoing = moves.filter((m) => m.direction === "fromHyperCore");
-      if (
-        interval.length !== outgoing.length ||
-        outgoing.some(
-          (m) =>
-            !interval.some(
-              (x) => x.hash === m.ledgerHash && x.timeMs === m.timeMs && u(x.amount) === u(m.walletSendFeeUsdc),
-            ),
-        )
-      )
-        return false;
-    }
+    if (!ledgerWindowsAgree(c, f)) return false;
     if (
       w.cashIssue ||
       initial !== u(c.openingStableUsdc) ||
@@ -288,16 +290,18 @@ export async function collectWalletAccounting(
     gas.missing.length === 0 &&
     gas.selected === gas.marks.length &&
     new Set(gas.marks.map((m) => m.hash)).size === gas.selected;
+  const attribution =
+    "cash" in cash && !ledgerWindowsAgree(cash.cash, sendFees) ? { cashIssue: "ledger_window_conflict" as const } : cash;
   const adjusted =
-    complete && "cash" in cash && BigInt(cash.cash.nativeWalletDecreaseWei) === BigInt(gas.observedWei)
-      ? formatUnits(parseUnits(cash.cash.measuredChangeUsdc, 26) - usd, 26)
+    complete && "cash" in attribution && BigInt(attribution.cash.nativeWalletDecreaseWei) === BigInt(gas.observedWei)
+      ? formatUnits(parseUnits(attribution.cash.measuredChangeUsdc, 26) - usd, 26)
       : undefined;
   return walletSchema.parse({
     schema: "lfa-wallet-accounting.v1",
     network: e.network,
     account: e.account,
     journalSha256: e.journal.sha256,
-    ...cash,
+    ...attribution,
     sendFees,
     gas: {
       ...gas,
