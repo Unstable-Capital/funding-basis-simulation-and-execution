@@ -797,7 +797,11 @@ class EpisodeEngine implements Engine {
       return this.haltWithout(`cannot plan ${active.kind}: ${errorLine(err)}`);
     }
     if (active.kind === "flat" && plan.steps.length === 0 && this.baseFlatState(snap) !== "flat") return this.finish("waiting", undefined, "flat requires a fresh raw-zero Base reading");
-    if (plan.steps.length === 0 && !handover) return this.finish(snap.inFlight.length > 0 ? "waiting" : "idle", undefined, plan.reason);
+    if (plan.steps.length === 0 && !handover) {
+      const omission = plan.bridgeSuppression;
+      if (active.kind === "run" && omission) telemetry(this.d.log, "idle_bridge_omission", () => ({ bridgeSuppression: omission, configHash: this.d.configHash }));
+      return this.finish(snap.inFlight.length > 0 ? "waiting" : "idle", undefined, plan.reason);
+    }
     if (plan.steps.length > 0) {
       const br = this.breaker(active);
       if (br) return this.haltWithout(`breaker: ${br}`);
@@ -814,7 +818,7 @@ class EpisodeEngine implements Engine {
   /** A new episode of `goal` running `plan` (its planned entry, an alert), then its first group. */
   private async begin(goal: Goal, plan: EpisodePlan, staged: Staged = NO_STAGED): Promise<TickResult> {
     const id = this.log.begin({ goal, fingerprint: fingerprint(plan), plan, config: this.config, configHash: this.d.configHash, staged });
-    telemetry(this.d.log, "plan", () => ({ phase: "planned", kind: plan.kind, ...(plan.cause && { cause: plan.cause }), ...(plan.cashSource && { cashSource: plan.cashSource }), ...(plan.growthOrder && { growthOrder: plan.growthOrder }), stepCount: plan.steps.length, configHash: this.d.configHash }), { episode: id });
+    telemetry(this.d.log, "plan", () => ({ phase: "planned", kind: plan.kind, ...(plan.cause && { cause: plan.cause }), ...(plan.cashSource && { cashSource: plan.cashSource }), ...(plan.growthOrder && { growthOrder: plan.growthOrder }), ...(plan.bridgeSuppression && { bridgeSuppression: plan.bridgeSuppression }), stepCount: plan.steps.length, configHash: this.d.configHash }), { episode: id });
     if (!sameStaged(staged, this.snap!.staged)) this.snap = withStaged(this.snap!, staged);
     // Delivery can stall independently of the venues. The journal is already durable; no plan waits for its alert.
     void this.alert(plan.kind === "emergency" ? "critical" : "info", `${goal.kind}: ${plan.kind}${plan.cause ? ` (${plan.cause})` : ""}: ${plan.reason}`);
@@ -1755,7 +1759,7 @@ class EpisodeEngine implements Engine {
     const sends = (direction: "toHyperCore" | "fromHyperCore") => plan.steps.some((s) => s.kind === "bridge" && s.direction === direction);
     const staged = plan.kind === "emergency" ? NO_STAGED : ep.goal.kind === "local" ? ep.staged : { chainUsd: sends("toHyperCore") ? ep.staged.chainUsd : 0, hlUsd: sends("fromHyperCore") ? ep.staged.hlUsd : 0 };
     this.log.append(ep.id, "replanned", { plan, fingerprint: fingerprint(plan), count: ep.replans + 1, reason, staged });
-    telemetry(this.d.log, "plan", () => ({ phase: "replanned", kind: plan.kind, ...(plan.cause && { cause: plan.cause }), ...(plan.cashSource && { cashSource: plan.cashSource }), ...(plan.growthOrder && { growthOrder: plan.growthOrder }), stepCount: plan.steps.length, configHash: this.d.configHash }), { episode: ep.id });
+    telemetry(this.d.log, "plan", () => ({ phase: "replanned", kind: plan.kind, ...(plan.cause && { cause: plan.cause }), ...(plan.cashSource && { cashSource: plan.cashSource }), ...(plan.growthOrder && { growthOrder: plan.growthOrder }), ...(plan.bridgeSuppression && { bridgeSuppression: plan.bridgeSuppression }), stepCount: plan.steps.length, configHash: this.d.configHash }), { episode: ep.id });
     if (!sameStaged(staged, this.snap!.staged)) this.snap = withStaged(this.snap!, staged);
     return this.log.load(ep.id);
   }

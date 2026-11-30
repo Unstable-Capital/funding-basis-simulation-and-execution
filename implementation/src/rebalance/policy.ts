@@ -54,6 +54,7 @@
  * Forward growth can reserve margin first. Both legs settle before the separate borrow that funds its transfer.
  */
 import type { GrowthOrder } from "../log/growth-order.ts";
+import { bridgeSuppressionText, type BridgeSuppression } from "../log/bridge-suppression.ts";
 import { feeCapUsd } from "../bridge/config.ts";
 import { HL_WITHDRAW_RESERVE_USD, withdrawalCostUsd } from "../bridge/hypercore.ts";
 import type { Direction } from "../bridge/types.ts";
@@ -133,6 +134,7 @@ export type Step =
   | { kind: "removeMargin"; usd: number };
 
 export interface Plan {
+  bridgeSuppression?: BridgeSuppression;
   growthOrder?: GrowthOrder;
   cashSource?: "counted-wallet" | "bridge-arrival";
   kind: "none" | "emergency" | "recentre" | "arrival" | "hedge";
@@ -514,16 +516,20 @@ function recentre(s0: PolicyState, p: Policy, d: { lending: number; perp: number
       const debt = resized ? s.debt + (q - s.collateral) * px + p.costs.resize(traded) : s.debt;
       // Borrowing is against what Morpho holds: without a resize, not the wallet's collateral (live).
       const onMorpho = resized ? q : s.collateral - (s.walletCollateral ?? 0);
-      const x = Math.min(collateral * px - debt - lendingNeed, t.targetLtv * onMorpho * s.oracle - debt);
-      return { x, resized };
+      const equitySurplusUsd = collateral * px - debt - lendingNeed;
+      const oracleHeadroomUsd = t.targetLtv * onMorpho * s.oracle - debt;
+      return { x: Math.min(equitySurplusUsd, oracleHeadroomUsd), resized, equitySurplusUsd, oracleHeadroomUsd };
     };
-    let { x, resized } = forwardFunding(q);
-    if (live && resized && q > s.collateral && transferable(p, x, "toHyperCore")) {
+    let funding = forwardFunding(q);
+    if (live && funding.resized && q > s.collateral && transferable(p, funding.x, "toHyperCore")) {
       // An outbound grow reserves at the current setting and preserves the emergency buffer.
       q = capLong(q, s, p, true);
-      ({ x, resized } = forwardFunding(q));
+      funding = forwardFunding(q);
     }
-    const send = transferable(p, x, "toHyperCore");
+    let { x } = funding;
+    const { resized, equitySurplusUsd, oracleHeadroomUsd } = funding;
+    const fee = p.costs.bridgeFee(x, "toHyperCore");
+    const send = transferable(p, x, "toHyperCore", fee);
     // Live: a shrink that bridges keeps x in the wallet (one transaction: k ≤ x of it, by its quote), else the borrow.
     let keeps = send && resized && shrinkKeeps(p, s, { soldUsd: (s.collateral - q) * px, x, maxDebt: t.targetLtv * q * s.oracle });
     let projection = "";
@@ -561,7 +567,9 @@ function recentre(s0: PolicyState, p: Policy, d: { lending: number; perp: number
       steps.push(...long, ...borrow, ...(buybackFirst ? [...perp.steps, ...transfer] : [...transfer, ...perp.steps]));
     }
     const rest = perp.missing > 0 ? (send ? "; the short grows the rest of the way on arrival" : `; Hyperliquid lacks ${usd(perp.missing)} to grow the short the rest of the way`) : "";
-    return { ...plan("recentre", cause, steps, `${why}, the chain holds the excess${send ? "" : " (too little to bridge)"}${projection}${rest}`), ...(early && { growthOrder: early.decision }) };
+    const suppression = !send && bridgeSuppression(p, x, fee, { direction: "toHyperCore", equitySurplusUsd, oracleHeadroomUsd });
+    const reason = `${why}, the chain holds the excess${send ? "" : " (too little to bridge)"}${suppression ? `; ${bridgeSuppressionText(suppression)}` : ""}${projection}${rest}`;
+    return { ...plan("recentre", cause, steps, reason), ...(suppression && { bridgeSuppression: suppression }), ...(early && { growthOrder: early.decision }) };
   }
   // Live: a target notional under the legs (the targets' leverage lowered, or equity lost) shrinks both legs first,
   // the long before the short (K3): the withdrawal then leaves the smaller short at its target margin, where beside
@@ -571,13 +579,16 @@ function recentre(s0: PolicyState, p: Policy, d: { lending: number; perp: number
   const perp = perpSteps(s, p, first ? down * s.ratio : keep(s, p), { withdraw: perpEquity(s) - t.perpMarginRatio * notional });
   // Live: Hyperliquid debits its fee (and HyperEVM's gas) on top of the amount: what is left free covers both.
   const x = live ? perp.withdrawn - HL_WITHDRAW_RESERVE_USD : perp.withdrawn;
-  if (!transferable(p, x, "fromHyperCore")) {
+  const fee = p.costs.bridgeFee(x, "fromHyperCore");
+  if (!transferable(p, x, "fromHyperCore", fee)) {
     // Live: nothing worth bridging, so both legs go as far towards target as each side can on its own (a relever
     // whose long grew only as far as its short could follow finishes here once the margin has landed).
     const q = live ? capLong(notional / px, s, p) : down;
     const early = earlyMarginGrowth(s, p, q);
     const steps = live ? early?.steps ?? resize(s, p, q) : [];
-    return { ...plan("recentre", cause, [...idle.steps, ...steps], `${why}, Hyperliquid holds the excess: ${usd(Math.max(0, x))} is too little to bridge`), ...(early && { growthOrder: early.decision }) };
+    const suppression = bridgeSuppression(p, x, fee, { direction: "fromHyperCore", withdrawableUsd: perp.withdrawn, reserveUsd: HL_WITHDRAW_RESERVE_USD });
+    const reason = `${why}, Hyperliquid holds the excess: ${usd(Math.max(0, x))} is too little to bridge${suppression ? `; ${bridgeSuppressionText(suppression)}` : ""}`;
+    return { ...plan("recentre", cause, [...idle.steps, ...steps], reason), ...(suppression && { bridgeSuppression: suppression }), ...(early && { growthOrder: early.decision }) };
   }
   const shrink: Step[] = first ? [{ kind: "resizeLong", collateral: down }] : [];
   return plan("recentre", cause, [...idle.steps, ...shrink, ...perp.steps, { kind: "bridge", direction: "fromHyperCore", usd: x }], `${why}, Hyperliquid holds the excess${first ? " (both legs shrink first: the target notional is under them)" : ""}; on arrival repay, then resize both legs`);
@@ -832,7 +843,16 @@ function shrinkKeeps(p: Policy, s: Pick<PolicyState, "debt">, o: { soldUsd: numb
 }
 
 /** A transfer goes only if it exceeds its fee (and, live, the bridge's minimum). */
-const transferable = (p: Policy, x: number, direction: Direction) => x > p.costs.bridgeFee(x, direction) && (p.rules === "simulation" || x >= p.minTransferUsd);
+const transferable = (p: Policy, x: number, direction: Direction, fee = p.costs.bridgeFee(x, direction)) => x > fee && (p.rules === "simulation" || x >= p.minTransferUsd);
+
+function bridgeSuppression(p: Policy, candidateUsd: number, feeThresholdUsd: number, bounds:
+  { direction: "toHyperCore"; equitySurplusUsd: number; oracleHeadroomUsd: number }
+  | { direction: "fromHyperCore"; withdrawableUsd: number; reserveUsd: number }): BridgeSuppression | undefined {
+  // Local-only planning uses an infinite floor. It never proposes an ordinary inter-venue transfer.
+  if (p.rules !== "live" || !Number.isFinite(p.minTransferUsd) || !Number.isFinite(feeThresholdUsd)) return;
+  return { ...bounds, candidateUsd, minimumUsd: p.minTransferUsd, feeThresholdUsd,
+    belowMinimum: candidateUsd < p.minTransferUsd, feeNotCovered: candidateUsd <= feeThresholdUsd };
+}
 
 function plan(kind: Plan["kind"], cause: Plan["cause"], steps: Step[], why: string): Plan {
   const what = steps.length > 0 ? steps.map(describeStep).join(", ") : "nothing to do";
