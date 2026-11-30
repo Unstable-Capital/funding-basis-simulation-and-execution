@@ -33,6 +33,8 @@ export interface StartBalances extends DepositBalances {
 }
 
 export interface StartPlan {
+  /** Estimated stablecoin remainder after the planned transfer and open, before execution or quote changes. */
+  walletRemainder: { totalUsd: number; aboveTargetUsd: number; withinTargetUsd: number };
   /** USDC on each side: the deposit asset in the strategy wallet, and Hyperliquid's free USDC (perps + spot). */
   usdc: { wallet: number; hyperliquid: number };
   /** Their sum. */
@@ -158,7 +160,10 @@ export function planStartup(config: Config, t: Targets, b: StartBalances, coin: 
   };
   // Capped: each side counts only up to its share of the deployed total (the side short of its share sets the size).
   const deployed = cap === undefined ? after : { ...after, walletUsdc: Math.min(after.walletUsdc, target.lendingUsdc), hyperliquid: upTo(after.hyperliquid, target.perpUsdc) };
-  const check = checkDeposits(config, t, deployed, coin);
+  const check = checkDeposits(config, t, deployed, coin, deployed.walletUsdc < after.walletUsdc);
+  const totalRemainder = Math.max(0, after.walletUsdc - check.plan.lendingEquity);
+  const aboveTarget = Math.min(totalRemainder, Math.max(0, after.walletUsdc - target.lendingUsdc));
+  const walletRemainder = { totalUsd: totalRemainder, aboveTargetUsd: aboveTarget, withinTargetUsd: totalRemainder - aboveTarget };
   const idle = totalUsd - deployUsd - (transfer ? transfer.feeUsd + (transfer.direction === "fromHyperCore" ? HL_WITHDRAW_FEE_USD : 0) : 0);
   const capBy = o.capBy ? `${o.capBy} caps the start at ${deployUsd.toFixed(2)} USDC` : `capital.maxEquityUsd (${deployUsd.toFixed(2)} USDC) caps the start`;
   if (idle >= 0.01) check.notes.push(`${capBy}: ${idle.toFixed(2)} of the ${totalUsd.toFixed(2)} USDC held stays idle`);
@@ -187,7 +192,7 @@ export function planStartup(config: Config, t: Targets, b: StartBalances, coin: 
     ...check.issues,
   ];
   const legs = sizeLegs(t, notionalForLendingEquity(t, check.plan.lendingEquity, prices), prices);
-  return { usdc: { wallet: b.walletUsdc, hyperliquid: free }, totalUsd, deployUsd, target, transfer, perpsFromSpot, check: { ...check, issues, ready: issues.length === 0 }, legs };
+  return { walletRemainder, usdc: { wallet: b.walletUsdc, hyperliquid: free }, totalUsd, deployUsd, target, transfer, perpsFromSpot, check: { ...check, issues, ready: issues.length === 0 }, legs };
 }
 
 /** The Hyperliquid account counting at most `usd` of free USDC: spot left out first, then perps. */

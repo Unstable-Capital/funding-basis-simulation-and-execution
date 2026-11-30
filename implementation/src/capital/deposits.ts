@@ -62,7 +62,7 @@ export async function readDepositBalances(
 }
 
 /** Check deposits on both sides against the derived split (`t`) and the minimums. */
-export function checkDeposits(config: Config, t: Targets, b: DepositBalances, hedgeCoin: string): DepositCheck {
+export function checkDeposits(config: Config, t: Targets, b: DepositBalances, hedgeCoin: string, walletLimitedToSplit = false): DepositCheck {
   const { minNotionalUsd, minGasEth } = config.capital;
   const hl = b.hyperliquid;
   const perpUsdc = freePerpUsdc(hl);
@@ -83,7 +83,7 @@ export function checkDeposits(config: Config, t: Targets, b: DepositBalances, he
   // Without a transfer between the venues (`npm run start` bridges a gap of at least bridge.minTransferUsd), a side
   // holding more than its share leaves the excess idle.
   const excess = (idle: number, total: number) => total > 0 && idle / total > 0.05;
-  if (excess(plan.lendingIdle, b.walletUsdc)) notes.push(`${plan.lendingIdle.toFixed(2)} USDC in the strategy wallet stays idle; the Hyperliquid side limits the size`);
+  if (excess(plan.lendingIdle, b.walletUsdc)) notes.push(`${plan.lendingIdle.toFixed(2)} USDC ${walletLimitedToSplit ? "within the wallet’s target allocation" : "in the strategy wallet"} stays idle; the Hyperliquid side limits the size`);
   if (excess(plan.perpIdle, perpUsdc)) notes.push(`${plan.perpIdle.toFixed(2)} USDC on Hyperliquid stays idle; the lending side limits the size`);
   if (hl.spotUsdc > 0 && hl.abstraction !== "unifiedAccount") {
     notes.push(`${hl.spotUsdc.toFixed(2)} USDC is in the Hyperliquid spot account and will be moved to perps before opening`);

@@ -1,4 +1,5 @@
 /** Offline health projection. Source journals remain private; signed payloads never enter the report. */
+import { growthOrderSchema, type GrowthOrder } from "../log/growth-order.ts";
 import { prefundedSellRefusalSchema, type PrefundedSellRefusal } from "../log/prefunded-sell.ts";
 import { createHash } from "node:crypto";
 import { readFileSync, statSync } from "node:fs";
@@ -74,7 +75,8 @@ export interface Attempt {
   transferId?: string;
 }
 export interface Episode {
-  id: string; startMs: number; lastMs: number; outcome: string; planKind?: string; cause?: string; configHash?: string;
+  id: string; startMs: number; lastMs: number; outcome: string; growthOrders?: { planIndex: number; atMs: number; decision: GrowthOrder }[]; planKind?: string; cause?: string; configHash?: string;
+  cashSources?: { planIndex: number; atMs: number; source: "counted-wallet" | "bridge-arrival"; evidence: "recorded" | "no-intervening-arrival" }[];
   configuredMode?: "fork" | "testnet" | "live";
   stepsPlanned: number; completedSteps: number; failureEvents: number; replans: number; recoveries: string[]; unresolvedKeys: number;
   journalCostEstimateUsd: number; attempts: Attempt[]; triggerSnapshot?: Sample; endingSnapshot?: Sample;
@@ -165,10 +167,21 @@ export function episodesOf(rows: readonly Row[], window: Window, samples: readon
     if (e.seq !== ++seq) throw new Error("invalid_journal_sequence");
     if (timestamp(e.at) === undefined) throw new Error("invalid_journal_time");
   }
-  for (const e of journalAsOf(rows, window.until).rows) {
+  const boundary = journalAsOf(rows, window.until);
+  // The legacy engine considered only arrivals after the previous episode was planned.
+  const withoutArrival = new Set<string>();
+  let previousPlan = false, interveningArrival = false;
+  for (const e of boundary.rows) {
+    if (e.kind === "bridge" && e.step === "arrived") interveningArrival = true;
     if (e.kind !== "episode") continue;
     const id = label(e.id); if (!id) throw new Error("invalid_episode_id");
     const group = groups.get(id) ?? []; group.push(e); groups.set(id, group);
+    if (e.step === "planned") {
+      const d = object(e.data), p = object(d.plan);
+      if (!boundary.ambiguousCutoff && !boundary.clockRegressions && previousPlan && !interveningArrival &&
+          p.kind === "arrival" && object(d.goal).kind === "run" && object(array(p.steps)[0]).kind === "repay") withoutArrival.add(id);
+      previousPlan = true; interveningArrival = false;
+    }
   }
   const out: Episode[] = [];
   for (const [id, events] of groups) {
@@ -184,10 +197,21 @@ export function episodesOf(rows: readonly Row[], window: Window, samples: readon
     const contexts: { planKind?: string; cause?: string; recoveryLevel?: string }[] = plannedSteps.map(() => ({ planKind: label(plan.kind), cause: label(plan.cause) }));
     let completedSteps = 0, failureEvents = 0, replans = 0, cost = 0, steps = array(plan.steps).length;
     const recoveries: string[] = [];
+    const growthOrders: NonNullable<Episode["growthOrders"]> = [];
+    const cashSources: NonNullable<Episode["cashSources"]> = [];
     let outcome = "pending";
     for (const e of events) {
       const at = timestamp(e.at)!; if (at > window.until) break;
       const d = object(e.data), match = /^step:(\d+):(intent|settled|done|failed)$/.exec(String(e.step));
+      if (e.step === "planned" || e.step === "replanned") {
+        const atPlan = object(d.plan), planIndex = e.step === "planned" ? 0 : replans + 1;
+        const decision = growthOrderSchema.safeParse(atPlan.growthOrder);
+        if (decision.success) growthOrders.push({ planIndex, atMs: at, decision: decision.data });
+        if (atPlan.kind === "arrival" && (atPlan.cashSource === "counted-wallet" || atPlan.cashSource === "bridge-arrival"))
+          cashSources.push({ planIndex, atMs: at, source: atPlan.cashSource, evidence: "recorded" });
+        else if (e.step === "planned" && withoutArrival.has(id))
+          cashSources.push({ planIndex, atMs: at, source: "counted-wallet", evidence: "no-intervening-arrival" });
+      }
       if (match) {
         const step = Number(match[1]), phase = match[2];
         if (phase === "settled") {
@@ -246,7 +270,8 @@ export function episodesOf(rows: readonly Row[], window: Window, samples: readon
     const local = samples.filter(s => s.atMs >= startMs - 30_000 && s.atMs <= Math.min(lastMs, window.until) && (!s.configHash || !initial.configHash || s.configHash === initial.configHash)).toSorted((a, b) => a.atMs - b.atMs);
     const triggerSnapshot = local.findLast(s => s.atMs <= startMs && s.readable);
     const mode = object(initial.config).mode;
-    out.push({ id, startMs, lastMs: Math.min(lastMs, window.until), outcome, planKind: label(plan.kind), cause: label(plan.cause), configHash: label(initial.configHash),
+    out.push({ id, startMs, lastMs: Math.min(lastMs, window.until), outcome, ...(cashSources.length && { cashSources }),
+      ...(growthOrders.length && { growthOrders }), planKind: label(plan.kind), cause: label(plan.cause), configHash: label(initial.configHash),
       ...(mode === "fork" || mode === "testnet" || mode === "live" ? { configuredMode: mode } : {}),
       stepsPlanned: steps, completedSteps, failureEvents, replans, recoveries, unresolvedKeys, journalCostEstimateUsd: cost, attempts: list, triggerSnapshot, endingSnapshot: local.findLast(s => s.readable && s.episode === id) });
   }

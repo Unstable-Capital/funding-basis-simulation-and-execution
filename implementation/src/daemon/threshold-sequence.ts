@@ -1,6 +1,7 @@
 /** A finite, immutable sequence of ordinary threshold reloads. No price or execution-policy overrides. */
 import { createHash } from "node:crypto";
 import { resolve } from "node:path";
+import { growthOrderSchema } from "../log/growth-order.ts";
 import { z } from "zod";
 import type { Config } from "../config/schema.ts";
 import { bridgeRouteFor, transferFromJournal, transferOf } from "../bridge/types.ts";
@@ -9,7 +10,7 @@ import { pendingArrival } from "../engine/arrivals.ts";
 import { planGoal } from "../engine/goals.ts";
 import { isSafe } from "../engine/safe.ts";
 import { configHash, type TickResult } from "../engine/types.ts";
-import { countedState, distances, ordinaryTriggers, type PolicyState } from "../rebalance/policy.ts";
+import { countedState, distances, ordinaryTriggers, planRebalance, rebalancePolicy, type PolicyState } from "../rebalance/policy.ts";
 import { deriveTargets, type Targets } from "../strategy/targets.ts";
 import type { Journal, JournalAction } from "../state/journal.ts";
 import type { EngineVenue } from "../cli/engine-venue.ts";
@@ -57,6 +58,7 @@ export function readThresholdSequence(path: string, base: Config, expectedSha256
 const sizesSchema = z.strictObject({ collateral: z.number().finite().positive(), short: z.number().finite().positive() });
 type Sizes = z.infer<typeof sizesSchema>;
 const previewSchema = z.strictObject({
+  growthOrder: growthOrderSchema.optional(),
   lending: z.number().finite(), lendingTrigger: z.number().finite(), perp: z.number().finite(), perpTrigger: z.number().finite(),
   leverage: z.number().finite(), leverageTrigger: z.number().finite(), ordinaryWinner: ordinaryCause.nullable(), fired: z.array(ordinaryCause).max(3),
 });
@@ -65,7 +67,8 @@ export function previewOrdinaryTriggers(config: Config, current: Targets, readin
   const t = deriveTargets(config.rebalance, current.lltv, 1 / (2 * current.maintenanceMargin));
   const d = distances(reading, t);
   const { leverage, leverageTrigger, fired } = ordinaryTriggers(countedState(reading, config.capital.maxEquityUsd), d, t);
-  return { ...d, lendingTrigger: t.lending.trigger, perpTrigger: t.perp.trigger, leverage, leverageTrigger, ordinaryWinner: fired[0] ?? null, fired };
+  const growthOrder = planRebalance(reading, rebalancePolicy(config, t)).growthOrder;
+  return { ...(growthOrder && { growthOrder }), ...d, lendingTrigger: t.lending.trigger, perpTrigger: t.perp.trigger, leverage, leverageTrigger, ordinaryWinner: fired[0] ?? null, fired };
 }
 const evidenceSchema = z.strictObject({ preemptedBy: z.enum(["lending", "perp"]).optional(), episodes: z.array(z.string()).max(100), bridges: z.array(z.string()).max(100) });
 export type SequenceEvidence = z.infer<typeof evidenceSchema>;

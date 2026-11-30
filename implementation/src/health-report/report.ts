@@ -197,20 +197,35 @@ export function buildHealthReport(input: ReportInputs) {
     const order = relatedOrders.length === 1 && relatedQuotes.length === 1 ? economics.orders.find(o => o.cloid === relatedOrders[0]!.cloid) : undefined;
     const valid = order?.quantityComplete ? order.fills.filter(f => f.sz !== undefined && f.px !== undefined && f.sz > 0) : [];
     const filled = valid.reduce((n, f) => n + f.sz!, 0), vwap = filled > 0 ? valid.reduce((n, f) => n + f.sz! * f.px!, 0) / filled : undefined;
-    const qr = array(e.quotes).map(object), q = qr.length === 1 ? qr[0] : undefined;
-    const inAmount = q && decimal(q.amountIn) !== undefined && number(q.tokenInDecimals) !== undefined ? decimal(q.amountIn)! / 10 ** Number(q.tokenInDecimals) : undefined;
-    const outAmount = q && decimal(q.amountOut) !== undefined && number(q.tokenOutDecimals) !== undefined ? decimal(q.amountOut)! / 10 ** Number(q.tokenOutDecimals) : undefined;
-    const direction = tx?.swap.direction;
-    const inToken = direction === "buy" ? tx?.swap.stableToken : tx?.swap.collateralToken, outToken = direction === "buy" ? tx?.swap.collateralToken : tx?.swap.stableToken;
-    const aligned = tx?.swap.coverage === "verified-net-swap-flow" && q && inToken && outToken && String(q.tokenIn).toLowerCase() === inToken.toLowerCase() && String(q.tokenOut).toLowerCase() === outToken.toLowerCase() && inAmount !== undefined && outAmount !== undefined && inAmount > 0 && outAmount > 0;
-    const quotedPrice = aligned ? direction === "buy" ? inAmount! / outAmount! : outAmount! / inAmount! : undefined;
-    const actualOut = aligned ? direction === "buy" ? tx?.swap.collateralQuantity : tx?.swap.stableQuantity : undefined;
-    const actualInRaw = direction === "buy" ? tx?.swap.stableBaseUnits : tx?.swap.collateralBaseUnits;
-    const sameInput = aligned && typeof q?.amountIn === "string" && actualInRaw !== undefined && /^\d+$/.test(q.amountIn) && /^\d+$/.test(actualInRaw) && BigInt(q.amountIn) === BigInt(actualInRaw);
+    // An open can sign one USDC swap for the flash loan and another for the wallet equity.
+    // A volume-weighted quote is comparable only when every leg describes the same verified token flow.
+    const qr = array(e.quotes).map(object);
+    const swap = tx?.swap, direction = swap?.direction;
+    const buy = direction === "buy";
+    const inToken = buy ? swap?.stableToken : swap?.collateralToken, outToken = buy ? swap?.collateralToken : swap?.stableToken;
+    const inDecimals = buy ? swap?.stableDecimals : swap?.collateralDecimals, outDecimals = buy ? swap?.collateralDecimals : swap?.stableDecimals;
+    const aligned = swap?.coverage === "verified-net-swap-flow" && (buy || direction === "sell") && inToken && outToken &&
+      inDecimals !== undefined && outDecimals !== undefined && qr.length > 0 && qr.every(q =>
+        String(q.tokenIn).toLowerCase() === inToken.toLowerCase() && String(q.tokenOut).toLowerCase() === outToken.toLowerCase() &&
+        q.tokenInDecimals === inDecimals && q.tokenOutDecimals === outDecimals &&
+        typeof q.amountIn === "string" && /^\d{1,78}$/.test(q.amountIn) && BigInt(q.amountIn) > 0n &&
+        typeof q.amountOut === "string" && /^\d{1,78}$/.test(q.amountOut) && BigInt(q.amountOut) > 0n);
+    const combined = aligned ? {
+      amountIn: qr.reduce((n, q) => n + BigInt(String(q.amountIn)), 0n),
+      amountOut: qr.reduce((n, q) => n + BigInt(String(q.amountOut)), 0n),
+    } : undefined;
+    const inAmount = combined && Number(combined.amountIn) / 10 ** inDecimals!;
+    const outAmount = combined && Number(combined.amountOut) / 10 ** outDecimals!;
+    const quotedPrice = inAmount && outAmount ? buy ? inAmount / outAmount : outAmount / inAmount : undefined;
+    const actualOut = buy ? swap?.collateralQuantity : swap?.stableQuantity;
+    const actualInRaw = buy ? swap?.stableBaseUnits : swap?.collateralBaseUnits;
+    const sameInput = combined && typeof actualInRaw === "string" && /^\d{1,78}$/.test(actualInRaw) && combined.amountIn === BigInt(actualInRaw);
     const at = number(e.observedAtMs)!;
     const state = samples.filter(s => s.readable && s.atMs <= at && s.atMs >= at - 30_000).toSorted((a, b) => a.atMs - b.atMs).at(-1);
     const paired = !!order && order.coverage === "verified" && order.quantityComplete && state?.ratio !== undefined && state.lotCoins !== undefined && tx?.swap.collateralQuantity !== undefined && filled > 0 && Math.abs(tx.swap.collateralQuantity * state.ratio - filled) <= state.lotCoins + 1e-12 && ((direction === "buy" && order.side === "sell") || (direction === "sell" && order.side === "buy"));
     return { episode: label(e.episode), step: number(e.step), txHash: label(e.txHash), quote: array(e.quotes).map(x => diagnostic(object(x))),
+      ...(combined && { signedSwapTotal: { amountIn: combined.amountIn.toString(), amountOut: combined.amountOut.toString(), legs: qr.length } }),
+      executionRoutes: [...new Set(qr.map(q => `${q.aggregator}/${q.via}`))],
       actualSwapPrice: tx?.swap.stablePerCollateral, actualCollateralQuantity: tx?.swap.collateralQuantity, quotedPrice,
       quotedOutputShortfallBps: sameInput && outAmount && actualOut !== undefined ? (outAmount - actualOut) / outAmount * 10000 : undefined,
       quoteInputMatchesExecution: !!sameInput,
@@ -307,6 +322,11 @@ export function healthMarkdown(r: HealthReport): string {
       "Subsequent success refers to a captured request with the same process, endpoint, method and recorded attempt context. The request arguments and retry cause are unknown.", "",
       "| Failed read (UTC) | Method / endpoint | Next success (UTC) | Elapsed (ms) |", "|---|---|---|---:|",
       ...r.observationDiagnostics.readFailures.slice(-50).map(f => `| ${new Date(f.atMs).toISOString()} | ${cell(f.method)} / ${cell(f.endpoint)} | ${f.nextSuccess ? new Date(f.nextSuccess.atMs).toISOString() : "unavailable"} | ${cell(f.nextSuccess?.delayMs)} |`), ""] : []),
+    ...(r.observationDiagnostics.venueNavGaps.length ? ["### Valuations withheld for unavailable venues", "",
+      "The table shows failed request candidates in the same episode and local read window. A Hyperliquid endpoint identifies its network. A generic RPC endpoint label omits the chain, so its failure cannot establish a Base fault. The original valuation remains missing.", "",
+      "| Withheld UTC | Failed requests in read window | Next qualified NAV UTC | NAV USD | Delay ms |",
+      "|---|---|---|---:|---:|",
+      ...r.observationDiagnostics.venueNavGaps.slice(-50).map(g => `| ${new Date(g.withheld.atMs).toISOString()} | ${cell(g.failedRequestsInReadWindow.map(f => f.method + " #" + f.eventSeq + " (" + f.endpoint + ", " + f.attribution + ")").join(", ") || undefined)} | ${g.nextObserved ? new Date(g.nextObserved.atMs).toISOString() : "unavailable"} | ${fixed(g.nextObserved?.usd, 6)} | ${cell(g.nextObserved?.delayMs)} |`), ""] : []),
     "## Execution time", "", "Local inclusive action durations; receipts, API polling and readback can be included. Block intervals are separate.", "",
     "| Action | Samples | Median ms | p95 ms | Maximum ms |", "|---|---:|---:|---:|---:|"];
   for (const [name, s] of Object.entries(r.timings)) lines.push(`| ${cell(name)} | ${s.count} | ${fixed(s.p50)} | ${fixed(s.p95)} | ${fixed(s.max)} |`);
@@ -317,6 +337,15 @@ export function healthMarkdown(r: HealthReport): string {
   for (const w of r.waits.slice(-50)) lines.push(`| ${cell(w.episode)} / ${cell(w.step)} / ${cell(w.attempt)} | ${cell(w.operation)} | ${cell(w.outcome)} / ${cell(w.spanStatus)} | ${fixed(number(w.requestedMs))} | ${fixed(number(w.actualMs))} |`);
   lines.push("", "| Episode / step / attempt | Action outcome | Failure class | Failure-to-next-intent ms |", "|---|---|---|---:|");
   for (const e of r.episodes.slice(-50)) for (const a of e.attempts) if (a.failureClass || a.retryGapObservedMs !== undefined) lines.push(`| ${cell(e.id)} / ${a.step} / ${a.attempt} | ${cell(a.outcome)} | ${cell(a.failureClass)} | ${fixed(a.retryGapObservedMs)} |`);
+  const growthOrders = r.episodes.flatMap(e => (e.growthOrders ?? []).map(g => ({ episode: e.id, ...g })));
+  if (growthOrders.length) {
+    lines.push("", "## Bridge-free growth order at planning time", "", "| Episode / plan / UTC | Decision | Release USDC | Projected isolated USDC | Required at adverse trigger USDC |",
+      "|---|---|---:|---:|---:|");
+    for (const item of growthOrders) {
+      const g = item.decision;
+      lines.push(`| ${cell(item.episode)} / ${item.planIndex} / ${new Date(item.atMs).toISOString()} | ${cell(g.reason)} | ${fixed(g.releaseUsdc, 6)} | ${fixed(g.projectedMarginUsdc, 6)} | ${fixed(g.adverseTriggerFloorUsdc, 6)} |`);
+    }
+  }
   const refusedSells = r.episodes.flatMap(e => e.attempts.flatMap(a => a.prefundedSellRefusal ? [{ id: e.id, step: a.step, attempt: a.attempt, v: a.prefundedSellRefusal }] : []));
   if (refusedSells.length) {
     lines.push("", "## Locally refused prefunded sells", "", "| Episode / step / attempt | Order size | Lots | Mark / mid | Leverage | Free USDC | Required USDC | Shortfall USDC |",
@@ -327,7 +356,15 @@ export function healthMarkdown(r: HealthReport): string {
     }
   }
   lines.push("", "## Rebalances and recovery", "", "Trigger values are the nearest preceding readable sample within 30 seconds, not reconstructed from plan prose. Startup, rebalance, arrival and cleanup episodes are separate; a completed episode is not proof of every risk target. Full history is in JSON.", "", "| Reference / episode | Plan / cause / outcome | Long room | Short room | Leverage gap | Allocation gap USD | Failures / replans |", "|---|---|---:|---:|---:|---:|---:|");
-  for (const [index, e] of r.episodes.entries()) lines.push(`| E${index + 1} / ${cell(e.id)} | ${cell(e.planKind)} / ${cell(e.cause)} / ${cell(e.outcome)} | ${pct(e.triggerSnapshot?.lendingDistance)} | ${pct(e.triggerSnapshot?.perpDistance)} | ${pct(e.triggerSnapshot?.leverageGapRatio)} | ${fixed(e.triggerSnapshot?.allocationGapUsd)} | ${e.failureEvents} / ${e.replans} |`);
+  for (const [index, e] of r.episodes.entries()) {
+    const source = e.cashSources?.find(c => c.planIndex === 0)?.source;
+    lines.push(`| E${index + 1} / ${cell(e.id)} | ${cell(source === "counted-wallet" ? "deploy wallet cash" : source === "bridge-arrival" ? "bridge arrival" : e.planKind === "arrival" ? "arrival policy (source unrecorded)" : e.planKind)} / ${cell(e.cause)} / ${cell(e.outcome)} | ${pct(e.triggerSnapshot?.lendingDistance)} | ${pct(e.triggerSnapshot?.perpDistance)} | ${pct(e.triggerSnapshot?.leverageGapRatio)} | ${fixed(e.triggerSnapshot?.allocationGapUsd)} | ${e.failureEvents} / ${e.replans} |`);
+  }
+  const cashSources = r.episodes.flatMap(e => (e.cashSources ?? []).map(c => ({ episode: e.id, ...c })));
+  if (cashSources.length) {
+    lines.push("", "### Cash deployment by plan", "", "| Episode / plan | Planned UTC | Cash source | Evidence |", "|---|---|---|---|");
+    for (const c of cashSources) lines.push(`| ${cell(c.episode)} / ${c.planIndex} | ${new Date(c.atMs).toISOString()} | ${c.source === "counted-wallet" ? "deploy wallet cash" : "bridge arrival"} | ${cell(c.evidence)} |`);
+  }
   lines.push("", ...activityMarkdown(r.episodes, r.bridges));
   lines.push("", ...inclusionMarkdown(r.evmInclusionOrder));
   lines.push("", "## Bridges", "", "Durations below use local journal observations, including polling delay. A reported arrival and spendable destination balance are distinct observations.", "", "| Transfer | Direction | Amount USD | Outcome | Observed seconds |", "|---|---|---:|---|---:|");
@@ -350,8 +387,8 @@ export function healthMarkdown(r: HealthReport): string {
   }
   lines.push("", `Known actual fill fees by token: ${cell(JSON.stringify(r.accounting.knownFillFeesByToken))}. Missing-fee fills: ${r.accounting.missingFeeFills}.`, "",
     "**Net strategy P&L: unavailable until reconciled.** Funding receipts, borrowing interest, actual trading/bridge/gas costs, external cash flows and marked inventory must be accounted for without double counting.", "",
-    "## Quotes and fills", "", "| Episode | Quoted price | Swap executed price | Output shortfall bps | HL fill VWAP | Collateral / hedge quantity |", "|---|---:|---:|---:|---:|---|");
-  for (const q of r.quotes.slice(-50)) lines.push(`| ${cell(q.episode)} | ${fixed(q.quotedPrice, 6)} | ${fixed(q.actualSwapPrice, 6)} | ${fixed(q.quotedOutputShortfallBps)} | ${fixed(q.shortFillVwap, 6)} | ${fixed(q.actualCollateralQuantity, 8)} / ${fixed(q.shortFilledQuantity, 8)} |`);
-  lines.push("", "JSON retains each final signed quote's exact base-unit amounts, minimum output and slippage limit, plus available fill evidence. Raw venue-price differences are not automatically profit: reconcile direction, hedge ratio, quantities, fees and inventory changes.", "", "## Evidence limits", "", ...r.qualifications.map(q => `- ${q}`), "", "Read the JSON sidecar for samples, retries, every action, provenance hashes and missing evidence. This report does not change strategy state or authorize trading.", "");
+    "## Quotes and fills", "", "| Episode | Signed routes | Quoted price | Swap executed price | Output shortfall bps | HL fill VWAP | Collateral / hedge quantity |", "|---|---|---:|---:|---:|---:|---|");
+  for (const q of r.quotes.slice(-50)) lines.push(`| ${cell(q.episode)} | ${cell(q.executionRoutes.join(", ") || undefined)} | ${fixed(q.quotedPrice, 6)} | ${fixed(q.actualSwapPrice, 6)} | ${fixed(q.quotedOutputShortfallBps)} | ${fixed(q.shortFillVwap, 6)} | ${fixed(q.actualCollateralQuantity, 8)} / ${fixed(q.shortFilledQuantity, 8)} |`);
+  lines.push("", "A library route identifies an in-process fallback after the quote service failed. Quotes for multiple swaps in a transaction are volume-weighted when all legs match the verified input and output tokens and decimals. JSON retains each final signed quote's exact base-unit amounts, minimum output and slippage limit, plus available fill evidence. Raw venue-price differences are not automatically profit: reconcile direction, hedge ratio, quantities, fees and inventory changes.", "", "## Evidence limits", "", ...r.qualifications.map(q => `- ${q}`), "", "Read the JSON sidecar for samples, retries, every action, provenance hashes and missing evidence. This report does not change strategy state or authorize trading.", "");
   return lines.join("\n");
 }
