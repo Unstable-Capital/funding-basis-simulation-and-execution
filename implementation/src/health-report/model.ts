@@ -75,7 +75,7 @@ export interface Attempt {
   transferId?: string;
 }
 export interface Episode {
-  id: string; startMs: number; lastMs: number; outcome: string; growthOrder?: GrowthOrder; planKind?: string; cause?: string; configHash?: string;
+  id: string; startMs: number; lastMs: number; outcome: string; growthOrders?: { planIndex: number; atMs: number; decision: GrowthOrder }[]; planKind?: string; cause?: string; configHash?: string;
   configuredMode?: "fork" | "testnet" | "live";
   stepsPlanned: number; completedSteps: number; failureEvents: number; replans: number; recoveries: string[]; unresolvedKeys: number;
   journalCostEstimateUsd: number; attempts: Attempt[]; triggerSnapshot?: Sample; endingSnapshot?: Sample;
@@ -185,10 +185,15 @@ export function episodesOf(rows: readonly Row[], window: Window, samples: readon
     const contexts: { planKind?: string; cause?: string; recoveryLevel?: string }[] = plannedSteps.map(() => ({ planKind: label(plan.kind), cause: label(plan.cause) }));
     let completedSteps = 0, failureEvents = 0, replans = 0, cost = 0, steps = array(plan.steps).length;
     const recoveries: string[] = [];
+    const growthOrders: NonNullable<Episode["growthOrders"]> = [];
     let outcome = "pending";
     for (const e of events) {
       const at = timestamp(e.at)!; if (at > window.until) break;
       const d = object(e.data), match = /^step:(\d+):(intent|settled|done|failed)$/.exec(String(e.step));
+      if (e.step === "planned" || e.step === "replanned") {
+        const decision = growthOrderSchema.safeParse(object(d.plan).growthOrder);
+        if (decision.success) growthOrders.push({ planIndex: e.step === "planned" ? 0 : replans + 1, atMs: at, decision: decision.data });
+      }
       if (match) {
         const step = Number(match[1]), phase = match[2];
         if (phase === "settled") {
@@ -247,8 +252,7 @@ export function episodesOf(rows: readonly Row[], window: Window, samples: readon
     const local = samples.filter(s => s.atMs >= startMs - 30_000 && s.atMs <= Math.min(lastMs, window.until) && (!s.configHash || !initial.configHash || s.configHash === initial.configHash)).toSorted((a, b) => a.atMs - b.atMs);
     const triggerSnapshot = local.findLast(s => s.atMs <= startMs && s.readable);
     const mode = object(initial.config).mode;
-    const growthOrder = growthOrderSchema.safeParse(plan.growthOrder);
-    out.push({ id, startMs, lastMs: Math.min(lastMs, window.until), outcome, ...(growthOrder.success && { growthOrder: growthOrder.data }), planKind: label(plan.kind), cause: label(plan.cause), configHash: label(initial.configHash),
+    out.push({ id, startMs, lastMs: Math.min(lastMs, window.until), outcome, ...(growthOrders.length && { growthOrders }), planKind: label(plan.kind), cause: label(plan.cause), configHash: label(initial.configHash),
       ...(mode === "fork" || mode === "testnet" || mode === "live" ? { configuredMode: mode } : {}),
       stepsPlanned: steps, completedSteps, failureEvents, replans, recoveries, unresolvedKeys, journalCostEstimateUsd: cost, attempts: list, triggerSnapshot, endingSnapshot: local.findLast(s => s.readable && s.episode === id) });
   }

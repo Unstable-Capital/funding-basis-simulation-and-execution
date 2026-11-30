@@ -317,13 +317,13 @@ export function healthMarkdown(r: HealthReport): string {
   for (const w of r.waits.slice(-50)) lines.push(`| ${cell(w.episode)} / ${cell(w.step)} / ${cell(w.attempt)} | ${cell(w.operation)} | ${cell(w.outcome)} / ${cell(w.spanStatus)} | ${fixed(number(w.requestedMs))} | ${fixed(number(w.actualMs))} |`);
   lines.push("", "| Episode / step / attempt | Action outcome | Failure class | Failure-to-next-intent ms |", "|---|---|---|---:|");
   for (const e of r.episodes.slice(-50)) for (const a of e.attempts) if (a.failureClass || a.retryGapObservedMs !== undefined) lines.push(`| ${cell(e.id)} / ${a.step} / ${a.attempt} | ${cell(a.outcome)} | ${cell(a.failureClass)} | ${fixed(a.retryGapObservedMs)} |`);
-  const growthOrders = r.episodes.filter(e => e.growthOrder);
+  const growthOrders = r.episodes.flatMap(e => (e.growthOrders ?? []).map(g => ({ episode: e.id, ...g })));
   if (growthOrders.length) {
-    lines.push("", "## Bridge-free growth order at planning time", "", "| Episode | Decision | Release USDC | Projected isolated USDC | Required at adverse trigger USDC |",
+    lines.push("", "## Bridge-free growth order at planning time", "", "| Episode / plan / UTC | Decision | Release USDC | Projected isolated USDC | Required at adverse trigger USDC |",
       "|---|---|---:|---:|---:|");
-    for (const e of growthOrders) {
-      const g = e.growthOrder!;
-      lines.push(`| ${cell(e.id)} | ${cell(g.reason)} | ${fixed(g.releaseUsdc, 6)} | ${fixed(g.projectedMarginUsdc, 6)} | ${fixed(g.adverseTriggerFloorUsdc, 6)} |`);
+    for (const item of growthOrders) {
+      const g = item.decision;
+      lines.push(`| ${cell(item.episode)} / ${item.planIndex} / ${new Date(item.atMs).toISOString()} | ${cell(g.reason)} | ${fixed(g.releaseUsdc, 6)} | ${fixed(g.projectedMarginUsdc, 6)} | ${fixed(g.adverseTriggerFloorUsdc, 6)} |`);
     }
   }
   const refusedSells = r.episodes.flatMap(e => e.attempts.flatMap(a => a.prefundedSellRefusal ? [{ id: e.id, step: a.step, attempt: a.attempt, v: a.prefundedSellRefusal }] : []));
