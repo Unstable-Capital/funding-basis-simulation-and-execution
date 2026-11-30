@@ -1,6 +1,7 @@
 /** A finite, immutable sequence of ordinary threshold reloads. No price or execution-policy overrides. */
 import { createHash } from "node:crypto";
 import { resolve } from "node:path";
+import { telemetryProcessRunId } from "../log/telemetry.ts";
 import { growthOrderSchema } from "../log/growth-order.ts";
 import { z } from "zod";
 import type { Config } from "../config/schema.ts";
@@ -78,6 +79,9 @@ const stateSchema = z.strictObject({
   version: z.literal(1), binding: z.string(), phase: z.enum(["waiting", "requested", "active", "gap", "complete", "failed"]),
   index: z.number().int().min(0).max(15), appliedIndex: z.number().int().min(-1).max(15), changedAtMs: z.number().int(),
   deadlineMs: z.number().int().nullable(), requestedAtMs: z.number().int().nullable(), appliedAtMs: z.number().int().nullable(),
+  // Optional evidence fields keep checkpoints from earlier binaries restartable.
+  stageAudit: z.strictObject({ sequenceSha256: z.string(), name: z.string(), configHash: z.string(), expectedCause: ordinaryCause }).optional(),
+  observerProcessRunId: z.string().optional(),
   preview: previewSchema.optional(), floor: z.number().int().nonnegative(), before: sizesSchema.nullable(), results: z.array(resultSchema).max(16), failure: z.string().nullable(),
 });
 type SequenceState = z.infer<typeof stateSchema>;
@@ -170,13 +174,15 @@ export class ThresholdSequenceController {
         preview: s.preview, before: s.before!, after: observation.sizes, evidence: observation.evidence!, settlement: observation.settlement };
       const results = [...s.results, result], done = results.length === seq.stages.length;
       this.save({ ...s, results, phase: done ? "complete" : "gap", index: done ? s.index : s.index + 1,
-        deadlineMs: null, preview: undefined, before: null, floor: 0, requestedAtMs: null, appliedAtMs: null }, done ? "complete" : "settled");
+        deadlineMs: null, preview: undefined, stageAudit: undefined, before: null, floor: 0, requestedAtMs: null, appliedAtMs: null }, done ? "complete" : "settled");
       this.deadlineMono = undefined;
       return false;
     }
     const now = this.clock.utc(), timeout = seq.stageTimeoutSeconds * 1000;
     this.save({ ...s, phase: "requested", preview: observation.preview, floor: lastSeq(this.journal), before: observation.sizes,
-      requestedAtMs: now, appliedAtMs: null, deadlineMs: now + timeout }, "requested");
+      requestedAtMs: now, appliedAtMs: null, deadlineMs: now + timeout,
+      stageAudit: { sequenceSha256: this.document.sha256, name: this.stage.name,
+        configHash: configHash(this.document.configs[s.index]), expectedCause: this.stage.expect.cause } }, "requested");
     this.deadlineMono = this.clock.mono() + timeout;
     return true;
   }
@@ -193,6 +199,7 @@ export class ThresholdSequenceController {
     const retryStages = stages.filter(s => s.evidence.preemptedBy).map(s => s.name);
     return { kind: "lfa-threshold-sequence-summary.v1", sequenceSha256: this.document.sha256,
       status: this.complete ? (retryStages.length ? "coverage-incomplete" : "complete") : "incomplete",
+      ...(this.state?.phase === "failed" && this.state.requestedAtMs !== null && { failedStageCheckpointId: this.id }),
       processedStages: stages.length, completedStages: stages.length - retryStages.length, retryStages,
       totalStages: this.document.sequence.stages.length, failure: this.state?.failure ?? null,
       activeStage: this.complete ? null : this.stage.name, activeStageRequested: this.state?.requestedAtMs != null, stages };
@@ -200,7 +207,7 @@ export class ThresholdSequenceController {
   private save(next: SequenceState, event: string): void {
     // Clock regression must still be able to durably stop a sequence whose earlier results have later timestamps.
     const observedUtcMs = this.clock.utc();
-    const value = stateSchema.parse({ ...next, changedAtMs: next.phase === "failed" ? Math.max(next.changedAtMs, observedUtcMs) : observedUtcMs });
+    const value = stateSchema.parse({ ...next, observerProcessRunId: telemetryProcessRunId, changedAtMs: next.phase === "failed" ? Math.max(next.changedAtMs, observedUtcMs) : observedUtcMs });
     this.validate(value);
     this.journal.append(this.id, "threshold-sequence", "checkpoint", value);
     this.state = value;
