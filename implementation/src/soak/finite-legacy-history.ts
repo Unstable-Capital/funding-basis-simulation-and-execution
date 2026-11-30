@@ -1,3 +1,4 @@
+import { ARRIVAL_CASH_KIND, validArrivalCashRecord } from "../engine/arrival-cash-record.ts";
 /** Strict, read-only legacy inventory. These historical facts grant NO current flatness, lease, suffix or send authority. */
 import { lstatSync, readdirSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
@@ -57,7 +58,7 @@ function rowsOf(file: LegacyFile): { rows: JournalEntry[]; offsets: number[]; ac
   for (const text of file.text.split("\n").slice(0, -1)) {
     check(Buffer.byteLength(text) < 1 << 20 && rows.length < 100_000); const row = JSON.parse(text) as JournalEntry; check(JSON.stringify(row) === text); bounded(row);
     check(row && row.seq === rows.length + 1 && typeof row.id === "string" && row.id.length > 0 && row.id.length <= 256 &&
-      ["episode", "bridge", "startup", "bridge-command"].includes(row.kind) && typeof row.step === "string" && row.step.length > 0 && row.step.length <= 256 &&
+      ["episode", "bridge", "startup", "bridge-command", ARRIVAL_CASH_KIND].includes(row.kind) && typeof row.step === "string" && row.step.length > 0 && row.step.length <= 256 &&
       row.data && typeof row.data === "object" && !Array.isArray(row.data) && (!own(row, "final") || row.final === true) &&
       Object.keys(row).every(k => ["seq", "at", "id", "kind", "step", "final", "data"].includes(k)));
     parseUtc(row.at); if (rows.length) check(parseUtc(row.at) >= parseUtc(rows.at(-1)!.at));
@@ -138,6 +139,7 @@ export async function inspectFiniteLegacyHistory(input: LegacyHistoryInput): Pro
           const ep = fold(rows.map(row => episodeEntrySchema.parse(row))); check(ep.open.length === 0 && ep.endedAt !== undefined);
           episodes.push({ file: s.file.path, id, firstSeq: first.seq, finalSeq: last.seq, intents: ep.steps.reduce((n, step) => n + step.intents.length, 0), finalStep: last.step });
         } else if (first.kind === "bridge") bridges.push({ file: s.file.path, id, rows, hasActionableMaterial: bridgeRows(rows, identity.evmAccount) });
+        else if (first.kind === ARRIVAL_CASH_KIND) check(rows.length === 1 && validArrivalCashRecord(first));
         else for (const row of rows) { const allowed = otherFields[first.kind]?.[row.step]; check(allowed && Object.keys(row.data).every(k => allowed.includes(k))); }
       }
       for (const row of s.rows) {

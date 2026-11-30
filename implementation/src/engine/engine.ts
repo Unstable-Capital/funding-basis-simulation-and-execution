@@ -122,6 +122,7 @@ import type { Step } from "../rebalance/policy.ts";
 import { countedState, distances, equity, growthMarginFloor, matchedIsolatedGrowth, MIN_MARGIN_MOVE_USD, prefundedShortIndex, shortGrowthReservationUnit, shortGrowthUnit } from "../rebalance/policy.ts";
 import { lendingDistance, perpDistance } from "../strategy/targets.ts";
 import { creditBaseline, creditInFlight, ourArrivals, pendingArrival, transfersIn, type Arrival } from "./arrivals.ts";
+import { retainIdleArrival } from "./idle-arrival.ts";
 import { NavCreditVisibility, navBorrowShares } from "./nav-credit.ts";
 import { endingFault, EpisodeLog, fingerprint, keyId, mayRecord, NO_STAGED, openIntents, type EpisodeState } from "./episode.ts";
 import { diverges, expectedPost, staging, stagedAfter, stagingFor, stepProgress } from "./expect.ts";
@@ -790,9 +791,10 @@ class EpisodeEngine implements Engine {
       const credit = this.creditWait(snap);
       if (credit) return this.finish("waiting", undefined, credit);
     }
+    const arrival = arrives ? pendingArrival(this.d.journal) : undefined;
     let plan: EpisodePlan;
     try {
-      plan = this.planFor(active, c, staged, { ...(arrives && { arrival: pendingArrival(this.d.journal) }), imageDone: done })!;
+      plan = this.planFor(active, c, staged, { arrival, imageDone: done })!;
     } catch (err) {
       return this.haltWithout(`cannot plan ${active.kind}: ${errorLine(err)}`);
     }
@@ -800,6 +802,8 @@ class EpisodeEngine implements Engine {
     if (plan.steps.length === 0 && !handover) {
       const omission = plan.bridgeSuppression;
       if (active.kind === "run" && omission) telemetry(this.d.log, "idle_bridge_omission", () => ({ bridgeSuppression: omission, configHash: this.d.configHash }));
+      if (arrival && this.navReadWindow && !this.stale) retainIdleArrival(this.d.journal, arrival, snap,
+        { ...this.navReadWindow, observedAtMs: this.d.now() }, { config: this.d.config, account: this.d.navCreditAccount });
       return this.finish(snap.inFlight.length > 0 ? "waiting" : "idle", undefined, plan.reason);
     }
     if (plan.steps.length > 0) {

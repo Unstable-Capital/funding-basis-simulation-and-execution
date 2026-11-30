@@ -340,7 +340,7 @@ export const EPISODE_DATA = {
    * settled, except a cancel (cancelOf) beside its open txs (see ActionContext.record).
    */
   intent: z.strictObject({ target: stepSchema, attempt: count, pre: legStateSchema, expectedPost: legStateSchema, key: actionKeySchema, staged: stagedSchema,
-    /** Diagnostic provenance only. Legacy or resumed intents may have no fresh pre-read. */
+    /** Fresh-read provenance for NAV and cash-only arrival reconciliation. Older or resumed intents may lack a proven baseline. */
     preRead: z.strictObject({ base: z.boolean(), hl: z.boolean(), prices: priceStampSchema, walletCollateral: z.number().finite().nonnegative().optional(), borrowShares: z.string().regex(/^[1-9][0-9]{0,77}$/).optional() })
       .refine(v => (v.base || (v.walletCollateral === undefined && v.borrowShares === undefined)) && (v.borrowShares === undefined || v.walletCollateral !== undefined), "principal/collateral provenance requires a fresh complete Base observation").optional() }),
   /**

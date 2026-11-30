@@ -140,13 +140,13 @@ export function pendingSettle(stage: Pick<StageSpec, "from" | "readOnly" | "star
   const urgent = plan.kind === "emergency" || plan.kind === "hedge";
   if (stage.startsAtRest) {
     const inFlight = snap.inFlight.map((t) => `transfer ${t.id} in flight (${t.status})`);
-    if (plan.steps.length === 0 && inFlight.length === 0 && !handover) return undefined;
+    if (plan.steps.length === 0 && inFlight.length === 0 && !handover && !arrival) return undefined;
     const what = [...(handover ? [`a hand-over to goal ${handover.goal.kind}`] : []), ...(arrival ? [`transfer ${arrival.id}'s arrival (${arrival.usd.toFixed(2)} USDC ${arrival.direction})`] : []), ...inFlight, ...(plan.steps.length > 0 ? [`${planLine(plan)}: ${plan.reason}`] : [])].join("; ");
     return { what: `goal run under the defaults plans ${what}`, plan, settles: !urgent };
   }
   if (!arrival && !handover) return undefined;
   const what = handover ? `a hand-over to goal ${handover.goal.kind}` : `transfer ${arrival!.id}'s arrival (${arrival!.usd.toFixed(2)} USDC ${arrival!.direction})`;
-  return { what, plan, settles: handover ? !urgent : plan.kind === "arrival" };
+  return { what, plan, settles: handover ? !urgent : plan.kind === "arrival" || plan.steps.length === 0 };
 }
 
 /** P.rest of a stage that starts at rest (StageSpec.startsAtRest): goal run under the defaults plans nothing now. */

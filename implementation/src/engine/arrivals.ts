@@ -4,6 +4,7 @@
  * since a transfer was sent (what its credit is judged against). The engine (engine.ts), the plan check
  * (acceptance/expect.ts) and the supervisor's daemon phase (acceptance/processes.ts) read the same rules.
  */
+import { ARRIVAL_CASH_KIND, arrivalCashId, validArrivalCashRecord } from "./arrival-cash-record.ts";
 import { formatUnits } from "viem";
 import { BRIDGE_KIND, transferFromJournal, type Direction } from "../bridge/types.ts";
 import { arrivedAt, creditSide, type InFlightCredit } from "../exec/snapshot.ts";
@@ -75,13 +76,38 @@ export function creditInFlight(journal: Journal): InFlightCredit {
   return out;
 }
 
-/** The latest transfer of ours that arrived after the last episode was planned: what goal run plans next (planArrival). */
+/** The actual CCTP burn fee is fixed by attestation. A quote alone cannot establish the full destination credit. */
+export function deliveredUnits(a: JournalAction): bigint | undefined {
+  const t = transferFromJournal(a);
+  let fee = t.fee;
+  if (["cctp-fast", "cctp-standard", "cctp-withdraw"].includes(t.route)) {
+    const actual = a.data.feeExecuted;
+    if (typeof actual !== "string" || !/^(0|[1-9][0-9]{0,77})$/.test(actual) || !t.sourceTx || !t.messageNonce ||
+        (!t.destinationTx && !a.steps.some(row => row.step === "minted"))) return;
+    fee = BigInt(actual);
+  } else if (t.route !== "fake" && (!(t.route === "across" || t.route === "testnet-float") || !t.destinationTx)) return;
+  if (fee >= 0n && fee <= t.fee && t.amount > fee) return t.amount - fee;
+}
+
+function cashRetained(marker: JournalAction | undefined, action: JournalAction, sentSeq: number, configHash: unknown): boolean {
+  if (marker?.steps.length !== 1 || !validArrivalCashRecord(marker.steps[0]!)) return false;
+  const m = marker.data, net = deliveredUnits(action);
+  return net !== undefined && m.transferId === action.id && m.configHash === configHash && m.arrivalSeq === action.steps.at(-1)!.seq &&
+    m.intentSeq === sentSeq && m.direction === action.data.direction && m.netUnits === String(net);
+}
+
+/** The latest unconsumed transfer that arrived after the last episode was planned: what goal run plans next. */
 export function pendingArrival(journal: Pick<Journal, "actions">): Arrival | undefined {
-  const planned = Math.max(0, ...journal.actions(EPISODE_KIND).map((a) => a.steps[0]!.seq));
+  const episodes = journal.actions(EPISODE_KIND);
+  const planned = Math.max(0, ...episodes.map((a) => a.steps[0]!.seq));
   let found: { seq: number; action: JournalAction } | undefined;
-  for (const { action } of ourArrivals(journal)) {
+  const markers = new Map(journal.actions(ARRIVAL_CASH_KIND).map(a => [a.id, a]));
+  for (const { action, sent } of ourArrivals(journal, transfersIn(episodes))) {
     const last = action.steps.at(-1)!.seq;
-    if (last > planned && !(found && found.seq > last)) found = { seq: last, action };
+    if (last <= planned || (found && found.seq > last)) continue;
+    const marker = markers.get(arrivalCashId(last));
+    if (marker && cashRetained(marker, action, sent.seq, episodes.find(e => e.id === sent.episode)?.steps[0]?.data.configHash)) continue;
+    found = { seq: last, action };
   }
   return found && arrivalOf(found.action);
 }

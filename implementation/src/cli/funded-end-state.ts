@@ -1,3 +1,4 @@
+import { ARRIVAL_CASH_KIND, validArrivalCashRecord } from "../engine/arrival-cash-record.ts";
 import { createHash } from "node:crypto";
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { erc20Abi, isAddressEqual, type Address, type Hex } from "viem";
@@ -14,13 +15,14 @@ function journalState(path: string) {
   const bytes = readFileSync(path);
   if (!bytes.length || bytes.at(-1) !== 10) throw new Error("incomplete settlement journal");
   const history = new Map<string, { kind: string; done: boolean }>();
-  const kinds = new Set(["episode", "bridge", "startup", "bridge-command", "hlIdentity", "hlKeyIdentity", "engineFailure", "threshold-sequence"]);
+  const kinds = new Set(["episode", "bridge", "startup", "bridge-command", "hlIdentity", "hlKeyIdentity", "engineFailure", "threshold-sequence", ARRIVAL_CASH_KIND]);
   let offset = 0, expected = 1;
   while (offset < bytes.length) {
     const end = bytes.indexOf(10, offset);
     if (end - offset > 1 << 20 || expected > 500_000) throw new Error("settlement journal record limit");
     const row = JSON.parse(bytes.subarray(offset, end).toString("utf8"));
     validateJournalEntry(row, expected++);
+    if (row.kind === ARRIVAL_CASH_KIND && !validArrivalCashRecord(row)) throw new Error("invalid arrival cash record");
     const previous = history.get(row.id);
     if (!/^[A-Za-z0-9_.:-]{1,180}$/.test(row.id) || !kinds.has(row.kind) || previous?.done ||
         (previous && row.kind !== previous.kind)) throw new Error("invalid settlement journal history");
