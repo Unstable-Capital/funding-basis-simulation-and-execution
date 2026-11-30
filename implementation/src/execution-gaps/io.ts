@@ -60,6 +60,7 @@ export function publicReadSources(rpcs: ReadonlyMap<number, readonly string[]>, 
 const cell = (x: string) => x.replace(/[|\r\n]/g, " ").replace(/[<>]/g, "");
 export function reportMarkdown(r: ExecutionGapReport): string {
   const lines = ["# Venue execution block timestamps", "", `Generated: ${r.generatedAt}. Network: ${r.network}.`, "", "These are paired resize-step execution intervals, not reconstructed net-delta exposure windows.", "", ...r.qualifications.map(x => `- ${x}`), "", "| Episode | Interval | Relationship | Status | First gap ms | Last gap ms |", "|---|---|---|---|---:|---:|"];
+  if (r.cache) lines.splice(4, 0, `Reused ${r.cache.reusedActions.length} verified actions from the pinned episode observations. The final collector made ${r.summary.requests} public reads.`, "");
   for (const i of r.intervals) lines.push(`| ${cell(i.episode)} | ${i.kind} | ${i.relationship} | ${i.status}${i.negativeClockOrder ? " / negative clock order" : ""} | ${i.firstGapMs ?? "unavailable"} | ${i.lastGapMs ?? "unavailable"} |`);
   lines.push("", "| Action | Leg | Journal range context | Status | Block | Block timestamp UTC | Resolution ms | Issue |", "|---|---|---|---|---:|---|---:|---|");
   for (const a of r.actions) {

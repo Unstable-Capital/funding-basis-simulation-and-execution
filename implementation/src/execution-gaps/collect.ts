@@ -28,6 +28,7 @@ export interface ExecutionGapReport {
   schemaVersion: 1; generatedAt: string; network: Network; account: string; evmAccount: string;
   journal: { sha256: string; throughSeq: number; episodes: string[]; range?: JournalRange; scope: "selected-episodes" | "full-history-of-episodes-touched-in-range" };
   metric: "paired-resize-execution-intervals";
+  cache?: { sha256: string; reusedActions: string[] };
   qualifications: string[]; actions: ActionEvidence[]; intervals: Interval[];
   summary: { verifiedActions: number; unresolvedActions: number; verifiedIntervals: number; largestNonnegativePairedGapMs?: number; requests: number; explorerRetries: number; budgetExhausted: boolean };
 }
@@ -44,7 +45,7 @@ const knownIssues = new Set(["request_failed", "request_timeout", "budget_exhaus
 const code = (e: unknown) => e instanceof Error && knownIssues.has(e.message) ? e.message : "request_failed";
 for (const issue of EVM_POSITION_ISSUES) knownIssues.add(issue);
 
-export async function collectExecutionGaps(snapshot: Snapshot, selected: readonly Candidate[], sources: ReadSources, o: { account: string; evmAccount: string; network: Network; now?: number; totalMs?: number }): Promise<ExecutionGapReport> {
+export async function collectExecutionGaps(snapshot: Snapshot, selected: readonly Candidate[], sources: ReadSources, o: { account: string; evmAccount: string; network: Network; now?: number; totalMs?: number; cached?: { sha256: string; actions: ReadonlyMap<string, ActionEvidence> } }): Promise<ExecutionGapReport> {
   if (selected.length > LIMITS.actions) throw new Error("execution gaps: too many selected actions");
   const now = o.now ?? Date.now();
   const totalMs = Math.min(o.totalMs ?? LIMITS.totalMs, LIMITS.totalMs);
@@ -184,6 +185,8 @@ export async function collectExecutionGaps(snapshot: Snapshot, selected: readonl
   };
   const actions: ActionEvidence[] = [];
   for (const c of selected) {
+    const cached = o.cached?.actions.get(c.id);
+    if (cached) { actions.push(cached); continue; }
     const record: ActionEvidence = { ...c, status: c.journalOutcome === "none" ? "not-applied" : c.journalOutcome === "unsettled" ? "unsettled" : "unverified" };
     if (c.network !== o.network) record.issue = "candidate_network_mismatch";
     else if (c.leg === "long" && !sameAddress(c.sender, o.evmAccount)) record.issue = "candidate_account_mismatch";
@@ -218,6 +221,7 @@ export async function collectExecutionGaps(snapshot: Snapshot, selected: readonl
     schemaVersion: 1, generatedAt: new Date(now).toISOString(), network: o.network, account: o.account, evmAccount: o.evmAccount,
     journal: { sha256: snapshot.sha256, throughSeq: snapshot.throughSeq, episodes: snapshot.episodes.map(e => e.state.id), ...(snapshot.range && { range: snapshot.range }), scope: snapshot.range ? "full-history-of-episodes-touched-in-range" : "selected-episodes" }, metric: "paired-resize-execution-intervals",
     qualifications: ["Intervals pair consecutive resize steps within an episode; they do not reconstruct total net-delta exposure or prove a full hedge.", "Base/Ethereum block timestamps have one-second resolution; HyperCore block timestamps have millisecond resolution. Cross-chain clocks are independent.", "First/all fill times refer to all matched, quantity-reconciled fills of the paired step, including partial orders; they are not local receipt/readback times.", "Unknown, failed, missing and unpaired actions remain explicit. No local/fill timestamp is substituted for a missing block timestamp.", "Only original executor open/close and short orders are paired. Debt-only, margin, approval, cancellation and bridge actions do not change the paired leg quantity.", "Hyperliquid fill history is retention-limited; exact quantity reconciliation is required even when a response page is short.", "Short-order account association currently supports direct-owner L1 proof only. API-wallet, unsigned or vault histories remain unverified, including metadata-bound API wallets.", ...(snapshot.range ? [`Journal scope is (${snapshot.range.fromSeqExclusive}, ${snapshot.range.toSeqInclusive}]: all episodes touched from before stage settlement through final cleanup/watcher restoration. Their earlier history is included as context; per-action rangeContext describes journal intent/settlement records, not when execution occurred.`] : [])],
+    ...(o.cached && { cache: { sha256: o.cached.sha256, reusedActions: actions.filter(a => o.cached!.actions.has(a.id)).map(a => a.id) } }),
     actions, intervals,
     summary: { verifiedActions: actions.filter(a => a.status === "verified").length, unresolvedActions: actions.filter(a => a.status === "incomplete" || a.status === "unverified" || a.status === "unsettled").length, verifiedIntervals: intervals.filter(i => i.status === "verified").length, ...(gaps.length > 0 && { largestNonnegativePairedGapMs: Math.max(...gaps) }), requests, explorerRetries, budgetExhausted: budgetExhausted || performance.now() >= expires },
   };

@@ -18,7 +18,7 @@ function entry(): string[] {
 export function bundleArguments(o: BundleOptions, workerMs: number): string[] {
   return ["--journal", o.journal, "--logs-dir", o.logs, "--output", o.output, "--account", o.account, "--evm-account", o.evmAccount,
     "--network", o.network, "--since", new Date(o.window.since).toISOString(), "--until", new Date(o.window.until).toISOString(),
-    "--collector-ms", String(o.collectorMs ?? 120_000), "--worker-ms", String(workerMs), ...(o.navCache && o.navCacheSha256 ? ["--nav-cache", o.navCache, "--nav-cache-sha256", o.navCacheSha256] : []), ...(o.maxBytes === undefined ? [] : ["--max-bytes", String(o.maxBytes)]), "--internal-worker"];
+    "--collector-ms", String(o.collectorMs ?? 120_000), "--worker-ms", String(workerMs), ...(o.gapCache && o.gapCacheSha256 ? ["--gap-cache", o.gapCache, "--gap-cache-sha256", o.gapCacheSha256] : []), ...(o.navCache && o.navCacheSha256 ? ["--nav-cache", o.navCache, "--nav-cache-sha256", o.navCacheSha256] : []), ...(o.maxBytes === undefined ? [] : ["--max-bytes", String(o.maxBytes)]), "--internal-worker"];
 }
 /** Resolves only after its OWN child exits. A recorded PID is never a signal target. */
 export async function superviseBundle(o: BundleOptions, options: {
