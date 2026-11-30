@@ -31,6 +31,7 @@ export function printStartPlan(c: { config: Config; market: MarketConfig }, t: T
     `  Opens ${usd(p.notional)} per leg: ${usd(p.lendingEquity)} equity → ${plan.legs.collateral.toFixed(8)} ${market.collateral.symbol}, ${plan.legs.debt.toFixed(2)} ${market.loan.symbol} debt (LTV ${pct(t.targetLtv)}) · ` +
       `${plan.legs.short.toFixed(6)} ${market.hedge.coin} short, ${usd(plan.legs.perpMargin)} margin (${pct(t.perpMarginRatio)}, ${t.perpLeverage}x)`,
   );
+  if (plan.walletRemainder.totalUsd >= 0.01) print(`  Projected wallet USDC after opening: ${usd(plan.walletRemainder.totalUsd)} total, ${usd(plan.walletRemainder.withinTargetUsd)} inside the target split and ${usd(plan.walletRemainder.aboveTargetUsd)} above it (before execution).`);
   for (const n of plan.check.notes) print(`  Note: ${n}`);
   for (const i of plan.check.issues) print(`  Blocked: ${i}`);
 }

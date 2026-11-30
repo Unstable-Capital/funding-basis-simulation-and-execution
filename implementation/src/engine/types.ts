@@ -104,6 +104,7 @@ export const STEP_KINDS = Object.keys(STEP_VENUE) as Step["kind"][];
 
 /** An episode's plan: the policy's (run, local, emergency-only), or a goal's own (start, flat, image) of the same steps. */
 export const episodePlanSchema = z.strictObject({
+  cashSource: z.enum(["counted-wallet", "bridge-arrival"]).optional(),
   growthOrder: growthOrderSchema.optional(),
   kind: z.enum(["none", "emergency", "recentre", "arrival", "hedge", "start", "flat", "image"]),
   cause: z.enum(["lending", "perp", "both", "leverage", "hedge"]).optional(),

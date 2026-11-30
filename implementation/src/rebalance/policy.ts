@@ -134,6 +134,7 @@ export type Step =
 
 export interface Plan {
   growthOrder?: GrowthOrder;
+  cashSource?: "counted-wallet" | "bridge-arrival";
   kind: "none" | "emergency" | "recentre" | "arrival" | "hedge";
   /**
    * Emergency: the leg cut for ("both": the larger cut). Re-centre: what fired it, lending first, then perp, then
@@ -358,7 +359,7 @@ export function planRebalance(reading: PolicyState, p: Policy): Plan {
     if (fixable) return hedge(s, p);
     return { kind: "none", steps: [], reason: `${state}${cause ? `: ${cause} past its trigger, waiting for the transfer in flight` : ""}` };
   }
-  if (live && s.wallet >= p.minTransferUsd) return planArrival(reading, p, "fromHyperCore", s.wallet);
+  if (live && s.wallet >= p.minTransferUsd) return planArrival(reading, p, "fromHyperCore", s.wallet, "counted-wallet");
   if (cause) return recentre(s, p, d, cause, leverage);
   if (hedging) return fixable ? hedge(s, p) : recentre(s, p, d, "hedge", leverage);
   return { kind: "none", steps: [], reason: `${state}: within the triggers` };
@@ -588,14 +589,14 @@ function recentre(s0: PolicyState, p: Policy, d: { lending: number; perp: number
  * so the oracle LTV stays at target. On Hyperliquid the simulation counts it as margin at once; live, the short goes
  * to collateral × ratio (one that waited for it grows now), and the rest goes on the position.
  */
-export function planArrival(reading: PolicyState, p: Policy, direction: Direction, amount: number): Plan {
+export function planArrival(reading: PolicyState, p: Policy, direction: Direction, amount: number, cashSource: NonNullable<Plan["cashSource"]> = "bridge-arrival"): Plan {
   check(reading, p);
   if (!(Number.isFinite(amount) && amount > 0)) throw new Error(`cannot plan the arrival of ${amount} USDC`);
   const live = p.rules === "live";
   const s = counted(reading, p);
   if (direction === "toHyperCore") {
     const steps = live ? perpSteps(s, p, s.collateral * s.ratio, {}).steps : [];
-    return plan("arrival", undefined, steps, `${usd(amount)} arrived on Hyperliquid`);
+    return { ...plan("arrival", undefined, steps, `${usd(amount)} arrived on Hyperliquid`), cashSource };
   }
   const t = p.targets;
   // An existing long's target equity includes all unstaged, cap-counted cash. Repay that pool in this same
@@ -604,10 +605,10 @@ export function planArrival(reading: PolicyState, p: Policy, direction: Directio
   const repay = live ? Math.min(reading.collateral > 0 ? Math.max(amount, s.wallet) : amount, s.debt) : amount;
   const repaid = { ...s, debt: s.debt - repay + p.costs.repay, wallet: s.wallet - repay };
   const repaying: Step[] = repay > 0 ? [{ kind: "repay", usd: repay }] : [];
-  const why = `${usd(amount)} on the chain: repay, then resize both legs for the total equity`;
-  if (live && !(reading.collateral > 0)) return plan("arrival", undefined, repaying, why);
+  const why = cashSource === "counted-wallet" ? `deploy ${usd(amount)} of counted wallet cash: repay, then resize both legs` : `${usd(amount)} arrived on the chain: repay, then resize both legs for the total equity`;
+  if (live && !(reading.collateral > 0)) return { ...plan("arrival", undefined, repaying, why), cashSource };
   const q = capLong((equity(repaid) * t.leverage) / price(repaid), repaid, p);
-  return plan("arrival", undefined, [...repaying, ...resize(repaid, p, q)], why);
+  return { ...plan("arrival", undefined, [...repaying, ...resize(repaid, p, q)], why), cashSource };
 }
 
 /** A positive, observed isolated short and book, matched to the pledged long on the current lot grid. */

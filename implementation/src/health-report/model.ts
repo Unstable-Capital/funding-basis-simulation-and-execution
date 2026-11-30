@@ -76,6 +76,7 @@ export interface Attempt {
 }
 export interface Episode {
   id: string; startMs: number; lastMs: number; outcome: string; growthOrders?: { planIndex: number; atMs: number; decision: GrowthOrder }[]; planKind?: string; cause?: string; configHash?: string;
+  cashSource?: "counted-wallet" | "bridge-arrival"; cashSourceEvidence?: "recorded" | "no-intervening-arrival";
   configuredMode?: "fork" | "testnet" | "live";
   stepsPlanned: number; completedSteps: number; failureEvents: number; replans: number; recoveries: string[]; unresolvedKeys: number;
   journalCostEstimateUsd: number; attempts: Attempt[]; triggerSnapshot?: Sample; endingSnapshot?: Sample;
@@ -166,10 +167,21 @@ export function episodesOf(rows: readonly Row[], window: Window, samples: readon
     if (e.seq !== ++seq) throw new Error("invalid_journal_sequence");
     if (timestamp(e.at) === undefined) throw new Error("invalid_journal_time");
   }
-  for (const e of journalAsOf(rows, window.until).rows) {
+  const boundary = journalAsOf(rows, window.until);
+  // The legacy engine considered only arrivals after the previous episode was planned.
+  const withoutArrival = new Set<string>();
+  let previousPlan = false, interveningArrival = false;
+  for (const e of boundary.rows) {
+    if (e.kind === "bridge" && e.step === "arrived") interveningArrival = true;
     if (e.kind !== "episode") continue;
     const id = label(e.id); if (!id) throw new Error("invalid_episode_id");
     const group = groups.get(id) ?? []; group.push(e); groups.set(id, group);
+    if (e.step === "planned") {
+      const d = object(e.data), p = object(d.plan);
+      if (!boundary.ambiguousCutoff && !boundary.clockRegressions && previousPlan && !interveningArrival &&
+          p.kind === "arrival" && object(d.goal).kind === "run" && object(array(p.steps)[0]).kind === "repay") withoutArrival.add(id);
+      previousPlan = true; interveningArrival = false;
+    }
   }
   const out: Episode[] = [];
   for (const [id, events] of groups) {
@@ -252,7 +264,11 @@ export function episodesOf(rows: readonly Row[], window: Window, samples: readon
     const local = samples.filter(s => s.atMs >= startMs - 30_000 && s.atMs <= Math.min(lastMs, window.until) && (!s.configHash || !initial.configHash || s.configHash === initial.configHash)).toSorted((a, b) => a.atMs - b.atMs);
     const triggerSnapshot = local.findLast(s => s.atMs <= startMs && s.readable);
     const mode = object(initial.config).mode;
-    out.push({ id, startMs, lastMs: Math.min(lastMs, window.until), outcome, ...(growthOrders.length && { growthOrders }), planKind: label(plan.kind), cause: label(plan.cause), configHash: label(initial.configHash),
+    const cashSource = plan.kind === "arrival" && (plan.cashSource === "counted-wallet" || plan.cashSource === "bridge-arrival") ? plan.cashSource : undefined;
+    out.push({ id, startMs, lastMs: Math.min(lastMs, window.until), outcome,
+      ...(cashSource ? { cashSource, cashSourceEvidence: "recorded" as const } :
+        withoutArrival.has(id) ? { cashSource: "counted-wallet" as const, cashSourceEvidence: "no-intervening-arrival" as const } : {}),
+      ...(growthOrders.length && { growthOrders }), planKind: label(plan.kind), cause: label(plan.cause), configHash: label(initial.configHash),
       ...(mode === "fork" || mode === "testnet" || mode === "live" ? { configuredMode: mode } : {}),
       stepsPlanned: steps, completedSteps, failureEvents, replans, recoveries, unresolvedKeys, journalCostEstimateUsd: cost, attempts: list, triggerSnapshot, endingSnapshot: local.findLast(s => s.readable && s.episode === id) });
   }
