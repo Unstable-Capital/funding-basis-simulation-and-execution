@@ -13,7 +13,7 @@ declare const LFA_BUILD: string | undefined;
 let supervisedWorker = false;
 const supervisorExited = () => process.exit(1);
 async function main() {
-  const { values: v } = parseArgs({ options: { journal: { type: "string" }, "logs-dir": { type: "string" }, output: { type: "string" }, account: { type: "string" }, "evm-account": { type: "string" }, network: { type: "string" }, since: { type: "string" }, until: { type: "string" }, "collector-ms": { type: "string" }, "worker-ms": { type: "string" }, "max-bytes": { type: "string" }, "internal-worker": { type: "boolean" }, "nav-cache": { type: "string" }, "nav-cache-sha256": { type: "string" }, verify: { type: "string" } }, strict: true, allowPositionals: false });
+  const { values: v } = parseArgs({ options: { journal: { type: "string" }, "logs-dir": { type: "string" }, output: { type: "string" }, account: { type: "string" }, "evm-account": { type: "string" }, network: { type: "string" }, since: { type: "string" }, until: { type: "string" }, "collector-ms": { type: "string" }, "worker-ms": { type: "string" }, "max-bytes": { type: "string" }, "internal-worker": { type: "boolean" }, "gap-cache": { type: "string" }, "gap-cache-sha256": { type: "string" }, "nav-cache": { type: "string" }, "nav-cache-sha256": { type: "string" }, verify: { type: "string" } }, strict: true, allowPositionals: false });
   if (v.verify) { const result = verifyBundle(v.verify); console.log(`Report bundle integrity: verified; outcome=${result.outcome}. Generation integrity does not qualify a trading stage.`); if (result.outcome !== "complete") process.exitCode = 2; return; }
   const since = timestamp(v.since), until = timestamp(v.until), collectorMs = Number(v["collector-ms"] ?? 120_000), workerMs = Number(v["worker-ms"] ?? 300_000);
   if (!v.journal || !v["logs-dir"] || !v.output || !v.account || !v["evm-account"] || !["mainnet", "testnet"].includes(v.network ?? "") || since === undefined || until === undefined || !Number.isSafeInteger(workerMs) || workerMs < 1 || workerMs > 300_000) throw new Error("invalid_arguments");
@@ -22,7 +22,7 @@ async function main() {
     for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"] as const) process.on(signal, stop);
     try {
       const result = await superviseBundle({ journal: v.journal, logs: v["logs-dir"], output: v.output, account: v.account, evmAccount: v["evm-account"],
-        navCache: v["nav-cache"], navCacheSha256: v["nav-cache-sha256"], network: v.network as "mainnet" | "testnet", window: { since, until }, collectorMs, ...(v["max-bytes"] === undefined ? {} : { maxBytes: Number(v["max-bytes"]) }) }, { workerMs, signal: controller.signal });
+        gapCache: v["gap-cache"], gapCacheSha256: v["gap-cache-sha256"], navCache: v["nav-cache"], navCacheSha256: v["nav-cache-sha256"], network: v.network as "mainnet" | "testnet", window: { since, until }, collectorMs, ...(v["max-bytes"] === undefined ? {} : { maxBytes: Number(v["max-bytes"]) }) }, { workerMs, signal: controller.signal });
       if (result.status === "timeout") console.error("report-bundle: worker deadline reached; verify the completion marker before using any output.");
       process.exitCode = result.status === "exited" ? result.exitCode ?? 1 : 1;
     } finally { for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"] as const) process.off(signal, stop); }
@@ -39,7 +39,7 @@ async function main() {
     if (urls.length) rpcs.set(chain, urls.slice(0, 3));
   }
   installProxyFromEnv();
-  const result = await generateBundle({ journal: v.journal, logs: v["logs-dir"], output: v.output, account: v.account, evmAccount: v["evm-account"], network, navCache: v["nav-cache"], navCacheSha256: v["nav-cache-sha256"], window: { since, until }, collectorMs, supervisorMs: workerMs,
+  const result = await generateBundle({ journal: v.journal, logs: v["logs-dir"], output: v.output, account: v.account, evmAccount: v["evm-account"], network, gapCache: v["gap-cache"], gapCacheSha256: v["gap-cache-sha256"], navCache: v["nav-cache"], navCacheSha256: v["nav-cache-sha256"], window: { since, until }, collectorMs, supervisorMs: workerMs,
     ...(v["max-bytes"] === undefined ? {} : { maxBytes: Number(v["max-bytes"]) }), build: typeof LFA_BUILD === "string" ? LFA_BUILD : "source" }, { economics: economicSources(rpcs, network), gaps: gapSources(rpcs, network),
     nav: publicNavCreditReads({ 8453: rpcs.get(8453) ?? ["https://mainnet.base.org"], 999: rpcs.get(999) ?? ["https://rpc.hyperliquid.xyz/evm"] }) });
   verifyBundle(v.output);

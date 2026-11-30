@@ -12,7 +12,7 @@ import { installProxyFromEnv } from "../net/proxy.ts";
 
 async function main() {
   takeDataDirFlag();
-  const { values } = parseArgs({ options: { account: { type: "string" }, "evm-account": { type: "string" }, network: { type: "string" }, episode: { type: "string", multiple: true }, since: { type: "string" }, until: { type: "string" }, output: { type: "string" } }, strict: true, allowPositionals: false });
+  const { values } = parseArgs({ options: { journal: { type: "string" }, account: { type: "string" }, "evm-account": { type: "string" }, network: { type: "string" }, episode: { type: "string", multiple: true }, since: { type: "string" }, until: { type: "string" }, output: { type: "string" } }, strict: true, allowPositionals: false });
   const account = values.account ?? process.env.HL_ACCOUNT_ADDRESS;
   const evmAccount = values["evm-account"] ?? process.env.STRATEGY_ADDRESS ?? account;
   if (!account || !/^0x[0-9a-f]{40}$/i.test(account) || !evmAccount || !/^0x[0-9a-f]{40}$/i.test(evmAccount)) throw new Error("invalid_public_account");
@@ -22,13 +22,16 @@ async function main() {
   const date = (s: string | undefined) => { if (s === undefined) return undefined; if (!/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{1,3})?Z$/.test(s) || !Number.isFinite(Date.parse(s))) throw new Error("invalid_utc_time"); return Date.parse(s); };
   const since = date(values.since); const until = date(values.until);
   if (since !== undefined && until !== undefined && since > until) throw new Error("invalid_time_range");
-  const dir = existingDataDir(dataDir());
   let raw: unknown = DEFAULT_CONFIG;
-  const local = join(dir, "config/local.json");
-  if (existsSync(local)) raw = deepMerge(raw, JSON.parse(readFileSync(local, "utf8")));
-  if (process.env.LFA_CONFIG) raw = deepMerge(raw, JSON.parse(readFileSync(process.env.LFA_CONFIG, "utf8")));
+  let journal = values.journal;
+  if (!journal) {
+    const dir = existingDataDir(dataDir()), local = join(dir, "config/local.json");
+    if (existsSync(local)) raw = deepMerge(raw, JSON.parse(readFileSync(local, "utf8")));
+    if (process.env.LFA_CONFIG) raw = deepMerge(raw, JSON.parse(readFileSync(process.env.LFA_CONFIG, "utf8")));
+    journal = resolve(dir, parseConfig(raw).paths.journal);
+  }
   const config = parseConfig(raw);
-  const snapshot = journalSnapshot(resolve(dir, config.paths.journal), { episodes: values.episode, since, until });
+  const snapshot = journalSnapshot(journal, { episodes: values.episode, since, until });
   const selected = await candidates(snapshot, { account, evmAccount, network });
   const rpcs = new Map<number, string[]>();
   for (const chain of Object.values(config.chains)) {
