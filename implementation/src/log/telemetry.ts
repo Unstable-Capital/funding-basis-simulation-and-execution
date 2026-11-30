@@ -2,6 +2,7 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { randomUUID } from "node:crypto";
 import { z } from "zod";
+import { growthOrderSchema } from "./growth-order.ts";
 import type { Logger } from "./logger.ts";
 import type { TransactionReceipt } from "viem";
 import { isBaseChain, receiptFeeTermsCovered } from "../evidence/receipt-gas.ts";
@@ -32,7 +33,7 @@ export const telemetrySchemas = {
     rates: z.object({ borrowAprContinuous: finite.optional(), fundingRateHourly: finite.optional() }).strict().optional(),
     strategyNav: strategyNavSchema.optional(),
   }).strict(),
-  plan: z.object({ phase: z.enum(["planned", "replanned"]), kind: z.enum(["none", "emergency", "recentre", "arrival", "hedge", "start", "flat", "image"]), cause: z.enum(["lending", "perp", "both", "leverage", "hedge"]).optional(), stepCount: z.number().int().nonnegative(), configHash: z.string().regex(/^[a-f0-9]{64}$/) }).strict(),
+  plan: z.object({ growthOrder: growthOrderSchema.optional(), phase: z.enum(["planned", "replanned"]), kind: z.enum(["none", "emergency", "recentre", "arrival", "hedge", "start", "flat", "image"]), cause: z.enum(["lending", "perp", "both", "leverage", "hedge"]).optional(), stepCount: z.number().int().nonnegative(), configHash: z.string().regex(/^[a-f0-9]{64}$/) }).strict(),
   attempt: z.object({ phase: z.enum(["start", "end"]), operation, durationMs: finite.nonnegative().optional(), outcome: z.enum(["done", "partial", "stale", "transient", "refused", "reverted", "unknown", "infeasible", "diverged", "error"]).optional() }).strict(),
   wait: z.object({ phase: z.enum(["start", "end"]), operation: z.enum(["read-retry", "step-retry", "bridge-retry"]), requestedMs: finite.nonnegative(), actualMs: finite.nonnegative().optional(), outcome: z.enum(["ok", "error"]).optional() }).strict(),
   swap_quote: z.object({ stage: z.enum(["initial", "signed"]), txHash: hash.optional(), oracle: finite.optional(), quotes: z.array(swapQuoteSchema).max(8) }).strict(),

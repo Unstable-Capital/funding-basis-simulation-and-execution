@@ -1,4 +1,5 @@
 /** Offline health projection. Source journals remain private; signed payloads never enter the report. */
+import { growthOrderSchema, type GrowthOrder } from "../log/growth-order.ts";
 import { prefundedSellRefusalSchema, type PrefundedSellRefusal } from "../log/prefunded-sell.ts";
 import { createHash } from "node:crypto";
 import { readFileSync, statSync } from "node:fs";
@@ -74,7 +75,7 @@ export interface Attempt {
   transferId?: string;
 }
 export interface Episode {
-  id: string; startMs: number; lastMs: number; outcome: string; planKind?: string; cause?: string; configHash?: string;
+  id: string; startMs: number; lastMs: number; outcome: string; growthOrder?: GrowthOrder; planKind?: string; cause?: string; configHash?: string;
   configuredMode?: "fork" | "testnet" | "live";
   stepsPlanned: number; completedSteps: number; failureEvents: number; replans: number; recoveries: string[]; unresolvedKeys: number;
   journalCostEstimateUsd: number; attempts: Attempt[]; triggerSnapshot?: Sample; endingSnapshot?: Sample;
@@ -246,7 +247,8 @@ export function episodesOf(rows: readonly Row[], window: Window, samples: readon
     const local = samples.filter(s => s.atMs >= startMs - 30_000 && s.atMs <= Math.min(lastMs, window.until) && (!s.configHash || !initial.configHash || s.configHash === initial.configHash)).toSorted((a, b) => a.atMs - b.atMs);
     const triggerSnapshot = local.findLast(s => s.atMs <= startMs && s.readable);
     const mode = object(initial.config).mode;
-    out.push({ id, startMs, lastMs: Math.min(lastMs, window.until), outcome, planKind: label(plan.kind), cause: label(plan.cause), configHash: label(initial.configHash),
+    const growthOrder = growthOrderSchema.safeParse(plan.growthOrder);
+    out.push({ id, startMs, lastMs: Math.min(lastMs, window.until), outcome, ...(growthOrder.success && { growthOrder: growthOrder.data }), planKind: label(plan.kind), cause: label(plan.cause), configHash: label(initial.configHash),
       ...(mode === "fork" || mode === "testnet" || mode === "live" ? { configuredMode: mode } : {}),
       stepsPlanned: steps, completedSteps, failureEvents, replans, recoveries, unresolvedKeys, journalCostEstimateUsd: cost, attempts: list, triggerSnapshot, endingSnapshot: local.findLast(s => s.readable && s.episode === id) });
   }

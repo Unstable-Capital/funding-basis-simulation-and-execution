@@ -53,6 +53,7 @@
  *
  * Forward growth can reserve margin first. Both legs settle before the separate borrow that funds its transfer.
  */
+import type { GrowthOrder } from "../log/growth-order.ts";
 import { feeCapUsd } from "../bridge/config.ts";
 import { HL_WITHDRAW_RESERVE_USD, withdrawalCostUsd } from "../bridge/hypercore.ts";
 import type { Direction } from "../bridge/types.ts";
@@ -132,6 +133,7 @@ export type Step =
   | { kind: "removeMargin"; usd: number };
 
 export interface Plan {
+  growthOrder?: GrowthOrder;
   kind: "none" | "emergency" | "recentre" | "arrival" | "hedge";
   /**
    * Emergency: the leg cut for ("both": the larger cut). Re-centre: what fired it, lending first, then perp, then
@@ -546,18 +548,19 @@ function recentre(s0: PolicyState, p: Policy, d: { lending: number; perp: number
     const first = perp.steps[0];
     const buybackFirst = live && keeps && first?.kind === "resizeShort" && first.size < s.short;
     const steps = [...idle.steps];
+    const early = !send ? earlyMarginGrowth(s, p, q) : undefined;
     if (growFirst) {
       // Reserve local cash at the existing leverage before exposing Base. Recheck it before the
       // long, then settle its matching sell before borrowing or quoting/sending the transfer.
       const reserve = first?.kind === "removeMargin" ? 1 : 0;
       steps.push(...perp.steps.slice(0, reserve), ...long, ...perp.steps.slice(reserve), ...borrow, ...transfer);
     } else if (!send && resized) {
-      steps.push(...(earlyMarginGrowth(s, p, q) ?? [...long, ...perp.steps]));
+      steps.push(...(early?.steps ?? [...long, ...perp.steps]));
     } else {
       steps.push(...long, ...borrow, ...(buybackFirst ? [...perp.steps, ...transfer] : [...transfer, ...perp.steps]));
     }
     const rest = perp.missing > 0 ? (send ? "; the short grows the rest of the way on arrival" : `; Hyperliquid lacks ${usd(perp.missing)} to grow the short the rest of the way`) : "";
-    return plan("recentre", cause, steps, `${why}, the chain holds the excess${send ? "" : " (too little to bridge)"}${projection}${rest}`);
+    return { ...plan("recentre", cause, steps, `${why}, the chain holds the excess${send ? "" : " (too little to bridge)"}${projection}${rest}`), ...(early && { growthOrder: early.decision }) };
   }
   // Live: a target notional under the legs (the targets' leverage lowered, or equity lost) shrinks both legs first,
   // the long before the short (K3): the withdrawal then leaves the smaller short at its target margin, where beside
@@ -571,8 +574,9 @@ function recentre(s0: PolicyState, p: Policy, d: { lending: number; perp: number
     // Live: nothing worth bridging, so both legs go as far towards target as each side can on its own (a relever
     // whose long grew only as far as its short could follow finishes here once the margin has landed).
     const q = live ? capLong(notional / px, s, p) : down;
-    const steps = live ? earlyMarginGrowth(s, p, q) ?? resize(s, p, q) : [];
-    return plan("recentre", cause, [...idle.steps, ...steps], `${why}, Hyperliquid holds the excess: ${usd(Math.max(0, x))} is too little to bridge`);
+    const early = earlyMarginGrowth(s, p, q);
+    const steps = live ? early?.steps ?? resize(s, p, q) : [];
+    return { ...plan("recentre", cause, [...idle.steps, ...steps], `${why}, Hyperliquid holds the excess: ${usd(Math.max(0, x))} is too little to bridge`), ...(early && { growthOrder: early.decision }) };
   }
   const shrink: Step[] = first ? [{ kind: "resizeLong", collateral: down }] : [];
   return plan("recentre", cause, [...idle.steps, ...shrink, ...perp.steps, { kind: "bridge", direction: "fromHyperCore", usd: x }], `${why}, Hyperliquid holds the excess${first ? " (both legs shrink first: the target notional is under them)" : ""}; on arrival repay, then resize both legs`);
@@ -617,13 +621,22 @@ export function matchedIsolatedGrowth(s: PolicyState): boolean {
 /** For an already matched pair growing without a transfer, move a fully funded margin release
  * out of the hedge gap only if the existing short still clears its ordinary trigger at the
  * adverse mark. No change in either target or in fallback ordering when the full sell cannot fit. */
-function earlyMarginGrowth(s: PolicyState, p: Policy, q: number): Step[] | undefined {
-  if (p.rules !== "live" || q <= s.collateral || !matchedIsolatedGrowth(s) || !resizes(s, p, q)) return;
+function earlyMarginGrowth(s: PolicyState, p: Policy, q: number): { decision: GrowthOrder; steps?: Step[] } | undefined {
+  if (p.rules !== "live" || q <= s.collateral) return;
   const size = onGrid(s, q * s.ratio);
-  const [release, sell] = perpSteps(s, p, size, { prefundGrowth: true }).steps;
-  if (release?.kind !== "removeMargin" || sell?.kind !== "resizeShort" || sell.size !== size ||
-      s.margin - release.usd < growthMarginFloor(s.mark, s.short, p.targets, "trigger")) return;
-  return [release, { kind: "resizeLong", collateral: q }, sell];
+  const inputs = { targetCollateral: q, targetShort: size, freeUsdc: s.freeMargin };
+  if (!matchedIsolatedGrowth(s)) return { decision: { ...inputs, reason: "unmatched-or-unobserved" } };
+  if (!resizes(s, p, q)) return { decision: { ...inputs, reason: "below-resize-minimum" } };
+  const [first, second] = perpSteps(s, p, size, { prefundGrowth: true }).steps;
+  const releaseUsdc = first?.kind === "removeMargin" ? first.usd : 0;
+  const sell = first?.kind === "removeMargin" ? second : first;
+  const projectedMarginUsdc = s.margin - releaseUsdc;
+  const adverseTriggerFloorUsdc = growthMarginFloor(s.mark, s.short, p.targets, "trigger");
+  const projection = { ...inputs, releaseUsdc, projectedMarginUsdc, adverseTriggerFloorUsdc };
+  if (sell?.kind !== "resizeShort" || sell.size !== size) return { decision: { ...projection, reason: "full-sell-unfunded" } };
+  if (first?.kind !== "removeMargin") return { decision: { ...projection, reason: "release-unneeded" } };
+  if (projectedMarginUsdc < adverseTriggerFloorUsdc) return { decision: { ...projection, reason: "ordinary-margin-floor" } };
+  return { decision: { ...projection, reason: "release-first" }, steps: [first, { kind: "resizeLong", collateral: q }, sell] };
 }
 
 /** resize() (lines 101–117): the long to `q` tokens at the market price and the short to q × ratio, if it `resizes`. */
