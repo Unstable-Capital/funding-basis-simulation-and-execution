@@ -167,8 +167,10 @@ export class Daemon<V extends DaemonVenue> {
    * Build the engine, check the clock (a Refusal when it is off: nothing ticked), then tick until stopped (or `until`,
    * or maxTicks).
    */
-  async run(): Promise<DaemonResult> {
+  async run(stagesProcessed?: () => boolean): Promise<DaemonResult> {
     const o = this.o;
+    // A finite caller can resume a terminal journal without running another financial tick.
+    if (stagesProcessed?.()) return { ticks: 0, stopped: "until", reloads: 0 };
     this.v = await o.build(o.config, this.engineAlerter, "startup");
     const first = await checkSkew(this.v.hl, o.clockSamples);
     // Not alerted here: lfa run alerts every refusal to start, once per condition across systemd's restarts.
@@ -178,14 +180,14 @@ export class Daemon<V extends DaemonVenue> {
     o.log.info("daemon.start", { goal: this.goal.kind, configHash: this.v.configHash, skewMs: first.skewMs });
     await o.onStart?.(this.v);
     try {
-      return await this.loop();
+      return await this.loop(stagesProcessed);
     } finally {
       // A clock check under way finishes before run() returns; alert delivery is independent.
       await this.clockRun;
     }
   }
 
-  private async loop(): Promise<DaemonResult> {
+  private async loop(stagesProcessed?: () => boolean): Promise<DaemonResult> {
     const o = this.o;
     let ticks = 0;
     let reloads = 0;
@@ -203,7 +205,7 @@ export class Daemon<V extends DaemonVenue> {
         await o.onTick?.(r, v);
       }
       if (this.stopping) return { ticks, last, stopped: "signal", reloads };
-      if (r && o.until?.(r, v)) return { ticks, last, stopped: "until", reloads };
+      if (stagesProcessed?.() || (r && o.until?.(r, v))) return { ticks, last, stopped: "until", reloads };
       if (o.maxTicks !== undefined && ticks >= o.maxTicks) return { ticks, last, stopped: "maxTicks", reloads };
       const busy = r !== undefined && (r.status === "ran" || r.status === "ended");
       await this.pause(busy ? (o.busyMs ?? 1_000) : (o.intervalMs ?? v.config.monitor.intervalSeconds * 1_000));

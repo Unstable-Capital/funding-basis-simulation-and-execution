@@ -84,6 +84,7 @@ async function main(): Promise<void> {
   let checkThresholds = false;
   let sequencePath: string | undefined, sequenceSha256: string | undefined;
   let checkSequence = false;
+  let stopAfterSequence = false;
   try {
     const { values } = parseArgs({ options: {
       "emergency-only": { type: "boolean", default: false },
@@ -92,6 +93,7 @@ async function main(): Promise<void> {
       "check-thresholds": { type: "boolean", default: false },
       "threshold-sequence": { type: "string" }, "sequence-sha256": { type: "string" },
       "check-sequence": { type: "boolean", default: false },
+      "stop-after-sequence": { type: "boolean", default: false },
     }, strict: true, allowPositionals: false });
     goal = values["emergency-only"] ? { kind: "emergency-only" } : { kind: "run" };
     thresholds = values.thresholds === undefined ? undefined : resolve(values.thresholds);
@@ -105,10 +107,12 @@ async function main(): Promise<void> {
     sequencePath = values["threshold-sequence"] === undefined ? undefined : resolve(values["threshold-sequence"]);
     sequenceSha256 = values["sequence-sha256"];
     checkSequence = values["check-sequence"];
+    stopAfterSequence = values["stop-after-sequence"];
     if (sequencePath && (thresholds || values["threshold-after"] !== undefined || checkThresholds || goal.kind === "emergency-only"))
       throw new Error("--threshold-sequence cannot be combined with a single profile or --emergency-only");
     if (sequenceSha256 !== undefined && (!sequencePath || !/^[a-f0-9]{64}$/.test(sequenceSha256))) throw new Error("--sequence-sha256 requires a sequence and a lowercase SHA-256 hash");
     if (checkSequence && !sequencePath) throw new Error("--check-sequence requires --threshold-sequence");
+    if (stopAfterSequence && !sequencePath) throw new Error("--stop-after-sequence requires --threshold-sequence");
   } catch (err) {
     throw new Refusal(`lfa run: ${errorLine(err)}`);
   }
@@ -145,7 +149,7 @@ async function main(): Promise<void> {
   known.config = loaded.config;
   if (checkSequence) {
     console.log(JSON.stringify({ kind: "lfa-threshold-sequence-check.v1", sendsTransactions: false,
-      sequenceSha256: sequenceDocument!.sha256, sequence: sequenceDocument!.sequence,
+      sequenceSha256: sequenceDocument!.sha256, sequence: sequenceDocument!.sequence, stopAfterSequence,
       effective: sequenceDocument!.configs.map(c => c.rebalance),
       note: "Configuration validation only; stages require actual outcomes, healthy settlement and full gaps. No duration guarantee." }));
     return;
@@ -273,17 +277,21 @@ async function main(): Promise<void> {
     signals.attach(daemon);
 
     let r;
-    try { r = await daemon.run(); }
+    let stoppedAfterStages = false;
+    try {
+      r = await daemon.run(stopAfterSequence ? () => sequence!.complete : undefined);
+      stoppedAfterStages = r.stopped === "until";
+    }
     finally {
       if (activation) clearTimeout(activation);
       if (sequence) {
-        const summary = sequence.finish();
+        const summary = { ...sequence.finish(), ...(stoppedAfterStages && { stopReason: "sequence_processed" }) };
         ctx.log.info("threshold_sequence.summary", summary);
         console.log(JSON.stringify(summary));
       }
     }
     if (sequence && sequence.summary().status !== "complete") throw new Error("threshold sequence coverage incomplete; inspect its stage summary before another run");
-    const stopped = `lfa run stopped (${daemon.stopped ?? r.stopped}) after ${r.ticks} tick(s)${r.reloads > 0 ? `, ${r.reloads} config reload(s)` : ""}`;
+    const stopped = `lfa run stopped (${stoppedAfterStages ? "sequence processed" : daemon.stopped ?? r.stopped}) after ${r.ticks} tick(s)${r.reloads > 0 ? `, ${r.reloads} config reload(s)` : ""}`;
     await notice(stopped, () => alerter.send("info", stopped));
     restartAlerts()?.forget("started");
   } finally {
