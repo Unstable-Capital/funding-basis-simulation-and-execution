@@ -78,6 +78,19 @@ export function verifyBundle(path: string) {
         navRecovery = { history: history!, actions: foldJournalActions(journal.rows as unknown as JournalEntry[]) };
       }
       const replay = buildHealthReport({ journal, logs, navRecovery, window: manifest.window, economics: reports["run-evidence.json"], executionGaps: reports["execution-gaps.json"] });
+      if (reports["run-evidence.json"]?.walletAccounting !== undefined || reports["health-report.json"].walletAccounting !== undefined) {
+        const published = reports["health-report.json"];
+        check(isDeepStrictEqual(replay.walletAccounting, published.walletAccounting));
+        // A contradictory supplement is retained as dated source evidence. The health projection must decline it
+        // and report the same attention finding on replay. Other valid receipt and fill economics remain usable.
+        if (!replay.walletAccounting) {
+          check(reports["run-evidence.json"]?.walletAccounting !== undefined &&
+            replay.findings.some(f => f.code === "wallet_accounting_partial" && f.severity === "attention") &&
+            published.findings?.some((f: { code?: string; severity?: string }) => f.code === "wallet_accounting_partial" && f.severity === "attention"));
+        }
+        // JSON omits optional undefined fields retained in the in-memory projection.
+        check(isDeepStrictEqual(JSON.parse(JSON.stringify(replay.receiptCosts)), reports["health-report.json"].receiptCosts));
+      }
       const diagnostics = reports["health-report.json"].observationDiagnostics;
       if (diagnostics !== undefined) check(isDeepStrictEqual(diagnostics, replay.observationDiagnostics));
       const supplemental = reports["health-report.json"].strategyNav?.supplemental;

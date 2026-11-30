@@ -1,3 +1,4 @@
+import { publicWalletReads } from "../wallet-accounting/source.ts";
 /** Keyless reporting with a separate hard-deadline supervisor. No wallet/config/.env loader. */
 import { publicNavCreditReads } from "../nav-credit-history/source.ts";
 import { parseArgs } from "node:util";
@@ -41,6 +42,7 @@ async function main() {
   installProxyFromEnv();
   const result = await generateBundle({ journal: v.journal, logs: v["logs-dir"], output: v.output, account: v.account, evmAccount: v["evm-account"], network, gapCache: v["gap-cache"], gapCacheSha256: v["gap-cache-sha256"], navCache: v["nav-cache"], navCacheSha256: v["nav-cache-sha256"], window: { since, until }, collectorMs, supervisorMs: workerMs,
     ...(v["max-bytes"] === undefined ? {} : { maxBytes: Number(v["max-bytes"]) }), build: typeof LFA_BUILD === "string" ? LFA_BUILD : "source" }, { economics: economicSources(rpcs, network), gaps: gapSources(rpcs, network),
+    wallet: publicWalletReads(rpcs.get(8453) ?? ["https://mainnet.base.org"]),
     nav: publicNavCreditReads({ 8453: rpcs.get(8453) ?? ["https://mainnet.base.org"], 999: rpcs.get(999) ?? ["https://rpc.hyperliquid.xyz/evm"] }) });
   verifyBundle(v.output);
   console.log(`Report bundle: ${result.outcome}. Output: ${result.output}. Inspect health-report.md and manifest.json; completion does not qualify a trading stage.`);

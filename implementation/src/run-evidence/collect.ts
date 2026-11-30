@@ -1,4 +1,5 @@
 /** Post-run public reads only. No signer, journal writer or exchange action. */
+import type { WalletAccounting } from "../wallet-accounting/collect.ts";
 import { decodeEventLog, erc20Abi } from "viem";
 import { createHash } from "node:crypto";
 import { performance } from "node:perf_hooks";
@@ -48,6 +49,7 @@ export interface FundingEvidence {
 export interface RunEvidenceReport {
   schemaVersion: 1; generatedAt: string; network: Network; account: string; evmAccount: string;
   journal: Pick<RunSnapshot, "sha256" | "throughSeq" | "range" | "episodes" | "scope" | "window" | "omittedBridgeRecords">;
+  walletAccounting?: WalletAccounting;
   evmTransactions: EvmEvidence[]; hyperliquid: { orders: OrderEvidence[]; funding: FundingEvidence };
   coverage: { ordinaryReceipts: { selected: number; verified: number; missing: number; systemUnavailableByDesign: number }; systemExecutions: { selected: number; membershipVerified: number; attested: number; mintVerified: number; gasUnknown: number }; evm: { selected: number; verified: number; missing: number }; swaps: { selected: number; verified: number; missing: number }; orders: { selected: number; verified: number; missing: number }; funding: FundingEvidence["coverage"] };
   summary: { readCalls: number; decodedResponseBytes: number; budgetExhausted: boolean; unresolved: number; gasByNativeAsset: { nativeAsset: "ETH" | "HYPE"; payer: "evm-account"; reportedWei?: string; complete: boolean }[] };
@@ -274,7 +276,7 @@ export async function collectRunEvidence(snapshot: RunSnapshot, sources: ReadSou
   const verifiedSwaps = swaps.filter(t => t.swapFlow.coverage === "verified-net-swap-flow").length;
   return { schemaVersion: 1, generatedAt: new Date(now).toISOString(), network: o.network, account, evmAccount, journal, evmTransactions, hyperliquid: { orders, funding }, coverage: { ordinaryReceipts: { selected: evmTransactions.filter(e => e.receiptAvailability !== "unsupported-system").length, verified: evmTransactions.filter(e => e.receiptStatus !== undefined).length, missing: evmTransactions.filter(e => e.receiptStatus === undefined && e.receiptAvailability !== "unsupported-system").length, systemUnavailableByDesign: evmTransactions.filter(e => e.receiptAvailability === "unsupported-system").length }, systemExecutions: { selected: evmTransactions.filter(e => e.systemWithdrawal).length, membershipVerified: evmTransactions.filter(e => e.systemExecution?.membership === "verified").length, attested: evmTransactions.filter(e => ["iris-attested", "mint-verified"].includes(e.systemExecution?.outcome ?? "")).length, mintVerified: evmTransactions.filter(e => e.systemExecution?.outcome === "mint-verified").length, gasUnknown: evmTransactions.filter(e => e.systemExecution?.gas.coverage === "unknown").length }, evm: { selected: evmTransactions.length, verified: evmTransactions.length - evmMissing, missing: evmMissing }, swaps: { selected: swaps.length, verified: verifiedSwaps, missing: swaps.length - verifiedSwaps }, orders: { selected: orders.length, verified: orders.filter(e => e.coverage === "verified").length, missing: orderMissing }, funding: funding.coverage }, summary: { readCalls, decodedResponseBytes, budgetExhausted, unresolved: evmMissing + orderMissing + swaps.length - verifiedSwaps + Number(funding.coverage !== "reported-window") + snapshot.omittedBridgeRecords, gasByNativeAsset: totals }, qualifications: [
     "Read-only evidence, not a PnL statement or a trading-time safety bound. No hot-path queries, signing or journal mutation.",
-    "Gas is native wei, ETH on Base/Ethereum and HYPE on HyperEVM; no gas/USD valuation is inferred. Partial sums are labeled incomplete. External relayer gas is not account spend.",
+    "Gas is native wei, ETH on Base/Ethereum and HYPE on HyperEVM; the funded bundle can separately collect receipt-block USD oracle marks in walletAccounting. Partial sums are labeled incomplete. External relayer gas is not account spend.",
     "Base L1 fee absent is missing, not zero. Reverted receipts still spend gas. Unsupported blob/nonzero operator fee terms leave total unknown; no unreported fee components are invented.",
     "Swap price is transaction aggregate executor/DEX net flow for supported tokens, excluding owner sweeps and Morpho financing; no per-route execution price, oracle price or supply/withdraw exposure delta is inferred. Stablecoin units are not independently priced USD.",
     "HL fill fees are actual reported feeToken amounts; fee already includes builderFee, which is retained only as a breakdown. closedPnl excludes fees/funding and is not net strategy PnL.",
@@ -283,6 +285,6 @@ export async function collectRunEvidence(snapshot: RunSnapshot, sources: ReadSou
     "Journal selection retains full context of touched episodes/bridge actions; older transaction context may be included. Missing bridge association is counted. Read calls are logical operations; an RPC operation can try up to three endpoints under one deadline.",
     "withinWindow uses actual receipt-block/fill time; false marks earlier/later context, not observation-window spend. Gas sums exclude known outside-window receipts. Order VWAP reconciles the entire order; use withinWindow fills for window-specific economics.",
     "HyperCore system membership, Iris outcome and destination mint are separate from ordinary receipts. Declared zero gas price does not prove zero native or HyperCore withdrawal cost; system gas stays unknown. Missing system scans never prove absence.",
-    "Except separately reported source-bound CCTP feeExecuted, bridge service/withdrawal fees, lending interest, token USD depegs, gas USD conversion and current unrealized PnL are unsupported here, not zero. This evidence must not be substituted for the engine's monetary limits.",
+    "The optional funded walletAccounting supplement reconciles eligible flat Base-USDC/HyperCore windows including CCTP and wallet send fees. Missing fees, unmeasured system gas, depegs and unrealized PnL remain unknown. This evidence must not be substituted for the engine's monetary limits.",
   ] };
 }
