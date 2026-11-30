@@ -12,6 +12,7 @@
  *   executor's plans, Journal. Compile-time checks fail if the policy's Step or Plan drift from the schemas here.
  */
 import { growthOrderSchema } from "../log/growth-order.ts";
+import { bridgeSuppressionSchema } from "../log/bridge-suppression.ts";
 import { prefundedSellRefusalSchema, type PrefundedSellRefusal } from "../log/prefunded-sell.ts";
 import { createHash } from "node:crypto";
 import { keccak256, stringToHex, type Address, type Hex, type PublicClient } from "viem";
@@ -104,6 +105,7 @@ export const STEP_KINDS = Object.keys(STEP_VENUE) as Step["kind"][];
 
 /** An episode's plan: the policy's (run, local, emergency-only), or a goal's own (start, flat, image) of the same steps. */
 export const episodePlanSchema = z.strictObject({
+  bridgeSuppression: bridgeSuppressionSchema.optional(),
   cashSource: z.enum(["counted-wallet", "bridge-arrival"]).optional(),
   growthOrder: growthOrderSchema.optional(),
   kind: z.enum(["none", "emergency", "recentre", "arrival", "hedge", "start", "flat", "image"]),
