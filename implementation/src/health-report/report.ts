@@ -323,10 +323,10 @@ export function healthMarkdown(r: HealthReport): string {
       "| Failed read (UTC) | Method / endpoint | Next success (UTC) | Elapsed (ms) |", "|---|---|---|---:|",
       ...r.observationDiagnostics.readFailures.slice(-50).map(f => `| ${new Date(f.atMs).toISOString()} | ${cell(f.method)} / ${cell(f.endpoint)} | ${f.nextSuccess ? new Date(f.nextSuccess.atMs).toISOString() : "unavailable"} | ${cell(f.nextSuccess?.delayMs)} |`), ""] : []),
     ...(r.observationDiagnostics.venueNavGaps.length ? ["### Valuations withheld for unavailable venues", "",
-      "Request failures are associated by venue, episode and local read window. The table preserves the original missing valuation.", "",
+      "The table shows failed request candidates in the same episode and local read window. A Hyperliquid endpoint identifies its network. A generic RPC endpoint label omits the chain, so its failure cannot establish a Base fault. The original valuation remains missing.", "",
       "| Withheld UTC | Failed requests in read window | Next qualified NAV UTC | NAV USD | Delay ms |",
       "|---|---|---|---:|---:|",
-      ...r.observationDiagnostics.venueNavGaps.slice(-50).map(g => `| ${new Date(g.withheld.atMs).toISOString()} | ${cell(g.failedRequestsInReadWindow.map(f => f.method + " #" + f.eventSeq).join(", ") || undefined)} | ${g.nextObserved ? new Date(g.nextObserved.atMs).toISOString() : "unavailable"} | ${fixed(g.nextObserved?.usd, 6)} | ${cell(g.nextObserved?.delayMs)} |`), ""] : []),
+      ...r.observationDiagnostics.venueNavGaps.slice(-50).map(g => `| ${new Date(g.withheld.atMs).toISOString()} | ${cell(g.failedRequestsInReadWindow.map(f => f.method + " #" + f.eventSeq + " (" + f.endpoint + ", " + f.attribution + ")").join(", ") || undefined)} | ${g.nextObserved ? new Date(g.nextObserved.atMs).toISOString() : "unavailable"} | ${fixed(g.nextObserved?.usd, 6)} | ${cell(g.nextObserved?.delayMs)} |`), ""] : []),
     "## Execution time", "", "Local inclusive action durations; receipts, API polling and readback can be included. Block intervals are separate.", "",
     "| Action | Samples | Median ms | p95 ms | Maximum ms |", "|---|---:|---:|---:|---:|"];
   for (const [name, s] of Object.entries(r.timings)) lines.push(`| ${cell(name)} | ${s.count} | ${fixed(s.p50)} | ${fixed(s.p95)} | ${fixed(s.max)} |`);

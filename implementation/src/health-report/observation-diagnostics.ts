@@ -11,7 +11,7 @@ type FollowUp = {
 };
 type VenueGap = {
   processRunId: string; observationScopeId: string; configHash: string | null; withheld: SamplePoint;
-  failedRequestsInReadWindow: { eventSeq: number; atMs: number; venue: string; method: string }[];
+  failedRequestsInReadWindow: { eventSeq: number; atMs: number; venue: string; endpoint: string; method: string; attribution: "hyperliquid-endpoint" | "rpc-chain-unrecorded" }[];
   nextObserved: (SamplePoint & { usd: number; delayMs: number }) | null;
 };
 type ReadFailure = { processRunId: string; eventSeq: number; atMs: number; venue: string; endpoint: string; method: string;
@@ -107,7 +107,8 @@ export function observationDiagnostics(rows: readonly Row[], samples: readonly S
         outage.withheld.atMs = w.observedAtMs!;
         outage.failedRequestsInReadWindow = recentErrors.filter(f => f.atMs >= w.startedAtMs! && f.atMs <= w.completedAtMs! &&
           f.episode === (s.episode ?? null) && ((s.hlDown && f.venue === "hyperliquid") || (s.baseDown && f.venue === "rpc")))
-          .map(({ eventSeq, atMs, venue, method }) => ({ eventSeq, atMs, venue, method }));
+          .map(({ eventSeq, atMs, venue, endpoint, method }) => ({ eventSeq, atMs, venue, endpoint, method,
+            attribution: venue === "rpc" ? "rpc-chain-unrecorded" : "hyperliquid-endpoint" }));
         pendingVenue.push(outage);
         readFloor = Math.max(readFloor, outage.withheld.atMs);
         baseFloor = Math.max(baseFloor, outage.withheld.baseBlock ?? -Infinity);
