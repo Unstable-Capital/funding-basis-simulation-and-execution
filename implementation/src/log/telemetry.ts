@@ -47,7 +47,7 @@ export type TelemetryKind = keyof typeof telemetrySchemas;
 export type TelemetryData<K extends TelemetryKind> = z.infer<(typeof telemetrySchemas)[K]>;
 export type TelemetryContext = { episode?: string; step?: number; attempt?: number; oracle?: number; evmChainId?: number; log?: Pick<Logger, "info"> };
 const contexts = new AsyncLocalStorage<TelemetryContext>();
-const runId = randomUUID();
+export const telemetryProcessRunId = randomUUID();
 let eventSeq = 0;
 const identitySchema = z.object(identity).strip();
 export const telemetryContext = () => contexts.getStore();
@@ -63,7 +63,7 @@ export function telemetry<K extends TelemetryKind>(log: Pick<Logger, "info"> | u
     const value = telemetrySchemas[kind].safeParse(kind === "gas_valuation" ? { ...(inherited.evmChainId && { chainId: inherited.evmChainId }), ...data() } : data());
     const ids = identitySchema.safeParse(inherited);
     if (!value.success || !ids.success) return;
-    sink.info(`telemetry.${kind}`, { schemaVersion: 1, observedAtMs: Date.now(), processRunId: runId, eventSeq: ++eventSeq, ...ids.data, ...value.data });
+    sink.info(`telemetry.${kind}`, { schemaVersion: 1, observedAtMs: Date.now(), processRunId: telemetryProcessRunId, eventSeq: ++eventSeq, ...ids.data, ...value.data });
   } catch { /* Diagnostics never change an economic outcome. Missing evidence is not a zero measurement. */ }
 }
 
@@ -104,7 +104,7 @@ export function profileSink(sample: { event: string; [key: string]: unknown }): 
   if (!context?.log) return false;
   try {
     const { event, ...fields } = sample;
-    context.log.info(event, { ...fields, schemaVersion: 1, processRunId: runId, eventSeq: ++eventSeq, ...identitySchema.parse(context) });
+    context.log.info(event, { ...fields, schemaVersion: 1, processRunId: telemetryProcessRunId, eventSeq: ++eventSeq, ...identitySchema.parse(context) });
   } catch { /* Profiling is non-gating. */ }
   return true;
 }
