@@ -4,6 +4,7 @@ import { readFileSync } from "node:fs";
 import { isDeepStrictEqual } from "node:util";
 import { z } from "zod";
 import { capture, sha256 } from "../report-bundle/files.ts";
+import type { RunEvidenceReport } from "../run-evidence/collect.ts";
 import type { ActionEvidence } from "./collect.ts";
 import { LIMITS, units, type Candidate, type Network, type Snapshot } from "./model.ts";
 
@@ -105,4 +106,32 @@ export function readGapCache(path: string | undefined, pin: string | undefined, 
     for (const id of duplicates) accepted.delete(id);
     return accepted;
   } catch { return new Map(); }
+}
+
+/** Reorgs and corrected venue fills can invalidate an earlier, once-valid observation. */
+export function economicAgreement(report: Pick<RunEvidenceReport, "evmTransactions" | "hyperliquid">) {
+  const receipts = new Map(report.evmTransactions.filter(t => t.receiptStatus && t.block)
+    .map(t => [`${t.chainId}:${t.hash}`, t]));
+  const orders = new Map(report.hyperliquid.orders.filter(o => o.coverage === "verified" || o.coverage === "not-applied")
+    .map(o => [o.cloid, o]));
+  return (action: ActionEvidence): boolean => {
+    if (action.leg === "long") {
+      const tx = receipts.get(`${action.chainId}:${action.hash}`);
+      if (!tx) return true;
+      const stamp = action.block;
+      return tx.receiptStatus === "success" && !!stamp && tx.block!.hash === stamp.blockHash &&
+        tx.block!.number === stamp.blockNumber && tx.block!.timeMs === stamp.timestampMs &&
+        (!tx.inclusionPosition || tx.inclusionPosition.transactionIndex === stamp.inclusionPosition?.transactionIndex);
+    }
+    const order = action.cloid && orders.get(action.cloid);
+    if (!order) return true;
+    if (order.coverage !== "verified" || order.oid !== action.oid || !order.quantityComplete ||
+        order.fills.length !== action.fills?.length) return false;
+    const fills = new Map(order.fills.map(f => [f.tid, f]));
+    return action.fills.every(f => {
+      const ref = fills.get(f.tid);
+      return ref !== undefined && f.oid === ref.oid && f.transactionHash === ref.transactionHash &&
+        f.fillTimeMs === ref.timeMs && units(f.size) === units(ref.size);
+    });
+  };
 }

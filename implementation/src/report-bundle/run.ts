@@ -9,7 +9,7 @@ import { collectRunEvidence, type ReadSources as EconomicSources } from "../run-
 import { runSnapshot, LIMITS as ECON_LIMITS, type Network } from "../run-evidence/model.ts";
 import { collectExecutionGaps, type ReadSources as GapSources } from "../execution-gaps/collect.ts";
 import { candidates, journalSnapshot, LIMITS as GAP_LIMITS } from "../execution-gaps/model.ts";
-import { readGapCache } from "../execution-gaps/cache.ts";
+import { readGapCache, economicAgreement } from "../execution-gaps/cache.ts";
 import { reportMarkdown } from "../execution-gaps/io.ts";
 import { buildHealthReport, healthMarkdown } from "../health-report/report.ts";
 import type { Window } from "../health-report/model.ts";
@@ -68,7 +68,7 @@ export async function generateBundle(o: BundleOptions, sources: Sources) {
         const selected = await candidates(snapshot, identity);
         const cachedActions = readGapCache(o.gapCache, o.gapCacheSha256, c.journalPath, snapshot, selected, identity, now);
         const cached = cachedActions.size ? { sha256: o.gapCacheSha256!, actions: cachedActions } : undefined;
-        const report = await collectExecutionGaps(snapshot, selected, sources.gaps, { ...identity, now, totalMs, cached }); check(report.journal);
+        const report = await collectExecutionGaps(snapshot, selected, sources.gaps, { ...identity, now, totalMs, cached, agreesWithEconomics: economicReport && economicAgreement(economicReport) }); check(report.journal);
         const bytes = jsonBytes({ ...report, bundle: context }), markdown = Buffer.from(reportMarkdown(report));
         if (bytes.length + markdown.length > GAP_LIMITS.reportBytes) throw new Error("gap_output_limit");
         const saved = output.write("execution-gaps.json", bytes, GAP_LIMITS.reportBytes);
