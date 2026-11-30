@@ -351,7 +351,15 @@ export function healthMarkdown(r: HealthReport): string {
     }
   }
   lines.push("", "## Rebalances and recovery", "", "Trigger values are the nearest preceding readable sample within 30 seconds, not reconstructed from plan prose. Startup, rebalance, arrival and cleanup episodes are separate; a completed episode is not proof of every risk target. Full history is in JSON.", "", "| Reference / episode | Plan / cause / outcome | Long room | Short room | Leverage gap | Allocation gap USD | Failures / replans |", "|---|---|---:|---:|---:|---:|---:|");
-  for (const [index, e] of r.episodes.entries()) lines.push(`| E${index + 1} / ${cell(e.id)} | ${cell(e.cashSource === "counted-wallet" ? "deploy wallet cash" : e.cashSource === "bridge-arrival" ? "bridge arrival" : e.planKind === "arrival" ? "arrival policy (source unrecorded)" : e.planKind)} / ${cell(e.cause)} / ${cell(e.outcome)} | ${pct(e.triggerSnapshot?.lendingDistance)} | ${pct(e.triggerSnapshot?.perpDistance)} | ${pct(e.triggerSnapshot?.leverageGapRatio)} | ${fixed(e.triggerSnapshot?.allocationGapUsd)} | ${e.failureEvents} / ${e.replans} |`);
+  for (const [index, e] of r.episodes.entries()) {
+    const source = e.cashSources?.find(c => c.planIndex === 0)?.source;
+    lines.push(`| E${index + 1} / ${cell(e.id)} | ${cell(source === "counted-wallet" ? "deploy wallet cash" : source === "bridge-arrival" ? "bridge arrival" : e.planKind === "arrival" ? "arrival policy (source unrecorded)" : e.planKind)} / ${cell(e.cause)} / ${cell(e.outcome)} | ${pct(e.triggerSnapshot?.lendingDistance)} | ${pct(e.triggerSnapshot?.perpDistance)} | ${pct(e.triggerSnapshot?.leverageGapRatio)} | ${fixed(e.triggerSnapshot?.allocationGapUsd)} | ${e.failureEvents} / ${e.replans} |`);
+  }
+  const cashSources = r.episodes.flatMap(e => (e.cashSources ?? []).map(c => ({ episode: e.id, ...c })));
+  if (cashSources.length) {
+    lines.push("", "### Cash deployment by plan", "", "| Episode / plan | Planned UTC | Cash source | Evidence |", "|---|---|---|---|");
+    for (const c of cashSources) lines.push(`| ${cell(c.episode)} / ${c.planIndex} | ${new Date(c.atMs).toISOString()} | ${c.source === "counted-wallet" ? "deploy wallet cash" : "bridge arrival"} | ${cell(c.evidence)} |`);
+  }
   lines.push("", ...activityMarkdown(r.episodes, r.bridges));
   lines.push("", ...inclusionMarkdown(r.evmInclusionOrder));
   lines.push("", "## Bridges", "", "Durations below use local journal observations, including polling delay. A reported arrival and spendable destination balance are distinct observations.", "", "| Transfer | Direction | Amount USD | Outcome | Observed seconds |", "|---|---|---:|---|---:|");

@@ -76,7 +76,7 @@ export interface Attempt {
 }
 export interface Episode {
   id: string; startMs: number; lastMs: number; outcome: string; growthOrders?: { planIndex: number; atMs: number; decision: GrowthOrder }[]; planKind?: string; cause?: string; configHash?: string;
-  cashSource?: "counted-wallet" | "bridge-arrival"; cashSourceEvidence?: "recorded" | "no-intervening-arrival";
+  cashSources?: { planIndex: number; atMs: number; source: "counted-wallet" | "bridge-arrival"; evidence: "recorded" | "no-intervening-arrival" }[];
   configuredMode?: "fork" | "testnet" | "live";
   stepsPlanned: number; completedSteps: number; failureEvents: number; replans: number; recoveries: string[]; unresolvedKeys: number;
   journalCostEstimateUsd: number; attempts: Attempt[]; triggerSnapshot?: Sample; endingSnapshot?: Sample;
@@ -198,13 +198,19 @@ export function episodesOf(rows: readonly Row[], window: Window, samples: readon
     let completedSteps = 0, failureEvents = 0, replans = 0, cost = 0, steps = array(plan.steps).length;
     const recoveries: string[] = [];
     const growthOrders: NonNullable<Episode["growthOrders"]> = [];
+    const cashSources: NonNullable<Episode["cashSources"]> = [];
     let outcome = "pending";
     for (const e of events) {
       const at = timestamp(e.at)!; if (at > window.until) break;
       const d = object(e.data), match = /^step:(\d+):(intent|settled|done|failed)$/.exec(String(e.step));
       if (e.step === "planned" || e.step === "replanned") {
-        const decision = growthOrderSchema.safeParse(object(d.plan).growthOrder);
-        if (decision.success) growthOrders.push({ planIndex: e.step === "planned" ? 0 : replans + 1, atMs: at, decision: decision.data });
+        const atPlan = object(d.plan), planIndex = e.step === "planned" ? 0 : replans + 1;
+        const decision = growthOrderSchema.safeParse(atPlan.growthOrder);
+        if (decision.success) growthOrders.push({ planIndex, atMs: at, decision: decision.data });
+        if (atPlan.kind === "arrival" && (atPlan.cashSource === "counted-wallet" || atPlan.cashSource === "bridge-arrival"))
+          cashSources.push({ planIndex, atMs: at, source: atPlan.cashSource, evidence: "recorded" });
+        else if (e.step === "planned" && withoutArrival.has(id))
+          cashSources.push({ planIndex, atMs: at, source: "counted-wallet", evidence: "no-intervening-arrival" });
       }
       if (match) {
         const step = Number(match[1]), phase = match[2];
@@ -264,10 +270,7 @@ export function episodesOf(rows: readonly Row[], window: Window, samples: readon
     const local = samples.filter(s => s.atMs >= startMs - 30_000 && s.atMs <= Math.min(lastMs, window.until) && (!s.configHash || !initial.configHash || s.configHash === initial.configHash)).toSorted((a, b) => a.atMs - b.atMs);
     const triggerSnapshot = local.findLast(s => s.atMs <= startMs && s.readable);
     const mode = object(initial.config).mode;
-    const cashSource = plan.kind === "arrival" && (plan.cashSource === "counted-wallet" || plan.cashSource === "bridge-arrival") ? plan.cashSource : undefined;
-    out.push({ id, startMs, lastMs: Math.min(lastMs, window.until), outcome,
-      ...(cashSource ? { cashSource, cashSourceEvidence: "recorded" as const } :
-        withoutArrival.has(id) ? { cashSource: "counted-wallet" as const, cashSourceEvidence: "no-intervening-arrival" as const } : {}),
+    out.push({ id, startMs, lastMs: Math.min(lastMs, window.until), outcome, ...(cashSources.length && { cashSources }),
       ...(growthOrders.length && { growthOrders }), planKind: label(plan.kind), cause: label(plan.cause), configHash: label(initial.configHash),
       ...(mode === "fork" || mode === "testnet" || mode === "live" ? { configuredMode: mode } : {}),
       stepsPlanned: steps, completedSteps, failureEvents, replans, recoveries, unresolvedKeys, journalCostEstimateUsd: cost, attempts: list, triggerSnapshot, endingSnapshot: local.findLast(s => s.readable && s.episode === id) });
