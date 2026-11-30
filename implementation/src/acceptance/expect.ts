@@ -15,7 +15,7 @@
  * emergency and goal local never do.
  */
 import { feeCapUsd } from "../bridge/config.ts";
-import { HL_WITHDRAW_RESERVE_USD, maxWithdrawalUsd } from "../bridge/hypercore.ts";
+import { HL_WITHDRAW_FEE_USD, HL_WITHDRAW_RESERVE_USD, maxWithdrawalUsd } from "../bridge/hypercore.ts";
 import type { Direction } from "../bridge/types.ts";
 import type { Config } from "../config/schema.ts";
 import { pendingArrival } from "../engine/arrivals.ts";
@@ -87,8 +87,14 @@ export function transferRule(excessUsd: number, bridge: Config["bridge"], basis:
   const fee = feeCapUsd(bridge, x);
   // A re-centre sends the excess less the withdrawal's reserve; a start sends its gap grossed up by the route's fee
   // (startup/plan.ts), so it goes from minTransferUsd − fee up.
-  const thresholdUsd = bridge.minTransferUsd + fee + (basis === "recentre" ? reserve : 0);
-  const floorUsd = basis === "recentre" ? bridge.minTransferUsd + reserve : Math.max(0, bridge.minTransferUsd - fee);
+  const ordinaryMinimum = basis === "recentre" ? bridge.minRebalanceTransferUsd : undefined;
+  // Below the usual floor the signed equity excess alone cannot establish borrow or withdrawal capacity.
+  // Permit either outcome once the amount can cover the actual configured planner fee and reserve.
+  const sourceFee = direction === "fromHyperCore" ? HL_WITHDRAW_FEE_USD : 0;
+  const feeBreakEven = (sourceFee + bridge.maxFeeUsd) / (1 - bridge.maxFeeBps / 10_000);
+  const floorUsd = basis === "recentre" ? (ordinaryMinimum === undefined ? bridge.minTransferUsd : Math.max(ordinaryMinimum, feeBreakEven)) + reserve
+    : Math.max(0, bridge.minTransferUsd - fee);
+  const thresholdUsd = Math.max(floorUsd, Math.max(bridge.minTransferUsd, ordinaryMinimum ?? 0) + fee + (basis === "recentre" ? reserve : 0));
   const where = direction === "toHyperCore" ? "the chain" : "Hyperliquid";
   const amounts = `|excess| ${x.toFixed(2)} USD on ${where}`;
   if (x > thresholdUsd) return { expect: direction, excessUsd, thresholdUsd, floorUsd, reason: `${amounts} > ${thresholdUsd.toFixed(2)} (minTransferUsd + fees): a transfer ${direction}` };

@@ -764,9 +764,10 @@ test("S31: a CCTP quote exactly at its fee cap is accepted; a fee one USDC base 
 });
 
 test("S31: the ordinary route floor admits a positive-net CCTP quote for the active perps recipient only", async () => {
-  let active = true, perps = true, withdrawalFee = 200_000n;
+  let active = true, perps = true, paused = false, withdrawalFee = 200_000n;
   const client = { ...fakeHyperEvm({ chainId: 999 }),
     readContract: async ({ functionName }: { functionName: string }) => {
+      if (functionName === "paused") return paused;
       if (functionName === "enabledDestinationDexes") return perps;
       if (functionName === "isDexForwardingDisabled") return false;
       if (functionName === "calculateCrossChainWithdrawalFee") return withdrawalFee;
@@ -786,6 +787,10 @@ test("S31: the ordinary route floor admits a positive-net CCTP quote for the act
   assert.equal(q.amount, amount);
   assert.ok(q.fee > 0n && q.fee < q.amount);
   assert.equal(q.purpose, "rebalance");
+  paused = true;
+  await assert.rejects(bridge.quote(amount, "fromHyperCore", "rebalance"), /is paused/);
+  await assert.rejects(bridge.send(q), /is paused/);
+  paused = false;
   await assert.rejects(bridge.send({ ...q, purpose: undefined }), /configured minimum/);
   await assert.rejects(bridge.send({ ...q, route: "across" }), /different route/);
   perps = false;
