@@ -827,7 +827,7 @@ function perpSteps(s: PolicyState, p: Policy, size: number, o: { withdraw?: numb
  *   stage what no bridge sends);
  * - the repay, minOut − k, reaches the debt (keepTerms then repays all of it by shares, as a shrink alone; the debt a
  *   re-centre leaves is the target's on what is left, so its own x never gets there);
- * - d reaches minTransferUsd: no keep leaves a transfer's worth of the excess unmoved, which the policy would bridge
+ * - d reaches minTransferUsd (and, with an ordinary floor override, covers its own fee): no keep leaves a transfer's worth of the excess unmoved, which the policy would bridge
  *   (an excess under it it leaves where it is anyway). A debt under its target does: the $18 profile's L3, after
  *   L7a's local repaid what its shrink kept, sells $1.25 to bridge $2.97.
  *
@@ -843,7 +843,10 @@ function shrinkKeeps(p: Policy, s: Pick<PolicyState, "debt">, o: { soldUsd: numb
   const minOut = o.soldUsd * emergencyCosts(p).sale;
   const borrowed = Math.min(o.x, o.maxDebt - (s.debt - minOut));
   const k = Math.min(borrowed, minOut - MIN_KEEP_REPAY_USD);
-  return transferable(p, k, "toHyperCore") && minOut - k < s.debt && borrowed - k < p.minTransferUsd;
+  const residual = borrowed - k;
+  // With a sub-fee ordinary floor, a residual must pay for its own transfer to justify a separate borrow.
+  const leaveResidual = p.minRebalanceTransferUsd === undefined ? residual < p.minTransferUsd : !transferable(p, residual, "toHyperCore");
+  return transferable(p, k, "toHyperCore") && minOut - k < s.debt && leaveResidual;
 }
 
 /** A transfer goes only if it exceeds its fee (and, live, the bridge's minimum). */
