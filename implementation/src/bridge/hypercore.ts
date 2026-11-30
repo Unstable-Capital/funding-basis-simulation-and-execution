@@ -110,6 +110,7 @@ export async function withdrawalInLedger(info: InfoClient, account: Address, non
 }
 
 export const coreDepositRouteAbi = parseAbi([
+  "function paused() view returns (bool)",
   "function calculateCrossChainWithdrawalFee(bool shouldForward, uint32 destinationChainId) view returns (uint256)",
   "function isDexForwardingDisabled() view returns (bool)",
   "function enabledDestinationDexes(uint32 dex) view returns (bool)",

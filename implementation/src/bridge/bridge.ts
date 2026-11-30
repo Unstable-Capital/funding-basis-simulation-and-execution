@@ -200,6 +200,7 @@ export class HyperCoreBridge implements Bridge {
     const address = this.addresses.hyperEvm.coreDepositWallet;
     const blockNumber = await this.hyperEvm.getBlockNumber();
     const read = { address, abi: coreDepositRouteAbi, blockNumber } as const;
+    if (await this.hyperEvm.readContract({ ...read, functionName: "paused" })) throw new Error("bridge: HyperEVM CoreDepositWallet is paused");
     if (direction === "fromHyperCore") {
       return this.hyperEvm.readContract({ ...read, functionName: "calculateCrossChainWithdrawalFee",
         args: [this.d.config.withdrawMint === "forwarded", this.addresses.evm.domain] });
