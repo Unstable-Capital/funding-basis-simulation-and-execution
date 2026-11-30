@@ -11,7 +11,10 @@ import { collectExecutionGaps, type ReadSources as GapSources } from "../executi
 import { candidates, journalSnapshot, LIMITS as GAP_LIMITS } from "../execution-gaps/model.ts";
 import { reportMarkdown } from "../execution-gaps/io.ts";
 import { buildHealthReport, healthMarkdown } from "../health-report/report.ts";
-import type { Window } from "../health-report/model.ts";
+import { bridgesOf, sampleOf, type Window } from "../health-report/model.ts";
+import { decodeTelemetry } from "../health-report/telemetry.ts";
+import { collectWalletAccounting } from "../wallet-accounting/collect.ts";
+import type { WalletReads } from "../wallet-accounting/source.ts";
 import { BundleDirectory, jsonBytes, type SavedFile } from "./files.ts";
 import { freezeInputs, type Checkpoint } from "./checkpoint.ts";
 
@@ -22,7 +25,7 @@ export interface BundleOptions {
   /** Aggregate logical file-byte ceiling, including failed temporary publications. */
   maxBytes?: number;
 }
-export interface Sources { economics: EconomicSources; gaps: GapSources; nav?: CreditHistoryReads }
+export interface Sources { economics: EconomicSources; gaps: GapSources; nav?: CreditHistoryReads; wallet?: WalletReads }
 type Status = { status: "complete" | "partial" | "failed" | "skipped"; reason?: string; elapsedMs: number; requests?: number; decodedResponseBytes?: number; files: SavedFile[] };
 /** No arbitrary strings enter public artifacts. All source errors are mapped at their phase boundary. */
 export async function generateBundle(o: BundleOptions, sources: Sources) {
@@ -55,6 +58,14 @@ export async function generateBundle(o: BundleOptions, sources: Sources) {
         const snapshot = await runSnapshot(c.journalPath, { since: o.window.since, until: o.window.until, inventory: c.inventory.scope }, { ...identity, now });
         check(snapshot);
         const report = await collectRunEvidence(snapshot, sources.economics, { ...identity, now, totalMs }); check(report.journal);
+        if (sources.wallet && identity.network === "mainnet" && identity.account === identity.evmAccount) {
+          const remaining = Math.floor((o.supervisorMs ?? 300_000) - (performance.now() - started) - 15_000);
+          if (remaining > 0) {
+            const samples = decodeTelemetry(c.logs.flatMap(f => f.rows)).rows.flatMap(r => sampleOf(r) ?? []);
+            report.walletAccounting = await collectWalletAccounting(report, samples, bridgesOf(c.journal.rows, o.window), sources.wallet,
+              AbortSignal.timeout(Math.min(totalMs, remaining, 40_000)));
+          } else issues.push("wallet_accounting_deadline");
+        }
         const saved = output.write("run-evidence.json", jsonBytes({ ...report, bundle: context }), ECON_LIMITS.reportBytes);
         economicReport = report; files.push(saved);
         economics = { status: report.summary.unresolved || report.summary.budgetExhausted ? "partial" : "complete", ...(report.summary.unresolved || report.summary.budgetExhausted ? { reason: report.summary.budgetExhausted ? "collection_budget_exhausted" : "evidence_unresolved" } : {}), elapsedMs: performance.now() - start, requests: report.summary.readCalls, decodedResponseBytes: report.summary.decodedResponseBytes, files: [saved] };

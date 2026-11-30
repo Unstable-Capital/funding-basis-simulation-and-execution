@@ -1,3 +1,4 @@
+import { walletSchema } from "../wallet-accounting/collect.ts";
 import { array, bridgesOf, decimal, episodesOf, exposureOf, journalAsOf, label, number, object, sampleOf, statistics, timestamp, type InputFile, type Row, type Window } from "./model.ts";
 import { decodeTelemetry, intervalHasTelemetryBreak } from "./telemetry.ts";
 import { createHash } from "node:crypto";
@@ -163,6 +164,14 @@ export function buildHealthReport(input: ReportInputs) {
   economics.orders = economics.orders.map(o => ({ ...o, quantityComplete: o.quantityComplete && o.fills.every(f => f.time !== undefined && f.time >= window.since && f.time <= window.until && !f.issues.length), fills: o.fills.filter(f => f.time === undefined || (f.time >= window.since && f.time <= window.until)) }));
   economics.funding.entries = economics.funding.entries.filter(f => f.time !== undefined && f.time >= window.since && f.time <= window.until);
   const accounting = economicsSummary(economics);
+  const walletRaw = economicsMatch ? object(input.economics).walletAccounting : undefined;
+  const walletParsed = walletSchema.safeParse(walletRaw);
+  const wallet = walletParsed.success && walletParsed.data.account === economics.account && walletParsed.data.network === economics.network &&
+    walletParsed.data.journalSha256 === economics.journalSha256 &&
+    object(object(input.economics).journal).window !== undefined &&
+    object(object(object(input.economics).journal).window).startTime === window.since &&
+    object(object(object(input.economics).journal).window).endTime === window.until ? walletParsed.data : undefined;
+  const marks = new Map(wallet?.gas.marks.map(m => [m.hash,m]));
   const evmInclusionOrder = inclusionOrder(economics.transactions);
   const receiptCosts = economics.transactions.filter(tx => !hasSystemMembership(tx)).map(tx => {
     const receipt = events.find(e => e.event === "telemetry.evm_receipt" && e.txHash === tx.hash && e.chainId === tx.chainId);
@@ -171,12 +180,15 @@ export function buildHealthReport(input: ReportInputs) {
     const valuation = prices.size === 1 ? valuations.at(-1) : undefined;
     const native = tx.gas.totalWei && /^\d+$/.test(tx.gas.totalWei) ? Number(tx.gas.totalWei) / 1e18 : undefined;
     const own = tx.gas.payer === "evm-account", complete = tx.coverage === "verified" && tx.gas.coverage === "complete";
+    const oracle = tx.chainId === 8453 && tx.hash && own && complete ? marks.get(tx.hash) : undefined;
+    const mark = oracle && oracle.nativeWei === tx.gas.totalWei && oracle.blockTimeMs === tx.blockTime && oracle.blockHash === tx.blockHash && oracle.blockNumber === tx.blockNumber ? oracle : undefined;
     const submissions = events.filter(e => e.event === "telemetry.evm_submission" && e.phase === "start" && e.txHash === tx.hash && e.chainId === tx.chainId);
     const submittedAt = submissions.map(e => number(e.observedAtMs)).find((x): x is number => x !== undefined);
     return { hash: tx.hash, chainId: tx.chainId, nativeAsset: tx.nativeAsset, payer: tx.gas.payer, receiptStatus: tx.receiptStatus,
       nativeCost: native, nativeCostWei: tx.gas.totalWei, complete,
-      usd: own && complete && tx.blockTime !== undefined && tx.nativeAsset === "ETH" && native !== undefined && valuation ? native * Number(valuation.ethUsd) : undefined,
-      ethUsd: valuation ? number(valuation.ethUsd) : undefined, valuationAtMs: valuation ? number(valuation.priceAtMs) : undefined,
+      valuationSource: mark ? "base-chainlink-canonical-block" : valuation ? "runtime-telemetry" : undefined,
+      usd: mark ? Number(mark.usd) : own && complete && tx.blockTime !== undefined && tx.nativeAsset === "ETH" && native !== undefined && valuation ? native * Number(valuation.ethUsd) : undefined,
+      ethUsd: mark ? Number(mark.ethUsd) : valuation ? number(valuation.ethUsd) : undefined, valuationAtMs: mark ? mark.updatedAt * 1000 : valuation ? number(valuation.priceAtMs) : undefined,
       submittedAtMs: submittedAt, blockTimeMs: tx.blockTime,
       submissionToBlockMs: submittedAt !== undefined && tx.blockTime !== undefined ? tx.blockTime - submittedAt : undefined,
       timeQualification: "Local submission clock versus chain block time (one-second resolution); negative values are retained, not clamped." };
@@ -186,7 +198,7 @@ export function buildHealthReport(input: ReportInputs) {
     systemGasUnknown: { recordedExecutions: economics.available ? accounting.systemExecutionsWithUnknownGas : null },
     walletGasUsdMarks: { completeNativeReceipts: economics.available ? walletGas.length : null,
       withoutUsdMark: economics.available ? walletGas.filter(r => r.usd === undefined).length : null },
-    externalFlows: { status: "unreconciled", unmatchedCount: null, unmatchedUsd: null },
+    externalFlows: wallet?.cash ? { status: "matched-between-flat-samples", unmatchedCount: 0, unmatchedUsd: 0 } : { status: "unreconciled", unmatchedCount: null, unmatchedUsd: null },
   };
   const signedQuotes = events.filter(e => e.event === "telemetry.swap_quote" && e.stage === "signed");
   const quotes = signedQuotes.map(e => {
@@ -249,6 +261,8 @@ export function buildHealthReport(input: ReportInputs) {
   else if (economics.budgetExhausted || (economics.unresolved ?? 0) > 0 || (economics.omittedBridgeRecords ?? 0) > 0 || Object.values(economics.coverage).some(c => (c.missing ?? 0) > 0) || accounting.unscopedGasReceipts || accounting.missingFeeFills) attention("incomplete_economic_evidence", "Some receipts, fills or bridge records are missing, partial, unscoped or collection-budget limited. Known costs are not a complete total.");
   if (economics.available && (!economics.funding.apiWindowComplete || economics.funding.start === undefined || economics.funding.end === undefined || economics.funding.start > window.since || economics.funding.end < window.until)) attention("incomplete_funding_window", "Funding evidence does not establish coverage of the entire requested window. Historical API retention remains unproven even after pagination completes.");
   if (!signedQuotes.length && episodes.some(e => e.attempts.some(a => a.operation === "resizeLong"))) attention("missing_signed_quotes", "No final signed swap quotes recorded; historical quote slippage cannot be reconstructed from receipts alone.");
+  if (walletRaw && (!wallet?.cash || wallet.sendFees.coverage !== "reported-window" || wallet.gas.coverage === "partial" || wallet.gasAdjustedWalletChangeUsd === undefined))
+    findings.push({ severity: "attention", code: "wallet_accounting_partial", message: "Some wallet flows, native balance changes or canonical USD marks remain unqualified. Inspect walletAccounting in the report." });
   findings.push({ severity: "information", code: "pnl_not_reconciled", message: accounting.totalNetPnlUnavailableReason });
   const configHashes = [...new Set(samples.map(s => s.configHash).concat(episodes.map(e => e.configHash)).filter((x): x is string => !!x))];
   const coverage = { inputTornTailBytes: input.journal.tornTailBytes + input.logs.reduce((n, l) => n + l.tornTailBytes, 0), snapshotCount: samples.filter(s => s.atMs >= window.since).length, unavailableSnapshots: samples.filter(s => !s.readable && s.atMs >= window.since).length,
@@ -263,7 +277,7 @@ export function buildHealthReport(input: ReportInputs) {
     summary: { verdict: findings.some(f => f.severity === "attention") ? "attention" : "observed; accounting remains qualified", episodes: episodes.length, completedEpisodes: episodes.filter(e => e.outcome === "completed").length,
       failureEvents: episodes.reduce((n, e) => n + e.failureEvents, 0), unresolvedKeys: episodes.reduce((n, e) => n + e.unresolvedKeys, 0), bridges: bridges.length, arrivedBridges: bridges.filter(b => b.status === "arrived").length,
       journalCostEstimateUsd: episodes.reduce((n, e) => n + e.journalCostEstimateUsd, 0) },
-    coverage, journalCutoff, findings, exposure, strategyNav, observationDiagnostics: { ...diagnostics, attributionGaps }, timings, requestTimings, waits, spans, accounting, receiptCosts, quotes, blockIntervals: intervals, episodes, evmInclusionOrder,
+    ...(wallet && { walletAccounting:wallet }), coverage, journalCutoff, findings, exposure, strategyNav, observationDiagnostics: { ...diagnostics, attributionGaps }, timings, requestTimings, waits, spans, accounting, receiptCosts, quotes, blockIntervals: intervals, episodes, evmInclusionOrder,
     bridges: bridges.map(b => ({ ...b, precedingSnapshot: samples.findLast(s => s.readable && s.atMs <= b.startMs && s.atMs >= b.startMs - 30_000) })),
     samples: samples.filter(s => s.atMs >= window.since), executionEvents: events, economics,
     qualifications: [
@@ -340,13 +354,25 @@ export function healthMarkdown(r: HealthReport): string {
     "| Native asset | Known receipt cost (wei/base units) | Receipts with total | Incomplete receipts |", "|---|---:|---:|---:|");
   for (const [asset, g] of Object.entries(r.accounting.gasByAsset)) lines.push(`| ${cell(asset)} | ${g.knownWei} | ${g.receiptsWithTotal} | ${g.incompleteReceipts} |`);
   const gaps = r.observationDiagnostics.attributionGaps;
-  lines.push("", `Recorded system executions with unknown gas cost: ${cell(gaps.systemGasUnknown.recordedExecutions)}. Complete wallet-paid native gas receipts without a USD mark: ${cell(gaps.walletGasUsdMarks.withoutUsdMark)} of ${cell(gaps.walletGasUsdMarks.completeNativeReceipts)}. External deposits and withdrawals lack a reconciled ledger, so the unmatched count and amount are unknown.`);
+  lines.push("", `Recorded system executions with unknown gas cost: ${cell(gaps.systemGasUnknown.recordedExecutions)}. Complete wallet-paid native gas receipts without a USD mark: ${cell(gaps.walletGasUsdMarks.withoutUsdMark)} of ${cell(gaps.walletGasUsdMarks.completeNativeReceipts)}. ${r.walletAccounting?.cash ? "The measured Base and HyperCore cash flows between the two flat observations reconcile." : "External deposits and withdrawals lack a reconciled ledger, so the unmatched count and amount are unknown."}`);
   lines.push("", `Third-party/relayer gas receipts excluded from strategy gas totals: ${r.accounting.thirdPartyGasReceipts}.`, "", "| Receipt | Native asset / payer | Native cost | USD valuation | Complete |", "|---|---|---:|---:|---|");
   for (const c of r.receiptCosts.slice(-50)) lines.push(`| ${cell(c.hash)} | ${cell(c.nativeAsset)} / ${cell(c.payer)} | ${fixed(c.nativeCost, 10)} | ${fixed(c.usd, 6)} | ${c.complete} |`);
   if (r.economics.transactions.some(t => t.systemExecution)) {
     lines.push("", "| HyperCore system transaction | Membership / outcome | Source block | Ordinary receipt | Actual HYPE gas cost |", "|---|---|---:|---|---|");
     for (const t of r.economics.transactions.filter(t => t.systemExecution).slice(-50)) lines.push(`| ${cell(t.hash)} | ${cell(t.systemExecution?.membership)} / ${cell(t.systemExecution?.outcome)} | ${cell(t.systemExecution?.block.number)} | ${cell(t.receiptAvailability)} | unknown |`);
     lines.push("", "System membership is not an execution receipt. A verified destination mint is separate outcome evidence; protocol/withdrawal fees must still be reconciled. Declared gas limit and gas price remain in JSON and are not multiplied into an invented actual gas charge.");
+  }
+  if (r.walletAccounting) {
+    const w = r.walletAccounting, c = w.cash;
+    lines.push("", "### Wallet cash flows and historical gas marks", "",
+      `Verified Base receipts with a canonical-block ETH/USD mark: ${w.gas.marks.length}/${w.gas.selected}. Marked wallet gas subtotal: $${w.gas.markedUsd}.`);
+    lines.push("", `Whole report window, HyperCore outgoing send fees: ${w.sendFees.reportedUsdc ?? "unknown"} USDC (${w.sendFees.coverage}, ${w.sendFees.fees.length} measured sends).`);
+    if (c) lines.push("", `Flat observed stable balances: ${c.openingStableUsdc} → ${c.closingStableUsdc} USDC. Measured change: ${c.measuredChangeUsdc} USDC. Measured minus reconstructed residual: ${c.differenceUsdc} USDC.`,
+      "", "| Cash-flow component | USDC |", "|---|---:|",
+      `| Base lending and swap wallet flows | ${c.baseTradingAndLendingUsdc} |`, `| Perpetual sale less purchase notional | ${c.hyperCoreRoundTripUsdc} |`,
+      `| Funding | ${c.fundingUsdc} |`, `| Order fees paid | ${c.fillFeesUsdc} |`, `| CCTP fees paid | ${c.cctpFeesUsdc} |`, `| HyperCore outbound send fees paid | ${c.sendFeesUsdc} |`,
+      "", `Stable change less wallet-paid Base gas at historical USD prices: ${w.gasAdjustedWalletChangeUsd ?? "unavailable"}. The stablecoin quantities use USDC units. Native system gas and other assets are outside this measure.`);
+    else lines.push("", `Stable endpoint reconstruction unavailable (${w.cashIssue ?? "insufficient evidence"}).`);
   }
   lines.push("", `Known actual fill fees by token: ${cell(JSON.stringify(r.accounting.knownFillFeesByToken))}. Missing-fee fills: ${r.accounting.missingFeeFills}.`, "",
     "**Net strategy P&L: unavailable until reconciled.** Funding receipts, borrowing interest, actual trading/bridge/gas costs, external cash flows and marked inventory must be accounted for without double counting.", "",
