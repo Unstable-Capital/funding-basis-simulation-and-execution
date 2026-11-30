@@ -1,4 +1,4 @@
-import { walletSchema } from "../wallet-accounting/collect.ts";
+import { consistentWallet, walletSchema } from "../wallet-accounting/collect.ts";
 import { array, bridgesOf, decimal, episodesOf, exposureOf, journalAsOf, label, number, object, sampleOf, statistics, timestamp, type InputFile, type Row, type Window } from "./model.ts";
 import { decodeTelemetry, intervalHasTelemetryBreak } from "./telemetry.ts";
 import { createHash } from "node:crypto";
@@ -167,7 +167,7 @@ export function buildHealthReport(input: ReportInputs) {
   const walletRaw = economicsMatch ? object(input.economics).walletAccounting : undefined;
   const walletParsed = walletSchema.safeParse(walletRaw);
   const wallet = walletParsed.success && walletParsed.data.account === economics.account && walletParsed.data.network === economics.network &&
-    walletParsed.data.journalSha256 === economics.journalSha256 &&
+    walletParsed.data.journalSha256 === economics.journalSha256 && consistentWallet(walletParsed.data, economics.transactions, { samples, bridges, ...window }) &&
     object(object(input.economics).journal).window !== undefined &&
     object(object(object(input.economics).journal).window).startTime === window.since &&
     object(object(object(input.economics).journal).window).endTime === window.until ? walletParsed.data : undefined;

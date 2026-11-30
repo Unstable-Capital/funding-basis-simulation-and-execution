@@ -50,6 +50,8 @@ export const walletSchema = z.strictObject({
     selected: z.number().int().nonnegative().max(500),
     marks: z.array(markSchema).max(500),
     missing: z.array(hash).max(500),
+    measuredNativeReceipts: z.number().int().nonnegative().max(500),
+    markedWei: z.string().regex(/^\d{1,80}$/),
     observedWei: z.string().regex(/^\d{1,80}$/),
     markedUsd: fixed,
     coverage: z.enum(["complete", "partial", "no-receipts"]),
@@ -59,7 +61,204 @@ export const walletSchema = z.strictObject({
   cashIssue: z.enum(fixedIssues).optional(),
   gasAdjustedWalletChangeUsd: fixed.optional(),
 });
+
 export type WalletAccounting = z.infer<typeof walletSchema>;
+
+/** Recheck the derived sidecar against its source receipt identities and exact arithmetic before publishing. */
+export function consistentWallet(
+  w: WalletAccounting,
+  transactions: readonly {
+    hash?: string;
+    chainId?: number;
+    blockHash?: string;
+    blockNumber?: number;
+    blockTime?: number;
+    coverage?: string;
+    gas: { payer?: string; coverage?: string; totalWei?: string };
+  }[],
+  context: { samples: readonly Sample[]; bridges: readonly BridgeRecord[]; since: number; until: number },
+) {
+  try {
+    if (w.sendFees.startTime !== context.since || w.sendFees.endTime !== context.until) return false;
+    const hashes = [...w.gas.marks.map((m) => m.hash), ...w.gas.missing];
+    const byHash = new Map(transactions.filter((t) => t.chainId === 8453).map((t) => [t.hash, t]));
+    if (new Set(hashes).size !== hashes.length || hashes.length !== w.gas.selected || hashes.some((h) => !byHash.has(h)))
+      return false;
+    const qualified = transactions.filter(
+      (t) =>
+        t.chainId === 8453 &&
+        t.gas.payer === "evm-account" &&
+        t.coverage === "verified" &&
+        t.blockTime !== undefined &&
+        t.gas.coverage === "complete" &&
+        t.gas.totalWei !== undefined,
+    );
+    if (
+      qualified.length !== w.gas.measuredNativeReceipts ||
+      qualified.some((t) => !hashes.includes(t.hash!)) ||
+      qualified.reduce((n, t) => n + BigInt(t.gas.totalWei!), 0n) !== BigInt(w.gas.observedWei)
+    )
+      return false;
+    let markedWei = 0n,
+      usd = 0n;
+    for (const m of w.gas.marks) {
+      const tx = byHash.get(m.hash),
+        asOf = Math.floor(m.blockTimeMs / 1000),
+        p = parseUnits(m.ethUsd, 8),
+        wei = BigInt(m.nativeWei);
+      if (
+        !tx ||
+        tx.coverage !== "verified" ||
+        tx.gas.payer !== "evm-account" ||
+        tx.gas.coverage !== "complete" ||
+        tx.gas.totalWei !== m.nativeWei ||
+        tx.blockHash !== m.blockHash ||
+        tx.blockNumber !== m.blockNumber ||
+        tx.blockTime !== m.blockTimeMs ||
+        p <= 0n ||
+        BigInt(m.roundId) <= 0n ||
+        m.updatedAt <= 0 ||
+        m.updatedAt > asOf ||
+        asOf - m.updatedAt > 1200 ||
+        m.sequencerSince <= 0 ||
+        asOf - m.sequencerSince <= 3600 ||
+        formatUnits(p, 8) !== m.ethUsd ||
+        formatUnits(wei * p, 26) !== m.usd
+      )
+        return false;
+      markedWei += wei;
+      usd += wei * p;
+    }
+    if (
+      String(markedWei) !== w.gas.markedWei ||
+      formatUnits(usd, 26) !== w.gas.markedUsd ||
+      w.gas.coverage !== (!w.gas.selected ? "no-receipts" : w.gas.missing.length ? "partial" : "complete")
+    )
+      return false;
+    const f = w.sendFees;
+    if (
+      f.startTime > f.endTime ||
+      new Set(f.fees.map((x) => x.hash)).size !== f.fees.length ||
+      f.fees.some((x) => x.timeMs < f.startTime || x.timeMs > f.endTime || parseUnits(x.amount, 8) < 0n) ||
+      (f.coverage === "unavailable"
+        ? f.reportedUsdc !== undefined || f.fees.length > 0
+        : f.reportedUsdc !==
+            formatUnits(
+              f.fees.reduce((n, x) => n + parseUnits(x.amount, 8), 0n),
+              8,
+            ) || (f.coverage === "partial") !== f.uncertainSends > 0)
+    )
+      return false;
+    if (!w.cash) return w.cashIssue !== undefined && w.gasAdjustedWalletChangeUsd === undefined;
+    const c = w.cash,
+      u = (v: string) => parseUnits(v, 6);
+    const initial = u(c.opening.hyperCoreUsdc) + u(c.opening.baseUsdc),
+      final = u(c.closing.hyperCoreUsdc) + u(c.closing.baseUsdc);
+    const reconstructed =
+      u(c.baseTradingAndLendingUsdc) +
+      u(c.hyperCoreRoundTripUsdc) +
+      u(c.fundingUsdc) -
+      u(c.fillFeesUsdc) -
+      u(c.cctpFeesUsdc) -
+      u(c.sendFeesUsdc);
+    const rows = context.samples
+      .filter((s) => s.atMs >= context.since && s.atMs <= context.until)
+      .sort((a, b) => a.atMs - b.atMs);
+    const references = rows.length ? [rows[0], rows.at(-1)] : [];
+    if (
+      references.length !== 2 ||
+      [c.opening, c.closing].some((ep, i) => {
+        const r = references[i],
+          n = r?.strategyNav,
+          co = n?.components;
+        return (
+          !r?.readable ||
+          !co ||
+          n?.status !== "observed" ||
+          !["disabled", "default"].includes(n.abstraction ?? "") ||
+          r.inFlight !== false ||
+          r.collateral !== 0 ||
+          r.debtUsd !== 0 ||
+          r.short !== 0 ||
+          co.debtUsd !== 0 ||
+          co.collateralUsd !== 0 ||
+          ep.event !== r.eventSeq ||
+          ep.process !== r.processRunId ||
+          ep.hlTimeMs !== r.hlAccountAtMs ||
+          ep.baseBlock !== r.baseBlock ||
+          u(ep.baseUsdc) !== u(String(co.walletStablesUsd)) ||
+          u(ep.hyperCoreUsdc) !== u(String(co.perpEquityUsd)) + u(String(co.freeSpotUsdc))
+        );
+      })
+    )
+      return false;
+    const moves = c.bridgeMovements;
+    if (
+      moves.length !== context.bridges.length ||
+      moves.some((m) => {
+        const b = context.bridges.find((b) => b.id === m.bridge);
+        return (
+          b?.status !== "arrived" ||
+          b.direction !== m.direction ||
+          b.amountUsd === undefined ||
+          b.attestedProtocolFeeBaseUnits === undefined ||
+          u(m.protocolFeeUsdc) !== BigInt(b.attestedProtocolFeeBaseUnits) ||
+          u(m.amountUsdc) !== u(String(b.amountUsd)) - (m.direction === "toHyperCore" ? u(m.protocolFeeUsdc) : 0n) ||
+          m.timeMs < b.startMs - 2000 ||
+          m.timeMs > b.lastMs + 5000
+        );
+      })
+    )
+      return false;
+    if (f.coverage === "reported-window") {
+      const interval = f.fees.filter((v) => v.timeMs > c.opening.hlTimeMs && v.timeMs <= c.closing.hlTimeMs);
+      const outgoing = moves.filter((m) => m.direction === "fromHyperCore");
+      if (
+        interval.length !== outgoing.length ||
+        outgoing.some(
+          (m) =>
+            !interval.some(
+              (x) => x.hash === m.ledgerHash && x.timeMs === m.timeMs && u(x.amount) === u(m.walletSendFeeUsdc),
+            ),
+        )
+      )
+        return false;
+    }
+    if (
+      w.cashIssue ||
+      initial !== u(c.openingStableUsdc) ||
+      final !== u(c.closingStableUsdc) ||
+      c.opening.baseBlock >= c.closing.baseBlock ||
+      c.opening.hlTimeMs >= c.closing.hlTimeMs ||
+      final - initial !== u(c.measuredChangeUsdc) ||
+      reconstructed !== u(c.reconstructedChangeUsdc) ||
+      reconstructed !== final - initial ||
+      u(c.differenceUsdc) !== 0n ||
+      new Set(moves.map((m) => m.ledgerHash)).size !== moves.length ||
+      new Set(moves.map((m) => m.bridge)).size !== moves.length ||
+      moves.some(
+        (m) =>
+          m.timeMs <= c.opening.hlTimeMs ||
+          m.timeMs > c.closing.hlTimeMs ||
+          u(m.walletSendFeeUsdc) < 0n ||
+          u(m.protocolFeeUsdc) < 0n ||
+          u(m.amountUsdc) <= 0n ||
+          (m.direction === "toHyperCore" && u(m.walletSendFeeUsdc) !== 0n),
+      ) ||
+      moves.reduce((n, m) => n + u(m.walletSendFeeUsdc), 0n) !== u(c.sendFeesUsdc) ||
+      moves.reduce((n, m) => n + u(m.protocolFeeUsdc), 0n) !== u(c.cctpFeesUsdc) ||
+      BigInt(c.opening.baseWei) - BigInt(c.closing.baseWei) !== BigInt(c.nativeWalletDecreaseWei)
+    )
+      return false;
+    const adjusted =
+      w.gas.coverage !== "partial" && BigInt(c.nativeWalletDecreaseWei) === BigInt(w.gas.observedWei)
+        ? formatUnits(parseUnits(c.measuredChangeUsdc, 26) - usd, 26)
+        : undefined;
+    return w.gasAdjustedWalletChangeUsd === adjusted;
+  } catch {
+    return false;
+  }
+}
 
 export async function collectWalletAccounting(
   e: RunEvidenceReport,
@@ -83,14 +282,14 @@ export async function collectWalletAccounting(
       },
     ),
   ]);
-  const observedWei = gas.marks.reduce((sum, m) => sum + BigInt(m.nativeWei), 0n);
+  const markedWei = gas.marks.reduce((sum, m) => sum + BigInt(m.nativeWei), 0n);
   const usd = gas.marks.reduce((sum, m) => sum + parseUnits(m.usd, 26), 0n);
   const complete =
     gas.missing.length === 0 &&
     gas.selected === gas.marks.length &&
     new Set(gas.marks.map((m) => m.hash)).size === gas.selected;
   const adjusted =
-    complete && "cash" in cash && BigInt(cash.cash.nativeWalletDecreaseWei) === observedWei
+    complete && "cash" in cash && BigInt(cash.cash.nativeWalletDecreaseWei) === BigInt(gas.observedWei)
       ? formatUnits(parseUnits(cash.cash.measuredChangeUsdc, 26) - usd, 26)
       : undefined;
   return walletSchema.parse({
@@ -102,7 +301,7 @@ export async function collectWalletAccounting(
     sendFees,
     gas: {
       ...gas,
-      observedWei: String(observedWei),
+      markedWei: String(markedWei),
       markedUsd: formatUnits(usd, 26),
       coverage: !gas.selected ? "no-receipts" : complete ? "complete" : "partial",
     },

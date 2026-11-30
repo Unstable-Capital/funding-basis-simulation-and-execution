@@ -123,6 +123,8 @@ export async function collectMarks(txs: EvmEvidence[], reads: WalletReads, signa
     priceFeed: PRICE_FEED,
     sequencerFeed: UPTIME_FEED,
     selected: selected.length,
+    measuredNativeReceipts: eligible.length,
+    observedWei: String(eligible.reduce((n, t) => n + BigInt(t.gas!.totalWei!), 0n)),
     marks,
     missing: selected.filter((t) => !measured.has(t.hash)).map((t) => t.hash),
   };

@@ -59,12 +59,13 @@ export async function generateBundle(o: BundleOptions, sources: Sources) {
         check(snapshot);
         const report = await collectRunEvidence(snapshot, sources.economics, { ...identity, now, totalMs }); check(report.journal);
         if (sources.wallet && identity.network === "mainnet" && identity.account === identity.evmAccount) {
-          const remaining = Math.floor((o.supervisorMs ?? 300_000) - (performance.now() - started) - 15_000);
-          if (remaining > 0) {
+          // Preserve the full configured gap-collector allowance and time to seal after this optional supplement.
+          const remaining = Math.floor((o.supervisorMs ?? 300_000) - (performance.now() - started) - totalMs - 15_000);
+          if (remaining > 0) try {
             const samples = decodeTelemetry(c.logs.flatMap(f => f.rows)).rows.flatMap(r => sampleOf(r) ?? []);
             report.walletAccounting = await collectWalletAccounting(report, samples, bridgesOf(c.journal.rows, o.window), sources.wallet,
               AbortSignal.timeout(Math.min(totalMs, remaining, 40_000)));
-          } else issues.push("wallet_accounting_deadline");
+          } catch { issues.push("wallet_accounting_failed"); } else issues.push("wallet_accounting_deadline");
         }
         const saved = output.write("run-evidence.json", jsonBytes({ ...report, bundle: context }), ECON_LIMITS.reportBytes);
         economicReport = report; files.push(saved);
