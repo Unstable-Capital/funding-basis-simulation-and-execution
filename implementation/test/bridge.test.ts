@@ -763,6 +763,44 @@ test("S31: a CCTP quote exactly at its fee cap is accepted; a fee one USDC base 
   }
 });
 
+test("S31: the ordinary route floor admits a positive-net CCTP quote for the active perps recipient only", async () => {
+  let active = true, perps = true, withdrawalFee = 200_000n;
+  const client = { ...fakeHyperEvm({ chainId: 999 }),
+    readContract: async ({ functionName }: { functionName: string }) => {
+      if (functionName === "enabledDestinationDexes") return perps;
+      if (functionName === "isDexForwardingDisabled") return false;
+      if (functionName === "calculateCrossChainWithdrawalFee") return withdrawalFee;
+      throw new Error(functionName);
+    },
+    call: async ({ to, data }: { to: Address; data: Hex }) => {
+      assert.equal(to, "0x0000000000000000000000000000000000000810");
+      assert.equal(data, encodeAbiParameters([{ type: "address" }], [ME]));
+      return { data: encodeAbiParameters([{ type: "bool" }], [active]) };
+    },
+  } as unknown as PublicClient;
+  const { bridge } = makeBridge({ evm: fakeEvm({ chainId: 8453 }), hyperEvm: client,
+    config: { minTransferUsd: 5, minRebalanceTransferUsd: .000001, maxFeeUsd: .5, maxFeeBps: 5 } });
+  const amount = 4_932_935n;
+  await assert.rejects(bridge.quote(amount, "toHyperCore"), /minimum/);
+  const q = await bridge.quote(amount, "toHyperCore", "rebalance");
+  assert.equal(q.amount, amount);
+  assert.ok(q.fee > 0n && q.fee < q.amount);
+  assert.equal(q.purpose, "rebalance");
+  await assert.rejects(bridge.send({ ...q, purpose: undefined }), /configured minimum/);
+  await assert.rejects(bridge.send({ ...q, route: "across" }), /different route/);
+  perps = false;
+  await assert.rejects(bridge.send(q), /forwarding is disabled/);
+  perps = true;
+  active = false;
+  await assert.rejects(bridge.quote(amount, "toHyperCore", "rebalance"), /active HyperCore/);
+  await assert.rejects(bridge.quote(0n, "fromHyperCore", "rebalance"), /minimum/);
+  withdrawalFee = 300_000n;
+  await assert.rejects(bridge.quote(withdrawalFee, "fromHyperCore", "rebalance"), /exceed the route fee/);
+  assert.equal((await bridge.quote(withdrawalFee + 1n, "fromHyperCore", "rebalance")).fee, withdrawalFee);
+  withdrawalFee = 600_000n;
+  await assert.rejects(bridge.quote(amount, "fromHyperCore", "rebalance"), /above the cap/);
+});
+
 test("send: refuses below the minimum, above the fee cap, a stale quote, another chain's quote, or the wrong chain", async () => {
   const { bridge } = makeBridge({ evm: fakeEvm({ chainId: 8453 }) });
   await assert.rejects(bridge.quote(10_000_000n, "toHyperCore"), /below the minimum transfer of 50 USDC/);

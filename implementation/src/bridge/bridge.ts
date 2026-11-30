@@ -2,6 +2,8 @@ import type { ExchangeClient, InfoClient } from "@nktkas/hyperliquid";
 import { ApiRequestError } from "@nktkas/hyperliquid/api/exchange";
 import {
   createPublicClient,
+  decodeAbiParameters,
+  encodeAbiParameters,
   encodeFunctionData,
   erc20Abi,
   formatUnits,
@@ -47,7 +49,7 @@ import {
   type Speed,
 } from "./cctp.ts";
 import { feeCap, type BridgeConfig, type BridgeEnv } from "./config.ts";
-import { checkOwnKey, findWithdrawalBurn, SELF_MINT_HOOK, sendWithdrawal, withdrawalInLedger } from "./hypercore.ts";
+import { checkOwnKey, coreDepositRouteAbi, findWithdrawalBurn, SELF_MINT_HOOK, sendWithdrawal, withdrawalInLedger } from "./hypercore.ts";
 import { BRIDGE_KIND, errorLine, isStandIn, journaledTransfers, resumeAll, transferFromJournal, TransferInFlightError, transferOf, type Bridge, type BridgeQuote, type Direction, type Transfer } from "./types.ts";
 import { sleep } from "../time.ts";
 import type { RawSender } from "../chain/admitted-send.ts";
@@ -186,13 +188,46 @@ export class HyperCoreBridge implements Bridge {
   // Quote
   // ---------------------------------------------------------------------------------------------------------
 
-  async quote(amount: bigint, direction: Direction): Promise<BridgeQuote> {
-    const min = BigInt(Math.round(this.d.config.minTransferUsd * 1e6));
+  private minimum(purpose?: "rebalance"): bigint {
+    const c = this.d.config;
+    const usd = purpose === "rebalance" ? c.minRebalanceTransferUsd ?? c.minTransferUsd : c.minTransferUsd;
+    return BigInt(Math.max(1, Math.ceil(usd * 1e6 - 1e-9)));
+  }
+
+  /** Verify the existing hedge recipient or fetch the live withdrawal fee at one HyperEVM block. */
+  private async smallRouteFee(direction: Direction): Promise<bigint> {
+    await this.checkHyperEvmChain();
+    const address = this.addresses.hyperEvm.coreDepositWallet;
+    const blockNumber = await this.hyperEvm.getBlockNumber();
+    const read = { address, abi: coreDepositRouteAbi, blockNumber } as const;
+    if (direction === "fromHyperCore") {
+      return this.hyperEvm.readContract({ ...read, functionName: "calculateCrossChainWithdrawalFee",
+        args: [this.d.config.withdrawMint === "forwarded", this.addresses.evm.domain] });
+    }
+    // An ordinary rebalance credits the existing hedge account. A new account has separate activation fees.
+    const [disabled, perps, user] = await Promise.all([
+      this.hyperEvm.readContract({ ...read, functionName: "isDexForwardingDisabled" }),
+      this.hyperEvm.readContract({ ...read, functionName: "enabledDestinationDexes", args: [0] }),
+      this.hyperEvm.call({ to: "0x0000000000000000000000000000000000000810", blockNumber,
+        data: encodeAbiParameters([{ type: "address" }], [this.d.hyperliquid.account]) }),
+    ]);
+    if (disabled || !perps) throw new Error("bridge: HyperCore perps forwarding is disabled");
+    if (!user.data || !decodeAbiParameters([{ type: "bool" }], user.data)[0]) throw new Error("bridge: small rebalance deposit needs an active HyperCore hedge account");
+    return 0n;
+  }
+
+  async quote(amount: bigint, direction: Direction, purpose?: "rebalance"): Promise<BridgeQuote> {
+    const min = this.minimum(purpose);
     if (amount < min) throw new Error(`bridge: ${usdc(amount)} is below the minimum transfer of ${usdc(min)}`);
     const q = direction === "toHyperCore" ? await this.quoteToHyperCore(amount) : await this.quoteFromHyperCore(amount);
+    if (amount < this.minimum() && q.route !== "across") {
+      const fee = await this.smallRouteFee(direction);
+      if (fee > q.fee) q.fee = fee;
+    }
+    if (q.fee >= amount) throw new Error("bridge: transfer must exceed the route fee");
     const cap = feeCap(this.d.config, amount);
     if (q.fee > cap) throw new Error(`bridge: ${q.route} fee up to ${usdc(q.fee)} for ${usdc(amount)} is above the cap of ${usdc(cap)}`);
-    return q;
+    return purpose ? { ...q, purpose } : q;
   }
 
   private async quoteToHyperCore(amount: bigint): Promise<BridgeQuote> {
@@ -239,12 +274,20 @@ export class HyperCoreBridge implements Bridge {
     if (isStandIn(quote.route)) throw new Error(`a ${quote.route} quote cannot be sent through the real bridge`);
     if (quote.chain !== this.d.chain) throw new Error(`bridge: a ${quote.chain} quote cannot be sent through the ${this.d.chain} bridge`);
     if (Date.now() - quote.quotedAt > QUOTE_MAX_AGE_MS) throw new Error("bridge: the quote is more than 5 minutes old; quote again");
+    if (quote.amount < this.minimum(quote.purpose)) throw new Error("bridge: quoted amount below the configured minimum");
+    if (quote.fee < 0n || quote.fee >= quote.amount) throw new Error("bridge: transfer must exceed the route fee");
     const cap = feeCap(this.d.config, quote.amount);
     if (quote.fee > cap) throw new Error(`bridge: a fee up to ${usdc(quote.fee)} is above the cap of ${usdc(cap)}`);
     const pending = this.inFlight().find((t) => t.status === "pending");
     if (pending) throw new Error(`bridge: transfer ${pending.id} has not left its source yet; follow it with status() before sending another`);
     // The SpokePool rejects stale quote timestamps and the relayer prices the fill now: refresh an old Across quote.
-    const q = quote.route === "across" && Date.now() - quote.quotedAt > ACROSS_REQUOTE_MS ? await this.quote(quote.amount, quote.direction) : quote;
+    const staleAcross = quote.route === "across" && Date.now() - quote.quotedAt > ACROSS_REQUOTE_MS;
+    const q = staleAcross ? await this.quote(quote.amount, quote.direction, quote.purpose) : quote;
+    if (q.amount < this.minimum()) {
+      const expectedRoute = q.direction === "fromHyperCore" ? "cctp-withdraw" : this.d.config.mode;
+      if (q.route !== expectedRoute) throw new Error("bridge: small rebalance quote uses a different route");
+      if (q.route !== "across" && await this.smallRouteFee(q.direction) > q.fee) throw new Error("bridge: on-chain withdrawal fee exceeds quoted fee; quote again");
+    }
     await this.checkEvmChain();
     if (q.direction === "fromHyperCore") await this.checkHyperEvmChain();
     const id = Journal.newId(BRIDGE_KIND);

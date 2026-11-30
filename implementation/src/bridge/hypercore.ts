@@ -109,6 +109,12 @@ export async function withdrawalInLedger(info: InfoClient, account: Address, non
   return updates.some((u) => "nonce" in u.delta && u.delta.nonce === nonce);
 }
 
+export const coreDepositRouteAbi = parseAbi([
+  "function calculateCrossChainWithdrawalFee(bool shouldForward, uint32 destinationChainId) view returns (uint256)",
+  "function isDexForwardingDisabled() view returns (bool)",
+  "function enabledDestinationDexes(uint32 dex) view returns (bool)",
+]);
+
 export const coreDepositWalletAbi = parseAbi([
   // Called by HyperCore (a system transaction) for sendToEvmWithData; burns toward the destination domain.
   "function coreReceiveWithData(address from, bytes32 destinationRecipient, uint32 destinationChainId, uint256 amount, uint64 nonce, bytes data)",

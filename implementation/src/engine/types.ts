@@ -555,6 +555,8 @@ export interface LongResizeContext {
   swap: SwapSettings;
 }
 
+export type BridgeTarget = { direction: Direction; usd: number; purpose?: "rebalance" };
+
 /** What one attempt of a step gets from the engine. */
 export interface ActionContext {
   episode: string;
@@ -644,7 +646,7 @@ export interface Actions {
    * the shrink that keeps, or removeMargin; without one, before the bridge step), as the bridge step's attempt: a
    * refusal stages nothing (L0, then L3).
    */
-  quoteBridge(target: { direction: Direction; usd: number }, ctx: Pick<ActionContext, "fault">): Promise<{ feeUsd: number; etaSeconds: number }>;
+  quoteBridge(target: BridgeTarget, ctx: Pick<ActionContext, "fault">): Promise<{ feeUsd: number; etaSeconds: number }>;
   /**
    * resizeLong: the long to `collateral` tokens through the LongResizer. A grow borrows Δq × price − equityUsd and
    * takes `equityUsd` (default 0) of wallet USDC: goal `start` passes the unstaged wallet USDC, read fresh (at most
@@ -673,7 +675,7 @@ export interface Actions {
    */
   ensureMargin(target: { rawMargin: number; reserveForGrowth?: "emergency" | "trigger"; restoreGrowthRelease?: true }, ctx: ActionContext): Promise<ActionResult>;
   /** bridge: one transfer for stepKey(episode, step), adopting one an intent of the step started; never resent. Done once sent. */
-  bridgeOnce(target: { direction: Direction; usd: number }, ctx: ActionContext): Promise<ActionResult>;
+  bridgeOnce(target: BridgeTarget, ctx: ActionContext): Promise<ActionResult>;
   /**
    * resume(): where an open key stands, journaling what it learns through ctx.settled (whichever of a tx and its cancel
    * mines settles both). A Base key past its deadline is cancelled at its nonce, the cancel recorded through ctx.record

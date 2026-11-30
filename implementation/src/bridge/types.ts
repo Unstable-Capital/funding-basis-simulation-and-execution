@@ -41,6 +41,7 @@ export const transferOf = (a: JournalAction, chain: string, network: BridgeNetwo
   a.data.chain === chain && (isStandIn(network) ? a.data.route === network : !isStandIn(a.data.route) && a.data.network === network);
 
 export interface BridgeQuote {
+  purpose?: "rebalance";
   route: Route;
   /** The EVM chain on the other side of HyperCore. */
   chain: EvmChain;
@@ -97,7 +98,7 @@ export interface Transfer {
  */
 export interface Bridge {
   /** Fee and timing for moving `amount` USDC base units; throws if the route refuses (fee cap, minimum, …). */
-  quote(amount: bigint, direction: Direction): Promise<BridgeQuote>;
+  quote(amount: bigint, direction: Direction, purpose?: "rebalance"): Promise<BridgeQuote>;
   /**
    * Start the transfer; resolves once the source side is done (status "sent"), not on arrival. Throws
    * {@link TransferInFlightError} while an approval or source send is unresolved: poll status(error.transfer.id),

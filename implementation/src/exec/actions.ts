@@ -41,6 +41,7 @@ import {
   type ActionKey,
   type ActionResult,
   type Actions,
+  type BridgeTarget,
   type FaultPoint,
   type KnownSettlement,
   type LegState,
@@ -207,7 +208,7 @@ class JournaledActions implements Actions {
 
   // ── Bridge ─────────────────────────────────────────────────────────────────────────────────────────────────────
 
-  async quoteBridge(target: { direction: Transfer["direction"]; usd: number }, ctx: Pick<ActionContext, "fault">): Promise<{ feeUsd: number; etaSeconds: number }> {
+  async quoteBridge(target: BridgeTarget, ctx: Pick<ActionContext, "fault">): Promise<{ feeUsd: number; etaSeconds: number }> {
     try {
       this.fire(ctx, "before:bridge.quote");
       const q = await this.quote(target);
@@ -218,7 +219,7 @@ class JournaledActions implements Actions {
     }
   }
 
-  async bridgeOnce(target: { direction: Transfer["direction"]; usd: number }, ctx: ActionContext): Promise<ActionResult> {
+  async bridgeOnce(target: BridgeTarget, ctx: ActionContext): Promise<ActionResult> {
     const br = this.need(this.d.bridge, "the bridge");
     try {
       // One transfer per step: one that an earlier intent of this step started is adopted, never sent twice.
@@ -1034,11 +1035,11 @@ class JournaledActions implements Actions {
    * The route's quote, whose fee (Circle's or the relayer's) must pass the fee cap, as the bridge's own check and the
    * policy take it; the whole fee returned (and costed) adds Hyperliquid's withdrawal fee, which the cap does not cover.
    */
-  private async quote(target: { direction: Transfer["direction"]; usd: number }) {
+  private async quote(target: BridgeTarget) {
     const br = this.need(this.d.bridge, "the bridge");
     let q;
     try {
-      q = await br.bridge.quote(parseUnits(target.usd.toFixed(6), 6), target.direction);
+      q = await br.bridge.quote(parseUnits(target.usd.toFixed(6), 6), target.direction, target.purpose);
     } catch (err) {
       throw new ActionError("refused", `bridge quote refused: ${errorLine(err)}`, { cause: err });
     }

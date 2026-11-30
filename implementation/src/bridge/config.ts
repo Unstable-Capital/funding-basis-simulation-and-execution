@@ -21,6 +21,8 @@ export const bridgeConfigSchema = z.strictObject({
   maxFeeBps: z.number().min(0).max(1000),
   // Smallest transfer worth its fixed fees.
   minTransferUsd: z.number().positive(),
+  // Optional ordinary rebalances only. Startup, manual transfers and consolidation use minTransferUsd.
+  minRebalanceTransferUsd: z.number().min(0.000001).optional(),
   // HyperEVM RPC, read only (find withdrawal burns, check mints); defaults to Hyperliquid's public one.
   hyperEvmRpcUrl: z.url().optional(),
 });

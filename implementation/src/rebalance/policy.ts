@@ -165,6 +165,7 @@ export interface Policy {
   maxNetDeltaRatio: number;
   /** Live: no smaller transfer (the bridge refuses it), and no smaller wallet balance is repaid. */
   minTransferUsd: number;
+  minRebalanceTransferUsd?: number;
   /** Live: how far a sell's IOC limit sits under the mid (config.execution.slippageBps): see orderPrice. */
   slippageBps: number;
   /** Live: capital.maxEquityUsd. Wallet stablecoins that would take equity past it are idle (see counted()). */
@@ -273,6 +274,7 @@ export function rebalancePolicy(config: Config, targets: Targets): Policy {
     rules: "live",
     maxNetDeltaRatio: config.monitor.maxNetDeltaRatio,
     minTransferUsd: config.bridge.minTransferUsd,
+    minRebalanceTransferUsd: config.bridge.minRebalanceTransferUsd,
     slippageBps: config.execution.slippageBps,
     ...(config.execution.reductionFundingProjection && { reductionBounds: {
       collateralDecimals: market.collateral.decimals, loanDecimals: market.loan.decimals, maxOracleDeviationBps: config.execution.maxOracleDeviationBps,
@@ -360,6 +362,8 @@ export function planRebalance(reading: PolicyState, p: Policy): Plan {
     return { kind: "none", steps: [], reason: `${state}${cause ? `: ${cause} past its trigger, waiting for the transfer in flight` : ""}` };
   }
   if (live && s.wallet >= p.minTransferUsd) return planArrival(reading, p, "fromHyperCore", s.wallet, "counted-wallet");
+  // Idle wallet cash above is handled under its own baseline. Only ordinary transfers use the override.
+  if (live && p.minRebalanceTransferUsd !== undefined) p = { ...p, minTransferUsd: p.minRebalanceTransferUsd };
   if (cause) return recentre(s, p, d, cause, leverage);
   if (hedging) return fixable ? hedge(s, p) : recentre(s, p, d, "hedge", leverage);
   return { kind: "none", steps: [], reason: `${state}: within the triggers` };

@@ -145,7 +145,7 @@ export function planLocal(c: GoalContext, staged: Staged): EpisodePlan {
   const readd = raw.freeMargin ?? 0;
   if (staged.hlUsd > 0 && s.short > 0 && readd >= MIN_MARGIN_MOVE_USD) steps.push({ kind: "addMargin", usd: readd });
   if (steps.length > 0) return { kind: "recentre", steps, reason: `local: unstage ${repay.toFixed(2)} USDC on the chain${steps.length > 1 ? ` and re-add ${readd.toFixed(2)} on Hyperliquid` : ""}` };
-  const p = planRebalance(s, { ...c.policy, minTransferUsd: Infinity });
+  const p = planRebalance(s, { ...c.policy, minTransferUsd: Infinity, minRebalanceTransferUsd: undefined });
   return { ...p, reason: `local (no transfers): ${p.reason}` };
 }
 
