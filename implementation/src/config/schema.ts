@@ -78,7 +78,7 @@ export const configSchema = z
     // Where things run. "fork": the long on a local fork of the market's chain, the short on a paper Hyperliquid;
     // "testnet": the short on Hyperliquid testnet instead; "live": the market's chain and Hyperliquid mainnet (sent
     // only with --execute, after a rehearsal on a fork with a paper short).
-    mode: z.enum(["fork", "testnet", "live"]).refine(mode => mode === "fork", "Portfolio sample permits fork mode only"),
+    mode: z.enum(["fork", "testnet", "live"]).refine((mode): boolean => mode === "fork", "Portfolio sample permits fork mode only"),
     // rpcEnv: the environment variable listing the chain's RPC URLs.
     chains: z.record(
       z.string(),
