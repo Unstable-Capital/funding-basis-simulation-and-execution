@@ -1,0 +1,10 @@
+# Offline portfolio edition
+
+This is a curated view of the strategy's implementation history. The simulation specifications, cost models, policy logic and execution adapters are included. Analytical sweep assumptions and demonstration settings use illustrative values. Original author and committer dates, offsets and parent relationships are retained on the default branch. Private branch tips, operational logbooks, live configuration, recorded fills, raw market datasets, unrelated research and operationally calibrated testing and plotting material were omitted. Git object identifiers and signing information have changed.
+
+The bridge tests use regenerated synthetic actors, messages and quotes. None of the fixture transactions or attestations are valid network observations. The compact replay regression uses a generated market path and an analytical equity invariant. Additional historical-data comparisons require independent inputs.
+
+From the implementation directory, install the public packages with `npm ci --ignore-scripts --legacy-peer-deps`, then run `npm run test:portfolio` to exercise synthetic replay, hedge targets, rebalancing, bridge state transitions, and venue and transaction primitives. Original tests tied to calibrated settings or historical trades and rehearsal preset definitions are excluded. The package manifests declare the quote provider as an optional peer. Its source and deployment are separate and are not included. The original integration still imports its native API. Commands that import that adapter need an independently supplied compatible package and fail closed when absent. Retained fork/test utilities may require additional dependencies and local services. The example uses localhost endpoints and empty signer settings. Public venue endpoints and protocol identifiers remain in the source. Sample configuration parameters are illustrative.
+
+Public protocol identifiers remain where the program must identify a lending market, bridge or token. Dependencies retain their respective licenses. This edition does not add a software license to the original authored work.
+
