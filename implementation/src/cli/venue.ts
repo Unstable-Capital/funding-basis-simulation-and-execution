@@ -240,7 +240,7 @@ export async function rehearseThenExecute(
   body: (v: Venue) => Promise<void>,
 ): Promise<void> {
   const wallet = loadStrategyWallet(ctx.env);
-  const user = wallet?.address ?? (opts.fundUsd !== undefined ? disposableForkAccount.address : undefined);
+  const user = wallet?.address ?? (ctx.config.mode === "fork" && opts.fundUsd !== undefined ? disposableForkAccount.address : undefined);
   // Before anything runs: venueSwap would refuse it only once the kit is installed.
   if (opts.scripted && ctx.config.mode !== "fork") throw new Error(`the scripted price kit is for mode "fork" only, not mode "${ctx.config.mode}"`);
   if (!user) throw new Error("set STRATEGY_ADDRESS (or pass --fund to rehearse with a test account)");
